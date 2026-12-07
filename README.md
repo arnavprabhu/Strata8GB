@@ -23,6 +23,27 @@
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
+---
+
+## Strata8GB — High-Speed 256K Local Inference on 8 GB GPUs
+
+**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`0.1.76`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
+
+| Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **108.1–111.1 tok/s** *(max 137.2)* | **93.2 tok/s** *(205.6K)* | **1,970 / 2,084 tok/s** *(239K)* | **2,028 slots** (19.8%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
+| **Qwen3.6-35B-A3B `UD-Q4_K_XL`** ([`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb), MTP-3) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
+
+**What's added on `main` (over upstream `7f7dda380`):**
+- **AVX2 in-register scale broadcasts** (`dot_avx2.cpp`) — eliminates store-forwarding stalls on `IQ4_XS`/`Q4_K`/`Q5_K` CPU experts (bit-exact).
+- **Decoupled shared-L3 prefetch** (`STRATA_POOL_STATIC=0` + `STRATA_L3_PF=1` in `pool.cpp`/`generate.cpp`) — prevents P-cores from stalling behind E-cores on heterogeneous Intel CPUs.
+- **Serve-loop DFlash2 PLE prefetch overlap & partial-hit reuse** (`ngram.cpp`/`generate.cpp`) — matches `draft_conf` product and overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`).
+- **Draft-head trim** (`STRATA_DF2_MAX_DRAFTS=5` in `dflash2.cpp`) — trims unused draft rows on non-tree DFlash2 passes.
+
+See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
+
+---
+
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
 ## Models
