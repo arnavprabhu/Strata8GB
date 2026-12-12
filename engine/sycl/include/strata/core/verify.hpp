@@ -27,6 +27,7 @@
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -435,10 +436,10 @@ private:
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[8] = {};
     int64_t n_vocab_ = 0;
-    dpct::queue_ptr cs_ = &dpct::get_in_order_queue();
+    dpct::queue_ptr cs_ = nullptr;
     float* dbgR_ = nullptr;   ///< SYCL port debug: R (token 0) after every layer, n_layers x n_embd
     float* dbgM_ = nullptr;   ///< SYCL port debug: mixed_ (token 0) after every layer
-    dpct::queue_ptr sh_cs_ = &dpct::get_in_order_queue();
+    dpct::queue_ptr sh_cs_ = nullptr;
     dpct::event_ptr ev_fork_ = nullptr, ev_join_ = nullptr;
     dpct::experimental::command_graph_exec_ptr exec_[9] = {};
     dpct::experimental::command_graph_exec_ptr exec_nr_[9] =
@@ -464,8 +465,7 @@ private:
         nullptr; // recorded after an async commit (set_commit_async); see
                  // wait_commit
     bool commit_pending_ = false;
-    dpct::queue_ptr copy_ =
-        &dpct::get_in_order_queue(); // the copy engine's stream (DMA of missed
+    dpct::queue_ptr copy_ = nullptr; // the copy engine's stream (DMA of missed
                                      // experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
@@ -518,6 +518,60 @@ private:
     uint32_t* expert_usage_counts_d_ = nullptr;
     std::vector<uint32_t> expert_usage_counts_h_;
     std::vector<float>* expert_usage_counter_ = nullptr;
+
+    // Move-only RAII owners declared in reverse teardown order:
+    // graphs -> events -> buffers -> queues (destroyed last so USM frees have a live queue).
+    struct Owned {
+        GpuStream cs;
+        GpuStream sh_cs;
+        GpuStream copy;
+
+        DeviceBuffer<int32_t> slot_hist_d;
+        DeviceBuffer<uint32_t> expert_usage_counts_d;
+        DeviceBuffer<void> arena_b;
+        DeviceBuffer<unsigned int> qcnt;
+        DeviceBuffer<uint32_t> skip;
+        DeviceBuffer<unsigned long long> slot_off_d;
+        DeviceBuffer<unsigned long long> prof;
+        DeviceBuffer<float> dbgR;
+        DeviceBuffer<float> dbgM;
+        DeviceBuffer<float> tap_dev;
+        DeviceBuffer<void> arena;
+
+        HostBuffer<unsigned long long> prof_pin;
+        PolledHostBuffer<int32_t> h_commitb;
+        PolledHostBuffer<int32_t> h_tok;
+        PolledHostBuffer<int32_t> h_step;
+        PolledHostBuffer<int32_t> h_pos;
+        PolledHostBuffer<int32_t> h_commit;
+        PolledHostBuffer<float> h_ple;
+        PolledHostBuffer<int32_t> h_out;
+        PolledHostBuffer<float> h_x;
+        PolledHostBuffer<int32_t> h_ids;
+        PolledHostBuffer<float> h_w;
+        PolledHostBuffer<uint32_t> h_seq;
+        PolledHostBuffer<uint32_t> h_flag;
+        PolledHostBuffer<uint32_t> h_flagA;
+        PolledHostBuffer<uint32_t> h_flagB;
+        PolledHostBuffer<uint32_t> h_plan_err;
+        PolledHostBuffer<uint32_t> h_wrec;
+        PolledHostBuffer<float> h_ymiss;
+        PolledHostBuffer<int32_t> h_plan;
+        PolledHostBuffer<unsigned long long> trace_h;
+
+        GpuEvent commit_done;
+        GpuEvent ev_done;
+        GpuEvent ev_commit;
+        GpuEvent ev_fork;
+        GpuEvent ev_join;
+
+        GpuGraphExec exec[9];
+        GpuGraphExec exec_nr[9];
+        std::vector<GpuGraphExec> seg[9];
+        GpuGraphExec commit_exec;
+        std::map<std::vector<int>, GpuGraphExec> exec_bm;
+        std::map<std::vector<int>, GpuGraphExec> commit_bm;
+    } owned_;
 };
 
 }  // namespace strata::core

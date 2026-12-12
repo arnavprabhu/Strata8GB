@@ -202,20 +202,36 @@ void client(ng::PleReader& rd, const Spec& s, const Picker& pk, const std::strin
     std::mt19937 rng(seed);
     Ref ref(path, s.header, s.rb, s.n_rows);
     std::deque<Delivered> keep;
+    std::deque<std::vector<uint8_t>> cancelled_bufs;
     long tickets = 0;
     while (std::chrono::steady_clock::now() < until || tickets < min_tickets) {
         const int k = 1 + (int) (rng() % 3);
         std::vector<Delivered> ds((size_t) k);
         std::vector<ng::PleReader::Ticket> ts((size_t) k);
+        std::vector<bool> is_prefetch((size_t) k, false);
         for (int j = 0; j < k; ++j) {
             ds[(size_t) j].rows = pk.make(rng);
             ds[(size_t) j].buf.assign(ds[(size_t) j].rows.size() * s.rb, 0xCC);
-            ts[(size_t) j] = rd.issue(ds[(size_t) j].rows.data(), ds[(size_t) j].rows.size(), ds[(size_t) j].buf.data());
+            is_prefetch[(size_t) j] = (rng() % 3 == 0);
+            const auto prio = is_prefetch[(size_t) j] ? ng::PleReader::Priority::Prefetch : ng::PleReader::Priority::Urgent;
+            ts[(size_t) j] = rd.issue(ds[(size_t) j].rows.data(), ds[(size_t) j].rows.size(), ds[(size_t) j].buf.data(), prio);
         }
         std::vector<int> order((size_t) k);
         for (int j = 0; j < k; ++j) order[(size_t) j] = j;
         std::shuffle(order.begin(), order.end(), rng);
         for (int j : order) {
+            if (is_prefetch[(size_t) j] && (rng() % 2 == 0)) {
+                rd.cancel(ts[(size_t) j]);
+                std::fill(ds[(size_t) j].buf.begin(), ds[(size_t) j].buf.end(), (uint8_t) 0x5A);
+                cancelled_bufs.push_back(std::move(ds[(size_t) j].buf));
+                if (cancelled_bufs.size() > 6) {
+                    for (uint8_t b : cancelled_bufs.front()) {
+                        if (b != 0x5A) { CHECK(false, "cancelled buffer modified after cancel()"); break; }
+                    }
+                    cancelled_bufs.pop_front();
+                }
+                continue;
+            }
             std::string err;
             if (!rd.collect(ts[(size_t) j], err)) {
                 CHECK(false, "collect failed: %s", err.c_str());
@@ -226,11 +242,16 @@ void client(ng::PleReader& rd, const Spec& s, const Picker& pk, const std::strin
             keep.push_back(std::move(ds[(size_t) j]));
             if (keep.size() > 6) keep.pop_front();
         }
-        if (rng() % 4 == 0)   // late writers: what was collected earlier must still be what it was
+        if (rng() % 4 == 0) {   // late writers: what was collected earlier (or cancelled) must still be untouched
             for (const Delivered& d : keep) verify(ref, d, s.rb, "buffer changed after collect", false);
+            for (const auto& cb : cancelled_bufs)
+                for (uint8_t b : cb) if (b != 0x5A) { CHECK(false, "cancelled buffer modified after cancel()"); break; }
+        }
         if (g_fail.load() > 20) return;
     }
     for (const Delivered& d : keep) verify(ref, d, s.rb, "buffer changed after collect (end)", false);
+    for (const auto& cb : cancelled_bufs)
+        for (uint8_t b : cb) if (b != 0x5A) { CHECK(false, "cancelled buffer modified after cancel() (end)"); break; }
     done += tickets;
 }
 

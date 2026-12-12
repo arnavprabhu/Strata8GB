@@ -270,6 +270,7 @@ public:
     /// Publishes the prefetch and returns at once: every worker computes its share of the router's logits on `x`
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
+    /// Ignored on NUMA-split or single-worker pools (`numa_slices() != 0 || workers() <= 1`).
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
