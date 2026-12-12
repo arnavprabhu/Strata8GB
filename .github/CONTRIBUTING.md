@@ -126,10 +126,15 @@ Intel runner (`intel-runner.yml`), the GHCR image publisher (`docker-images.yml`
   `secrets.`, a publishing command, or a checkout that keeps its credentials;
 - `check.yml` leaves out a default `tools/check` step other than `py-optional`, runs a step twice, drops `--strict`, uses `--skip`,
   `--shard` or `continue-on-error`, or lacks the Python, pip packages, Node or time a step needs;
-- any `tools/check` call in any workflow drops `--strict`, or an opt-in step does not run in exactly one job across all workflows.
+- any `tools/check` call in any workflow drops `--strict`, or a sanitizer step (`cmake-tsan`, `cmake-asan-ubsan`) does not run in exactly
+  one job across all workflows;
+- where `tools/check` has the GPU steps `cmake-cuda` and `cmake-hip` ([#37](https://github.com/arnavprabhu/Strata8GB/pull/37)): a workflow
+  runs one of them or passes `--device-tests`, or `check.yml` runs a sanitizer step. The GPU steps are opt-in and local-only: they need
+  `nvcc` or `hipcc` (and a GPU for `--device-tests`), which a GitHub-hosted runner does not have.
 
 Run it alone with `python -m pytest terminal/tests/terminal/test_fork_ci_contract.py`. Run a sanitizer step with
-`python tools/check --strict --only cmake-tsan` or `--only cmake-asan-ubsan` (Linux or macOS only).
+`python tools/check --strict --only cmake-tsan` or `--only cmake-asan-ubsan` (they use GCC or Clang `-fsanitize` flags, so not MSVC).
+Where they exist, run the GPU steps on your own machine with `python tools/check --only cmake-cuda` or `--only cmake-hip`.
 
 ## Show the validation you actually performed
 
