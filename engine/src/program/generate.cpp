@@ -1,5 +1,6 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/dflash2_ple_prefetch.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -24263,14 +24264,7 @@ int main(int argc, char** argv) {
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ple_pf_on) {   // match choose_window() (draft_conf product, not req_spec_min_p) so gather_batch hits exact_match
-                    int n_pf = 0;
-                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    double chain = 1.0;
-                    for (int t = 1; t < cap; ++t) {
-                        if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
-                        else if (req_spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) req_spec_min_p) break;
-                        ++n_pf;
-                    }
+                    const int n_pf = strata::core::dflash2_ple_prefetch_count(dprob.data(), drafts.size(), S_mtp, o.draft_conf, req_spec_min_p);
                     for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
                 }
                 return true;
@@ -26768,14 +26762,7 @@ int main(int argc, char** argv) {
                             ss.ple.table->prefetch_rows(rows16);
                         }
                     } else {
-                        int n_pf = 0;
-                        const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                        double chain = 1.0;
-                        for (int t = 1; t < cap; ++t) {
-                            if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
-                            else if (o.spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) o.spec_min_p) break;
-                            ++n_pf;
-                        }
+                        const int n_pf = strata::core::dflash2_ple_prefetch_count(dprob.data(), drafts.size(), S_mtp, o.draft_conf, o.spec_min_p);
                         if (!overlap_anchor_pf) pf_one(outv[(size_t) a_]);
                         for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
                     }
