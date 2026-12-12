@@ -378,6 +378,249 @@ class BaselineMain(unittest.TestCase):
         self.assertIn("2 use stack / local memory, 2 of them known", out)
 
 
+OBJ = "moe_iq4_w4a8.cu.o"
+TK = "13.1.115"
+TK_BASE = {"sm_89": {TK: {KNOWN_KEY: (48, 0, CS.KNOWN_REASON)}}}
+GENERAL_89 = {"sm_89": {}}            # the shipped shape: an sm_89 block with no instances of its own
+
+
+def built(ver=TK, obj=OBJ, sm="sm_89"):
+    return {(obj, sm): {ver} if isinstance(ver, str) else set(ver)}
+
+
+class ToolkitBaseline(unittest.TestCase):
+    """A toolkit-scoped entry covers a violation only in SASS that its own ptxas release built, as the object's toolkit note says."""
+
+    def judge(self, rows, built_by, toolkits=TK_BASE, baseline=GENERAL_89, tk_seen=None):
+        return quiet(CS.check, "x.a", rows, NAMES, baseline, None, False, toolkits, built_by, tk_seen)
+
+    def test_it_applies_to_sass_from_its_ptxas_at_or_below_its_bytes_and_is_counted(self):
+        tk_seen = {}
+        for stack in (48, 32):
+            rc, out = self.judge([row(sm="sm_89", stack=stack)], built(), tk_seen=tk_seen)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("1 of them known from the baseline, 0 not allowed", out)
+        self.assertEqual(tk_seen, {("sm_89", TK): {KNOWN_KEY}})
+
+    def test_another_ptxas_release_is_strict(self):
+        for ver in ("13.2.51", "13.1.80", "12.8.93"):
+            rc, out = self.judge([row(sm="sm_89")], built(ver))
+            self.assertEqual(rc, 1, (ver, out))
+            self.assertIn("its baseline entry is for another ptxas (this object: %s)" % ver, out)
+
+    def test_no_version_read_or_two_versions_in_one_object_is_strict(self):
+        for built_by in (None, {}, built(()), built(("13.1.115", "13.2.51"))):
+            rc, out = self.judge([row(sm="sm_89")], built_by)
+            self.assertEqual(rc, 1, (built_by, out))
+            self.assertIn("VIOLATION", out)
+
+    def test_the_version_of_another_object_or_architecture_does_not_count(self):
+        rc, out = self.judge([row(sm="sm_89")], built(obj="other.cu.o"))
+        self.assertEqual(rc, 1, out)
+        rc, out = self.judge([row(sm="sm_89")], built(sm="sm_86"))
+        self.assertEqual(rc, 1, out)
+
+    def test_it_does_not_carry_to_another_architecture(self):
+        rc, out = self.judge([row(sm="sm_86")], built(sm="sm_86"), baseline={"sm_86": {}})
+        self.assertEqual(rc, 1, out)
+
+    def test_growth_and_a_new_instance_fail_under_its_ptxas(self):
+        for stack, local in ((56, 0), (48, 8)):
+            rc, out = self.judge([row(sm="sm_89", stack=stack, local=local)], built())
+            self.assertEqual(rc, 1, out)
+            self.assertIn("known instance grew: over its ptxas 13.1.115 baseline STACK 48 LOCAL 0", out)
+        rc, out = self.judge([row(sm="sm_89"), row(sm="sm_89", mangled=OTHER_MANGLED, stack=8)], built())
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 of them known from the baseline, 1 not allowed", out)
+        self.assertIn("VIOLATION %s sm_89: STACK 8 LOCAL 0 (not in ALLOWED)" % OTHER_NAME, out)
+
+    def test_without_toolkit_entries_nothing_changes(self):
+        rc, out = quiet(CS.check, "x.a", [row(sm="sm_89")], NAMES, GENERAL_89)
+        self.assertEqual(rc, 1, out)
+        rc, out = quiet(CS.check, "x.a", [row()], NAMES, BASE)
+        self.assertEqual(rc, 0, out)
+
+
+ELF_DUMP = """
+member /b/libstrata_kernels.a:moe_iq4_w4a8.cu.o:
+
+Fatbin ptx code:
+================
+arch = sm_89
+code version = [9,1]
+
+Fatbin elf code:
+================
+arch = sm_89
+code version = [1,8]
+
+.section .note.nv.tkinfo
+Entry: 1
+  Owner                  Data size        Description
+  NVIDIA Corp            140              NVIDIA CUDA Toolkit Information
+\tNote Version: 2
+\tTool Name: ptxas
+\tTool Version: Cuda compilation tools, release 13.1, V13.1.115
+\tTool Branch: Build cuda_13.1.r13.1/compiler.37061995_0
+\tTool Command Line Arguments: -arch sm_89 -m 64
+
+member /b/libstrata_kernels.a:old.cu.o:
+
+Fatbin elf code:
+================
+arch = sm_89
+code version = [1,7]
+
+.section .nv.info
+
+member /b/libstrata_kernels.a:linked.cu.o:
+
+Fatbin elf code:
+================
+arch = sm_86
+
+.section .note.nv.tkinfo
+\tTool Name: nvlink
+\tTool Version: Cuda compilation tools, release 12.8, V12.8.93
+\tTool Name: ptxas
+\tTool Version: Cuda compilation tools, release 13.2, V13.2.51
+"""
+
+
+class PtxasVersions(unittest.TestCase):
+    def run_dump(self, stdout, rc=0):
+        done = mock.Mock(returncode=rc, stdout=stdout, stderr="cuobjdump fatal" if rc else "")
+        with mock.patch.object(CS.subprocess, "run", return_value=done) as run:
+            got = quiet(CS.ptxas_versions, "cuobjdump", "/b/libstrata_kernels.a")
+        self.assertEqual(run.call_args[0][0], ["cuobjdump", "-elf", "/b/libstrata_kernels.a"])
+        return got
+
+    def test_the_ptxas_of_each_elf_image_by_object_and_architecture(self):
+        got, _ = self.run_dump(ELF_DUMP)
+        # the image without a toolkit note is absent; only the ptxas line counts, not nvlink's
+        self.assertEqual(got, {("moe_iq4_w4a8.cu.o", "sm_89"): {"13.1.115"}, ("linked.cu.o", "sm_86"): {"13.2.51"}})
+
+    def test_a_cuobjdump_that_fails_reads_nothing(self):
+        got, out = self.run_dump("", rc=1)
+        self.assertIsNone(got)
+        self.assertIn("cuobjdump -elf failed", out)
+        with mock.patch.object(CS.subprocess, "run", side_effect=OSError("gone")):
+            got, out = quiet(CS.ptxas_versions, "cuobjdump", "x.a")
+        self.assertIsNone(got)
+
+
+class ToolkitBaselineFile(unittest.TestCase):
+    def write(self, d, obj):
+        p = Path(d, "baseline.json")
+        p.write_text(json.dumps(obj), encoding="utf-8")
+        return str(p)
+
+    def entry(self, name=KNOWN_KEY, **kw):
+        e = {"name": name, "stack": 48, "local": 0, "reason": CS.KNOWN_REASON}
+        e.update(kw)
+        return e
+
+    def test_a_good_file_loads_and_the_general_baseline_leaves_the_toolkits_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.write(d, {"sm_89": {"instances": [], "toolkits": {TK: {"measured_with": "x", "instances": [self.entry()]}}},
+                               "sm_86": {"instances": [self.entry()]}})
+            self.assertEqual(CS.load_baseline(p), {"sm_89": {}, "sm_86": {KNOWN_KEY: (48, 0, CS.KNOWN_REASON)}})
+            self.assertEqual(CS.load_toolkit_baselines(p), {"sm_89": {TK: {KNOWN_KEY: (48, 0, CS.KNOWN_REASON)}}})
+
+    def test_a_bad_toolkit_block_is_an_error(self):
+        e = self.entry()
+        bad = [{"sm_89": {"instances": [], "toolkits": []}},
+               {"sm_89": {"instances": [], "toolkits": {}}},
+               {"sm_89": {"instances": [], "toolkits": {"13.1": {"instances": [e]}}}},
+               {"sm_89": {"instances": [], "toolkits": {"V13.1.115": {"instances": [e]}}}},
+               {"sm_89": {"instances": [], "toolkits": {TK: {"instances": []}}}},
+               {"sm_89": {"instances": [], "toolkits": {TK: {}}}},
+               {"sm_89": {"instances": [], "toolkits": {TK: {"instances": [self.entry(reason="")]}}}},
+               {"sm_89": {"instances": [], "toolkits": {TK: {"instances": [e, e]}}}},
+               {"sm_89": {"instances": [e], "toolkits": {TK: {"instances": [e]}}}},                  # both general and scoped
+               {"sm_89": {"instances": [], "toolkits": {TK: {"instances": [e]}, "13.2.51": {"instances": [e]}}}}]
+        with tempfile.TemporaryDirectory() as d:
+            for obj in bad:
+                with self.assertRaises(ValueError, msg=obj):
+                    CS.load_toolkit_baselines(self.write(d, obj))
+
+    def test_the_shipped_toolkit_baseline(self):
+        general = CS.load_baseline(CS.BASELINE_FILE)
+        toolkits = CS.load_toolkit_baselines(CS.BASELINE_FILE)
+        self.assertEqual(general["sm_89"], {})                  # CUDA 13.2 and every other release: strict on sm_89
+        self.assertEqual(sorted(toolkits), ["sm_89"])
+        self.assertEqual(sorted(toolkits["sm_89"]), [TK])       # only the release it was measured with
+        per = toolkits["sm_89"][TK]
+        self.assertEqual(len(per), 14)
+        for name, (stack, local, reason) in per.items():
+            mangled = "_Z%d" % len(name)
+            names = {mangled: "void %s()" % name}
+            rows = [(OBJ, "sm_89", mangled, {"STACK": stack, "LOCAL": local})]
+            self.assertEqual(len(CS.find_violations(rows, names)[2]), 1, "%s is not a violation at its own bytes: a dead entry" % name)
+            rc, out = quiet(CS.check, "x.a", rows, names, general, None, False, toolkits, built())
+            self.assertEqual(rc, 0, out)
+            for other in (None, built("13.2.51"), built("13.1.80")):
+                rc, out = quiet(CS.check, "x.a", rows, names, general, None, False, toolkits, other)
+                self.assertEqual(rc, 1, (name, other))
+            for grown in ((stack + 8, local), (stack, local + 8)):
+                rows = [(OBJ, "sm_89", mangled, {"STACK": grown[0], "LOCAL": grown[1]})]
+                rc, out = quiet(CS.check, "x.a", rows, names, general, None, False, toolkits, built())
+                self.assertEqual(rc, 1, (name, grown))
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script")
+class ToolkitBaselineMain(unittest.TestCase):
+    """main(): the toolkit read from the libraries decides, an unreadable toolkit note is a failure and never a skip."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+        self.filt = demangler(self.d.name, "while read -r n; do echo '%s'; done" % KNOWN_NAME)
+        self.path = Path(self.d.name, "baseline.json")
+        self.path.write_text(json.dumps({"sm_89": {"instances": [], "toolkits": {TK: {"instances": [
+            {"name": KNOWN_KEY, "stack": 48, "local": 0, "reason": CS.KNOWN_REASON}]}}}}), encoding="utf-8")
+
+    def main(self, built_by, per_lib=None, argv=()):
+        per_lib = per_lib or [("libstrata_kernels.a", [row(sm="sm_89")])]
+        with mock.patch.object(CS, "ptxas_versions", return_value=built_by) as pv:
+            rc, out = run_main_libs(self.d.name, self.filt, per_lib, ["--baseline", str(self.path), *argv])
+        return rc, out, pv
+
+    def test_its_own_ptxas_passes_and_prints_the_toolkit_count(self):
+        rc, out, pv = self.main(built())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("check_cuda_spills: baseline sm_89 ptxas 13.1.115: 1 known violations seen, 1 listed", out)
+        self.assertEqual(pv.call_count, 1)
+
+    def test_another_ptxas_fails_and_says_the_toolkit_baseline_was_not_applied(self):
+        rc, out, _ = self.main(built("13.2.51"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("baseline sm_89 ptxas 13.1.115: not applied (this sm_89 SASS was built by ptxas 13.2.51)", out)
+
+    def test_unreadable_toolkit_notes_fail_and_are_never_a_skip(self):
+        rc, out, _ = self.main(None)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not applied (this sm_89 SASS was built by ptxas of no version read)", out)
+
+    def test_a_violation_beside_a_library_not_checked_stays_a_failure(self):
+        rc, out, _ = self.main(built("13.2.51"), [("libstrata_kernels.a", [row(sm="sm_89")]), ("libstrata_pf_fp4.a", [])])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("could not be checked", out)
+        rc, out, _ = self.main(built(), [("libstrata_kernels.a", [row(sm="sm_89")]), ("libstrata_pf_fp4.a", [])])
+        self.assertEqual(rc, 77, out)            # known only, one library not read: a skip, as before, never a pass
+
+    def test_no_toolkit_block_for_the_architecture_reads_no_notes(self):
+        rc, out, pv = self.main(built(), [("libstrata_kernels.a", [row(sm="sm_86")])])
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(pv.call_count, 0)
+
+    def test_list_and_print_baseline_ignore_the_toolkit_block(self):
+        for argv in (["--list"], ["--print-baseline"]):
+            rc, out, pv = self.main(built(), argv=argv)
+            self.assertEqual(rc, 0, (argv, out))
+            self.assertEqual(pv.call_count, 0)
+
+
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")
 class Demangling(unittest.TestCase):
     """A mangled name has no "::", so a kernel the demangler did not translate would read as vendored and be skipped:
