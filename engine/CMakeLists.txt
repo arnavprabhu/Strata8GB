@@ -1087,6 +1087,8 @@ strata_mgpu()
 # (cuobjdump: STACK and LOCAL per entry function and per sm_) and fails on any kernel outside its ALLOWED table, which
 # carries the measured allowance of the kernels that hold such an array on purpose.  CUDA only: HIP has no cuobjdump.
 strata_cuda_spill_guard()
+# the 8 GB KV sizing mirror against the engine's own sizing (tests/q4lite/q4_8gb_budget_parity_test.cpp)
+strata_q4_8gb_budget_parity()
 
 if(STRATA_BUILD_TESTS)
   enable_testing()

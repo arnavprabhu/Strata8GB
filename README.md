@@ -27,7 +27,7 @@
 
 ## Strata8GB — High-Speed 256K Local Inference on 8 GB GPUs
 
-**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`0.1.76`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
+**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `0.1.75.2`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
 
 | Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |

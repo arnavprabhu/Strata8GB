@@ -74,6 +74,25 @@
       }
     },
     {
+      "name": "q4lite-sm89-check",
+      "displayName": "Qwen4 q4_lite sm_89 build + CUDA spill guard (no GPU needed)",
+      "description": "Builds the q4_lite sm_89 CUDA engine, registers cuda_spill_guard and builds q4_8gb_budget_parity_test, without the full GPU test targets. Run from engine/: cmake --preset, cmake --build --preset and ctest --preset read this file from the working directory.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_Q6K_EXPERTS": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_CUDA_SPILL_GUARD": "ON",
+        "STRATA_Q4_8GB_PARITY_TEST": "ON"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -95,6 +114,7 @@
     { "name": "cpu-tsan", "configurePreset": "cpu-tsan", "jobs": 0 },
     { "name": "cpu-asan-ubsan", "configurePreset": "cpu-asan-ubsan", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata", "q4_8gb_budget_parity_test"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [
@@ -108,6 +128,13 @@
       "name": "cpu-check-native",
       "configurePreset": "cpu-check-native",
       "inherits": "cpu-check"
+    },
+    {
+      "name": "q4lite-sm89-check",
+      "configurePreset": "q4lite-sm89-check",
+      "filter": { "include": { "name": "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test" } },
+      "output": { "outputOnFailure": true, "shortProgress": true },
+      "execution": { "timeout": 600, "noTestsAction": "error" }
     },
     {
       "name": "cpu-tsan",
