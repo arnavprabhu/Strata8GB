@@ -15,7 +15,12 @@ export function recentChats(sessions: Session[], activeId?: string | null) {
 
 export function recentChatDescription(session: Session) {
   const messages = Array.isArray(session?.messages) ? session.messages.filter(message => !!message && typeof message === 'object') : [];
-  const message = messages.filter(message => message.role === 'user').at(-1) ?? messages.at(-1);
-  const text = (typeof message?.content === 'string' ? message.content : '').replace(/\s+/g, ' ').trim() || 'No messages yet';
-  return text.length > 160 ? `${text.slice(0, 157).trimEnd()}…` : text;
+  if (messages.length) {
+    const message = messages.filter(message => message.role === 'user').at(-1) ?? messages.at(-1);
+    const text = (typeof message?.content === 'string' ? message.content : '').replace(/\s+/g, ' ').trim() || 'No messages yet';
+    return text.length > 160 ? `${text.slice(0, 157).trimEnd()}…` : text;
+  }
+  const preview = typeof session?.lastMessagePreview === 'string' ? session.lastMessagePreview.replace(/\s+/g, ' ').trim() : '';
+  if (preview) return preview.length > 160 ? `${preview.slice(0, 157).trimEnd()}…` : preview;
+  return 'No messages yet';
 }
