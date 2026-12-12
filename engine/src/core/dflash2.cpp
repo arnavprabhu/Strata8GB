@@ -860,26 +860,37 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
     return true;
 }
 
+// STRATA_DF2_MAPPED_RING=1 (opt-in, off by default): the deferred-rows ring is mapped pinned host memory and catch_up() replays it
+// in place, in at most two contiguous runs (split at the 2048-position wrap), so a run over kRows takes the 64-row batched context
+// path. Unset (the default): the ring is plain pinned memory and catch_up() uploads it 8 rows at a time through landing_, as before.
+// If mapping fails on the opt-in path, the ring stays plain pinned memory and catch_up() falls back to the default replay.
+static bool df2_mapped_ring_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_DF2_MAPPED_RING"); return e && e[0] == '1'; }();
+    return on;
+}
+
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
     if (dpend_ == nullptr) {
         const OnDevice on_device(device_);
         const size_t bytes = (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4;
         dpend_dev_ = nullptr;
-        if (cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
-            if (cudaHostGetDevicePointer((void**) &dpend_dev_, dpend_, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                dpend_dev_ = nullptr;
-            }
-        } else {
-            (void) cudaGetLastError();
-            dpend_ = nullptr;
-            if (cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+        if (df2_mapped_ring_on()) {
+            if (cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+                if (cudaHostGetDevicePointer((void**) &dpend_dev_, dpend_, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    dpend_dev_ = nullptr;   // (kept as plain pinned memory: catch_up() uses the default replay)
+                }
+            } else {
                 (void) cudaGetLastError();
                 dpend_ = nullptr;
-                dpend_dev_ = nullptr;
-                err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
-                return nullptr;
             }
+        }
+        if (dpend_ == nullptr && cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dpend_ = nullptr;
+            dpend_dev_ = nullptr;
+            err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
+            return nullptr;
         }
     }
     if (!has_deferred() || pos0 != dpend_hi_) { dpend_lo_ = pos0; dpend_hi_ = pos0; }
@@ -897,7 +908,7 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     int64_t from = std::max<int64_t>(dpend_lo_, upto - (window_ - 1));
     upto = std::min<int64_t>(upto, dpend_hi_);
     int64_t replayed = 0;
-    if (dpend_dev_ != nullptr) {
+    if (dpend_dev_ != nullptr) {   // STRATA_DF2_MAPPED_RING=1 and the ring is mapped (see defer_rows)
         while (from < upto) {   // (the ring wraps at kRing2048 positions: at most two contiguous runs)
             const int64_t slot = from % kRing2048;
             const int64_t n = std::min<int64_t>(upto - from, kRing2048 - slot);

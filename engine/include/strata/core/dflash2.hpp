@@ -84,7 +84,10 @@ public:
     /// fills them (and waits for the copy) before the next catch_up.
     float* defer_rows(int64_t pos0, int n, std::string& err);
     bool has_deferred() const { return dpend_hi_ > dpend_lo_; }
+    /// STRATA_DF2_MAPPED_RING=1 (opt-in): true once the deferred-rows ring is mapped, so catch_up() replays it in place in batched runs.
     bool has_mapped_deferred() const { return dpend_dev_ != nullptr; }
+    /// Tests only: forget the ring's device alias (as if cudaHostGetDevicePointer had failed), so catch_up() takes the default replay.
+    void debug_unmap_deferred() { dpend_dev_ = nullptr; }
     bool has_ctx_batch() const { return ctx_batch_ != nullptr; }
     int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }

@@ -1,4 +1,7 @@
-// Regression test for Dflash2Drafter::catch_up() mapped-ring batched replay (non-wrapping, wrap-around, and partial).
+// Regression test for Dflash2Drafter::catch_up() replay of the deferred-rows ring (non-wrapping, wrap-around, and partial).
+// Default (STRATA_DF2_MAPPED_RING unset): the ring is plain pinned memory and is replayed 8 rows at a time through landing_.
+// STRATA_DF2_MAPPED_RING=1: the ring is mapped and replayed in place in contiguous batched runs; case 4 drops the mapping and
+// checks the fallback to the default replay. Every case must give the same K/V ring as an 8-row reference replay.
 // Uses a minimal synthetic DF2P v1 pack with deterministic non-zero weights; skips with exit code 77 when no CUDA/HIP device is present.
 #include "strata/core/dflash2.hpp"
 
@@ -267,6 +270,8 @@ int main() {
 
     const char* batch_env = std::getenv("STRATA_DF2_CTX_BATCH");
     const bool batch_expected = !(batch_env && batch_env[0] == '0');
+    const char* mapped_env = std::getenv("STRATA_DF2_MAPPED_RING");
+    const bool mapped_expected = mapped_env && mapped_env[0] == '1';
 
     std::string err;
     strata::core::Dflash2Drafter dut;
@@ -295,16 +300,16 @@ int main() {
     CHECK(dut.has_deferred());
     CHECK(dut.deferred_count() == 64);
     CHECK(dut.deferred_hi() == 164);
-    CHECK(dut.has_mapped_deferred());
+    CHECK(dut.has_mapped_deferred() == mapped_expected);   // off by default: the ring is not mapped
     CHECK(dut.catch_up(164, err));
     CHECK(!dut.has_deferred());
     CHECK(dut.n_catchups == 1);
     CHECK(dut.n_catchup_rows == 64);
     CHECK(dut.ring_hi() == 164);
-    if (batch_expected && dut.has_mapped_deferred()) {
-        CHECK(dut.has_ctx_batch());
-    } else if (!batch_expected) {
-        CHECK(!dut.has_ctx_batch());
+    if (batch_expected && mapped_expected) {
+        CHECK(dut.has_ctx_batch());     // the 64-row run took the batched context path
+    } else {
+        CHECK(!dut.has_ctx_batch());    // default (8-row chunks) or STRATA_DF2_CTX_BATCH=0: never batched
     }
     CHECK(replay_reference_8row(ref, dev_ref, 100, 64, err));
     CHECK(verify_ring_parity(dut, ref, 100, 164, err));
@@ -350,11 +355,30 @@ int main() {
     CHECK(replay_reference_8row(ref, dev_ref, 4110, 18, err));
     CHECK(verify_ring_parity(dut, ref, 4080, 4128, err));
 
+    // 4. Fallback: the ring loses its device alias (as when cudaHostGetDevicePointer fails on the opt-in path); catch_up() must
+    //    take the default 8-row replay through landing_ and still match the reference, wrap included.
+    dut.reset();
+    ref.reset();
+    dut.debug_unmap_deferred();
+    CHECK(!dut.has_mapped_deferred());
+    CHECK(defer_range(dut, 6100, 40, err));  // [6100, 6140), wraps at 6144 = 3 * 2048
+    CHECK(!dut.has_mapped_deferred());       // (the buffer exists already: defer_rows does not map it again)
+    CHECK(dut.catch_up(6140, err));
+    CHECK(!dut.has_deferred());
+    CHECK(dut.n_catchups == 5);
+    CHECK(dut.n_catchup_rows == 248);
+    CHECK(dut.ring_hi() == 6140);
+    CHECK(replay_reference_8row(ref, dev_ref, 6100, 40, err));
+    CHECK(verify_ring_parity(dut, ref, 6100, 6140, err));
+    if (dut.ring_log_on()) {
+        CHECK(dut.ring_log_bytes() == ref.ring_log_bytes());
+    }
+
     if (g_fail != 0) {
         std::fprintf(stderr, "dflash2_catch_up_test: %d failed\n", g_fail);
         return 1;
     }
-    std::printf("dflash2_catch_up_test: ok (batch=%d, ring_log=%d)\n",
-                dut.has_ctx_batch() ? 1 : 0, dut.ring_log_on() ? 1 : 0);
+    std::printf("dflash2_catch_up_test: ok (mapped=%d, batch=%d, ring_log=%d)\n",
+                mapped_expected ? 1 : 0, dut.has_ctx_batch() ? 1 : 0, dut.ring_log_on() ? 1 : 0);
     return 0;
 }

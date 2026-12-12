@@ -440,17 +440,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
     add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
     set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    # Dflash2Drafter::catch_up() mapped-ring contiguous batched replay (non-wrapping, wrap-around, partial)
+    # Dflash2Drafter::catch_up(): the default 8-row replay, and STRATA_DF2_MAPPED_RING=1 (opt-in) mapped-ring contiguous batched
+    # replay with its fallback (non-wrapping, wrap-around, partial)
     add_executable(dflash2_catch_up_test tests/core/dflash2_catch_up_test.cpp)
     target_link_libraries(dflash2_catch_up_test PRIVATE strata_engine)
     add_test(NAME dflash2_catch_up_test COMMAND dflash2_catch_up_test)
     set_tests_properties(dflash2_catch_up_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    add_test(NAME dflash2_catch_up_test_no_batch COMMAND dflash2_catch_up_test)
-    set_tests_properties(dflash2_catch_up_test_no_batch PROPERTIES
-      ENVIRONMENT "STRATA_DF2_CTX_BATCH=0" SKIP_RETURN_CODE 77 TIMEOUT 60)
-    add_test(NAME dflash2_catch_up_test_no_ring_log COMMAND dflash2_catch_up_test)
-    set_tests_properties(dflash2_catch_up_test_no_ring_log PROPERTIES
-      ENVIRONMENT "STRATA_DF2_RING_LOG=0" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME dflash2_catch_up_test_mapped COMMAND dflash2_catch_up_test)
+    set_tests_properties(dflash2_catch_up_test_mapped PROPERTIES
+      ENVIRONMENT "STRATA_DF2_MAPPED_RING=1" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME dflash2_catch_up_test_mapped_no_batch COMMAND dflash2_catch_up_test)
+    set_tests_properties(dflash2_catch_up_test_mapped_no_batch PROPERTIES
+      ENVIRONMENT "STRATA_DF2_MAPPED_RING=1;STRATA_DF2_CTX_BATCH=0" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    add_test(NAME dflash2_catch_up_test_mapped_no_ring_log COMMAND dflash2_catch_up_test)
+    set_tests_properties(dflash2_catch_up_test_mapped_no_ring_log PROPERTIES
+      ENVIRONMENT "STRATA_DF2_MAPPED_RING=1;STRATA_DF2_RING_LOG=0" SKIP_RETURN_CODE 77 TIMEOUT 60)
     # STRATA_MMQ_DIRECT: slot_guard / slot_room / slot_tail on the uniform and the sized cache, and the default
     # (no guard) sized layout unchanged
     add_executable(expert_cache_slot_guard_test tests/core/expert_cache_slot_guard_test.cpp)
