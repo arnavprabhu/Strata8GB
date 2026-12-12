@@ -301,6 +301,153 @@ int main() {
         expect(c.cpus.size() == 2 && c.warnings.empty(), "check: an unknown layout cannot tell siblings: no warning");
     }
 
+    // ---- Unified hybrid core ordering & dynamic/static worker planning ----
+    {
+        auto contains = [](const std::vector<int>& v, int x) {
+            return std::find(v.begin(), v.end(), x) != v.end();
+        };
+
+        // Linux-style 6P+8E (i9-13900H): P-cores 0..5 with SMT (0,1)..(10,11), cap 1024; E-cores 12..19, cap 600
+        std::vector<cpu::HybridCoreDesc> linux_6p8e;
+        for (int p = 0; p < 6; ++p) linux_6p8e.push_back({{2 * p, 2 * p + 1}, 1024, false, false});
+        for (int e = 0; e < 8; ++e) linux_6p8e.push_back({{12 + e}, 600, true, false});
+
+        {
+            const auto r_all = cpu::order_hybrid_cores(linux_6p8e, true, cpu::PoolAffinity::All);
+            expect(r_all.host_core == 0 && r_all.host_sibling == 1, "Linux 6P+8E All: host 0, sibling 1");
+            expect(!contains(r_all.worker_cores, 0) && !contains(r_all.worker_cores, 1),
+                   "Linux 6P+8E All: host and host_sibling excluded");
+            expect(r_all.worker_cores == std::vector<int>({2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19}),
+                   "Linux 6P+8E All: 5 non-host P primaries then 8 E primaries");
+        }
+        {
+            const auto r_auto = cpu::order_hybrid_cores(linux_6p8e, true, cpu::PoolAffinity::Auto);
+            expect(r_auto.host_core == 0 && r_auto.host_sibling == 1, "Linux 6P+8E Auto: host 0, sibling 1");
+            expect(!contains(r_auto.worker_cores, 0) && !contains(r_auto.worker_cores, 1),
+                   "Linux 6P+8E Auto: host and host_sibling excluded");
+            expect(r_auto.worker_cores == std::vector<int>({2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11}),
+                   "Linux 6P+8E Auto: non-host P primaries, then E primaries, then non-host P SMT siblings");
+        }
+        {
+            const auto r_p = cpu::order_hybrid_cores(linux_6p8e, true, cpu::PoolAffinity::PCores);
+            expect(r_p.host_core == 0 && r_p.host_sibling == 1, "Linux 6P+8E PCores: host 0, sibling 1");
+            expect(!contains(r_p.worker_cores, 0) && !contains(r_p.worker_cores, 1),
+                   "Linux 6P+8E PCores: host and host_sibling excluded");
+            expect(r_p.worker_cores == std::vector<int>({2, 4, 6, 8, 10, 3, 5, 7, 9, 11}),
+                   "Linux 6P+8E PCores: non-host P primaries then non-host P SMT siblings, no E-cores");
+        }
+        {
+            const auto r_noskip = cpu::order_hybrid_cores(linux_6p8e, false, cpu::PoolAffinity::Auto);
+            expect(r_noskip.host_core == -1 && r_noskip.host_sibling == -1, "skip_first=false: no host reserved");
+            expect(r_noskip.worker_cores.size() == 20 && r_noskip.worker_cores[0] == 0 && r_noskip.worker_cores[14] == 1,
+                   "skip_first=false Auto: all 6 P primaries, 8 E primaries, 6 P SMT siblings");
+        }
+
+        // Windows-style 6P+8E+2LP-E (EfficiencyClass 2=P, 1=E, 0=LP-E) with LP-E listed BEFORE standard E-cores
+        std::vector<cpu::HybridCoreDesc> win_6p8e2lp;
+        for (int p = 0; p < 6; ++p) win_6p8e2lp.push_back({{2 * p, 2 * p + 1}, 2, false, false});
+        // Put LP-E cores (20, 21) ahead of standard E-cores (12..19) to verify descending efficiency / LP-E sorting
+        win_6p8e2lp.push_back({{20}, 0, true, true});
+        win_6p8e2lp.push_back({{21}, 0, true, true});
+        for (int e = 0; e < 8; ++e) win_6p8e2lp.push_back({{12 + e}, 1, true, false});
+
+        for (cpu::PoolAffinity aff : {cpu::PoolAffinity::All, cpu::PoolAffinity::Auto, cpu::PoolAffinity::PCores}) {
+            const auto r = cpu::order_hybrid_cores(win_6p8e2lp, true, aff);
+            expect(r.host_core == 0 && r.host_sibling == 1, "Windows 6P+8E+2LP-E: host 0, sibling 1");
+            expect(!contains(r.worker_cores, 0) && !contains(r.worker_cores, 1),
+                   "Windows 6P+8E+2LP-E: host and host_sibling excluded across all affinity modes");
+        }
+        {
+            const auto r_auto = cpu::order_hybrid_cores(win_6p8e2lp, true, cpu::PoolAffinity::Auto);
+            expect(r_auto.worker_cores == std::vector<int>({2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 3, 5, 7, 9, 11}),
+                   "Windows 6P+8E+2LP-E Auto: P primaries -> standard E -> LP-E -> non-host P SMT siblings");
+            const auto r_all = cpu::order_hybrid_cores(win_6p8e2lp, true, cpu::PoolAffinity::All);
+            expect(r_all.worker_cores == std::vector<int>({2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}),
+                   "Windows 6P+8E+2LP-E All: P primaries -> standard E -> LP-E");
+            const auto r_p = cpu::order_hybrid_cores(win_6p8e2lp, true, cpu::PoolAffinity::PCores);
+            expect(r_p.worker_cores == std::vector<int>({2, 4, 6, 8, 10, 3, 5, 7, 9, 11}),
+                   "Windows 6P+8E+2LP-E PCores: only non-host P primaries and siblings");
+        }
+
+        // Linux LP-E detection helper (pmu_lowpower list and capacity fallback)
+        {
+            const std::vector<int> lp = {14, 15};
+            expect(cpu::hybrid_cpu_is_lowpower(14, 312, 774, lp), "LP-E 14 detected via pmu_lowpower");
+            expect(!cpu::hybrid_cpu_is_lowpower(6, 774, 774, lp), "standard E 6 is not LP-E");
+            expect(cpu::hybrid_cpu_is_lowpower(14, 312, 774, {}), "LP-E 14 detected via capacity fallback");
+            expect(!cpu::hybrid_cpu_is_lowpower(12, 600, 600, {}), "uniform E-cores have no LP-E");
+        }
+
+        // Dynamic vs static E-core planning under PoolAffinity::All
+        {
+            auto h68 = cpu_of(20, {14});
+            h68.p_cores = 6;
+            h68.e_cores = 8;
+            h68.lp_e_cores = 0;
+            h68.affinity = cpu::PoolAffinity::All;
+            h68.dynamic_dep = true;
+            const auto p_dyn = cpu::plan_pool_workers(h68);
+            expect(p_dyn.workers == 13 && p_dyn.limit[0] != '\0', "6P+8E dynamic_dep=true -> 13 workers");
+
+            h68.dynamic_dep = false;
+            const auto p_stat = cpu::plan_pool_workers(h68);
+            expect(p_stat.workers == 9 && p_stat.limit[0] != '\0', "6P+8E dynamic_dep=false -> 9 workers (e_cores / 2)");
+
+            auto h255 = cpu_of(16, {16});
+            h255.p_cores = 6;
+            h255.e_cores = 10;
+            h255.lp_e_cores = 2;
+            h255.affinity = cpu::PoolAffinity::All;
+            h255.dynamic_dep = true;
+            const auto p255_dyn = cpu::plan_pool_workers(h255);
+            expect(p255_dyn.workers == 13 && p255_dyn.limit[0] != '\0',
+                   "6P+8E+2LP-E dynamic_dep=true -> 13 non-LP-E workers");
+
+            h255.dynamic_dep = false;
+            const auto p255_stat = cpu::plan_pool_workers(h255);
+            expect(p255_stat.workers == 10 && p255_stat.limit[0] != '\0',
+                   "6P+8E+2LP-E dynamic_dep=false -> 10 workers (e_cores / 2)");
+        }
+
+        // Hybrid All / Auto / PCores: cpu_quota, kPoolReserve, kPoolWorkersCap, and non-empty limit
+        {
+            for (cpu::PoolAffinity aff : {cpu::PoolAffinity::All, cpu::PoolAffinity::Auto, cpu::PoolAffinity::PCores}) {
+                auto h = cpu_of(20, {14});
+                h.p_cores = 6;
+                h.e_cores = 8;
+                h.affinity = aff;
+                h.dynamic_dep = true;
+                const auto base = cpu::plan_pool_workers(h);
+                expect(base.limit[0] != '\0', "hybrid plan sets non-empty limit");
+                if (aff == cpu::PoolAffinity::All) expect(base.workers == 13, "6P+8E All dynamic -> 13");
+                else expect(base.workers == 5, "6P+8E Auto/PCores -> p_cores - 1 = 5");
+
+                h.cpu_quota = 4.0;
+                const auto clamped = cpu::plan_pool_workers(h);
+                expect(clamped.workers == 3, "hybrid quota 4.0 -> 3 workers in all affinity modes");
+                expect(std::string(clamped.limit) == "the container's CPU quota",
+                       "hybrid quota names the container's CPU quota");
+            }
+
+            // Large hypothetical hybrid CPU: kPoolReserve and kPoolWorkersCap apply to Auto and PCores too
+            auto big = cpu_of(64, {48});
+            big.p_cores = 20;
+            big.e_cores = 28;
+            big.affinity = cpu::PoolAffinity::Auto;
+            const auto big_auto = cpu::plan_pool_workers(big);
+            expect(big_auto.workers == 18 && big_auto.limit[0] != '\0',
+                   "20P+28E Auto: 19 P-workers >= kPoolReserveFrom -> reserve 1 -> 18");
+
+            auto huge = cpu_of(128, {80});
+            huge.p_cores = 48;
+            huge.e_cores = 32;
+            huge.affinity = cpu::PoolAffinity::PCores;
+            const auto huge_p = cpu::plan_pool_workers(huge);
+            expect(huge_p.workers == cpu::kPoolWorkersCap && std::string(huge_p.limit) == "the measured cap",
+                   "48P+32E PCores: clamped by kPoolWorkersCap");
+        }
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "pool_plan_test: %d failure(s)\n", g_fail);
         return 1;

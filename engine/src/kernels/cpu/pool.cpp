@@ -210,8 +210,18 @@ static int cpu_numa_node_win(int cpu) {
 static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     topo.cpu_quota = container_cpu_quota();
     topo.worker_package.assign(topo.worker_cores.size(), -1);
+    topo.worker_phys_core.assign(topo.worker_cores.size(), -1);
+    topo.host_phys_core = -1;
 #if defined(_WIN32)
     topo.logical = (int) GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    const std::vector<LogicalCpuInfo> layout = logical_cpu_layout();
+    auto phys_of = [&](int cpu) -> long {
+        for (const auto& l : layout)
+            if (l.cpu == cpu) return l.core;
+        return -1;
+    };
+    if (topo.host_core >= 0) topo.host_phys_core = phys_of(topo.host_core);
+    for (size_t i = 0; i < topo.worker_cores.size(); ++i) topo.worker_phys_core[i] = phys_of(topo.worker_cores[i]);
     // #6523: populate NUMA node / package per physical core across all processor groups so multi-socket servers
     // (>64 logical CPUs) plan workers across both sockets instead of collapsing into a single group.
     bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
@@ -229,9 +239,15 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         std::stable_partition(order.begin(), order.end(),
                               [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
         std::vector<int> cores, pkgs;
-        for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
+        std::vector<long> phys;
+        for (size_t i : order) {
+            cores.push_back(topo.worker_cores[i]);
+            pkgs.push_back(topo.worker_package[i]);
+            phys.push_back(topo.worker_phys_core[i]);
+        }
         topo.worker_cores = std::move(cores);
         topo.worker_package = std::move(pkgs);
+        topo.worker_phys_core = std::move(phys);
     }
     return;
 #elif defined(__APPLE__)
@@ -254,13 +270,19 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         return v;
     };
     bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
-    auto pkg_of = [&](int cpu) {
+    auto pkg_of = [&](int cpu, long& phys_out) {
         const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
-        if (pkg < 0 || core < 0) known = false;
+        if (pkg < 0 || core < 0) {
+            known = false;
+            phys_out = -1;
+        } else {
+            phys_out = pkg * 1000000 + core;
+        }
         return (int) pkg;
     };
-    if (topo.host_core >= 0) topo.host_package = pkg_of(topo.host_core);
-    for (size_t i = 0; i < topo.worker_cores.size(); ++i) topo.worker_package[i] = pkg_of(topo.worker_cores[i]);
+    if (topo.host_core >= 0) topo.host_package = pkg_of(topo.host_core, topo.host_phys_core);
+    for (size_t i = 0; i < topo.worker_cores.size(); ++i)
+        topo.worker_package[i] = pkg_of(topo.worker_cores[i], topo.worker_phys_core[i]);
     topo.layout_known = known;
     if (!known) return;
     if (skip_first && !topo.is_hybrid && topo.host_core >= 0 && topo.host_package >= 0) {
@@ -270,9 +292,15 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
         std::stable_partition(order.begin(), order.end(),
                               [&](size_t i) { return topo.worker_package[i] == topo.host_package; });
         std::vector<int> cores, pkgs;
-        for (size_t i : order) { cores.push_back(topo.worker_cores[i]); pkgs.push_back(topo.worker_package[i]); }
+        std::vector<long> phys;
+        for (size_t i : order) {
+            cores.push_back(topo.worker_cores[i]);
+            pkgs.push_back(topo.worker_package[i]);
+            phys.push_back(topo.worker_phys_core[i]);
+        }
         topo.worker_cores = std::move(cores);
         topo.worker_package = std::move(pkgs);
+        topo.worker_phys_core = std::move(phys);
     }
 #endif
 }
@@ -314,22 +342,44 @@ double container_cpu_quota() {
 #endif
 }
 
+static bool dynamic_dep_enabled() {
+    const char* dep = std::getenv("STRATA_POOL_DEP");
+    if (dep != nullptr && dep[0] == '0') return false;
+    const char* st = std::getenv("STRATA_POOL_STATIC");
+    if (st != nullptr && st[0] != '\0' && std::atoi(st) != 0) return false;
+    return true;
+}
+
 PoolPlanInput pool_plan_input(const CpuTopology& topo) {
     PoolPlanInput in;
     in.logical = topo.logical > 0 ? topo.logical : (int) std::thread::hardware_concurrency();
     in.cpu_quota = topo.cpu_quota;
-    if (topo.is_hybrid) { in.p_cores = topo.p_cores; in.e_cores = topo.e_cores; }
+    in.affinity = topo.affinity;
+    in.dynamic_dep = dynamic_dep_enabled();
+    if (topo.is_hybrid) {
+        in.p_cores = topo.p_cores;
+        in.e_cores = topo.e_cores;
+        in.lp_e_cores = topo.lp_e_cores;
+    }
     if (!topo.layout_known) return in;   // cores_per_package stays empty
-    // the cores per package, the host package first; the host core counts in its package
+    // Distinct physical cores per package, the host package first; the host core counts in its package.
+    // Deduplicating by (package, phys_core) prevents SMT siblings in Auto/PCores worker_cores from inflating counts.
     std::vector<std::pair<int, int>> counts;   // (package, cores)
-    auto add = [&](int pkg) {
+    std::vector<std::pair<int, long>> seen_cores;
+    auto add = [&](int pkg, long phys) {
+        if (phys >= 0) {
+            const std::pair<int, long> key{pkg, phys};
+            if (std::find(seen_cores.begin(), seen_cores.end(), key) != seen_cores.end()) return;
+            seen_cores.push_back(key);
+        }
         for (auto& c : counts)
             if (c.first == pkg) { ++c.second; return; }
         counts.emplace_back(pkg, 1);
     };
-    if (topo.host_core >= 0) add(topo.host_package);
+    if (topo.host_core >= 0) add(topo.host_package, topo.host_phys_core);
     for (size_t i = 0; i < topo.worker_cores.size(); ++i)
-        add(i < topo.worker_package.size() ? topo.worker_package[i] : -1);
+        add(i < topo.worker_package.size() ? topo.worker_package[i] : -1,
+            i < topo.worker_phys_core.size() ? topo.worker_phys_core[i] : -1);
     if (topo.host_core >= 0) {   // (the host package first even when it has no worker core listed)
         auto it = std::find_if(counts.begin(), counts.end(), [&](const auto& c) { return c.first == topo.host_package; });
         if (it != counts.begin()) std::iter_swap(counts.begin(), it);
@@ -342,6 +392,7 @@ int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, 
 
 static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo;
+    topo.affinity = affinity;
 #if defined(_WIN32)
     // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
     // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
@@ -419,13 +470,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             for (const auto& c : descs) topo.p_threads += (int) c.lps.size();
         }
 
-        if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-            // #642 (from Hardin22's fork): on a hybrid CPU the P-cores first (the host takes the first of them), so a
-            // pool smaller than the core count (setup's --pool-workers for a hybrid CPU) runs on the P-cores and the
-            // first E-cores rather than on whatever the OS numbered first.  All cores alike: the order is unchanged.
-            if (topo.is_hybrid)
-                std::stable_sort(descs.begin(), descs.end(),
-                                 [](const CoreDesc& x, const CoreDesc& y) { return x.efficiency > y.efficiency; });
+        if (!topo.is_hybrid) {
             for (const auto& c : descs) topo.worker_cores.push_back(c.lps[0]);
             if (skip_first && !topo.worker_cores.empty()) {
                 topo.host_core = topo.worker_cores.front();
@@ -435,41 +480,25 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             return topo;
         }
 
-        // Hybrid CPU with Auto or PCores affinity:
-        // Prioritize Performance cores:
-        // 1. Primary logical processor of each P-core (avoids SMT resource contention)
-        // 2. SMT sibling logical processors of P-cores
-        // 3. E-cores (only as overflow in Auto mode)
-        std::vector<int> p_primaries;
-        std::vector<int> p_siblings;
-        std::vector<int> e_cores;
-
+        uint8_t max_e_eff = 0;
         for (const auto& c : descs) {
-            if (c.efficiency == max_eff) {
-                p_primaries.push_back(c.lps[0]);
-                for (size_t s = 1; s < c.lps.size(); ++s) {
-                    p_siblings.push_back(c.lps[s]);
-                }
-            } else {
-                for (int lp : c.lps) e_cores.push_back(lp);
-            }
+            if (c.efficiency < max_eff) max_e_eff = (std::max)(max_e_eff, c.efficiency);
         }
-
-        if (skip_first && !p_primaries.empty()) {
-            topo.host_core = p_primaries.front();
-            p_primaries.erase(p_primaries.begin());
-            for (const auto& c : descs)
-                if (c.lps[0] == topo.host_core) {
-                    if (c.lps.size() > 1) topo.host_sibling = c.lps[1];
-                    break;
-                }
+        std::vector<HybridCoreDesc> hybrid_cores;
+        hybrid_cores.reserve(descs.size());
+        for (const auto& c : descs) {
+            HybridCoreDesc hc;
+            hc.lps = c.lps;
+            hc.perf = (long) c.efficiency;
+            hc.is_efficiency = (c.efficiency < max_eff);
+            hc.is_lowpower = hc.is_efficiency && (max_e_eff > min_eff) && (c.efficiency < max_e_eff);
+            if (hc.is_lowpower) topo.lp_e_cores++;
+            hybrid_cores.push_back(std::move(hc));
         }
-
-        for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-        for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-        if (affinity != PoolAffinity::PCores) {
-            for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-        }
+        const HybridOrderResult ordered = order_hybrid_cores(hybrid_cores, skip_first, affinity);
+        topo.host_core = ordered.host_core;
+        topo.host_sibling = ordered.host_sibling;
+        topo.worker_cores = ordered.worker_cores;
         return topo;
     }
 #else
@@ -599,12 +628,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         return -1;
     };
 
-    if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-        if (topo.is_hybrid)   // #642: the P-cores first (see the Windows branch)
-            std::stable_sort(all_cpus.begin(), all_cpus.end(),
-                             [&](const CoreLinux& x, const CoreLinux& y) {
-                                 return is_e(x) != is_e(y) ? !is_e(x) : x.cap > y.cap;
-                             });
+    if (!topo.is_hybrid) {
         for (const auto& cl : all_cpus) {
             if (!cl.is_sibling) topo.worker_cores.push_back(cl.cpu);
         }
@@ -616,31 +640,40 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         return topo;
     }
 
-    // Hybrid CPU on Linux:
-    std::vector<int> p_primaries;
-    std::vector<int> p_siblings;
-    std::vector<int> e_cores;
-
+    long max_e_cap = 0;
     for (const auto& cl : all_cpus) {
-        if (!is_e(cl)) {
-            if (!cl.is_sibling) p_primaries.push_back(cl.cpu);
-            else p_siblings.push_back(cl.cpu);
+        if (is_e(cl) && cl.cap > 0) max_e_cap = (std::max)(max_e_cap, cl.cap);
+    }
+    std::vector<HybridCoreDesc> hybrid_cores;
+    std::vector<std::pair<long, long>> hybrid_keys;
+    for (const auto& cl : all_cpus) {
+        const bool eff = is_e(cl);
+        const bool lp = eff && hybrid_cpu_is_lowpower(cl.cpu, cl.cap, max_e_cap, pmu_lowpower);
+        if (cl.pkg >= 0 && cl.core >= 0) {
+            const std::pair<long, long> key{cl.pkg, cl.core};
+            auto it = std::find(hybrid_keys.begin(), hybrid_keys.end(), key);
+            if (it != hybrid_keys.end()) {
+                auto& hc = hybrid_cores[(size_t) (it - hybrid_keys.begin())];
+                hc.lps.push_back(cl.cpu);
+                if (cl.cap > hc.perf) hc.perf = cl.cap;
+                continue;
+            }
+            hybrid_keys.push_back(key);
         } else {
-            e_cores.push_back(cl.cpu);
+            hybrid_keys.emplace_back(-1, -1);
         }
+        HybridCoreDesc hc;
+        hc.lps.push_back(cl.cpu);
+        hc.perf = cl.cap;
+        hc.is_efficiency = eff;
+        hc.is_lowpower = lp;
+        if (lp) topo.lp_e_cores++;
+        hybrid_cores.push_back(std::move(hc));
     }
-
-    if (skip_first && !p_primaries.empty()) {
-        topo.host_core = p_primaries.front();
-        p_primaries.erase(p_primaries.begin());
-        topo.host_sibling = sibling_of(topo.host_core);
-    }
-
-    for (int cpu : p_primaries) topo.worker_cores.push_back(cpu);
-    for (int cpu : p_siblings) topo.worker_cores.push_back(cpu);
-    if (affinity != PoolAffinity::PCores) {
-        for (int cpu : e_cores) topo.worker_cores.push_back(cpu);
-    }
+    const HybridOrderResult ordered = order_hybrid_cores(hybrid_cores, skip_first, affinity);
+    topo.host_core = ordered.host_core;
+    topo.host_sibling = ordered.host_sibling;
+    topo.worker_cores = ordered.worker_cores;
     return topo;
 #endif
     return topo;
@@ -917,21 +950,24 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         if (std::none_of(by_node.begin(), by_node.end(), [](int n) { return n < 0; })) key = by_node;
 #endif
         std::vector<int> cores, pkgs;
+        std::vector<long> phys;
+        const bool has_phys = topo_.worker_phys_core.size() == topo_.worker_cores.size();
         for (size_t i : interleave_packages(key)) {
             cores.push_back(topo_.worker_cores[i]);
             pkgs.push_back(topo_.worker_package[i]);
+            if (has_phys) phys.push_back(topo_.worker_phys_core[i]);
         }
         topo_.worker_cores = std::move(cores);
         topo_.worker_package = std::move(pkgs);
+        if (has_phys) topo_.worker_phys_core = std::move(phys);
     };
-    // the worker count: configured, else the hybrid P cores, else the plan (`span`: every socket counts, the split's default)
+    // the worker count: configured, else --pool-cores, else the plan (`span`: every socket counts, the split's default)
     auto pick_workers = [&](bool span, const char** limit) -> int {
         if (n_workers > 0) return n_workers;
         if (explicit_cores_) {
             *limit = "your --pool-cores list";
             return (int) topo_.worker_cores.size();
         }
-        if (topo_.is_hybrid && affinity_ != PoolAffinity::All) return (std::max)(1, topo_.p_cores - 1);
         if (span) {
             PoolPlanInput span_in = plan_in;
             span_in.span_packages = true;

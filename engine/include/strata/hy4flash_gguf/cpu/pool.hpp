@@ -49,6 +49,7 @@ using ::strata::kernels::cpu::FF;
 using ::strata::kernels::cpu::H;
 using ::strata::kernels::cpu::MAXT;
 using ::strata::kernels::cpu::LogicalCpuInfo;
+using ::strata::kernels::cpu::PoolAffinity;
 using ::strata::kernels::cpu::PoolPlanInput;
 
 /// One expert evaluation.  `act` is SHARED and read-only across the whole batch - that sharing is the point
@@ -75,28 +76,24 @@ struct ExpertJobMulti {
     const NativeFmt* fmt = nullptr;
 };
 
-/// How worker threads are allocated across physical/logical CPU cores (#272).  `All` is the layout the pool has
-/// always used and the default; the hybrid-aware ones are opt-in (--pool-affinity auto|p-cores).
-enum class PoolAffinity {
-    Auto,      ///< Hybrid: prioritize physical P-cores, then SMT, then E-cores (defaults to P-core count)
-    PCores,    ///< Restrict workers strictly to Performance cores and their SMT siblings
-    All,       ///< The default: one worker per physical core in the OS's order, without hybrid distinction
-};
-
 struct CpuTopology {
     bool is_hybrid = false;
     int p_cores = 0;                ///< Physical performance cores
     int p_threads = 0;              ///< Total logical threads on performance cores
-    int e_cores = 0;                ///< Efficient cores
+    int e_cores = 0;                ///< Efficient cores (including LP-E)
+    int lp_e_cores = 0;             ///< Low-power E-cores (subset of e_cores)
+    PoolAffinity affinity = PoolAffinity::All;
     std::vector<int> worker_cores;  ///< Ordered CPU IDs; on Windows, group * 64 + processor within the group
     int host_core = -1;             ///< Logical core reserved for host thread
     int host_sibling = -1;          ///< The host core's SMT sibling (-1: none), the logical processor `Sibling` takes
     /// For the default worker count (pool_plan.hpp): the CPU package (socket) of each worker core (parallel to
-    /// `worker_cores`, -1: not known) and of the host core, the logical processors the process may use, whether the
-    /// OS told physical cores from SMT siblings, and the container's CPU quota (0: none).  On a multi-socket CPU the
-    /// host's package comes first in `worker_cores`.
+    /// `worker_cores`, -1: not known) and of the host core, the physical core IDs for distinct-core accounting,
+    /// the logical processors the process may use, whether the OS told physical cores from SMT siblings, and the
+    /// container's CPU quota (0: none).  On a multi-socket CPU the host's package comes first in `worker_cores`.
     std::vector<int> worker_package;
+    std::vector<long> worker_phys_core;
     int host_package = -1;
+    long host_phys_core = -1;
     int logical = 0;
     bool layout_known = true;
     double cpu_quota = 0;

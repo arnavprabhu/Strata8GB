@@ -142,6 +142,95 @@ int main() {
     }
     cpu::set_pool_cores({});
 
+    // 5. All, Auto, and PCores on live hardware: host_sibling absent, host core isolated, non-empty plan_limit,
+    //    and pool_plan_input() counts distinct physical cores without inflating via SMT siblings.
+    {
+        put_env("STRATA_NUMA_POOL", "0");
+        std::vector<long> layout_phys;
+        bool layout_known = !layout.empty();
+        for (const auto& l : layout) {
+            if (l.core < 0) layout_known = false;
+            else layout_phys.push_back(l.core);
+        }
+        std::sort(layout_phys.begin(), layout_phys.end());
+        layout_phys.erase(std::unique(layout_phys.begin(), layout_phys.end()), layout_phys.end());
+        auto core_of = [&](int c) -> long {
+            for (const auto& l : layout) if (l.cpu == c) return l.core;
+            return -1;
+        };
+
+        for (cpu::PoolAffinity aff : {cpu::PoolAffinity::All, cpu::PoolAffinity::Auto, cpu::PoolAffinity::PCores}) {
+            const cpu::CpuTopology t = cpu::detect_cpu_topology(true, aff);
+            if (t.host_sibling >= 0) {
+                expect(std::find(t.worker_cores.begin(), t.worker_cores.end(), t.host_sibling) == t.worker_cores.end(),
+                       "affinity mode: host_sibling is absent from worker_cores");
+            }
+            const long host_phys = t.host_core >= 0 ? core_of(t.host_core) : -1;
+            if (host_phys >= 0) {
+                for (int w : t.worker_cores)
+                    expect(core_of(w) != host_phys, "affinity mode: no worker_cores entry shares host's physical core");
+            }
+            const cpu::PoolPlanInput pin = cpu::pool_plan_input(t);
+            if (layout_known && t.layout_known) {
+                int counted = 0;
+                for (int c : pin.cores_per_package) counted += c;
+                expect(counted <= (int) layout_phys.size(),
+                       "affinity mode: pool_plan_input() does not exceed distinct physical cores");
+            }
+
+            cpu::ExpertPool pool(0, true, true, aff);
+            expect(pool.workers() >= 1, "affinity mode default pool: at least 1 worker");
+            expect(pool.plan_limit()[0] != '\0', "affinity mode default pool: plan_limit() is non-empty");
+            if (host_phys >= 0) {
+                const int nw = (int) std::min<size_t>((size_t) pool.workers(), pool.worker_cores().size());
+                for (int i = 0; i < nw; ++i)
+                    expect(core_of(pool.worker_cores()[(size_t) i]) != host_phys,
+                           "affinity mode default pool: active worker does not share host's physical core");
+            }
+        }
+        unset_env("STRATA_NUMA_POOL");
+    }
+
+    // 6. pool_plan_input(): distinct physical core accounting when SMT siblings are present (synthetic hybrid Auto/PCores)
+    //    and dynamic_dep toggling via STRATA_POOL_DEP / STRATA_POOL_STATIC.
+    {
+        cpu::CpuTopology syn;
+        syn.is_hybrid = true;
+        syn.p_cores = 6;
+        syn.p_threads = 12;
+        syn.e_cores = 8;
+        syn.lp_e_cores = 0;
+        syn.affinity = cpu::PoolAffinity::Auto;
+        syn.host_core = 0;
+        syn.host_sibling = 1;
+        syn.host_package = 0;
+        syn.host_phys_core = 0;
+        syn.logical = 20;
+        syn.layout_known = true;
+        // 5 non-host P primaries (cores 1..5), 8 E primaries (cores 6..13), 5 non-host P SMT siblings (cores 1..5)
+        syn.worker_cores = {2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11};
+        syn.worker_package.assign(syn.worker_cores.size(), 0);
+        syn.worker_phys_core = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1, 2, 3, 4, 5};
+
+        unset_env("STRATA_POOL_DEP");
+        unset_env("STRATA_POOL_STATIC");
+        const cpu::PoolPlanInput in_auto = cpu::pool_plan_input(syn);
+        expect(in_auto.cores_per_package == std::vector<int>({14}),
+               "pool_plan_input Auto: deduplicates SMT siblings to 14 distinct physical cores");
+        expect(in_auto.affinity == cpu::PoolAffinity::Auto && in_auto.dynamic_dep,
+               "pool_plan_input Auto: preserves affinity and dynamic_dep=true by default");
+
+        put_env("STRATA_POOL_DEP", "0");
+        expect(!cpu::pool_plan_input(syn).dynamic_dep, "STRATA_POOL_DEP=0 sets dynamic_dep=false");
+        unset_env("STRATA_POOL_DEP");
+
+        put_env("STRATA_POOL_STATIC", "1");
+        expect(!cpu::pool_plan_input(syn).dynamic_dep, "STRATA_POOL_STATIC=1 sets dynamic_dep=false");
+        put_env("STRATA_POOL_STATIC", "0");
+        expect(cpu::pool_plan_input(syn).dynamic_dep, "STRATA_POOL_STATIC=0 keeps dynamic_dep=true");
+        unset_env("STRATA_POOL_STATIC");
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "pool_cores_test: %d failure(s)\n", g_fail);
         return 1;
