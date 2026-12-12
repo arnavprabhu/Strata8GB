@@ -3,7 +3,7 @@
 // same class: options, operands, spellings and quoting. The last block is the commands people really type, which must keep running unasked.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isReadOnlyShell, maskQuotes, readOnlyCommandNames } from '../server/agent/plugins/strata-gate.mjs';
+import { apply, isReadOnlyShell, manualDecision, MANUAL_PRESET, maskQuotes, readOnlyCommandNames } from '../server/agent/plugins/strata-gate.mjs';
 
 const denied = (list) => { for (const c of list) assert.equal(isReadOnlyShell(c), false, `must ask: ${c}`); };
 const allowed = (list) => { for (const c of list) assert.equal(isReadOnlyShell(c), true, `must run unasked: ${c}`); };
@@ -145,4 +145,65 @@ test('#3975: maskQuotes still returns the quoted text to the caller, without cha
   assert.deepEqual(quoted, ['+%Y', 'a b']);
   assert.equal(maskQuotes('Get-ChildItem "C:\\Q&A" | Select-Object Name'), 'Get-ChildItem "_" | Select-Object Name');
   assert.equal(maskQuotes('echo "$HOME"'), null);
+});
+
+test('shell quote escapes fail closed in maskQuotes, isReadOnlyShell, manualDecision, and tools/pre-execute', async () => {
+  const bypass = 'echo "marker\\""; touch /tmp/canary_created_by_bypass; #"';
+  assert.equal(maskQuotes(bypass), null);
+  assert.equal(maskQuotes(bypass, undefined, 'bash'), null);
+  assert.equal(maskQuotes(bypass, undefined, 'pwsh'), null);
+  assert.equal(isReadOnlyShell(bypass), false);
+  assert.equal(isReadOnlyShell(bypass, 'bash'), false);
+  assert.equal(isReadOnlyShell(bypass, 'pwsh'), false);
+  assert.equal(manualDecision({ name: 'bash', arguments: { command: bypass } })?.kind, 'ask');
+  assert.equal(manualDecision({ name: 'pwsh', arguments: { command: bypass } })?.kind, 'ask');
+
+  let handler;
+  apply({
+    on: (_e, h) => { handler = h; },
+    inject: () => {},
+    sessions: new Map(),
+    permissionPresets: { current: () => MANUAL_PRESET },
+    approval: { overrideOf: () => 'never' },
+  });
+  const hookOutcome = await handler(
+    { name: 'bash', agent: { session: { header: { origin: 'user' } } }, arguments: { command: bypass } },
+    async () => ({ kind: 'allow' }),
+  );
+  assert.equal(hookOutcome.kind, 'ask');
+
+  // Conservative fail-closed handling for trailing backslashes before closing quotes and adjacent/odd quote runs.
+  for (const ambiguous of [
+    'echo "foo\\\\"',
+    'echo "a\\"b"',
+    'echo ""',
+    "echo ''",
+    "echo '''",
+    'echo """',
+    'echo "a""b"',
+    "Get-ChildItem 'it''s here'",
+  ]) {
+    assert.equal(isReadOnlyShell(ambiguous), false, `unspecified shell must ask: ${ambiguous}`);
+    assert.equal(isReadOnlyShell(ambiguous, 'bash'), false, `bash must ask: ${ambiguous}`);
+    assert.equal(manualDecision({ name: 'bash', arguments: { command: ambiguous } })?.kind, 'ask', `bash manualDecision must ask: ${ambiguous}`);
+  }
+
+  // PowerShell doubled-quote continuation remains allowed only when shell is explicitly pwsh.
+  assert.equal(isReadOnlyShell("Get-ChildItem 'it''s here'", 'pwsh'), true);
+  assert.equal(manualDecision({ name: 'pwsh', arguments: { command: "Get-ChildItem 'it''s here'" } }), null);
+  assert.equal(isReadOnlyShell('echo "foo\\\\"', 'pwsh'), false);
+
+  // Safe quoted commands without escaped quotes continue to run without prompting.
+  for (const safe of [
+    'Get-ChildItem "C:\\Q&A"',
+    'tr -d "\\r"',
+    'grep -E "a|b" a.txt',
+    'date "+%Y-%m-%d"',
+  ]) {
+    assert.equal(isReadOnlyShell(safe), true, `must allow: ${safe}`);
+    assert.equal(isReadOnlyShell(safe, 'bash'), true, `bash must allow: ${safe}`);
+    assert.equal(isReadOnlyShell(safe, 'pwsh'), true, `pwsh must allow: ${safe}`);
+    assert.equal(manualDecision({ name: 'bash', arguments: { command: safe } }), null, `bash manualDecision must allow: ${safe}`);
+    assert.equal(manualDecision({ name: 'pwsh', arguments: { command: safe } }), null, `pwsh manualDecision must allow: ${safe}`);
+  }
 });

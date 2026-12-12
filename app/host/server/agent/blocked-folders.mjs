@@ -7,9 +7,12 @@
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { utf8Script } from '../powershell-utf8.mjs';
 import { pathForm } from './plugins/strata-gate.mjs';
 
 export const MAX_BLOCKED = 50;
+
+const SHORT_NAME_SCRIPT = utf8Script('(New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:STRATA_SHORT_PATH).ShortPath');
 
 /** A folder or drive as the person typed it, cleaned, or an error in plain words. Only full paths: a drive (D:), a folder on one, a
  * network share (\\server\share) or, off Windows, a path from /. */
@@ -19,6 +22,7 @@ export function checkFolder(raw, platform = process.platform) {
   if (platform === 'win32') {
     if (/^[A-Za-z]:$/.test(s)) s += '\\';
     if (!/^[A-Za-z]:[\\/]/.test(s) && !/^\\\\[^\\]+\\[^\\]+/.test(s)) return { error: 'Enter the full path of a folder or a drive, for example D:\\Private or D:' };
+    if (/["<>|?*\x00-\x1f]/.test(s)) return { error: 'Enter the full path of a folder or a drive, for example D:\\Private or D:' };
     s = s.replace(/\//g, '\\');
     if (s.length > 3) s = s.replace(/\\+$/, '');
     return { folder: s[0].toUpperCase() + s.slice(1) };
@@ -28,9 +32,20 @@ export function checkFolder(raw, platform = process.platform) {
 }
 
 /** The Windows short (8.3) name of a folder that exists, or null. */
-function shortName(folder) {
+export function shortName(folder, { spawn = spawnSync } = {}) {
   try {
-    const r = spawnSync('cmd.exe', ['/d', '/c', `for %I in ("${folder}") do @echo %~sI`], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const r = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', SHORT_NAME_SCRIPT],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        shell: false,
+        timeout: 5000,
+        env: { ...process.env, STRATA_SHORT_PATH: folder },
+      },
+    );
+    if (r?.status !== 0) return null;
     const out = (r.stdout ?? '').trim().split(/\r?\n/).pop();
     return out && /^[A-Za-z]:\\/.test(out) ? out : null;
   } catch { return null; }

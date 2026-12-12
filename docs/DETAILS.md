@@ -1112,6 +1112,14 @@ after a change.
   the model gets one final reply with no tools, using the results already found, so the answer is not cut off. A tool
   that fails or takes longer than `timeout_s` gives the model an `error: ...` result. Results longer than `max_result_chars` are
   cut with a note. Stop stops a running tool too.
+- **Several calls at once (opt-in).** By default the calls of one round run one after another, as they always have.
+  `"mcp": {"max_concurrency": 4}` lets up to 4 of them run at the same time. It must be a whole number from 1 to 16;
+  anything else stops the start with a message, and 1 is the same as leaving it out. With more than 1, every call of the
+  round is shown first and each result appears as it finishes, but the model still reads the results in the order it
+  wrote the calls. A failed call gives its `error: ...` result in its own place. Stop cancels the calls that are
+  running and skips the ones still waiting. Only turn it on for tools that are safe to run side by side (two calls that
+  write the same file are not). Measured with the test server's `sleep` tool (stdio, eight 0.25 s calls in one round,
+  Linux, i9-13900H, three runs): 2.09 to 2.11 s one after another, 0.30 to 0.34 s with `max_concurrency` 8.
 - Only the chat page uses them. API clients see the API exactly as before and keep their own tools. A request to
   `/v1/chat/completions` opts in with `"strata_mcp": true`.
 

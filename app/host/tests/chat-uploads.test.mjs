@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createUploads, parseMultipart } from '../server/chat-uploads.mjs';
@@ -48,4 +49,103 @@ test('pictures become the Harness image parts; anything else is dropped', () => 
   const parts = imageParts([{ url: 'data:image/png;base64,AAAA', name: 'a.png' }, { url: 'data:image/gif;base64,AAAA' }, { url: 'nope' }, null]);
   assert.deepEqual(parts, [{ type: 'image', mediaType: 'image/png', data: 'AAAA', name: 'a.png' }]);
   assert.deepEqual(imageParts(undefined), []);
+});
+
+test('uploads.image and uploads.dataUrls reject traversal IDs, absolute paths, non-string IDs, escaped metadata files, symlinks, and missing chatId', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-up-sec-'));
+  try {
+    const proj = join(dir, 'proj');
+    const uploadsDir = join(dir, 'uploads');
+    mkdirSync(proj);
+    const secretFile = join(dir, 'secret.txt');
+    writeFileSync(secretFile, 'top-secret');
+    // Plant a metadata JSON outside uploadsDir to prove traversal IDs cannot reach it
+    const outsideMeta = join(dir, 'outside.json');
+    writeFileSync(outsideMeta, JSON.stringify({ id: 'outside', chatId: 'c1', name: 'secret.png', type: 'image/png', size: 10, file: secretFile, kind: 'image' }));
+
+    const att = createAttachments();
+    const up = createUploads({ dir: uploadsDir, folderOf: () => proj, attachments: att });
+
+    // Legitimate upload works both in-memory and when reloaded from disk
+    const saved = up.accept('c1', { body: PNG, contentType: 'image/png', name: 'ok.png' })[0];
+    const upReloaded = createUploads({ dir: uploadsDir, folderOf: () => proj, attachments: att });
+    assert.equal(upReloaded.image(saved.id)?.type, 'image/png');
+    assert.equal(upReloaded.dataUrls('c1', [saved.id])[0].url, 'data:image/png;base64,' + PNG.toString('base64'));
+    // Missing or empty chatId caller argument must fail closed
+    assert.throws(() => upReloaded.dataUrls('', [saved.id]), /A picture is no longer available\. Attach it again\./);
+    assert.throws(() => upReloaded.dataUrls(undefined, [saved.id]), /A picture is no longer available\. Attach it again\./);
+
+    // 1. Relative traversal IDs, absolute paths, malformed IDs, and non-string IDs
+    const badIds = [
+      '../outside',
+      '../../etc/passwd',
+      join(dir, 'outside'),
+      '/etc/passwd',
+      'not-a-uuid',
+      '',
+      123,
+      null,
+      undefined,
+      { toString: () => saved.id },
+      [saved.id],
+    ];
+    for (const badId of badIds) {
+      assert.equal(upReloaded.image(badId), null, `image() must reject ${JSON.stringify(badId)}`);
+      assert.throws(
+        () => upReloaded.dataUrls('c1', [badId]),
+        /A picture is no longer available\. Attach it again\./,
+        `dataUrls() must reject ${JSON.stringify(badId)}`
+      );
+    }
+
+    // 2. Metadata file pointing m.file outside uploadsDir (without and with matching <uuid>.png)
+    const escapedId = randomUUID();
+    writeFileSync(join(uploadsDir, escapedId + '.json'), JSON.stringify({
+      id: escapedId, chatId: 'c1', name: 'secret.png', type: 'image/png', size: 10, file: secretFile, kind: 'image',
+    }));
+    assert.equal(upReloaded.image(escapedId), null);
+    assert.throws(() => upReloaded.dataUrls('c1', [escapedId]), /A picture is no longer available\. Attach it again\./);
+
+    const escapedWithTwinId = randomUUID();
+    writeFileSync(join(uploadsDir, escapedWithTwinId + '.png'), PNG);
+    writeFileSync(join(uploadsDir, escapedWithTwinId + '.json'), JSON.stringify({
+      id: escapedWithTwinId, chatId: 'c1', name: 'secret.png', type: 'image/png', size: 10, file: secretFile, kind: 'image',
+    }));
+    assert.equal(upReloaded.image(escapedWithTwinId), null);
+    assert.throws(() => upReloaded.dataUrls('c1', [escapedWithTwinId]), /A picture is no longer available\. Attach it again\./);
+
+    // 3. Symlinked image file inside uploadsDir pointing outside
+    const symlinkImgId = randomUUID();
+    const symlinkImgPath = join(uploadsDir, symlinkImgId + '.png');
+    try {
+      symlinkSync(secretFile, symlinkImgPath);
+      writeFileSync(join(uploadsDir, symlinkImgId + '.json'), JSON.stringify({
+        id: symlinkImgId, chatId: 'c1', name: 'link.png', type: 'image/png', size: 10, file: symlinkImgPath, kind: 'image',
+      }));
+      assert.equal(upReloaded.image(symlinkImgId), null);
+      assert.throws(() => upReloaded.dataUrls('c1', [symlinkImgId]), /A picture is no longer available\. Attach it again\./);
+    } catch (err) {
+      if (err?.code !== 'EPERM') throw err;
+    }
+
+    // 4. Metadata entry missing chatId (or empty chatId) must be rejected by dataUrls
+    const noChatId = randomUUID();
+    const noChatFile = join(uploadsDir, noChatId + '.png');
+    writeFileSync(noChatFile, PNG);
+    writeFileSync(join(uploadsDir, noChatId + '.json'), JSON.stringify({
+      id: noChatId, name: 'legacy.png', type: 'image/png', size: PNG.length, file: noChatFile, kind: 'image',
+    }));
+    assert.throws(() => upReloaded.dataUrls('c1', [noChatId]), /A picture is no longer available\. Attach it again\./);
+    assert.throws(() => upReloaded.dataUrls('', [noChatId]), /A picture is no longer available\. Attach it again\./);
+
+    const emptyChatId = randomUUID();
+    const emptyChatFile = join(uploadsDir, emptyChatId + '.png');
+    writeFileSync(emptyChatFile, PNG);
+    writeFileSync(join(uploadsDir, emptyChatId + '.json'), JSON.stringify({
+      id: emptyChatId, chatId: '', name: 'legacy2.png', type: 'image/png', size: PNG.length, file: emptyChatFile, kind: 'image',
+    }));
+    assert.throws(() => upReloaded.dataUrls('c1', [emptyChatId]), /A picture is no longer available\. Attach it again\./);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

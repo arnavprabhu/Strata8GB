@@ -216,7 +216,7 @@ test('native-control caches sourceMeta & diskSpace, throttles poll(), clears tim
   }
 });
 
-test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, and removeWorkspace + forgetWorkspace clean disk', () => {
+test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, and removeWorkspace + forgetWorkspace clean disk', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'strata-lw-ws-'));
   const workspaces = [];
   for (let i = 0; i < 6; i++) {
@@ -234,7 +234,7 @@ test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, an
 
   try {
     for (let i = 0; i < 6; i++) {
-      const res = indexMgr.searchWorkspace({ workspacePath: workspaces[i], query: `computeTelemetryRank${i}`, limit: 4 });
+      const res = await indexMgr.searchWorkspace({ workspacePath: workspaces[i], query: `computeTelemetryRank${i}`, limit: 4 });
       assert.equal(res.results.length, 1);
       assert.equal(res.results[0].file, 'src/engine.mjs');
       assert.match(res.results[0].header, /File: src\/engine\.mjs/);
@@ -257,7 +257,7 @@ test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, an
     const beforeFiles = readdirSync(wsDbDir).filter(n => n.endsWith('.db'));
     assert.equal(beforeFiles.length, 6);
 
-    assert.equal(indexMgr.removeWorkspace(workspaces[5]), true);
+    assert.equal(await indexMgr.removeWorkspace(workspaces[5]), true);
     const forgot = memStore.forgetWorkspace(workspaces[5]);
     assert.equal(forgot.removed, 1);
     assert.equal(memStore.list({ scope: 'workspace', workspacePath: workspaces[5] }).length, 0);
@@ -265,7 +265,7 @@ test('two-phase workspace_search hydrates winning snippets, caps openDbs LRU, an
     const afterFiles = readdirSync(wsDbDir).filter(n => n.endsWith('.db'));
     assert.equal(afterFiles.length, 5, 'removed workspace SQLite DB unlinked from disk');
   } finally {
-    indexMgr.close();
+    await indexMgr.close();
     memStore.close();
     rmSync(dataDir, { recursive: true, force: true });
   }

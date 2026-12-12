@@ -32,11 +32,13 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import concurrent.futures
 import contextlib
 import collections
 import base64
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import codecs
 import json
@@ -49,6 +51,7 @@ import select
 import signal
 import socket
 import socketserver
+import ssl
 import struct
 import shutil
 import subprocess
@@ -63,7 +66,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, urlsplit, unquote
+from urllib.parse import parse_qs, urljoin, urlsplit, unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -334,7 +337,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
-from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
+from serve.mcp import MAX_CONCURRENCY_LIMIT, McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
@@ -3328,6 +3331,102 @@ _PROXY_FORWARD_HEADERS = (
     "True-Client-IP",
     "X-Real-IP",
 )
+IMAGE_URL_MAX_REDIRECTS = 3
+
+
+def _is_global_ip(addr: str) -> bool:
+    """True only for globally routable unicast IP addresses (rejects loopback, private, link-local, multicast,
+    reserved, unspecified, and IPv4-mapped IPv6 wrappers around them)."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not (
+        ip.is_multicast
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _connect_pinned(pinned_ips: tuple[str, ...], port: int, timeout, source_address=None):
+    last_err: OSError | None = None
+    for ip in pinned_ips:
+        try:
+            return socket.create_connection((ip, port), timeout, source_address)
+        except OSError as e:
+            last_err = e
+    raise last_err if last_err is not None else OSError("could not connect")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, *, pinned_ips: tuple[str, ...], **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self):
+        self.sock = _connect_pinned(self._pinned_ips, self.port, self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, *, pinned_ips: tuple[str, ...], **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self):
+        sock = _connect_pinned(self._pinned_ips, self.port, self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+def _pinned_ips_for_request(req: urllib.request.Request) -> tuple[str, ...]:
+    cached = getattr(req, "_strata_pinned", None)
+    if cached is not None and cached[0] == req.full_url:
+        return cached[1]
+    return Vision._validate_image_url(req.full_url)
+
+
+class _ValidatedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        pinned_ips = _pinned_ips_for_request(req)
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPConnection(host, pinned_ips=pinned_ips, **kwargs),
+            req,
+        )
+
+
+class _ValidatedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        pinned_ips = _pinned_ips_for_request(req)
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(host, pinned_ips=pinned_ips, **kwargs),
+            req,
+            context=self._context,
+        )
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = IMAGE_URL_MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        hops = getattr(req, "_strata_redirects", 0) + 1
+        if hops > IMAGE_URL_MAX_REDIRECTS:
+            raise ValueError("the image URL had too many redirects")
+        target = urljoin(req.full_url, newurl)
+        pinned_ips = Vision._validate_image_url(target)
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is None:
+            return None
+        new_req._strata_redirects = hops
+        new_req._strata_pinned = (new_req.full_url, pinned_ips)
+        return new_req
 
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
@@ -3693,18 +3792,80 @@ class Vision:
         raise ValueError(LOCAL_IMAGE_REFUSED)
 
     @staticmethod
+    def _resolve_image_host(hostname: str, port: int) -> tuple[str, ...]:
+        """Resolve `hostname` once and reject if any returned IP is not globally routable."""
+        clean_host = hostname.split("%", 1)[0]
+        try:
+            ipaddress.ip_address(clean_host)
+        except ValueError:
+            pass
+        else:
+            if not _is_global_ip(clean_host):
+                raise ValueError("the image URL is not allowed")
+            return (clean_host,)
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise ValueError("the image URL could not be read") from None
+        ips: list[str] = []
+        seen: set[str] = set()
+        for info in infos:
+            addr = info[4][0]
+            if not _is_global_ip(addr):
+                raise ValueError("the image URL is not allowed")
+            clean = addr.split("%", 1)[0]
+            if clean not in seen:
+                seen.add(clean)
+                ips.append(clean)
+        if not ips:
+            raise ValueError("the image URL could not be read")
+        return tuple(ips)
+
+    @staticmethod
+    def _validate_image_url(url: str) -> tuple[str, ...]:
+        """Validate scheme, host, port, and absence of credentials, then resolve and validate all IPs."""
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+        except ValueError:
+            raise ValueError("the image URL is not allowed") from None
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError("the image URL is not allowed")
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("the image URL is not allowed")
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        elif port <= 0 or port > 65535:
+            raise ValueError("the image URL is not allowed")
+        return Vision._resolve_image_host(parsed.hostname, port)
+
+    @staticmethod
+    def _build_image_opener() -> urllib.request.OpenerDirector:
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(_ValidatedHTTPHandler())
+        opener.add_handler(_ValidatedHTTPSHandler(context=ssl.create_default_context()))
+        opener.add_handler(_SafeRedirectHandler())
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        opener.add_handler(urllib.request.HTTPErrorProcessor())
+        return opener
+
+    @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
+        pinned_ips = Vision._validate_image_url(url)
+        req = urllib.request.Request(url, headers={"User-Agent": "strata"})
+        req._strata_pinned = (req.full_url, pinned_ips)
+        req._strata_redirects = 0
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with Vision._build_image_opener().open(req, timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
                 data = r.read(IMAGE_URL_MAX + 1)
-        except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
+        except (OSError, HTTPException):
+            raise ValueError("the image URL could not be read") from None
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data
@@ -7289,6 +7450,81 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
           f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
 
 
+def mcp_round_workers(settings: dict, n_calls: int) -> int:
+    """How many of a round's `n_calls` MCP calls run at once: mcp.max_concurrency (validated by serve.mcp.settings_from;
+    1, sequential, when unset), never more than the round has calls nor MAX_CONCURRENCY_LIMIT."""
+    value = settings.get("max_concurrency", 1)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        value = 1
+    return max(1, min(value, n_calls, MAX_CONCURRENCY_LIMIT))
+
+
+def run_mcp_round_parallel(svc: Service, hub, calls, rounds, cancel, workers):
+    """One round's MCP calls on a pool of `workers` threads (only when mcp.max_concurrency > 1 asks for it).  Every call
+    is announced first, in the model's order; each result is sent as it finishes, and the list returned keeps the
+    model's order, so the model reads the results exactly as it would after the sequential path.  Heartbeats keep
+    flowing while tools run, so a client that went away is noticed; then the running calls are cancelled and the
+    queued ones never start.  Returns None when the round did not finish (cancelled, or a call failed unexpectedly)."""
+    routes = hub.routes()
+    for c in calls:
+        s, tool = routes.get(c.name, (None, c.name))
+        yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
+                      "tool": tool, "arguments": c.arguments, "round": rounds}
+    if cancel.is_set():
+        return None
+    results = [None] * len(calls)
+    done_queue = queue.Queue()
+
+    def work(index, call):
+        box = {}
+        try:
+            if cancel.is_set():                      # queued behind a call that saw the client leave: never start
+                box["cancelled"] = True
+            else:
+                box["r"] = hub.call(call.name, call.arguments, cancel)
+        except McpCancelled:
+            box["cancelled"] = True
+        except Exception as e:                       # noqa: BLE001 - hub.call turns tool errors into text; this is a bug
+            box["error"] = e
+        finally:
+            done_queue.put((index, box))
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mcp-tool")
+    finished = False
+    try:
+        for idx, c in enumerate(calls):
+            executor.submit(work, idx, c)
+        for _ in calls:
+            while True:
+                if cancel.is_set():
+                    return None
+                try:
+                    idx, box = done_queue.get(timeout=1.0)
+                    break
+                except queue.Empty:
+                    yield "ping", None
+            if "r" not in box:
+                if "error" in box:
+                    print(f"[strata] tool {calls[idx].name}: failed: {box['error']!r}", flush=True)
+                return None
+            c, r = calls[idx], box["r"]
+            print(f"[strata] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
+                  f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
+            results[idx] = r.get("model_content", r["text"]) if svc.has_vision() else r["text"]
+            yield "mcp", {"event": "result", "id": c.id,
+                          **({"images": r["images"], "vision": svc.has_vision()} if r.get("images") else {}),
+                          **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
+        finished = True
+        return results
+    finally:
+        # GeneratorExit (the client is gone), a cancel or a failed call: stop the running tools, drop the queued ones.
+        if finished:
+            executor.shutdown(wait=True)
+        else:
+            cancel.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+
+
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
@@ -7334,40 +7570,45 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                               "chars": 0, "truncated": False, "ms": 0}
             break
         rounds += 1
-        results = []
-        for c in calls:
-            s, tool = hub.routes().get(c.name, (None, c.name))
-            yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
-                          "tool": tool, "arguments": c.arguments, "round": rounds}
-            # The call runs on a thread while this generator keeps yielding heartbeats: they reach the client as
-            # keep-alives, which is how a client that went away (the web app's Stop) is noticed during a slow tool.
-            box = {}
+        workers = mcp_round_workers(hub.settings, len(calls))
+        if workers <= 1:
+            # mcp.max_concurrency 1 (the default): one call after another, each announced just before it runs.
+            results = []
+            for c in calls:
+                s, tool = hub.routes().get(c.name, (None, c.name))
+                yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
+                              "tool": tool, "arguments": c.arguments, "round": rounds}
+                # The call runs on a thread while this generator keeps yielding heartbeats: they reach the client as
+                # keep-alives, which is how a client that went away (the web app's Stop) is noticed during a slow tool.
+                box = {}
 
-            def work(c=c, box=box):
+                def work(c=c, box=box):
+                    try:
+                        box["r"] = hub.call(c.name, c.arguments, cancel)
+                    except McpCancelled:
+                        box["cancelled"] = True
+                worker = threading.Thread(target=work, daemon=True)
+                worker.start()
                 try:
-                    box["r"] = hub.call(c.name, c.arguments, cancel)
-                except McpCancelled:
-                    box["cancelled"] = True
-            worker = threading.Thread(target=work, daemon=True)
-            worker.start()
-            try:
-                while worker.is_alive():
-                    worker.join(1.0)
-                    if worker.is_alive():
-                        yield "ping", None
-            except GeneratorExit:
-                cancel.set()                             # the client is gone: stop the tool too
-                raise
-            if "r" not in box:
-                break
-            r = box["r"]
-            print(f"[strata] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
-                  f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
-            results.append(r.get("model_content", r["text"]) if svc.has_vision() else r["text"])
-            yield "mcp", {"event": "result", "id": c.id,
-                          **({"images": r["images"], "vision": svc.has_vision()} if r.get("images") else {}),
-                          **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
-        if cancel.is_set() or len(results) < len(calls):
+                    while worker.is_alive():
+                        worker.join(1.0)
+                        if worker.is_alive():
+                            yield "ping", None
+                except GeneratorExit:
+                    cancel.set()                             # the client is gone: stop the tool too
+                    raise
+                if "r" not in box:
+                    break
+                r = box["r"]
+                print(f"[strata] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
+                      f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
+                results.append(r.get("model_content", r["text"]) if svc.has_vision() else r["text"])
+                yield "mcp", {"event": "result", "id": c.id,
+                              **({"images": r["images"], "vision": svc.has_vision()} if r.get("images") else {}),
+                              **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
+        else:
+            results = yield from run_mcp_round_parallel(svc, hub, calls, rounds, cancel, workers)
+        if cancel.is_set() or results is None or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
         messages.append({"role": "assistant", "content": "".join(text).strip(),

@@ -44,7 +44,12 @@ from serve import lifeline
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
 # image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
 # that every picture-capable model reads pictures by default); true / false in the config decide it (resolve_image_results)
-DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None}
+DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None,
+            "max_concurrency": 1}
+# mcp.max_concurrency: how many MCP calls of one round may run at once.  1 (the default) runs them one after another,
+# exactly as before the setting existed; a larger value is an explicit opt-in, capped so a typo cannot start hundreds of
+# threads and tool processes at once.
+MAX_CONCURRENCY_LIMIT = 16
 
 
 def resolve_image_results(settings: dict, has_picture_reader: bool) -> bool:
@@ -738,7 +743,8 @@ def servers_from(block, where: str) -> dict[str, dict]:
 
 
 def settings_from(cfg: dict) -> dict:
-    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results."""
+    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results,
+    max_concurrency."""
     out = {}
     for key, value in (cfg.get("mcp") or {}).items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -753,6 +759,11 @@ def settings_from(cfg: dict) -> dict:
         elif key in ("max_result_chars", "max_rounds"):
             if not number or value != int(value) or value < 1:
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a positive integer")
+            out[key] = int(value)
+        elif key == "max_concurrency":
+            if not number or value != int(value) or not 1 <= value <= MAX_CONCURRENCY_LIMIT:
+                raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a whole number from 1 to "
+                                 f"{MAX_CONCURRENCY_LIMIT} (1 runs a round's tool calls one after another)")
             out[key] = int(value)
         else:
             print(f"[strata] config mcp.{key}={value!r}: unknown key, ignored", flush=True)

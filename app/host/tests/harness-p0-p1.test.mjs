@@ -199,7 +199,7 @@ test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, dedup
   }
 });
 
-test('P1.2: Hybrid Workspace Index combines AST symbols, FTS5 BM25, and Int8 vectors with RRF while enforcing blockedFolders', () => {
+test('P1.2: Hybrid Workspace Index combines AST symbols, FTS5 BM25, and Int8 vectors with RRF while enforcing blockedFolders', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-p1-idx-'));
   const ws = join(dir, 'repo');
   const secretDir = join(ws, 'secrets');
@@ -224,18 +224,18 @@ test('P1.2: Hybrid Workspace Index combines AST symbols, FTS5 BM25, and Int8 vec
   const manager = createWorkspaceIndexManager({ dataDir: dir });
   try {
     const blocked = [{ path: secretDir, forms: [secretDir] }];
-    const symSearch = manager.searchWorkspace({ workspacePath: ws, query: 'purgeExpiredEntries', blockedFolders: blocked });
+    const symSearch = await manager.searchWorkspace({ workspacePath: ws, query: 'purgeExpiredEntries', blockedFolders: blocked });
     assert.ok(symSearch.results.length >= 1);
     assert.equal(symSearch.results[0].file, 'src/ttl_lru.mjs');
     assert.match(symSearch.results[0].header, /Scope: method purgeExpiredEntries|Scope: class TtlLruCache/);
 
-    const semSearch = manager.searchWorkspace({ workspacePath: ws, query: 'check bearer credential header', blockedFolders: blocked });
+    const semSearch = await manager.searchWorkspace({ workspacePath: ws, query: 'check bearer credential header', blockedFolders: blocked });
     assert.equal(semSearch.results[0].file, 'src/auth.mjs');
 
-    const blockedSearch = manager.searchWorkspace({ workspacePath: ws, query: 'TOP_SECRET_API_CREDENTIAL', blockedFolders: blocked });
+    const blockedSearch = await manager.searchWorkspace({ workspacePath: ws, query: 'TOP_SECRET_API_CREDENTIAL', blockedFolders: blocked });
     assert.ok(!blockedSearch.results.some(r => r.file.includes('secrets')), 'blocked folder is never indexed or returned');
   } finally {
-    manager.close();
+    await manager.close();
     cleanup(dir);
   }
 });
@@ -349,7 +349,7 @@ test('P1.4: real Harness executes strata-memory & workspace_search MCP tools end
         return;
       }
       if (name === 'workspace_search') {
-        const { results } = wsIndex.searchWorkspace({ workspacePath: ws, query: args.query });
+        const { results } = await wsIndex.searchWorkspace({ workspacePath: ws, query: args.query });
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ text: results.map(r => `${r.header}\n${r.snippet}`).join('\n') }));
         return;
       }
@@ -372,7 +372,7 @@ test('P1.4: real Harness executes strata-memory & workspace_search MCP tools end
     await worker.close();
     memServer.close();
     memStore.close();
-    wsIndex.close();
+    await wsIndex.close();
     cleanup(dir);
   });
 

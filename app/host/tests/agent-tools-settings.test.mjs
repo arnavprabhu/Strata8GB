@@ -22,6 +22,7 @@ import { findBrowser, browserCandidates, findPlaywrightMcp } from '../server/age
 import { manualDecision, planDecision } from '../server/agent/plugins/strata-gate.mjs';
 import { createDuckDuckGoSearch, looksBlocked, parseHtmlResults, parseLiteResults, realUrl, BLOCKED_MESSAGE } from '../server/web-search-ddg.mjs';
 import { createExaSearch, createPerplexitySearch } from '../server/web-search-keyed.mjs';
+import { renderSearchResultsHtml } from '../server/visual-browser-snapshot.mjs';
 
 const HARNESS = process.env.STRATA_HARNESS_DIR;
 const skip = !HARNESS || !resolveHarness({ env: process.env }).ok ? 'STRATA_HARNESS_DIR is not set to a built Harness' : false;
@@ -192,6 +193,53 @@ test('search: the DuckDuckGo result list is read into titles, addresses and snip
   assert.equal(realUrl('//duckduckgo.com/l/?uddg=https%3A%2F%2Fa.example%2F'), 'https://a.example/');
   assert.equal(realUrl('https://duckduckgo.com/y.js?x=1'), null);
   assert.equal(realUrl('javascript:alert(1)'), null);
+});
+
+test('search: realUrl and renderSearchResultsHtml reject non-HTTP(S) schemes', () => {
+  // uddg-wrapped non-HTTP(S) schemes (including mixed case, percent-encoded, HTML-entity-encoded, and malformed)
+  assert.equal(realUrl('https://duckduckgo.com/l/?uddg=' + encodeURIComponent('data:text/plain,strata-marker')), null);
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=' + encodeURIComponent('javascript:alert(1)')), null);
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=' + encodeURIComponent('JaVaScRiPt:alert(1)')), null);
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=' + encodeURIComponent('DATA:text/html,<script>alert(1)</script>')), null);
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=' + encodeURIComponent('file:///etc/passwd')), null);
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=javascript&#x3a;alert(1)'), null);
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=not-a-valid-url'), null);
+  // Valid http: and https: uddg targets (including mixed case) still resolve
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=' + encodeURIComponent('HTTP://example.com/a')), 'http://example.com/a');
+  assert.equal(realUrl('//duckduckgo.com/l/?uddg=' + encodeURIComponent('HTTPS://example.com/b')), 'https://example.com/b');
+
+  // HTML and Lite parsers drop results with non-HTTP(S) uddg targets
+  const badHtml = `<div class="result"><h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent('javascript:alert(1)')}">Bad JS</a></h2></div>
+<div class="result"><h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent('data:text/plain,strata-marker')}">Bad Data</a></h2></div>
+<div class="result"><h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent('https://safe.example/')}">Safe</a></h2></div>`;
+  assert.deepEqual(parseHtmlResults(badHtml), [{ url: 'https://safe.example/', title: 'Safe' }]);
+
+  const badLite = `<table><tr><td><a href="//duckduckgo.com/l/?uddg=${encodeURIComponent('javascript:alert(1)')}" class="result-link">Bad JS</a></td></tr>
+<tr><td><a href="//duckduckgo.com/l/?uddg=${encodeURIComponent('https://safe-lite.example/')}" class="result-link">Safe Lite</a></td></tr></table>`;
+  assert.deepEqual(parseLiteResults(badLite), [{ url: 'https://safe-lite.example/', title: 'Safe Lite' }]);
+
+  // renderSearchResultsHtml enforces http:/https: allowlist on anchor hrefs
+  const rendered = renderSearchResultsHtml('q', [
+    { url: 'https://safe.example/page?a=1&b=2', title: 'Safe HTTPS', snippet: 'ok' },
+    { url: 'http://plain.example/', title: 'Safe HTTP' },
+    { url: 'data:text/plain,strata-marker', title: 'Data Link' },
+    { url: 'javascript:alert(1)', title: 'JS Link' },
+    { url: 'JaVaScRiPt:alert(2)', title: 'Mixed JS' },
+    { url: 'file:///etc/passwd', title: 'File Link' },
+    { url: 'not-a-url', title: 'Broken Link' },
+  ]);
+  assert.ok(rendered.includes('href="https://safe.example/page?a=1&amp;b=2"'));
+  assert.ok(rendered.includes('href="http://plain.example/"'));
+  assert.ok(!rendered.includes('href="data:'));
+  assert.ok(!rendered.includes('href="javascript:'));
+  assert.ok(!rendered.includes('href="JaVaScRiPt:'));
+  assert.ok(!rendered.includes('href="file:'));
+  assert.ok(!rendered.includes('href="not-a-url'));
+  assert.ok(rendered.includes('<h2>Data Link</h2>'));
+  assert.ok(rendered.includes('<h2>JS Link</h2>'));
+  assert.ok(rendered.includes('<h2>Mixed JS</h2>'));
+  assert.ok(rendered.includes('<h2>File Link</h2>'));
+  assert.ok(rendered.includes('<h2>Broken Link</h2>'));
 });
 
 test('search: a human check or a refusal is told in plain words, and a real search with no hits is an answer, not an error', async () => {
