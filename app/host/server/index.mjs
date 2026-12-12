@@ -33,6 +33,7 @@ import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
+import { formatFatalError } from './fatal-handlers.mjs';
 /**
  * Strata engine host.
  *
@@ -3110,23 +3111,31 @@ server.listen(PORT, HOST, () => {
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
 let stopping=false;
-const shutdown = async () => {
+const shutdown = async (exitCode = 0) => {
   if(stopping)return;stopping=true;
+  const code = Number.isInteger(exitCode) ? exitCode : 0;
   clearInterval(housekeepingTimer);
   clearInterval(taskTimer);tasks.close();
-  const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
+  const timeout=setTimeout(()=>process.exit(code),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
   server.close();
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
   cognitiveMemoryStore.close();
-  try { await workspaceIndexManager.close(); } catch { /* ignore */ }
+  try { await workspaceIndexManager.close(); } catch (err) { console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err); }
   await drainChatStore(chatStore, { timeoutMs: 1000 });
-  process.exit(0);
+  clearTimeout(timeout);
+  process.exit(code);
 };
+const handleFatalError = (kind, err) => {
+  console.error(`[strata] fatal ${kind}: ${formatFatalError(err)}`);
+  void shutdown(1);
+};
+process.on('unhandledRejection', reason => handleFatalError('unhandledRejection', reason));
+process.on('uncaughtException', error => handleFatalError('uncaughtException', error));
 // Every ordinary way of being told to stop takes the clean path: Ctrl+C, kill, the terminal closing (SIGHUP), Ctrl+Break.
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) { try { process.on(signal, shutdown); } catch { /* not on this platform */ } }
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) { try { process.on(signal, () => void shutdown(0)); } catch { /* not on this platform */ } }
 // Started by the desktop shell: when the shell is gone (killed, crashed, logged off) stop what this app started and leave.
 // POSIX re-parents us (ppid changes); Windows keeps the old ppid, so the pid is probed (signal 0 never signals).
 if (process.env.STRATA_EXIT_WITH_PARENT === '1') {
