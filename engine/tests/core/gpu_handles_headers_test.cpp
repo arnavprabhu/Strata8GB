@@ -1,5 +1,6 @@
 // Host-only compile & runtime verification of the real CUDA and SYCL RAII headers
-// (on_device.hpp + gpu_handles.hpp) using minimal mock GPU runtime headers.
+// (on_device.hpp + gpu_handles.hpp, and the CUDA dflash2.hpp's nested owners) using
+// minimal mock GPU runtime headers.
 
 #include <cstdio>
 #include <string>
@@ -8,6 +9,10 @@
 #if defined(TEST_CUDA_HEADERS)
 #include "strata/core/on_device.hpp"
 #include "strata/core/gpu_handles.hpp"
+// Compile coverage for the drafter's RAII owners: a nested `struct Owned` may only size its
+// per-layer arrays from a constant declared before it, so this include must stay in a
+// host-only target that needs no GPU.
+#include "strata/core/dflash2.hpp"
 #elif defined(TEST_SYCL_HEADERS)
 #include "strata/core/on_device.hpp"
 #include "strata/core/gpu_handles.hpp"

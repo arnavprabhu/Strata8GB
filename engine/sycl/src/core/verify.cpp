@@ -2099,7 +2099,8 @@ bool Verifier::capture_segments(int T, std::string& err) try {
     step_hook2_ = nullptr;
     const bool closed = close_segment();
     if (!ok || !closed) {
-        for (auto* e : seg_[T]) delete e;
+        // seg_[T] entries are owned by owned_.seg[T] (adopted in close_segment): destroy them there once.
+        owned_.seg[T].clear();
         seg_[T].clear(); seg_at_[T].clear(); seg_kind_[T].clear();
         if (err.empty()) err = "verify: segment capture: " + rerr;
         return false;
