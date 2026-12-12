@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <random>
 #include <vector>
@@ -404,6 +405,207 @@ int main() {
         std::snprintf(buf, sizeof buf, "batch window_mtp D = 1 with penalties: 3-token sequences ~ one token at a time "
                       "(%d outcomes, worst %.1f sigma)", ncode, worst);
         check(worst < 5.0, buf);
+    }
+
+    // 8: D = 1 .. 3 penalized spec_row() speculative loop with rolling history (matching q36_engine.cu repick_s)
+    // matches exact one-token-at-a-time sequence distribution for both penalty_history_start modes
+    {
+        const int Vp = 5, LEN = 3;
+        std::vector<std::vector<float>> L((size_t) Vp);
+        for (auto& r : L) r = random_logits(g, Vp, 2.0f);
+        std::vector<int> G((size_t) Vp);
+        for (int t = 0; t < Vp; ++t) {
+            const int am = (int) (std::max_element(L[(size_t) t].begin(), L[(size_t) t].end()) - L[(size_t) t].begin());
+            G[(size_t) t] = t != Vp - 1 ? am : (int) (g() % Vp);
+        }
+        const std::vector<int32_t> prompt = {1, 3, 3, 2, 0};
+        Sampling s;
+        s.temperature = 0.8f; s.top_k = 4; s.top_p = 0.95f; s.min_p = 0.05f;
+        s.repeat = 1.15f; s.freq = 0.25f; s.present = 1.2f; s.last_n = 64;
+        auto code = [&](const std::vector<int32_t>& q) { int c = 0; for (int x : q) c = c * Vp + x; return c; };
+        int ncode = 1;
+        for (int i = 0; i < LEN; ++i) ncode *= Vp;
+        const int N = 100000;
+        for (bool counts_prompt : {false, true}) {
+            const std::vector<int32_t> init_hist = penalty_history_start(prompt, counts_prompt);
+            std::vector<double> pe((size_t) ncode, 0.0);
+            for (int c = 0; c < ncode; ++c) {
+                std::vector<int32_t> q((size_t) LEN);
+                int cc = c;
+                for (int i = LEN - 1; i >= 0; --i) { q[(size_t) i] = cc % Vp; cc /= Vp; }
+                double pr = 1.0;
+                std::vector<int32_t> h = init_hist;
+                int last = prompt.back();
+                for (int i = 0; i < LEN; ++i) {
+                    pr *= exact_p(L[(size_t) last], s, h)[(size_t) q[(size_t) i]];
+                    last = q[(size_t) i];
+                    h.push_back(last);
+                }
+                pe[(size_t) c] = pr;
+            }
+            for (int D = 1; D <= 3; ++D) {
+                std::vector<double> cnt((size_t) ncode, 0.0);
+                std::mt19937_64 rng(2000 + (counts_prompt ? 10 : 0) + D);
+                Dist d;
+                for (int it = 0; it < N; ++it) {
+                    std::vector<int32_t> hist = init_hist, out;
+                    int x = prompt.back();
+                    while ((int) out.size() < LEN) {
+                        std::vector<int32_t> drafts;
+                        int prev = x;
+                        for (int j = 0; j < D; ++j) { drafts.push_back(G[(size_t) prev]); prev = drafts.back(); }
+                        std::vector<int32_t> spec_h = hist;
+                        spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+                        int a = 0, tok = 0;
+                        for (;;) {
+                            std::vector<float> l = L[(size_t) (a == 0 ? x : drafts[(size_t) a - 1])];
+                            tok = spec_row(l, s, spec_h.data(), hist.size() + (size_t) a,
+                                           a < D ? drafts[(size_t) a] : -1, rng, d);
+                            if (a == D || tok != drafts[(size_t) a]) break;
+                            ++a;
+                        }
+                        for (int j = 0; j < a && (int) out.size() < LEN; ++j) {
+                            out.push_back(drafts[(size_t) j]);
+                            hist.push_back(drafts[(size_t) j]);
+                        }
+                        if ((int) out.size() < LEN) {
+                            out.push_back(tok);
+                            hist.push_back(tok);
+                        }
+                        x = tok;
+                    }
+                    cnt[(size_t) code(out)] += 1;
+                }
+                double worst = 0;
+                for (int c = 0; c < ncode; ++c) {
+                    const double sd = std::sqrt(std::max(pe[(size_t) c], 1e-9) * (1 - pe[(size_t) c]) / N);
+                    worst = std::max(worst, std::fabs(cnt[(size_t) c] / N - pe[(size_t) c]) / sd);
+                    if (pe[(size_t) c] == 0.0 && cnt[(size_t) c] > 0) worst = 1e9;
+                }
+                char buf[180];
+                std::snprintf(buf, sizeof buf,
+                              "penalized spec_row rolling-history loop (D = %d, counts_prompt = %d): 3-token sequences ~ "
+                              "one token at a time (%d outcomes, worst %.1f sigma)",
+                              D, (int) counts_prompt, ncode, worst);
+                check(worst < 5.0, buf);
+            }
+        }
+    }
+
+    // 9: defensive numerical guards in spec_row(), sample(), and filter_dist(): temperature <= 0 and NaN / Inf logits
+    {
+        const float kNaN = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        std::mt19937_64 rng(999);
+        Dist d;
+
+        // temperature <= 0 (0.f, -0.5f, NaN) returns greedy argmax matching sample(), with and without penalties
+        {
+            const std::vector<float> base = {0.5f, 3.2f, 2.8f, -1.0f, 3.1f};
+            const std::vector<int32_t> hist = {1, 1};
+            bool ok = true;
+            for (float T : {0.f, -0.5f, kNaN}) {
+                for (bool pen : {false, true}) {
+                    Sampling s;
+                    s.temperature = T;
+                    if (pen) { s.present = 1.0f; s.freq = 0.5f; s.last_n = -1; }
+                    std::vector<float> l_ref = base;
+                    const int want = sample(l_ref, s, hist, rng);
+                    for (int draft : {-1, 0, 1, 2, 4}) {
+                        std::vector<float> l = base;
+                        const int got = spec_row(l, s, hist.data(), hist.size(), draft, rng, d);
+                        ok &= (got == want && got >= 0 && got < (int) base.size());
+                    }
+                    // direct filter_dist with temperature <= 0 keeps finite positive tot
+                    std::vector<float> l_fd = base;
+                    Dist df;
+                    filter_dist(l_fd, s, true, df);
+                    ok &= (df.keep >= 1 && std::isfinite(df.tot) && df.tot > 0.0);
+                }
+            }
+            check(ok, "spec_row() and filter_dist() guard temperature <= 0 / NaN (greedy argmax, finite positive tot)");
+        }
+
+        // non-finite logits: finite + NaN, all NaN, single +Inf, multiple +Inf, all -Inf, -Inf + NaN
+        {
+            Sampling s_pos; s_pos.temperature = 0.7f; s_pos.top_k = 4; s_pos.top_p = 0.95f; s_pos.min_p = 0.05f;
+            Sampling s_zero; s_zero.temperature = 0.f;
+
+            // (a) mix of NaN (including index 0) and finite logits
+            {
+                const std::vector<float> lg = {kNaN, -2.f, kNaN, 4.0f, 1.0f, kNaN};
+                bool ok = true;
+                for (int draft : {-1, 0, 3, 4}) {
+                    std::vector<float> l = lg;
+                    const int t = spec_row(l, s_pos, nullptr, 0, draft, rng, d);
+                    ok &= (t == 1 || t == 3 || t == 4);
+                    ok &= (d.keep >= 1 && std::isfinite(d.tot) && d.tot > 0.0);
+                }
+                std::vector<float> l0 = lg, l1 = lg;
+                ok &= (sample(l0, s_zero, {}, rng) == 3 && spec_row(l1, s_zero, nullptr, 0, 0, rng, d) == 3);
+                check(ok, "non-finite guard: mixed NaN + finite logits avoid NaN tokens and keep d.tot finite > 0");
+            }
+
+            // (b) all NaN logits
+            {
+                const std::vector<float> lg = {kNaN, kNaN, kNaN, kNaN};
+                bool ok = true;
+                for (int draft : {-1, 0, 2}) {
+                    std::vector<float> l = lg;
+                    const int t = spec_row(l, s_pos, nullptr, 0, draft, rng, d);
+                    ok &= (t >= 0 && t < (int) lg.size() && d.keep >= 1 && std::isfinite(d.tot) && d.tot > 0.0);
+                }
+                std::vector<float> l0 = lg, l1 = lg;
+                const int ts = sample(l0, s_pos, {}, rng);
+                const int tg = spec_row(l1, s_zero, nullptr, 0, -1, rng, d);
+                ok &= (ts >= 0 && ts < (int) lg.size() && tg >= 0 && tg < (int) lg.size());
+                check(ok, "non-finite guard: all-NaN logits return valid in-range token with finite positive d.tot");
+            }
+
+            // (c) single +Inf mixed with finite, -Inf, NaN
+            {
+                const std::vector<float> lg = {kNaN, -kInf, 2.0f, kInf, 5.0f};
+                bool ok = true;
+                for (int draft : {-1, 0, 2, 3}) {
+                    std::vector<float> l = lg;
+                    const int t = spec_row(l, s_pos, nullptr, 0, draft, rng, d);
+                    ok &= (t == 3 && d.keep >= 1 && std::isfinite(d.tot) && d.tot > 0.0);
+                }
+                std::vector<float> l0 = lg;
+                ok &= (sample(l0, s_pos, {}, rng) == 3);
+                check(ok, "non-finite guard: single +Inf logit selects +Inf token with finite positive d.tot");
+            }
+
+            // (d) multiple +Inf logits
+            {
+                const std::vector<float> lg = {1.0f, kInf, kNaN, kInf, -kInf};
+                bool ok = true;
+                for (int draft : {-1, 0, 1, 3}) {
+                    std::vector<float> l = lg;
+                    const int t = spec_row(l, s_pos, nullptr, 0, draft, rng, d);
+                    ok &= ((t == 1 || t == 3) && d.keep >= 1 && std::isfinite(d.tot) && d.tot > 0.0);
+                }
+                check(ok, "non-finite guard: multiple +Inf logits select a +Inf token with finite positive d.tot");
+            }
+
+            // (e) all -Inf and -Inf + NaN
+            {
+                const std::vector<float> lg1 = {-kInf, -kInf, -kInf};
+                const std::vector<float> lg2 = {kNaN, -kInf, kNaN, -kInf};
+                bool ok = true;
+                for (const auto& lg : {lg1, lg2}) {
+                    for (int draft : {-1, 0, 1}) {
+                        std::vector<float> l = lg;
+                        const int t = spec_row(l, s_pos, nullptr, 0, draft, rng, d);
+                        ok &= (t >= 0 && t < (int) lg.size() && d.keep >= 1 && std::isfinite(d.tot) && d.tot > 0.0);
+                    }
+                    std::vector<float> l0 = lg;
+                    const int ts = sample(l0, s_pos, {}, rng);
+                    ok &= (ts >= 0 && ts < (int) lg.size());
+                }
+                check(ok, "non-finite guard: all -Inf / -Inf+NaN logits return valid token with finite positive d.tot");
+            }
+        }
     }
 
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
