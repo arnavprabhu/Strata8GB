@@ -587,6 +587,38 @@ int main() {
         const auto boxed = f.sample();
         check(boxed && boxed->available <= 10 * GiB, "under a container's 40 GiB limit: the limit's room, not the host's ARC");
     }
+    // Unified Startup policy: cgroup_limit, commit, why diagnostics, and --memory-limit-mib enforcement
+    {
+        Fixture f;
+        f.meminfo(128 * GiB, 100 * GiB);
+        f.self("0::/box");
+        f.put("cgroup/cgroup.controllers", "memory\n");
+        f.put("cgroup/box/memory.max", 48 * GiB);
+        f.put("cgroup/box/memory.current", 16 * GiB);
+        f.put("cgroup/box/memory.stat", "file " + std::to_string(15 * GiB) + "\nshmem " + std::to_string(3 * GiB) +
+                                        "\nactive_file " + std::to_string(8 * GiB) + "\ninactive_file " + std::to_string(4 * GiB) +
+                                        "\nunevictable " + std::to_string(2 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
+        f.put("cgroup/box/memory.current", 19 * GiB);
+        HostMemoryReading r;
+        check(sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup), "Startup policy succeeds on valid v2 fixture");
+        check(r.available == 41 * GiB - 48 * GiB / 64 && r.cgroup_limit == 48 * GiB && r.commit == ~uint64_t{0} && r.why == nullptr,
+              "Startup policy matches arena_cgroup_room and reports cgroup_limit");
+
+        // Enforce explicit --memory-limit-mib cap tighter than cgroup and MemAvailable
+        check(sample_host_memory(f.paths(), 30 * GiB, r, HostMemoryPolicy::Startup), "Startup policy enforces explicit cap");
+        check(r.source == MemorySource::flag && r.available == 2 * GiB && r.cgroup_limit == 30 * GiB,
+              "Startup policy clamps available and cgroup_limit to explicit cap (30 - (128 - 100) = 2 GiB)");
+
+        // Explicit cap exceeded -> available is 0 (known zero, still succeeds)
+        check(sample_host_memory(f.paths(), 20 * GiB, r, HostMemoryPolicy::Startup), "Startup policy with exceeded cap returns known zero");
+        check(r.source == MemorySource::flag && r.available == 0 && r.cgroup_limit == 20 * GiB,
+              "Startup policy exceeded cap yields 0 available and capped cgroup_limit");
+
+        // Malformed memory.max in Startup policy fails closed with diagnostic `why`
+        f.put("cgroup/box/memory.max", "48G\n");
+        check(!sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup) && r.why != nullptr,
+              "Startup policy fails closed on malformed memory.max with diagnostic why");
+    }
     std::printf("memory_guard_test: %d checks passed\n", checks);
     return 0;
 }

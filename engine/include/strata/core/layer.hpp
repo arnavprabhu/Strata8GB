@@ -42,6 +42,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <memory>
 
 #include "strata/core/vmm.hpp"
 #include <cstdlib>
@@ -241,11 +242,16 @@ struct QsaState {
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
     strata::kernels::KvHostPools host;
+    /// How `host_cpu_base` was allocated and pinned, so release unpins and frees it safely.
+    enum class KvHostAllocKind : uint8_t { None = 0, CudaHostAlloc = 1, MmapRegistered = 2 };
+
     // The device aliases in `host` are not necessarily CPU addresses.  These
     // bounds identify the allocation from which those aliases were carved.
     uint8_t* host_cpu_base = nullptr;
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
+    KvHostAllocKind host_alloc_kind = KvHostAllocKind::None;
+    std::shared_ptr<void> host_kv_owner;   ///< RAII owner for pinned host KV (null on non-owning copies)
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -279,7 +285,13 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+    std::shared_ptr<void> host_step_owner; ///< RAII owner for `host_step` (null on non-owning copies)
+    std::shared_ptr<void> host_pos_owner;  ///< RAII owner for `host_pos` (null on non-owning copies)
 };
+
+/// Releases any pinned host KV, staging buffers, and registered RoPE table owned by `st`.
+/// Safe on partially-initialized states and non-owning copies (does not free unowned raw pointers).
+void qsa_state_release(QsaState& st);
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table

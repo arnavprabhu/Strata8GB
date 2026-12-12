@@ -49,6 +49,7 @@ struct SessionState {
     bool reset_gdn_deferred(void* stream) const;
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
+    std::shared_ptr<QsaState[]> qsa_states_owner; ///< RAII owner for `qsa_states` and each layer's pinned host buffers
     void* qsa_state_arena = nullptr;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;

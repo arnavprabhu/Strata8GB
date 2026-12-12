@@ -127,19 +127,27 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
-    s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
+    s.qsa_states_owner = std::shared_ptr<QsaState[]>(new QsaState[(size_t) qsa_arr_n]());
 #else
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.qsa_states_owner = std::shared_ptr<QsaState[]>(new QsaState[(size_t) g.n_qsa_layers()]());
 #endif
+    s.qsa_states = s.qsa_states_owner.get();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
+    // and rolls back every layer already initialized so no pinned host KV or staging buffers leak.
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
+                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0) {
+            for (int64_t r = j; r >= 0; --r)
+                qsa_state_release(s.qsa_states[s.qsa_ord0 + r]);
+            s.qsa_states = nullptr;
+            s.qsa_states_owner.reset();
+            s.qsa_alloc = 0;
             return 0;
+        }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -233,10 +241,10 @@ void session_release(SessionState& s) {
     s.gdn_defer_layers = 0;
     s.gdn_defer_state_stride = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
-        }
+        qsa_state_release(s.qsa_states[s.qsa_ord0 + j]);
+    s.qsa_states = nullptr;
+    s.qsa_states_owner.reset();
+    s.qsa_alloc = 0;
 }
 
 #if defined(STRATA_GPU_METAL)

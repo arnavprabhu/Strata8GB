@@ -188,6 +188,21 @@ inline void pin_sim_report(const char* when) {
                  (unsigned long long) (s.sim_peak >> 20), when);
 }
 
+/// cudaHostAlloc through the (test) budget without consuming the held soft/hard reserves.
+inline cudaError_t pin_host_alloc(void** p, size_t bytes, unsigned flags) {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
+    if (e != cudaSuccess) (void) cudaGetLastError();
+    return e;
+}
+inline void pin_host_free(void* p) {
+    if (p == nullptr) return;
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    pin_detail::free_locked(s, p);
+}
+
 /// cudaHostAlloc for a buffer the engine cannot run without.  On a refusal it hands the reserves back and tries once
 /// more; the caller still reports a second refusal.
 inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
@@ -208,6 +223,7 @@ inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
         return e2;
     }
 }
+inline void host_free_guarded(void* p) { pin_host_free(p); }
 
 /// The sentence every hard failure ends with, so the app can recognise it in the log.
 inline std::string pin_exhausted_hint() {
