@@ -124,7 +124,33 @@ constexpr int split_share_env_of(const char* v) { return v == nullptr || v[0] ==
 // the default is not armed.  An explicit STRATA_PREFILL_CPU_SHARE is the user's: it is armed and the engine only warns.
 constexpr uint64_t kShareRamMargin = 3ull << 30;     // RAM kept free beside the share's own buffers and the file pages
 constexpr uint64_t kShareCommitFloor = 4ull << 30;   // Windows commit kept free (the #1607 floor)
+constexpr uint64_t kShareScratchReserve = 256ull << 20;   // host scratch reserve beside pinned staging buffers
+constexpr int64_t kShareRowsMaxDefault = 16384;           // default per-layer row cap (matches prefill.cpp kShareRowsMax)
 constexpr uint64_t kUnknown = ~uint64_t{0};
+
+/// Host bytes the CPU prefill share allocates for staged chunks up to `chunk_limit` tokens with experts of up to
+/// `expert_nt` tokens, capped at `rows_max` rows per layer: pinned `cpu_x` (chunk_limit x n_embd floats),
+/// `cpu_rows` (rows x n_embd floats), `cpu_ones` (rows floats), plus `scratch_reserve`.
+/// When `n_expert_used > 0`, `rows` is also capped at `chunk_limit * n_expert_used` to match Prefill::init() exactly.
+constexpr uint64_t share_buffer_bytes(int64_t chunk_limit, int expert_nt, int64_t rows_max,
+                                      int64_t n_expert, int64_t n_embd,
+                                      uint64_t scratch_reserve = kShareScratchReserve,
+                                      int64_t n_expert_used = 0) {
+    const uint64_t ts = chunk_limit > 0 ? (uint64_t) chunk_limit : 1ull;
+    const uint64_t nt = expert_nt > 0 ? (uint64_t) expert_nt : 8ull;
+    const uint64_t ne = n_expert > 0 ? (uint64_t) n_expert : 0ull;
+    const uint64_t embd = n_embd > 0 ? (uint64_t) n_embd : 0ull;
+    uint64_t rows = nt * ne;
+    if (rows_max > 0 && rows > (uint64_t) rows_max) rows = (uint64_t) rows_max;
+    if (n_expert_used > 0) {
+        const uint64_t tk = ts * (uint64_t) n_expert_used;
+        if (rows > tk) rows = tk;
+    }
+    const uint64_t cpu_x_bytes = ts * embd * sizeof(float);
+    const uint64_t cpu_rows_bytes = rows * embd * sizeof(float);
+    const uint64_t cpu_ones_bytes = rows * sizeof(float);
+    return cpu_x_bytes + cpu_rows_bytes + cpu_ones_bytes + scratch_reserve;
+}
 
 struct ShareMemory {
     uint64_t avail_ram = kUnknown;       ///< RAM this process can get (cgroup-aware); kUnknown: not known

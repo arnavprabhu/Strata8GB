@@ -108,6 +108,60 @@ int main() {
         CHECK(!link_rule_enabled(true, true, false, 12, 0, 1));        // no probe: nothing to read the link from
         CHECK(!link_rule_enabled(false, true, true, 12, 0, 1));        // HIP
     }
+    // CPU share staging buffer sizing and memory verdict alignment across chunk limits and expert widths
+    {
+        const int64_t n_expert = 512, n_embd = 2560, k_used = 10;
+        const int64_t rows_max = kShareRowsMaxDefault;
+        // Exact pinned staging bytes (scratch_reserve = 0) vs Prefill::init() formula:
+        // cpu_x = ts * n_embd * 4, cpu_rows = rows * n_embd * 4, cpu_ones = rows * 4
+        auto expected_pinned = [&](int64_t ts, int nt) -> uint64_t {
+            const int64_t rows = std::min<int64_t>({ts * k_used, (int64_t) nt * n_expert, rows_max});
+            return (uint64_t) ts * (uint64_t) n_embd * 4ull +
+                   (uint64_t) rows * (uint64_t) n_embd * 4ull +
+                   (uint64_t) rows * 4ull;
+        };
+        const int64_t limits[] = {1024, 3072, 20480};
+        const int nts[] = {8, 32, 64};
+        for (int64_t lim : limits) {
+            for (int nt : nts) {
+                const uint64_t pinned_exact = share_buffer_bytes(lim, nt, rows_max, n_expert, n_embd, 0, k_used);
+                CHECK(pinned_exact == expected_pinned(lim, nt));
+                const uint64_t total = share_buffer_bytes(lim, nt, rows_max, n_expert, n_embd, kShareScratchReserve, k_used);
+                CHECK(total == pinned_exact + kShareScratchReserve);
+            }
+        }
+        // Specific footprint checks:
+        // 1,024 tokens, nt=8: cpu_x 10 MiB + cpu_rows 40 MiB + cpu_ones 16 KiB + 256 MiB scratch
+        const uint64_t b_1k_8 = share_buffer_bytes(1024, 8, rows_max, n_expert, n_embd, kShareScratchReserve, k_used);
+        CHECK(b_1k_8 == (10ull << 20) + (40ull << 20) + (16ull << 10) + kShareScratchReserve);
+        // 3,072 tokens, nt=32: cpu_x 30 MiB + cpu_rows 160 MiB + cpu_ones 64 KiB + 256 MiB scratch
+        const uint64_t b_3k_32 = share_buffer_bytes(3072, 32, rows_max, n_expert, n_embd, kShareScratchReserve, k_used);
+        CHECK(b_3k_32 == (30ull << 20) + (160ull << 20) + (64ull << 10) + kShareScratchReserve);
+        // 20,480 tokens, nt=64: cpu_x 200 MiB + cpu_rows 160 MiB (capped at 16,384 rows) + cpu_ones 64 KiB + 256 MiB scratch
+        const uint64_t b_20k_64 = share_buffer_bytes(20480, 64, rows_max, n_expert, n_embd, kShareScratchReserve, k_used);
+        CHECK(b_20k_64 == (200ull << 20) + (160ull << 20) + (64ull << 10) + kShareScratchReserve);
+        // Without n_expert_used, link-rule pairs (1024/8, 3072/8, 3072/32, 20480/64) match identically
+        CHECK(share_buffer_bytes(1024, 8, rows_max, n_expert, n_embd) == b_1k_8);
+        CHECK(share_buffer_bytes(3072, 32, rows_max, n_expert, n_embd) == b_3k_32);
+        CHECK(share_buffer_bytes(20480, 64, rows_max, n_expert, n_embd) == b_20k_64);
+        static_assert(share_buffer_bytes(20480, 64, kShareRowsMaxDefault, 512, 2560) >
+                      share_buffer_bytes(1024, 8, kShareRowsMaxDefault, 512, 2560), "constexpr");
+
+        // Tight-RAM verdict: 3.45 GiB available passed under the old 1,024-token estimate (~306 MiB + 3 GiB = 3.30 GiB),
+        // but MUST be rejected for the 20,480-token / nt=64 allocation (~616 MiB + 3 GiB = 3.60 GiB).
+        const uint64_t tight_ram = kShareRamMargin + (450ull << 20);
+        ShareMemory old_est;
+        old_est.avail_ram = tight_ram;
+        old_est.buffer_bytes = b_1k_8;
+        CHECK(default_share_memory_verdict(old_est).arm);
+
+        ShareMemory scaled_est;
+        scaled_est.avail_ram = tight_ram;
+        scaled_est.buffer_bytes = b_20k_64;
+        const ShareVerdict sv = default_share_memory_verdict(scaled_est);
+        CHECK(!sv.arm);
+        CHECK(sv.why.find("RAM is free") != std::string::npos);
+    }
     if (failed == 0) std::printf("share_rules_test: ok\n");
     return failed ? 1 : 0;
 }
