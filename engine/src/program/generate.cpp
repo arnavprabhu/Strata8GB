@@ -11314,14 +11314,15 @@ int main(int argc, char** argv) {
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
         // Allow STRATA_POOL_STATIC=0 to decouple shared-L3 prefetch from static slices (keeps dynamic STRATA_POOL_DEP on heterogeneous P+E CPUs).
-        const bool static_explicit_off = st_env != nullptr && std::atoi(st_env) == 0;
-        const bool want_static = !static_explicit_off && (want_pf || (st_env != nullptr && std::atoi(st_env) != 0));
+        const bool st_set = st_env != nullptr && st_env[0] != '\0';
+        const bool static_explicit_off = st_set && std::atoi(st_env) == 0;
+        const bool want_static = !static_explicit_off && (want_pf || (st_set && std::atoi(st_env) != 0));
         if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
             pool.set_static_slices(true);
             std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
                          pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
         }
-        if (want_pf && (pool.static_slices() || (static_explicit_off && !o.no_pool && strata::kernels::cpu::expert_layout().native))) {
+        if (want_pf && (pool.static_slices() || (static_explicit_off && !o.no_pool && strata::kernels::cpu::expert_layout().native && pool.numa_slices() == 0 && pool.workers() > 1))) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);

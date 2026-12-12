@@ -81,3 +81,91 @@ test('an Anthropic client that sends a model name of its own gets the one loaded
   r=await call(p2,'/v1/responses',{model:'claude-5-5-sonnet',input:'Hi'});assert.equal(r.status,400);
  }finally{await close(single);await close(pair);await close(engine);}
 });
+
+test('nativeGateway rejects local image paths on share, tunnel, or foreign Origin and forwards Origin/x-strata-remote headers',{timeout:10000},async()=>{
+ const received=[];
+ const engine=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;received.push({path:req.url,headers:req.headers,body:JSON.parse(text)});res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'ok'}}]}));});
+ const enginePort=await listen(engine);
+ const records=[];
+ const serving={open:value=>{const r={...value,id:String(records.length)};records.push(r);return r;},mark:()=>{},finish:()=>{}};
+ const control={resolveInstance:()=>({id:'x',apiModelId:'x',port:enginePort,key:'k',gpus:[0]})};
+ const gateway=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;const via=req.headers['x-test-via']??'app';await nativeGateway({req,res,path:req.url,body:JSON.parse(text),control,serving,via});});
+ const gwPort=await listen(gateway);
+ const post=(path,body,headers={})=>fetch(`http://127.0.0.1:${gwPort}${path}`,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
+ const chat=src=>({model:'x',messages:[{role:'user',content:[{type:'text',text:'hi'},{type:'image_url',image_url:{url:src}}]}]});
+ const messages=src=>({model:'x',max_tokens:16,messages:[{role:'user',content:[{type:'image',source:{type:'url',url:src}}]}]});
+ const responses=src=>({model:'x',input:[{role:'user',content:[{type:'input_image',image_url:src}]}]});
+ try{
+  const cases=[
+   {headers:{origin:'https://untrusted.example'}},
+   {headers:{'x-test-via':'share'}},
+   {headers:{'x-test-via':'tunnel'}},
+  ];
+  for(const {headers} of cases){
+   for(const [path,make] of [['/v1/chat/completions',chat],['/v1/messages',messages],['/v1/responses',responses]]){
+    const r1=await post(path,make('/etc/passwd'),headers);
+    const r2=await post(path,make('/tmp/does-not-exist-12345.png'),headers);
+    const r3=await post(path,make('file:///etc/passwd'),headers);
+    assert.equal(r1.status,400,`${path} ${JSON.stringify(headers)}`);
+    assert.equal(r2.status,400,`${path} ${JSON.stringify(headers)}`);
+    assert.equal(r3.status,400,`${path} ${JSON.stringify(headers)}`);
+    const b1=await r1.text(),b2=await r2.text(),b3=await r3.text();
+    assert.equal(b1,b2,'existing and missing paths must return identical 400 body');
+    assert.equal(b1,b3,'file:// and plain paths must return identical 400 body');
+   }
+  }
+  assert.equal(received.length,0,'rejected requests must never reach the engine');
+  // data: and https:// URLs continue to work and forward Origin + x-strata-remote for defense in depth
+  const okData=await post('/v1/chat/completions',chat('data:image/png;base64,iVBORw0KGgo='),{origin:'https://untrusted.example'});
+  assert.equal(okData.status,200);await okData.text();
+  assert.equal(received.at(-1).headers.origin,'https://untrusted.example');
+  assert.equal(received.at(-1).headers['x-strata-remote'],'1');
+  const okShare=await post('/v1/chat/completions',chat('https://example.com/pic.png'),{'x-test-via':'share'});
+  assert.equal(okShare.status,200);await okShare.text();
+  assert.equal(received.at(-1).headers['x-strata-remote'],'1');
+ }finally{await close(gateway);await close(engine);}
+});
+
+test('a loopback app request that came through a proxy keeps its proxy classification: the gateway refuses a local image path and tells the engine (X-Strata-Remote)',{timeout:10000},async()=>{
+ const {PROXY_FORWARD_HEADERS}=await import('../server/native-gateway.mjs');
+ // The same names, in the same order, as terminal/serve/server.py _PROXY_FORWARD_HEADERS: the two sides must agree on what a proxy header is.
+ const fs=await import('node:fs');const {fileURLToPath}=await import('node:url');
+ const py=fs.readFileSync(fileURLToPath(new URL('../../../terminal/serve/server.py',import.meta.url)),'utf8');
+ const block=py.match(/_PROXY_FORWARD_HEADERS = \(([^)]*)\)/);assert.ok(block,'server.py defines _PROXY_FORWARD_HEADERS');
+ assert.deepEqual([...block[1].matchAll(/"([^"]+)"/g)].map(m=>m[1].toLowerCase()),PROXY_FORWARD_HEADERS);
+ const received=[];
+ const engine=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;received.push({headers:req.headers,body:JSON.parse(text)});res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'ok'}}]}));});
+ const enginePort=await listen(engine);
+ const serving={open:value=>({...value,id:'0'}),mark:()=>{},finish:()=>{}};
+ const control={resolveInstance:()=>({id:'x',apiModelId:'x',port:enginePort,key:'k',gpus:[0]})};
+ // via 'app' and a 127.0.0.1 socket: what a reverse proxy or tunnel on this computer looks like to the app's own port.
+ const gateway=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;await nativeGateway({req,res,path:req.url,body:JSON.parse(text),control,serving,via:'app'});});
+ const gwPort=await listen(gateway);
+ const post=(path,body,headers={})=>fetch(`http://127.0.0.1:${gwPort}${path}`,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
+ const chat=src=>({model:'x',messages:[{role:'user',content:[{type:'image_url',image_url:{url:src}}]}]});
+ const messages=src=>({model:'x',max_tokens:16,messages:[{role:'user',content:[{type:'image',source:{type:'url',url:src}}]}]});
+ const responses=src=>({model:'x',input:[{role:'user',content:[{type:'input_image',image_url:src}]}]});
+ const value={'x-strata-remote':'1',forwarded:'for=203.0.113.5','x-forwarded-for':'203.0.113.5','x-forwarded-host':'strata.example','x-forwarded-proto':'https','cf-connecting-ip':'203.0.113.5','cf-ray':'abc123','true-client-ip':'203.0.113.5','x-real-ip':'203.0.113.5'};
+ try{
+  for(const name of PROXY_FORWARD_HEADERS){
+   for(const [path,make] of [['/v1/chat/completions',chat],['/v1/messages',messages],['/v1/responses',responses]]){
+    for(const src of ['/etc/passwd','file:///etc/passwd','C:\\pics\\a.png']){
+     const r=await post(path,make(src),{[name]:value[name]});
+     assert.equal(r.status,400,`${path} ${name} ${src}`);
+     const text=await r.text();assert.match(text,/local image file paths are not allowed/);
+    }
+   }
+   // A data: URL passes, and the engine hears that the request came from outside, so its own guard refuses paths too.
+   const ok=await post('/v1/chat/completions',chat('data:image/png;base64,iVBORw0KGgo='),{[name]:value[name]});
+   assert.equal(ok.status,200,name);await ok.text();
+   assert.equal(received.at(-1).headers['x-strata-remote'],'1',`${name} reaches the engine as X-Strata-Remote`);
+  }
+  assert.equal(received.length,PROXY_FORWARD_HEADERS.length,'refused requests never reach the engine');
+  // An empty proxy header is still a proxy header (the engine checks presence, not value).
+  const empty=await post('/v1/chat/completions',chat('/etc/passwd'),{'x-forwarded-for':''});assert.equal(empty.status,400);await empty.text();
+  // A direct loopback request without a proxy header or Origin is not classified as remote: the engine decides (allow_local_images).
+  const direct=await post('/v1/chat/completions',chat('/tmp/a.png'));assert.equal(direct.status,200);await direct.text();
+  assert.equal(received.at(-1).headers['x-strata-remote'],undefined);
+  assert.equal(received.at(-1).body.messages[0].content[0].image_url.url,'/tmp/a.png');
+ }finally{await close(gateway);await close(engine);}
+});

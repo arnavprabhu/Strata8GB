@@ -52,7 +52,7 @@ import { Btn, Dialog, Icon, IconBtn, ErrorNotice, type IconName } from '../compo
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
-import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
+import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useLiveMessage, useStore, } from '../lib/store';
 import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
@@ -365,23 +365,56 @@ export function ChatScreen() {
        the newest message is genuinely off screen. */
     const [awayFromBottom, setAwayFromBottom] = useState(false);
     const [lastPromptOff, setLastPromptOff] = useState<'up' | 'down' | null>(null);
-    const promptOffset = (el: HTMLElement | null): 'up' | 'down' | null => {
-        if (!el)
+    const lastUserMessageId = useMemo(() => {
+        const msgs = session?.messages;
+        if (!msgs?.length)
             return null;
-        const prompts = el.querySelectorAll('.st-msg--user');
-        const last = prompts.item(prompts.length - 1);
-        if (!last)
-            return null;
-        const vr = el.getBoundingClientRect();
-        const mr = last.getBoundingClientRect();
+        for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i].role === 'user')
+                return msgs[i].id;
+        }
+        return null;
+    }, [session?.messages]);
+    /* Observe the last user prompt with IntersectionObserver so scroll mutations never trigger synchronous layout reads. */
+    useEffect(() => {
+        const el = scroller.current;
+        if (!el || !lastUserMessageId || typeof IntersectionObserver === 'undefined') {
+            setLastPromptOff(null);
+            return undefined;
+        }
+        const prompts = el.querySelectorAll<HTMLElement>('.st-msg--user');
+        const target = prompts.item(prompts.length - 1);
+        if (!target) {
+            setLastPromptOff(null);
+            return undefined;
+        }
         const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
         const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
-        if (mr.bottom < vr.top + topPad + 20)
-            return 'up';
-        if (mr.top > vr.bottom - botClearance)
-            return 'down';
-        return null;
-    };
+        const topMargin = Math.max(0, Math.round(topPad) + 20);
+        const botMargin = Math.max(0, Math.round(botClearance));
+        const io = new IntersectionObserver((entries) => {
+            const entry = entries[entries.length - 1];
+            if (!entry)
+                return;
+            if (entry.isIntersecting) {
+                setLastPromptOff(null);
+                return;
+            }
+            const root = entry.rootBounds;
+            if (!root) {
+                setLastPromptOff(null);
+                return;
+            }
+            if (entry.boundingClientRect.bottom <= root.top)
+                setLastPromptOff('up');
+            else if (entry.boundingClientRect.top >= root.bottom)
+                setLastPromptOff('down');
+            else
+                setLastPromptOff(null);
+        }, { root: el, rootMargin: `${-topMargin}px 0px ${-botMargin}px 0px`, threshold: 0 });
+        io.observe(target);
+        return () => io.disconnect();
+    }, [session?.id, lastUserMessageId]);
     /* A reply that finishes while you are reading further up has no way to say so
        — the text simply stops arriving off screen. The pill pulses once, on
        opacity alone, so the cue is noticed without anything moving. */
@@ -451,7 +484,9 @@ export function ChatScreen() {
         const inner = el?.querySelector('.chat__inner');
         if (!el || !inner)
             return undefined;
-        const ro = new ResizeObserver(() => {
+        let raf = 0;
+        const syncScroll = () => {
+            raf = 0;
             if (pinned.current && readerHasSelection(el)) {
                 // Words are selected: the view stays where they are (#3818); the way back to the newest message is offered.
                 pinned.current = false;
@@ -459,12 +494,19 @@ export function ChatScreen() {
             }
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
-            setLastPromptOff(promptOffset(el));
+        };
+        const ro = new ResizeObserver(() => {
+            if (!raf)
+                raf = requestAnimationFrame(syncScroll);
         });
         ro.observe(inner);
         // The scroller itself shrinks when a question appears above the message box (the approval dock): keep the end in view then too.
         ro.observe(el);
-        return () => ro.disconnect();
+        return () => {
+            ro.disconnect();
+            if (raf)
+                cancelAnimationFrame(raf);
+        };
     }, [session?.id, session?.messages.length === 0]);
     const textarea = useRef<HTMLTextAreaElement>(null);
     const remote = useStore(s => s.remoteModel), providers = useStore(s => s.providers);
@@ -492,8 +534,7 @@ export function ChatScreen() {
         }
         if (pinned.current || sent)
             scrollToLatest();
-        setLastPromptOff(promptOffset(el));
-    }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
+    }, [session?.messages.length, scrollToLatest]);
     // Scroll position is remembered per conversation, so returning to one puts you
     // back where you were reading rather than at the top or the bottom.
     useEffect(() => {
@@ -670,7 +711,6 @@ export function ChatScreen() {
             const distance = distanceFromBottom(el);
             pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
-            setLastPromptOff(promptOffset(el));
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0)
@@ -1054,7 +1094,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     </div>);
 }
 const Message = memo(MessageView);
-function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun, }: {
+function MessageView({ message: rawMessage, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun, }: {
     message: ChatMessage;
     isLast: boolean;
     onEditPrompt: (text: string) => void;
@@ -1074,6 +1114,18 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     const activeSession = useStore(s => s.activeSession);
     const hostLive = useStore(s => s.connection !== 'offline');
     const hideFailedTools = useStore(s => s.hideFailedTools);   // #7184: Settings > General; its default is features.ts HIDE_FAILED_TOOLS_BY_DEFAULT
+    const liveOverlay = useLiveMessage(rawMessage.streaming ? activeSession : null, rawMessage.streaming ? rawMessage.id : null);
+    const m: ChatMessage = liveOverlay ? {
+        ...rawMessage,
+        content: liveOverlay.content,
+        ...(liveOverlay.reasoning !== undefined ? { reasoning: liveOverlay.reasoning } : {}),
+        ...(liveOverlay.reasoningStartedAt !== undefined ? { reasoningStartedAt: liveOverlay.reasoningStartedAt } : {}),
+        ...(liveOverlay.reasoningMs !== undefined ? { reasoningMs: liveOverlay.reasoningMs } : {}),
+        ...(liveOverlay.blocks !== undefined ? { blocks: liveOverlay.blocks } : {}),
+        ...(liveOverlay.tokens !== undefined ? { tokens: liveOverlay.tokens } : {}),
+        ...(liveOverlay.inputTokens !== undefined ? { inputTokens: liveOverlay.inputTokens } : {}),
+        ...(liveOverlay.usageSource !== undefined ? { usageSource: liveOverlay.usageSource } : {}),
+    } : rawMessage;
     const liveStatus = useLiveStatus(m.role === 'assistant' && m.streaming ? activeSession : null);
     // A reply that proposed a plan shows the plan card in place of its closing text (which is the plan in prose).
     const storedPlan = usePlanQuiet(m.planId ? activeSession : null);
