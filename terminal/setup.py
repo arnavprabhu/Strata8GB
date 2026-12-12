@@ -7086,8 +7086,10 @@ def cuda_apt_repo(osr):
     return repo if repo in ("ubuntu2204", "ubuntu2404", "debian12", "debian13") else None
 
 
-def install_build_tools(gpu, yes):
-    """The compiler and the CUDA toolkit, installed for the user (asks once).  Returns (nvcc, vcvars)."""
+def install_build_tools(gpu, yes, *, install: bool = True):
+    """The compiler and the CUDA toolkit, installed for the user (asks once).  Returns (nvcc, vcvars).
+    `install=False`: check only (the automatic q4_lite compile): missing tools stop that compile instead of installing
+    the 8-10 GB setup offers with --build, even when --yes was passed."""
     acquisition.require("the compiler and CUDA toolkit")
     archs = [int(x) for x in gpu.get("archs", [gpu["arch"]])]
     # #295: Pascal / Volta need a CUDA 12.x toolkit - CUDA 13 cannot build sm_60/sm_70; gpu["toolkit"] = 12: the
@@ -7118,6 +7120,8 @@ def install_build_tools(gpu, yes):
         ok(f"build tools present (CUDA {cuda_v[0]}.{cuda_v[1]})")
         return nvcc, vcvars
     say("  The engine has to be compiled for your PC, which needs: " + " and ".join(missing) + ".")
+    if not install:
+        fail("the build tools are missing for the automatic compile", "install them and run this again, or run with --build to have setup install them")
     say("  They can be installed now (about 8-10 GB, 15-40 minutes" + (", Windows will ask for permission" if WIN else
                                                                         ", sudo will ask for your password") + ").")
     if ask("  Install them now?", ["y", "n"], "y", yes) != "y":
@@ -10234,20 +10238,22 @@ def shape_engine_fetch(a):
     return found
 
 
-def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
+def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool, *, install_tools: bool = True) -> list:
     """#6952: the CUDA build of a shape engine gets code for the same cards as the Strata engine (build_engine): every card the model runs on and
     every other card Strata can use in the PC (#4662), compiled by the toolkit setup picked.  Without CMAKE_CUDA_ARCHITECTURES,
-    engine/cmake/backends/cuda.cmake builds for sm_120 only: on an RTX 3090 strata-inkling launched no kernel and answered "!!!!" at ~1,000 tok/s."""
+    engine/cmake/backends/cuda.cmake builds for sm_120 only: on an RTX 3090 strata-inkling launched no kernel and answered "!!!!" at ~1,000 tok/s.
+    `install_tools=False`: the automatic q4_lite compile checks the tools (all the cards' architectures) and never installs them."""
     archs = local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())
-    nvcc, _vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)
+    nvcc, _vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes, install=install_tools)
     # #5694: build_shape_engine runs CMake itself (not through cmake_build), so the Windows paths get their forward slashes here
     return forward_slash_defs([f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(str(x) for x in archs)}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
                                *toolkit_root_defs(nvcc)])
 
 
-def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
+def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False, *, install_tools: bool = True) -> Path | None:
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
-    Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
+    Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported.
+    `install_tools=False`: the automatic q4_lite compile may use the tools already here, never install them (--build may)."""
     from strata_control import shape_engine
     if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, fork_profile.Q4_LITE_SHAPE):
         return None
@@ -10270,7 +10276,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         if hip:
             cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes, install_tools=install_tools)]
         target = "strata-hy4"
     elif shape == shape_engine.LING32_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
@@ -10283,7 +10289,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         elif sys.platform == "darwin":
             cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes, install_tools=install_tools)]
         target = fork_profile.Q4_LITE_TARGET
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
@@ -10292,7 +10298,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         elif sys.platform == "darwin":
             cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
         else:
-            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes, install_tools=install_tools)]
         target = "strata-inkling"
     say(f"  compiling {target} locally (--build) in {build_dir} ...")
     run(cfg_cmd)
@@ -10342,23 +10348,28 @@ def fork_q4_lite_fresh(hip: bool) -> Path | None:
     return eng
 
 
-def fork_q4_lite_missing_tools(gpu: dict) -> list:
-    """Strata8GB: what an automatic CUDA compile of q4_lite lacks on this PC ([] = it can compile without installing anything)."""
+def fork_q4_lite_missing_tools(gpu: dict, toolkit=None) -> list:
+    """Strata8GB: what an automatic CUDA compile of q4_lite lacks on this PC ([] = it can compile without installing anything).
+    Every card the compile gets code for counts (local_build_archs: the same list shape_engine_cuda_defs builds), and so does
+    the toolkit those cards need: an RTX 50 card in the PC needs CUDA 13, a Pascal card needs the CUDA 12 build.  Anything
+    missing makes the automatic path fall back to the signed engine; it never installs the tools itself."""
     archs = [int(x) for x in ((gpu or {}).get("archs") or [(gpu or {}).get("arch") or 0])]
+    archs = local_build_archs(archs, gpus())
+    old = int(toolkit or (gpu or {}).get("toolkit") or (12 if min(archs) < CUDA13_MIN_ARCH else 13)) == 12
+    nvcc, cuda_v = find_nvcc(below=(13, 0)) if old else find_nvcc()
 
     def has_cxx() -> bool:
         if WIN:
-            nvcc, cuda_v = find_nvcc()
             return nvcc is not None and find_vcvars(cuda_v) is not None
         return shutil.which("g++") is not None
-    return fork_profile.missing_cuda_build_prereqs(which=shutil.which, find_nvcc=find_nvcc, has_cxx=has_cxx, archs=archs)
+    return fork_profile.missing_cuda_build_prereqs(which=shutil.which, find_nvcc=lambda: (nvcc, cuda_v), has_cxx=has_cxx, archs=archs, old_toolkit=old)
 
 
 def fork_q4_lite_planned(a, gpu, hip: bool, build) -> bool:
     """Strata8GB, before step 4 (the context menu): will this run start the locally compiled q4_lite engine?  The same rule as fork_q4_lite_engine."""
     mode = fork_profile.local_build_mode(a, gpu, build=build, gguf_builds=qwen4_family.GGUF_BUILDS, hip=hip, control=CONTROL)
     if mode == "auto":
-        return fork_q4_lite_fresh(hip) is not None or not fork_q4_lite_missing_tools(gpu)
+        return fork_q4_lite_fresh(hip) is not None or not fork_q4_lite_missing_tools(gpu, getattr(a, "cuda", None))
     return mode == "explicit"
 
 
@@ -10368,14 +10379,27 @@ def fork_q4_lite_running() -> bool:
     return SHAPE_ENGINE.get("shape") == fork_profile.Q4_LITE_SHAPE and bool(exe) and Path(str(exe)).parent == fork_q4_lite_dir()
 
 
-def fork_q4_lite_try_build(gpu, hip: bool, cuda_tk=None, *, yes: bool = False) -> tuple[Path | None, str]:
+def fork_q4_lite_context(ctx: int, asked: int | None) -> int:
+    """Strata8GB: the context to write when the automatic local compile failed and the signed engine is used.  The 256K default
+    (fork_profile.default_context) belongs to the q4_lite engine; a signed-engine run keeps setup's usual 128K unless the person
+    asked for a context (`--context`, `asked`), which always stays."""
+    try:
+        wanted = int(ctx)
+    except (TypeError, ValueError):
+        return ctx
+    if asked is None and wanted == fork_profile.QWEN4_8GB_CONTEXT and not fork_q4_lite_running():
+        return qwen4_family.DEFAULT_CONTEXT
+    return ctx
+
+
+def fork_q4_lite_try_build(gpu, hip: bool, cuda_tk=None, *, yes: bool = False, install_tools: bool = True) -> tuple[Path | None, str]:
     """Compile q4_lite where setup can go on without it.  Returns (the engine folder, "") or (None, the reason it failed); a failure
     inside recoverable_build() is recorded instead of stopping setup, so the caller can fall back to the signed engine (an explicit
-    --build never comes here: its failure still stops setup)."""
+    --build never comes here: its failure still stops setup; `install_tools=False` is the automatic path, which never installs them)."""
     errors: list[str] = []
     with recoverable_build() as errors:
         try:
-            built = build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, yes)
+            built = build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, yes, install_tools=install_tools)
         except (Exception, SystemExit) as e:
             if not errors:
                 errors.append(str(e) or "the compile did not finish")
@@ -10406,14 +10430,14 @@ def fork_q4_lite_engine(a, gpu, hip: bool, cuda_tk=None) -> Path | None:
         if eng is not None:
             ok(f"Strata8GB q4_lite engine: {eng} (built from this source; --build compiles it again)")
             return eng
-        missing = fork_q4_lite_missing_tools(gpu)
+        missing = fork_q4_lite_missing_tools(gpu, cuda_tk)
         if missing:
             warn("the Strata8GB q4_lite engine is compiled here for an 8 GB NVIDIA card, but this PC lacks " + ", ".join(missing) +
                  ": the signed ready-made engine package is used instead, without the Strata8GB engine changes and 8 GB settings. "
                  "Install them and run this again, or run it with --build to have setup install them")
             return None
         say("  compiling the Strata8GB q4_lite engine for this 8 GB NVIDIA card (--use-upstream-prebuilt uses the ready-made engine instead)")
-        eng, why = fork_q4_lite_try_build(gpu, hip, cuda_tk, yes=getattr(a, "yes", False))
+        eng, why = fork_q4_lite_try_build(gpu, hip, cuda_tk, yes=getattr(a, "yes", False), install_tools=False)
         if eng is None:
             warn(f"the Strata8GB q4_lite engine could not be compiled automatically ({why}): the signed ready-made engine package is used "
                  "instead, without the Strata8GB engine changes and 8 GB settings. Fix the item above and run this again; "
@@ -10466,7 +10490,7 @@ def fork_q4_lite_update(have: list, a) -> list:
             return [f"the Strata8GB q4_lite engine in {eng} was not compiled again: this PC lacks " + ", ".join(missing) +
                     f" (install them, or run {'START-HERE.bat' if WIN else './setup.sh'} --setup --build to have setup install them)"]
     say(f"  compiling the Strata8GB q4_lite engine again ({'--build' if getattr(a, 'build', False) else 'its source changed'}) ...")
-    built, why = fork_q4_lite_try_build(gpu, hip)
+    built, why = fork_q4_lite_try_build(gpu, hip, install_tools=False)      # `--update` never installs build tools (the precheck above says what is missing)
     if built is None:
         return [f"the Strata8GB q4_lite engine in {eng} could not be compiled again ({why}): the installed one still starts"]
     return []
@@ -12371,6 +12395,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
+    signed_ctx = fork_q4_lite_context(ctx, getattr(a, "context", None))      # Strata8GB: a failed automatic compile falls back to the signed engine, whose usual context is 128K
+    if signed_ctx != ctx:
+        say(f"  the signed engine is used: its usual {qwen4_family.DEFAULT_CONTEXT // 1024}K context, not the {fork_profile.QWEN4_8GB_CONTEXT // 1024}K of the local q4_lite engine")
+        ctx = signed_ctx
 
     step(5, f"downloading {fam['title']} {model}")
     shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model)

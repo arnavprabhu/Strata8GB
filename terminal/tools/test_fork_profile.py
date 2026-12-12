@@ -32,7 +32,7 @@ GPU_8GB = {"index": 0, "arch": 89, "archs": [89], "vram_gb": 8.0, "name": "NVIDI
 GPU_24GB = {"index": 0, "arch": 89, "archs": [89], "vram_gb": 24.0, "name": "NVIDIA GeForce RTX 4090", "count": 1}
 RAM_GIB = 30.5
 POOL = "2,4,6,8,10,12,13,14,15,16,17,18,19"
-EXPECTED_11_ENV_KEYS = set(fork_profile.QWEN4_8GB_ENV)
+EXPECTED_ENV_KEYS = set(fork_profile.QWEN4_8GB_ENV)
 
 
 def ns(**kw) -> argparse.Namespace:
@@ -124,6 +124,57 @@ class LocalBuildMode(unittest.TestCase):
         self.assertEqual(len(fork_profile.missing_cuda_build_prereqs(which=ok_which, find_nvcc=lambda: (NVCC, (12, 8)), has_cxx=lambda: True, archs=[120])), 1)
 
 
+class AutomaticBuildTools(unittest.TestCase):
+    """The automatic q4_lite compile checks every card's toolkit and never installs anything (--build is the installer path)."""
+
+    def missing(self, gpu, cards, nvcc):
+        def which(name):
+            return f"/usr/bin/{name}" if name in ("cmake", "g++") else None
+
+        def find(below=None):
+            return nvcc(below)
+        with mock.patch.object(setup, "gpus", return_value=cards), mock.patch.object(setup, "find_nvcc", side_effect=find), \
+                mock.patch.object(setup.shutil, "which", side_effect=which), mock.patch.object(setup, "WIN", False):
+            return setup.fork_q4_lite_missing_tools(gpu)
+
+    def test_an_rtx50_beside_the_8gb_card_needs_cuda_13(self):
+        rtx50 = {**GPU_8GB, "index": 1, "arch": 120, "archs": [120], "vram_gb": 24.0, "name": "NVIDIA GeForce RTX 5090"}
+        missing = self.missing(GPU_8GB, [GPU_8GB, rtx50], lambda below: (NVCC, (12, 8)))
+        self.assertTrue(any("13.0 or newer" in m for m in missing), missing)
+        self.assertEqual(self.missing(GPU_8GB, [GPU_8GB, rtx50], lambda below: (NVCC, (13, 0))), [])
+
+    def test_a_pascal_card_selects_the_cuda_12_toolkit_and_checks_it(self):
+        mixed = {**GPU_8GB, "archs": [61, 89]}
+        self.assertTrue(any("nvcc" in m for m in self.missing(mixed, [], lambda below: (None, None))), "no CUDA 12 toolkit")
+        self.assertEqual(self.missing(mixed, [], lambda below: (NVCC, (12, 9)) if below else (NVCC, (13, 0))), [])
+        pascal_and_rtx50 = {**GPU_8GB, "archs": [61, 120]}                 # the CUDA 12 build needs 12.8 for sm_120
+        self.assertTrue(any("12.8 or newer" in m for m in self.missing(pascal_and_rtx50, [], lambda below: (NVCC, (12, 7)))), "CUDA 12.7 is too old")
+        self.assertEqual(self.missing(pascal_and_rtx50, [], lambda below: (NVCC, (12, 9)) if below else (NVCC, (13, 0))), [])
+
+    def test_the_automatic_path_never_installs_even_with_yes(self):
+        with mock.patch.object(setup, "find_nvcc", return_value=(None, None)), mock.patch.object(setup.shutil, "which", return_value=None), \
+                mock.patch.object(setup, "WIN", False), mock.patch.object(setup, "ask") as ask, mock.patch.object(setup, "run") as run, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                setup.install_build_tools({"archs": [89], "arch": 89}, True, install=False)
+        ask.assert_not_called()
+        run.assert_not_called()
+
+    def test_auto_passes_install_tools_false_and_missing_tools_skip_the_build(self):
+        state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-IQ4_XS"}
+        with mock.patch.dict(setup.SHAPE_ENGINE, state, clear=True), mock.patch.object(setup, "fork_q4_lite_fresh", return_value=None), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=[]), \
+                mock.patch.object(setup, "fork_q4_lite_try_build", return_value=(Path("/eng"), "")) as try_build, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(setup.fork_q4_lite_engine(ns(), GPU_8GB, False), Path("/eng"))
+        self.assertIs(try_build.call_args.kwargs.get("install_tools"), False)
+        with mock.patch.dict(setup.SHAPE_ENGINE, state, clear=True), mock.patch.object(setup, "fork_q4_lite_fresh", return_value=None), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=["CUDA toolkit 13.0 or newer (found 12.8)"]), \
+                mock.patch.object(setup, "fork_q4_lite_try_build") as try_build, contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(setup.fork_q4_lite_engine(ns(), GPU_8GB, False))
+        try_build.assert_not_called()
+
+
 class ShapeEngineRouting(unittest.TestCase):
     """setup.shape_engine_step with SHAPE_ENGINE as install_qwen4 / install_qwen4_gguf set it."""
 
@@ -148,7 +199,7 @@ class ShapeEngineRouting(unittest.TestCase):
             exe = setup.engine_exe(got[1])
         return got, exe, bmock, fmock, out.getvalue()
 
-    def fake_build(self, shape, gpu, hip, cuda_tk=None, yes=False):
+    def fake_build(self, shape, gpu, hip, cuda_tk=None, yes=False, *, install_tools=True):
         eng = self.home / fork_profile.ENGINE_DIR_NAME
         eng.mkdir(exist_ok=True)
         (eng / shape_engine.exe_name(shape)).write_text("", encoding="utf-8")
@@ -325,6 +376,15 @@ def flag(args, name):
     return args[args.index(name) + 1] if name in args else None
 
 
+def serve_argv(cfg: dict) -> list[str]:
+    """The real start arguments server.engine_args builds for this run config on an 8 GB CUDA card (no GPU or engine needed)."""
+    from serve import server
+    with mock.patch.object(server.qwen4_kind, "probe", return_value={"arch": "qwen4exp_q4_lite", "images": "1", "mtp": "1"}), \
+            mock.patch.object(server.drafting, "hardware_for", return_value=("cuda", ["sm_89"])), \
+            mock.patch.object(server, "drafting_vram_mib", return_value=8192):
+        return server.engine_args(cfg, "/tmp/engine-q4_lite/strata", announce=False)
+
+
 class EightGbOverlay(unittest.TestCase):
     def overlay(self, cfg, *, local_engine=True, pack=None, avail=30.0, model="UD-IQ4_XS", vram=8.0, backend="cuda"):
         return fork_profile.apply_qwen4_setup_config(cfg, model=model, backend=backend, vram_gib=vram, local_engine=local_engine, ram_gib=RAM_GIB, avail_ram_gib=avail,
@@ -347,7 +407,7 @@ class EightGbOverlay(unittest.TestCase):
                             ("--ple-row-cache", "4194304")):
             self.assertEqual(flag(args, name), value, name)
             self.assertEqual(args.count(name), 1, name)
-        self.assertEqual(set(cfg["env"]), EXPECTED_11_ENV_KEYS)
+        self.assertEqual(set(cfg["env"]), EXPECTED_ENV_KEYS)
         self.assertEqual(cfg["env"]["STRATA_PREFILL_CPU_SHARE"], "auto")
         self.assertEqual(cfg[fork_profile.AUTO_KEY]["env"], cfg["env"])
         self.assertEqual(cfg["drafting"], "off")                         # no pack: setup's drafter (the MTP) stays
@@ -439,6 +499,14 @@ class InstallQwen4Choices(unittest.TestCase):
         self.assertEqual(ask.call_args[0][2], str(ctxs.index(262144) + 1))     # the default offered is the profile's 256K
         self.assertIn("256K tokens   (recommended)", out)
 
+    def test_a_failed_automatic_build_restores_the_signed_engines_128k_context(self):
+        with mock.patch.object(setup, "fork_q4_lite_running", return_value=False):
+            self.assertEqual(setup.fork_q4_lite_context(fork_profile.QWEN4_8GB_CONTEXT, None), qwen4_family.DEFAULT_CONTEXT)
+            self.assertEqual(setup.fork_q4_lite_context(fork_profile.QWEN4_8GB_CONTEXT, fork_profile.QWEN4_8GB_CONTEXT), fork_profile.QWEN4_8GB_CONTEXT)
+            self.assertEqual(setup.fork_q4_lite_context(qwen4_family.DEFAULT_CONTEXT, None), qwen4_family.DEFAULT_CONTEXT)
+        with mock.patch.object(setup, "fork_q4_lite_running", return_value=True):
+            self.assertEqual(setup.fork_q4_lite_context(fork_profile.QWEN4_8GB_CONTEXT, None), fork_profile.QWEN4_8GB_CONTEXT)
+
 
 def eight_gb_config(*, avail, local_engine=True, pack=None, ctx=131072) -> dict:
     cfg = gguf_cfg(ctx=ctx)
@@ -456,10 +524,81 @@ class SetupAgain(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write(self, cfg):
+    def write_at(self, path: Path, cfg):
         with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
-            setup.write_setup_config(self.path, cfg, None, [])
-        return json.loads(self.path.read_text(encoding="utf-8"))
+            setup.write_setup_config(path, cfg, None, [])
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def write(self, cfg):
+        return self.write_at(self.path, cfg)
+
+    def test_mtp_to_dflash2_drops_the_sidecar_keys_and_serves_one_drafter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            mtp = tmp / "mtp-rt"
+            mtp.mkdir()
+            (mtp / "dense.bin").write_bytes(b"m")
+            pack = write_pack(tmp / fork_profile.DFLASH2_DEFAULT_PACK_NAME, hidden=2048, taps=QWEN4_TAPS)
+            first = self.write({**eight_gb_config(avail=31.0), qwen4_family.MTP_CONFIG_KEY: str(mtp)})
+            self.assertEqual(first[qwen4_family.MTP_CONFIG_KEY], str(mtp))
+            again = self.write(eight_gb_config(avail=31.0, pack=pack))
+            repeated = self.write(eight_gb_config(avail=31.0, pack=pack))
+            fresh = self.write_at(tmp / "strata-qwen4-ud-iq4_xs-fresh.json", eight_gb_config(avail=31.0, pack=pack))
+            self.assertEqual(serve_argv(again), serve_argv(fresh))                 # the run again starts exactly like a fresh DFlash2 setup
+        for cfg in (again, repeated, fresh):
+            for key in MTP_KEYS:
+                self.assertNotIn(key, cfg)
+            self.assertEqual(cfg["drafting"], "dflash2")
+            self.assertEqual(cfg[fork_profile.AUTO_KEY]["dropped"], list(MTP_KEYS))
+            self.assertEqual(flag(cfg["args"], "--spec"), fork_profile.DFLASH2_SPEC)
+        argv = serve_argv(again)
+        self.assertEqual(argv.count("--spec"), 1)
+        self.assertEqual(flag(argv, "--spec"), fork_profile.DFLASH2_SPEC)        # --spec 6: not the MTP's 3
+        self.assertNotIn("--mtp", argv)
+        self.assertNotIn("--spec-min-p", argv)
+
+    def test_dflash2_to_mtp_drops_the_old_block_and_serves_only_the_mtp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            mtp = tmp / "mtp-rt"
+            mtp.mkdir()
+            (mtp / "dense.bin").write_bytes(b"m")
+            pack = write_pack(tmp / fork_profile.DFLASH2_DEFAULT_PACK_NAME, hidden=2048, taps=QWEN4_TAPS)
+            first = self.write(eight_gb_config(avail=31.0, pack=pack))
+            self.assertEqual(first["drafting"], "dflash2")
+            again = self.write({**eight_gb_config(avail=31.0), qwen4_family.MTP_CONFIG_KEY: str(mtp)})
+            self.assertNotIn("dflash2", again)
+            argv = serve_argv(again)
+            re_added = self.write(eight_gb_config(avail=31.0, pack=pack))      # DFlash2 -> MTP -> DFlash2 again
+            re_argv = serve_argv(re_added)
+        self.assertEqual(again["drafting"], "off")
+        self.assertEqual(again[qwen4_family.MTP_CONFIG_KEY], str(mtp))
+        self.assertEqual(flag(argv, "--mtp"), str(mtp))
+        self.assertEqual(flag(argv, "--spec"), "3")
+        self.assertNotIn("--draft", argv)
+        for key in MTP_KEYS:
+            self.assertNotIn(key, re_added)
+        self.assertEqual(flag(re_argv, "--spec"), fork_profile.DFLASH2_SPEC)
+        self.assertNotIn("--mtp", re_argv)
+
+    def test_a_named_mtp_or_drafting_choice_keeps_the_pack_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            data, folder, prep = tmp / "data", tmp / "models", tmp / "prepared"
+            pack = write_pack(data / "dflash2" / fork_profile.DFLASH2_DEFAULT_PACK_NAME, hidden=2048, taps=QWEN4_TAPS)
+            mtp = tmp / "mtp-rt"
+            mtp.mkdir()
+            (mtp / "dense.bin").write_bytes(b"m")
+            self.assertTrue(fork_profile.is_qwen4_dflash2_pack(pack))
+            for a in (ns(mtp="on"), ns(mtp="off"), ns(drafting="mtp"), ns(drafting="off")):
+                self.assertIsNone(setup.fork_qwen4_dflash2(a, data, folder, prep))
+            for a in (ns(mtp="on"), ns(drafting="mtp")):
+                cfg = self.write({**eight_gb_config(avail=31.0), qwen4_family.MTP_CONFIG_KEY: str(mtp)})
+                self.assertNotIn("dflash2", cfg)
+                self.assertEqual(cfg["drafting"], "off")
+                argv = serve_argv(cfg)
+                self.assertNotIn("--draft", argv)
+                self.assertEqual(flag(argv, "--mtp"), str(mtp))
 
     def test_ram_drop_from_31_to_10_gib_refreshes_the_automatic_prefill_share(self):
         self.write(eight_gb_config(avail=31.0))
@@ -469,10 +608,10 @@ class SetupAgain(unittest.TestCase):
 
     def test_a_full_unmarked_profile_is_the_persons_and_is_kept_on_the_signed_engine(self):
         old = gguf_cfg()
-        old["exe"] = "component:strata-q4-lite"                       # a signed-engine config with all 11 values set by hand
+        old["exe"] = "component:strata-q4-lite"                       # a signed-engine config with the profile's values set by hand
         old["env"] = dict(fork_profile.QWEN4_8GB_ENV)
         manual = dict(old["env"])
-        self.assertEqual(set(manual), EXPECTED_11_ENV_KEYS)
+        self.assertEqual(set(manual), EXPECTED_ENV_KEYS)
         self.path.write_text(json.dumps(old), encoding="utf-8")        # no AUTO_KEY: none of them is setup's
         cfg = gguf_cfg()
         cfg["exe"] = "component:strata-q4-lite"                       # a signed-engine re-setup: no overlay this run
@@ -570,7 +709,7 @@ class UpdateLocalEngine(unittest.TestCase):
     def update(self, a, *, build_error=None, missing=()):
         calls = []
 
-        def fake_build(shape, gpu, hip, cuda_tk=None, yes=False):
+        def fake_build(shape, gpu, hip, cuda_tk=None, yes=False, *, install_tools=True):
             calls.append((shape, gpu.get("arch"), hip, yes))
             if build_error is not None:
                 raise build_error

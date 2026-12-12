@@ -68,7 +68,7 @@ PREFILL_CPU_SHARE_MIN_RAM_GIB = 24.0
 QWEN4_8GB_CTX_MIN_RAM_GIB = 24.0
 QWEN4_8GB_CONTEXT = 262144
 
-#: All 11 documented 8 GB environment variables (docs/QWEN4_8GB.md, "Key environment variables").
+#: The 8 GB environment variables the profile writes (docs/QWEN4_8GB.md, "Key environment variables").
 QWEN4_8GB_ENV: dict[str, str] = {
     "STRATA_ADAPT_FETCH": "0",
     "STRATA_L3_PF": "1",
@@ -174,9 +174,11 @@ def local_build_mode(a: Any, gpu: dict[str, Any] | None, *, build: str | None, p
 def missing_cuda_build_prereqs(*, which: Callable[[str], str | None] = shutil.which,
                                find_nvcc: Callable[[], tuple[Any, Any]] | None = None,
                                has_cxx: Callable[[], bool] | None = None,
-                               archs: Iterable[int] = ()) -> list[str]:
+                               archs: Iterable[int] = (), old_toolkit: bool = False) -> list[str]:
     """What an automatic (no --build) CUDA compile of q4_lite lacks; [] when it can run without installing anything.
-    The automatic path never installs the 8-10 GB of build tools setup.install_build_tools would offer: --build does."""
+    `old_toolkit`: setup's CUDA 12 build (a Pascal / Volta card in the PC, or --cuda 12), which needs 12.8 when an RTX 50
+    card is compiled too.  The automatic path never installs the 8-10 GB of build tools setup.install_build_tools would
+    offer: --build does."""
     missing: list[str] = []
     if not which("cmake"):
         missing.append("cmake")
@@ -188,7 +190,8 @@ def missing_cuda_build_prereqs(*, which: Callable[[str], str | None] = shutil.wh
             nvcc, ver = find_nvcc()
         except Exception:  # noqa: BLE001
             nvcc, ver = None, None
-    need = CUDA_MIN_SM120 if any(int(x) >= 120 for x in archs or ()) else CUDA_MIN
+    sm120 = any(int(x) >= 120 for x in archs or ())
+    need = ((12, 8) if sm120 else CUDA_MIN) if old_toolkit else (CUDA_MIN_SM120 if sm120 else CUDA_MIN)
     if nvcc is None:
         missing.append("nvcc (NVIDIA CUDA toolkit)")
     elif isinstance(ver, tuple) and ver and tuple(ver) < need:
@@ -224,7 +227,7 @@ def available_ram_gib(fallback_ram_gib: float | None = None, *, meminfo_path: st
 
 
 def qwen4_8gb_env(*, avail_ram_gib: float | None = None, ram_gib: float | None = None) -> dict[str, str]:
-    """A fresh copy of the 11 documented 8 GB env vars; STRATA_PREFILL_CPU_SHARE is "0" below 24 GiB of available RAM."""
+    """A fresh copy of the 8 GB env vars; STRATA_PREFILL_CPU_SHARE is "0" below 24 GiB of available RAM."""
     env = dict(QWEN4_8GB_ENV)
     avail = avail_ram_gib if avail_ram_gib is not None else available_ram_gib(fallback_ram_gib=ram_gib)
     if avail is not None and float(avail) < PREFILL_CPU_SHARE_MIN_RAM_GIB:
@@ -455,9 +458,11 @@ def apply_qwen4_setup_config(cfg: dict[str, Any], *, model: str | None, backend:
         args = _set_flag(args, "--pool-cores", cores)
         written["--pool-cores"] = cores
     block = None
+    dropped: list[str] = []
     if dflash2_pack is not None:
         pack = str(dflash2_pack)
-        for key in mtp_keys:
+        dropped = [str(k) for k in mtp_keys]                   # carry_over would bring them back: the marker says what this run replaced
+        for key in dropped:
             cfg.pop(key, None)
         block = {"pack": pack, "tap": DFLASH2_TAP, "family": "qwen4"}
         cfg["drafting"] = "dflash2"
@@ -465,7 +470,7 @@ def apply_qwen4_setup_config(cfg: dict[str, Any], *, model: str | None, backend:
         args = _drop_flags_with_values(args, ("--mtp", "--spec", "--spec-min-p", "--draft", "--draft-model", "--draft-tap", "--draft-conf"))
         args += ["--draft", "dflash2", "--draft-model", pack, "--draft-tap", DFLASH2_TAP, "--spec", DFLASH2_SPEC, "--draft-conf", DFLASH2_CONF]
     cfg["args"] = args
-    cfg[AUTO_KEY] = {"env": dict(env_8gb), "args": written, "dflash2": block}
+    cfg[AUTO_KEY] = {"env": dict(env_8gb), "args": written, "dflash2": block, **({"dropped": dropped} if dropped else {})}
     return cfg
 
 
@@ -484,7 +489,8 @@ def reconcile_env(old: dict[str, Any] | None, cfg: dict[str, Any], kept: list[st
     AUTO_KEY recorded and this run no longer generates is dropped, and one it still generates is refreshed (a lower available
     RAM turns STRATA_PREFILL_CPU_SHARE auto into 0).  A config with no AUTO_KEY (written by hand, or by an earlier setup that
     did not record) has only the person's values and none are guessed away.  The earlier automatic DFlash2 block is dropped when
-    this run writes none.  Returns `kept`, updated."""
+    this run writes none; the MTP keys an earlier run wrote are dropped again when this run writes DFlash2 (the marker records
+    them, carry_over restored them).  Returns `kept`, updated."""
     if not isinstance(old, dict):
         return kept
     marker = old.get(AUTO_KEY) if isinstance(old.get(AUTO_KEY), dict) else None
@@ -493,6 +499,11 @@ def reconcile_env(old: dict[str, Any] | None, cfg: dict[str, Any], kept: list[st
     generated = dict((new_marker or {}).get("env") or {})     # a copy: a person's value is removed from the new marker below
     env = dict(cfg.get("env") or {})
     out = list(kept)
+    if (new_marker or {}).get("dflash2"):                    # this run wrote DFlash2: carry_over put the earlier MTP keys back, drop them again
+        for key in (new_marker or {}).get("dropped") or ():
+            if isinstance(key, str) and key in cfg:
+                cfg.pop(key, None)
+            out = [x for x in out if x != key]
     for k in sorted(QWEN4_8GB_ENV_KEYS):
         if k not in oenv:
             continue
