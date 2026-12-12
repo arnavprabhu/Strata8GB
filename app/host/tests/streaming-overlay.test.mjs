@@ -239,6 +239,90 @@ test('switching sessions, stopping, and errors commit buffered overlay text with
   assert.match(afterError.error, /Network dropped/);
 });
 
+test('exportConversation includes visible overlay and queued text mid-stream, and the stream continues intact', async () => {
+  const store = await loadStore();
+  const s1 = store.newSession();
+  store.selectSession(s1.id);
+
+  // Capture the Markdown Blob that exportConversation hands to the download link.
+  const blobs = [];
+  const clicks = [];
+  const realCreate = URL.createObjectURL;
+  const realRevoke = URL.revokeObjectURL;
+  const prevCreateElement = document.createElement;
+  const prevBody = document.body;
+  URL.createObjectURL = (blob) => { blobs.push(blob); return `blob:test-${blobs.length}`; };
+  URL.revokeObjectURL = () => {};
+  document.createElement = (tag) => ({ tag, href: '', download: '', click() { clicks.push({ href: this.href, download: this.download }); }, remove() {} });
+  document.body = { append() {} };
+  const exportText = async () => {
+    const before = blobs.length;
+    store.exportConversation();
+    assert.equal(blobs.length, before + 1, 'exportConversation should create one Blob');
+    const blob = blobs.at(-1);
+    assert.equal(blob.type, 'text/markdown');
+    return blob.text();
+  };
+
+  try {
+    let emitFrame;
+    let finishStream;
+    globalThis.__testStreamPost = async (_path, _body, onFrame) => {
+      emitFrame = onFrame;
+      await new Promise((resolve) => { finishStream = resolve; });
+    };
+
+    const turn = store.sendMessage('Export me');
+    for (let i = 0; i < 40 && !emitFrame; i++) await sleep(5);
+    assert.ok(emitFrame, 'streamPost should start');
+    emitFrame({ type: 'start', model: 'qwen-test', contextMax: 32768 });
+    const assistantId = store.getState().sessions.find((s) => s.id === s1.id).messages.at(-1).id;
+
+    // Visible text sits only in the overlay (flushed after 90 ms), the next chunk is still queued.
+    emitFrame({ type: 'delta', text: 'Visible overlay text.' });
+    await sleep(110);
+    assert.equal(store.getStreamingOverlay(s1.id, assistantId)?.content, 'Visible overlay text.');
+    assert.equal(store.getState().sessions.find((s) => s.id === s1.id).messages.at(-1).content, '');
+    emitFrame({ type: 'delta', text: ' Queued chunk.' });
+
+    const mid = await exportText();
+    assert.match(mid, /## user\n\nExport me/);
+    assert.match(mid, /## assistant\n\nVisible overlay text\. Queued chunk\.$/, 'mid-stream export must hold the visible and queued reply text');
+    assert.equal(clicks.length, 1);
+    assert.match(clicks[0].download, /\.md$/);
+    const committed = store.getState().sessions.find((s) => s.id === s1.id).messages.at(-1);
+    assert.equal(committed.content, 'Visible overlay text. Queued chunk.');
+    assert.equal(committed.streaming, true, 'export must not end the turn');
+    assert.equal(store.getStreamingOverlay(s1.id, assistantId), null);
+
+    // The stream continues from the committed text without losing or repeating characters.
+    emitFrame({ type: 'delta', text: ' After export.' });
+    await sleep(110);
+    assert.equal(store.getStreamingOverlay(s1.id, assistantId)?.content, 'Visible overlay text. Queued chunk. After export.');
+    emitFrame({ type: 'delta', text: ' Tail.' });
+    const mid2 = await exportText();
+    assert.match(mid2, /## assistant\n\nVisible overlay text\. Queued chunk\. After export\. Tail\.$/);
+
+    emitFrame({ type: 'delta', text: ' End.' });
+    emitFrame({ type: 'done', tokensIn: 10, tokensOut: 20, durationMs: 500, usageSource: 'reported' });
+    finishStream();
+    await turn;
+
+    const finalMsg = store.getState().sessions.find((s) => s.id === s1.id).messages.at(-1);
+    assert.equal(finalMsg.content, 'Visible overlay text. Queued chunk. After export. Tail. End.');
+    assert.equal(finalMsg.streaming, false);
+
+    const done = await exportText();
+    assert.match(done, /## assistant\n\nVisible overlay text\. Queued chunk\. After export\. Tail\. End\.$/);
+    assert.equal(done.split('Visible overlay text.').length, 2, 'completed export holds the reply once');
+  } finally {
+    URL.createObjectURL = realCreate;
+    URL.revokeObjectURL = realRevoke;
+    document.createElement = prevCreateElement;
+    document.body = prevBody;
+  }
+});
+
 test('chatMetrics memoizes stable inputs and reflects live overlay token counts', async () => {
   const { chatMetrics } = await loadChatMetrics();
   const session = {

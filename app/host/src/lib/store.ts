@@ -2376,6 +2376,9 @@ export function rewindTo(messageId: string): string | null {
 }
 
 export function exportConversation() {
+  // A reply in flight keeps its newest text in the streaming overlay (and the 90 ms queue): write it into the
+  // chat first, so the file holds what the person sees. The stream goes on from the written text.
+  if (state.activeSession) commitStreamingOverlay(state.activeSession);
   const session = state.sessions.find(s => s.id === state.activeSession);
   if (!session) return;
   const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(m.content) : m.content)).join('\n\n');
