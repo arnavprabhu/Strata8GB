@@ -229,11 +229,15 @@ async function pictureRefusal(connection, model) {
 const optimizerSettings = () => savedContextOptimizer(store.get().agentChat?.contextOptimizer);
 const visualBrowserToken = randomBytes(32).toString('hex');
 const shellBridgePort = (() => { try { return process.env.STRATA_SHELL_BRIDGE ? Number(new URL(process.env.STRATA_SHELL_BRIDGE).port) : null; } catch { return null; } })();
+let sharePortRef = null;
+let tunnelPortRef = null;
 const visualBrowser = createVisualBrowserManager({
   hostPort: () => PORT,
   forbiddenPorts: () => [
     ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
     ...(shellBridgePort ? [shellBridgePort] : []),
+    ...(Number.isFinite(sharePortRef) ? [sharePortRef] : []),
+    ...(Number.isFinite(tunnelPortRef) ? [tunnelPortRef] : []),
   ],
   publish: view => hub.send('browser-view', view),
 });
@@ -1142,8 +1146,10 @@ taskTimer.unref();
 // The probe listens on the loopback address only: a probe on 0.0.0.0 made Windows Defender Firewall ask "Allow Node.js to communicate on these networks?" on the
 // first start of every new install path (QA 0213). Reserved or taken ports are caught on any address; the share listener itself binds 0.0.0.0 only when the person turns sharing on.
 const sharePort = await findFreePort(Number(process.env.STRATA_SHARE_PORT ?? PORT + 1), '127.0.0.1', { skip: [PORT] });
+sharePortRef = sharePort;
 const localShare = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'share'), hasKey: () => !!store.get().serving?.apiKey, port: sharePort, allowResponses: true, changed: () => serving.setSharing(localShare.state()) });
 const tunnelPort = await findFreePort(Number(process.env.STRATA_TUNNEL_PORT ?? PORT + 2), '127.0.0.1', { skip: [PORT, sharePort] });
+tunnelPortRef = tunnelPort;
 const tunnelOrigin = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'tunnel'), hasKey: () => !!store.get().serving?.apiKey, host: '127.0.0.1', port: tunnelPort });
 const connector = createConnectorInstaller({ directory: join(store.HOME, 'engine', 'cloudflare'), componentDirectory: join(componentsDirectory(), 'cloudflared') });
 const cloudflare = createCloudflare({ origin: tunnelOrigin, originUrl: `http://127.0.0.1:${tunnelPort}`, hasKey: () => !!store.get().serving?.apiKey, changed: serving.setTunnel, locate: connector.locate, prepareConnector: connector.ensure, connectorInfo: connector.connector, findRunning: findRunningConnector });

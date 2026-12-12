@@ -12,8 +12,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
-import { isIP, isIPv4 } from 'node:net';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { connect as netConnect, isIP, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -135,7 +135,10 @@ function parseIpv6Groups(ip) {
 function classifyIpv4Octets([a, b, c, d]) {
   const isMetadata = (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
   const isLoopback = a === 127 || a === 0;
-  return { isMetadata, isLoopback };
+  const isRfc1918 = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  const isCgnat = a === 100 && b >= 64 && b <= 127;
+  const isReservedOrMulticast = (a === 192 && b === 0 && c === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+  return { isMetadata, isLoopback, isPrivate: isRfc1918 || isCgnat || isReservedOrMulticast };
 }
 
 function classifyIpAddress(rawIp) {
@@ -143,38 +146,53 @@ function classifyIpAddress(rawIp) {
   const v4 = parseIpv4Octets(ip);
   if (v4) return classifyIpv4Octets(v4);
   const v6 = parseIpv6Groups(ip);
-  if (!v6) return { isMetadata: false, isLoopback: false };
+  if (!v6) return { isMetadata: false, isLoopback: false, isPrivate: false };
   const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff;
-  if (isV4Mapped) {
+  const isNat64WellKnown = v6[0] === 0x0064 && v6[1] === 0xff9b && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0;
+  if (isV4Mapped || isNat64WellKnown) {
     return classifyIpv4Octets([(v6[6] >> 8) & 0xff, v6[6] & 0xff, (v6[7] >> 8) & 0xff, v6[7] & 0xff]);
   }
   const isUnspecified = v6.every(g => g === 0);
   const isLoopbackV6 = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
   const isLinkLocal = (v6[0] & 0xffc0) === 0xfe80;
   const isAwsImdsV6 = v6[0] === 0xfd00 && v6[1] === 0x0ec2 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 0x0254;
+  const isUniqueLocal = (v6[0] & 0xfe00) === 0xfc00;
+  const isSiteLocal = (v6[0] & 0xffc0) === 0xfec0;
+  const isMulticastV6 = (v6[0] & 0xff00) === 0xff00;
   return {
     isMetadata: isLinkLocal || isAwsImdsV6,
     isLoopback: isUnspecified || isLoopbackV6,
+    isPrivate: isUniqueLocal || isSiteLocal || isMulticastV6,
   };
 }
 
-function assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts = [] }) {
+function assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts = [], loopbackPolicy = 'all-non-forbidden' }) {
   const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
   if (forbiddenPorts.some(p => Number(p) === port)) {
     throw new Error('Access to internal Strata engine or bridge ports is blocked.');
   }
-  if (hostPort && port === Number(hostPort) && !parsed.pathname.startsWith('/api/visual-browser/stage/')) {
+  const isStageRoute = Boolean(hostPort && port === Number(hostPort) && parsed.pathname.startsWith('/api/visual-browser/stage/'));
+  if (loopbackPolicy === 'none') {
+    throw new Error('Access to loopback addresses from public pages is blocked.');
+  }
+  if (loopbackPolicy === 'stage-only' && !isStageRoute) {
+    throw new Error('Access to loopback addresses from staged previews is blocked.');
+  }
+  if (hostPort && port === Number(hostPort) && !isStageRoute) {
     throw new Error('Access to Strata internal API routes from the visual browser is blocked.');
   }
 }
 
-function assertIpAllowed(ip, parsed, { hostPort, forbiddenPorts = [] }) {
-  const { isMetadata, isLoopback } = classifyIpAddress(ip);
+function assertIpAllowed(ip, parsed, { hostPort, forbiddenPorts = [], loopbackPolicy = 'all-non-forbidden' }) {
+  const { isMetadata, isLoopback, isPrivate } = classifyIpAddress(ip);
   if (isMetadata) {
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
+  if (isPrivate) {
+    throw new Error('Access to private or reserved network addresses is blocked.');
+  }
   if (isLoopback) {
-    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts });
+    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts, loopbackPolicy });
   }
 }
 
@@ -295,8 +313,8 @@ function connectWebSocket(wsUrl) {
   });
 }
 
-/** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, or files outside the chat workspace. */
-export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null } = {}) {
+/** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, private networks, or files outside the chat workspace. */
+export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null, loopbackPolicy = 'all-non-forbidden' } = {}) {
   const input = String(rawUrl ?? '').trim();
   if (!input) throw new Error('Provide a URL or HTML file path to open.');
 
@@ -307,7 +325,7 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
       const real = realpathSync(full);
       const inside = real === root || real.startsWith(root + sep);
       if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
-      return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
+      return { url: pathToFileURL(real).href, displayUrl: input, localFile: real, isLoopback: false };
     }
   }
 
@@ -326,7 +344,7 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
     if (targetPath !== root && !targetPath.startsWith(root + sep)) {
       throw new Error('Browser file:// access outside the chat workspace folder is blocked.');
     }
-    return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath };
+    return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath, isLoopback: false };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -338,23 +356,27 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
 
+  let isLoopbackTarget = false;
   if (isIP(host) !== 0) {
-    assertIpAllowed(host, parsed, { hostPort, forbiddenPorts });
+    assertIpAllowed(host, parsed, { hostPort, forbiddenPorts, loopbackPolicy });
+    isLoopbackTarget = classifyIpAddress(host).isLoopback;
   } else if (host === 'localhost' || host.endsWith('.localhost')) {
-    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts });
+    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts, loopbackPolicy });
+    isLoopbackTarget = true;
   }
 
-  return { url: parsed.href, displayUrl: parsed.href, localFile: null };
+  return { url: parsed.href, displayUrl: parsed.href, localFile: null, isLoopback: isLoopbackTarget };
 }
 
-/** Validate a target URL and resolve non-literal hostnames via DNS to block loopback/metadata aliases and DNS rebinding. */
+/** Validate a target URL and resolve non-literal hostnames via DNS to block loopback/metadata/private aliases and DNS rebinding. */
 export async function validateBrowserTargetWithDns(rawUrl, {
   hostPort,
   forbiddenPorts = [],
   workspacePath = null,
+  loopbackPolicy = 'all-non-forbidden',
   lookup = dnsLookup,
 } = {}) {
-  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath });
+  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath, loopbackPolicy });
   if (checked.localFile) return checked;
   const parsed = new URL(checked.url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return checked;
@@ -369,11 +391,278 @@ export async function validateBrowserTargetWithDns(rawUrl, {
     throw new Error(`Could not resolve browser host "${host}".`);
   }
   const list = Array.isArray(addresses) ? addresses : [addresses];
+  let resolvedAny = false;
+  let resolvedLoopback = false;
   for (const entry of list) {
     const addr = typeof entry === 'string' ? entry : entry?.address;
-    if (addr) assertIpAllowed(addr, parsed, { hostPort, forbiddenPorts });
+    if (!addr) continue;
+    resolvedAny = true;
+    assertIpAllowed(addr, parsed, { hostPort, forbiddenPorts, loopbackPolicy });
+    if (classifyIpAddress(addr).isLoopback) resolvedLoopback = true;
   }
-  return checked;
+  if (!resolvedAny) {
+    throw new Error(`Could not resolve browser host "${host}".`);
+  }
+  return { ...checked, isLoopback: checked.isLoopback || resolvedLoopback };
+}
+
+function parseConnectAuthority(rawAuthority) {
+  const target = String(rawAuthority ?? '').trim();
+  const v6Match = /^\[([^\]]+)\]:(\d+)$/.exec(target);
+  let rawHost;
+  let portStr;
+  if (v6Match) {
+    rawHost = v6Match[1];
+    portStr = v6Match[2];
+  } else {
+    const lastColon = target.lastIndexOf(':');
+    if (lastColon <= 0) return null;
+    rawHost = target.slice(0, lastColon);
+    portStr = target.slice(lastColon + 1);
+  }
+  const port = Number(portStr);
+  const host = normalizeHostname(rawHost);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+function connectPinnedSocket(ips, port, timeoutMs = 8_000) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let idx = 0;
+    let lastErr = new Error('Could not connect to upstream host.');
+    const tryNext = () => {
+      if (idx >= ips.length) {
+        rejectPromise(lastErr);
+        return;
+      }
+      const pinnedIp = ips[idx++];
+      const sock = netConnect({ host: pinnedIp, port });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        lastErr = new Error(`Upstream connection timed out (${pinnedIp}:${port}).`);
+        sock.destroy();
+        tryNext();
+      }, timeoutMs);
+      sock.once('connect', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(sock);
+      });
+      sock.once('error', err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        lastErr = err;
+        sock.destroy();
+        tryNext();
+      });
+    };
+    tryNext();
+  });
+}
+
+/**
+ * Per-session local HTTP/CONNECT forward proxy bound to 127.0.0.1 that resolves DNS once,
+ * validates every returned A/AAAA record with `assertIpAllowed`, and connects upstream
+ * directly to the pinned IP address so Chromium cannot bypass validation via DNS rebinding.
+ */
+async function createPinnedProxyServer({
+  getPolicy,
+  lookup = dnsLookup,
+  onBlocked = () => {},
+  connectTimeoutMs = 8_000,
+}) {
+  const activeSockets = new Set();
+
+  async function resolveAndValidate(rawHost, parsedUrl) {
+    const policy = getPolicy();
+    const host = normalizeHostname(rawHost);
+    if (!host) throw new Error('Invalid proxy target host.');
+    if (BLOCKED_HOSTS.has(host)) {
+      throw new Error('Access to cloud metadata addresses is blocked.');
+    }
+    if (isIP(host) !== 0) {
+      assertIpAllowed(host, parsedUrl, policy);
+      return [host];
+    }
+    if (host === 'localhost' || host.endsWith('.localhost')) {
+      assertLoopbackPortAllowed(parsedUrl, policy);
+      let addresses = [];
+      try {
+        const res = await lookup(host, { all: true, verbatim: true });
+        addresses = (Array.isArray(res) ? res : [res])
+          .map(entry => (typeof entry === 'string' ? entry : entry?.address))
+          .filter(Boolean);
+      } catch {
+        addresses = ['127.0.0.1'];
+      }
+      if (!addresses.length) addresses = ['127.0.0.1'];
+      for (const addr of addresses) assertIpAllowed(addr, parsedUrl, policy);
+      return addresses;
+    }
+    let addresses;
+    try {
+      addresses = await lookup(host, { all: true, verbatim: true });
+    } catch {
+      throw new Error(`Could not resolve browser host "${host}".`);
+    }
+    const ips = (Array.isArray(addresses) ? addresses : [addresses])
+      .map(entry => (typeof entry === 'string' ? entry : entry?.address))
+      .filter(Boolean);
+    if (!ips.length) {
+      throw new Error(`Could not resolve browser host "${host}".`);
+    }
+    for (const addr of ips) {
+      assertIpAllowed(addr, parsedUrl, policy);
+    }
+    return ips;
+  }
+
+  const server = createHttpServer((clientReq, clientRes) => {
+    void (async () => {
+      let parsed;
+      try {
+        parsed = new URL(clientReq.url ?? '');
+      } catch {
+        clientRes.writeHead(400, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end('Bad proxy request');
+        return;
+      }
+      if (parsed.protocol !== 'http:') {
+        clientRes.writeHead(403, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end('Unsupported proxy protocol');
+        return;
+      }
+      const port = Number(parsed.port || 80);
+      let pinnedIps;
+      try {
+        pinnedIps = await resolveAndValidate(parsed.hostname, parsed);
+      } catch (err) {
+        onBlocked(parsed.href, err?.message || 'Navigation to blocked address was denied.');
+        clientRes.writeHead(403, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end(err?.message || 'Blocked by visual browser proxy');
+        return;
+      }
+
+      let upstreamSocket;
+      try {
+        upstreamSocket = await connectPinnedSocket(pinnedIps, port, connectTimeoutMs);
+      } catch (err) {
+        clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end(err?.message || 'Upstream connection failed');
+        return;
+      }
+      activeSockets.add(upstreamSocket);
+      upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+
+      const headers = {};
+      for (const [k, v] of Object.entries(clientReq.headers)) {
+        const lower = k.toLowerCase();
+        if (lower === 'proxy-connection' || lower === 'proxy-authorization' || lower === 'proxy-authenticate') continue;
+        headers[k] = v;
+      }
+      headers.host = parsed.host;
+
+      const upstreamReq = httpRequest({
+        method: clientReq.method,
+        path: `${parsed.pathname}${parsed.search}`,
+        headers,
+        createConnection: () => upstreamSocket,
+      }, upstreamRes => {
+        clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(clientRes);
+      });
+
+      upstreamReq.on('error', () => {
+        if (!clientRes.headersSent) {
+          clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
+        }
+        clientRes.end();
+      });
+      clientReq.on('aborted', () => upstreamReq.destroy());
+      clientReq.pipe(upstreamReq);
+    })();
+  });
+
+  server.on('connection', sock => {
+    activeSockets.add(sock);
+    sock.once('close', () => activeSockets.delete(sock));
+  });
+
+  server.on('connect', (clientReq, clientSocket, head) => {
+    activeSockets.add(clientSocket);
+    clientSocket.once('close', () => activeSockets.delete(clientSocket));
+
+    void (async () => {
+      const authority = parseConnectAuthority(clientReq.url);
+      if (!authority) {
+        clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      const hostFormatted = authority.host.includes(':') ? `[${authority.host}]` : authority.host;
+      const syntheticUrl = new URL(`https://${hostFormatted}:${authority.port}/`);
+      let pinnedIps;
+      try {
+        pinnedIps = await resolveAndValidate(authority.host, syntheticUrl);
+      } catch (err) {
+        onBlocked(syntheticUrl.href, err?.message || 'Navigation to blocked address was denied.');
+        clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
+
+      let upstreamSocket;
+      try {
+        upstreamSocket = await connectPinnedSocket(pinnedIps, authority.port, connectTimeoutMs);
+      } catch {
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      activeSockets.add(upstreamSocket);
+      upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+
+      if (clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) upstreamSocket.write(head);
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+
+      const teardown = () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        if (!clientSocket.destroyed) clientSocket.destroy();
+      };
+      upstreamSocket.once('error', teardown);
+      clientSocket.once('error', teardown);
+    })();
+  });
+
+  await new Promise((resolvePromise, rejectPromise) => {
+    server.once('error', rejectPromise);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', rejectPromise);
+      resolvePromise();
+    });
+  });
+
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    port,
+    close() {
+      for (const sock of activeSockets) {
+        try { sock.destroy(); } catch {}
+      }
+      activeSockets.clear();
+      return new Promise(resolvePromise => {
+        try { server.close(() => resolvePromise()); } catch { resolvePromise(); }
+      });
+    },
+  };
 }
 
 class CdpConnection {
@@ -466,6 +755,7 @@ export function createVisualBrowserManager({
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
   lookupImpl = dnsLookup,
+  proxyConnectTimeoutMs = 8_000,
   animationDelayMs = 560,
   maxSessions = MAX_SESSIONS,
   screencastIdleMs = SCREENCAST_IDLE_MS,
@@ -547,6 +837,23 @@ export function createVisualBrowserManager({
     if (!found.found || !found.path) {
       throw new Error('No Chrome, Microsoft Edge, or Chromium browser was found on this computer.');
     }
+    const proxyServer = await createPinnedProxyServer({
+      getPolicy: () => ({
+        hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
+        forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
+        loopbackPolicy: sess.loopbackPolicy ?? 'all-non-forbidden',
+      }),
+      lookup: lookupImpl,
+      connectTimeoutMs: proxyConnectTimeoutMs,
+      onBlocked: (url, message) => {
+        const navBase = String(sess.url ?? '').split('#')[0];
+        if (!sess.lastBlockedNavigation && url && navBase && (url === navBase || url.startsWith(navBase))) {
+          sess.lastBlockedNavigation = { url, message };
+        }
+      },
+    });
+    sess.proxyServer = proxyServer;
+
     const profileDir = mkdtempSync(join(tmpdir(), 'strata-vbrowser-'));
     sess.profileDir = profileDir;
     const args = [
@@ -554,6 +861,8 @@ export function createVisualBrowserManager({
       '--remote-debugging-port=0',
       `--user-data-dir=${profileDir}`,
       `--window-size=${sess.viewport.width},${sess.viewport.height}`,
+      `--proxy-server=http://127.0.0.1:${proxyServer.port}`,
+      '--proxy-bypass-list=<-loopback>',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-background-networking',
@@ -566,6 +875,7 @@ export function createVisualBrowserManager({
       '--disable-gpu-sandbox',
       'about:blank',
     ];
+    try {
     const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     sess.proc = proc;
     sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
@@ -629,6 +939,7 @@ export function createVisualBrowserManager({
               hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
               forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
               workspacePath: sess.workspacePath ?? null,
+              loopbackPolicy: sess.loopbackPolicy ?? 'all-non-forbidden',
               lookup: lookupImpl,
             });
           }
@@ -688,6 +999,11 @@ export function createVisualBrowserManager({
     });
 
     await ensureScreencast(sess);
+    } catch (err) {
+      await sess.proxyServer?.close?.().catch(() => {});
+      sess.proxyServer = null;
+      throw err;
+    }
   }
 
   async function ensureSession(sessionId) {
@@ -720,12 +1036,14 @@ export function createVisualBrowserManager({
         lastFrameEmitAt: 0,
         cdp: null,
         proc: null,
+        proxyServer: null,
         profileDir: null,
         idleTimer: null,
         screencastTimer: null,
         screencastActive: false,
         starting: null,
         workspacePath: null,
+        loopbackPolicy: 'all-non-forbidden',
         lastBlockedNavigation: null,
       };
       sessions.set(id, sess);
@@ -924,6 +1242,7 @@ export function createVisualBrowserManager({
   async function openStageHtml(sess, { html, title = 'HTML Preview', filePath = null, stepLabel = 'Loaded HTML preview' }) {
     stagePages.set(sess.stageToken, { sessionId: sess.sessionId, html: String(html), title });
     sess.isLocalStage = true;
+    sess.loopbackPolicy = 'stage-only';
     sess.stageHtml = String(html);
     sess.displayUrl = filePath ? String(filePath) : `${title}.html`;
     sess.title = title;
@@ -957,6 +1276,11 @@ export function createVisualBrowserManager({
       try { await sess.cdp.call('Browser.close', {}, 400); } catch {}
     }
     try { sess.cdp?.close(); } catch {}
+    if (sess.proxyServer) {
+      const proxy = sess.proxyServer;
+      sess.proxyServer = null;
+      try { await proxy.close(); } catch {}
+    }
     if (sess.proc) {
       const pid = sess.proc.pid;
       try { sess.proc.kill(); } catch {}
@@ -1007,6 +1331,7 @@ export function createVisualBrowserManager({
       const html = renderSearchResultsHtml(q, sources);
       stagePages.set(sess.stageToken, { sessionId: sess.sessionId, html, title: `${q} — Search` });
       sess.isLocalStage = false;
+      sess.loopbackPolicy = 'stage-only';
       sess.stageHtml = null;
       sess.displayUrl = `search://${q}`;
       sess.title = `${q} — Web Search`;
@@ -1054,6 +1379,7 @@ export function createVisualBrowserManager({
       const sess = await ensureSession(sessionId);
       sess.workspacePath = workspacePath;
       sess.isLocalStage = false;
+      sess.loopbackPolicy = checked.isLoopback ? 'all-non-forbidden' : 'none';
       sess.stageHtml = null;
       sess.url = checked.url;
       sess.displayUrl = checked.displayUrl;
