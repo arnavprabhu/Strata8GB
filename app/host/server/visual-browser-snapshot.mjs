@@ -389,10 +389,23 @@ export function renderSearchResultsHtml(query, sources = []) {
   const cards = sources.length
     ? sources.map((s, idx) => {
         let host = '';
-        try { host = new URL(s.url).hostname.replace(/^www\./, ''); } catch { host = s.url; }
+        let safeHref = null;
+        try {
+          const parsed = new URL(s.url);
+          if (/^https?:$/.test(parsed.protocol)) {
+            safeHref = parsed.href;
+            host = parsed.hostname.replace(/^www\./, '');
+          } else {
+            host = s.url ?? '';
+          }
+        } catch {
+          host = s.url ?? '';
+        }
+        const label = escHtml(s.title || s.url || '');
+        const heading = safeHref ? `<a href="${escHtml(safeHref)}">${label}</a>` : label;
         return `<article class="result">
           <div class="meta"><span class="rank">${idx + 1}</span><span class="host">${escHtml(host)}</span></div>
-          <h2><a href="${escHtml(s.url)}">${escHtml(s.title || s.url)}</a></h2>
+          <h2>${heading}</h2>
           ${s.snippet ? `<p>${escHtml(s.snippet)}</p>` : ''}
         </article>`;
       }).join('\n')

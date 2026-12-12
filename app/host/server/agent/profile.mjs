@@ -17,7 +17,7 @@
  * returned separately in `env` for the host to hand to the agent process; they are never written to
  * the profile file, a prompt, or a log.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -83,7 +83,7 @@ const NO_TOOLS_SETTINGS = Object.freeze({ off: new Set(), search: { provider: 'b
  * `mcp__<server>__<tool>`. A command or URL goes into the patch as text; a secret (an env value or a header) never does: the row
  * carries `!!js process.env.<NAME>` and the value travels in the agent process's environment (returned in `env`).
  */
-export function mcpRows(servers, env, skipped = []) {
+export function mcpRows(servers, env, skipped = [], envRef = variable => `@@JS:process.env.${variable}@@`) {
   const rows = [];
   const ids = new Set();
   let index = 0;
@@ -97,7 +97,7 @@ export function mcpRows(servers, env, skipped = []) {
     const token = (kind, key, value) => {
       const variable = `STRATA_MCP_${index}_${kind}_${slug(key).replace(/-/g, '_').toUpperCase()}`;
       env[variable] = String(value);
-      return `@@JS:process.env.${variable}@@`;
+      return envRef(variable);
     };
     const rawTimeoutSec = server.timeoutSec ?? server.timeout_s ?? server.timeout;
     const envTimeoutMs = process.env.STRATA_MCP_TIMEOUT_MS && Number(process.env.STRATA_MCP_TIMEOUT_MS) > 0
@@ -339,6 +339,18 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const env = {};
   const routes = [];
   const mcpEnv = {};
+  // Per-build secret reference registry: only sentinels minted here are rewritten to `!!js process.env.<NAME>`.
+  const envRefNonce = randomBytes(16).toString('hex');
+  const envRefBySentinel = new Map();
+  let envRefIndex = 0;
+  const envRef = variable => {
+    if (typeof variable !== 'string' || !/^[A-Z0-9_]+$/.test(variable)) {
+      throw new Error(`Invalid environment variable name for profile secret reference: ${String(variable)}`);
+    }
+    const sentinel = `@@STRATA_ENV_REF_${envRefNonce}_${envRefIndex++}@@`;
+    envRefBySentinel.set(sentinel, variable);
+    return sentinel;
+  };
   // Helper agents: at least as many as the engine has request slots (a local model); API models take the Harness's own limit.
   let slots = 0;
   /** Per-model compaction timing (see compactionHeadroom). */
@@ -459,7 +471,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const modelTimeoutS = Number(defaultInstance?.mcpTimeoutS) > 0 ? Number(defaultInstance.mcpTimeoutS) : undefined;
   const modelServers = Object.fromEntries(Object.entries(defaultInstance?.mcpServers ?? {}).map(([name, s]) => [name,
     modelTimeoutS && s && typeof s === 'object' && s.timeoutSec == null && s.timeout_s == null && s.timeout == null && s.toolCallTimeoutMs == null ? { ...s, timeout_s: modelTimeoutS } : s]));
-  const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped);
+  const mcp = mcpRows({ ...modelServers, ...(tools.servers ?? {}) }, mcpEnv, mcpSkipped, envRef);
   Object.assign(env, mcpEnv);
   // The person's own instruction and command tools come from the app's tool server; a command tool asks in Manual like any connected tool.
   const own = (kind, on) => on && tools.toolFile ? [{ id: `mcp-strata-${kind}`, name: '@deepseek-ai/dsh-mcp-client', config: { serverName: `strata-${kind}`, transport: 'stdio', command: process.execPath, args: [CUSTOM_TOOLS_SCRIPT, kind, tools.toolFile] } }] : [];
@@ -480,8 +492,8 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         command: process.execPath,
         args: [VISUAL_BROWSER_SCRIPT],
         env: {
-          STRATA_VISUAL_BROWSER_API: '@@JS:process.env.STRATA_VISUAL_BROWSER_API@@',
-          STRATA_VISUAL_BROWSER_TOKEN: '@@JS:process.env.STRATA_VISUAL_BROWSER_TOKEN@@',
+          STRATA_VISUAL_BROWSER_API: envRef('STRATA_VISUAL_BROWSER_API'),
+          STRATA_VISUAL_BROWSER_TOKEN: envRef('STRATA_VISUAL_BROWSER_TOKEN'),
         },
       },
     }];
@@ -498,8 +510,8 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         command: process.execPath,
         args: [MEMORY_MCP_SCRIPT],
         env: {
-          STRATA_MEMORY_API: '@@JS:process.env.STRATA_MEMORY_API@@',
-          STRATA_MEMORY_TOKEN: '@@JS:process.env.STRATA_MEMORY_TOKEN@@',
+          STRATA_MEMORY_API: envRef('STRATA_MEMORY_API'),
+          STRATA_MEMORY_TOKEN: envRef('STRATA_MEMORY_TOKEN'),
         },
       },
     }];
@@ -545,8 +557,16 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     { id: 'office-to-pdf', disabled: true },
   ];
   // JSON is valid YAML, and a JSON document cannot be mis-quoted by a model id or a display name.
-  // JSON is valid YAML. A tool server's secret is a `!!js process.env.NAME` value, swapped in after stringifying.
-  const json = JSON.stringify(entries, null, 2).replace(/"@@JS:([A-Za-z0-9_.]+)@@"/g, '!!js $1');
+  // JSON is valid YAML. A tool server's secret is a `!!js process.env.NAME` value, swapped in after stringifying
+  // only for per-build sentinel tokens minted by `envRef` above.
+  const rawJson = JSON.stringify(entries, null, 2);
+  const envRefPattern = new RegExp(`"@@STRATA_ENV_REF_${envRefNonce}_\\d+@@"`, 'g');
+  const json = envRefBySentinel.size === 0
+    ? rawJson
+    : rawJson.replace(envRefPattern, match => {
+        const variable = envRefBySentinel.get(match.slice(1, -1));
+        return variable ? `!!js process.env.${variable}` : match;
+      });
   const patch = `# Generated by the Strata host. Contains credential NAMES only, never values.\n${json}\n`;
   // The signature decides whether the running agent must be restarted. It covers the secret values
   // through a hash so a changed key is noticed, and the hash is never reversible into the key.
@@ -556,7 +576,8 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // The approval gate's own settings are in it too (the blocked folders, the search service it names, whether web needs no question): the gate reads them once, when the
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
-  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
+  const normalizeEnvRef = (_key, value) => (typeof value === 'string' && envRefBySentinel.has(value) ? `!!js process.env.${envRefBySentinel.get(value)}` : value);
+  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])], normalizeEnvRef)).digest('hex').slice(0, 16);
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, mcpSkipped };
 }
 

@@ -52,7 +52,10 @@ export function realUrl(href) {
   try {
     const url = new URL(value, 'https://duckduckgo.com/');
     const target = url.searchParams.get('uddg');
-    if (target) return new URL(target).href;
+    if (target) {
+      const resolved = new URL(target);
+      return /^https?:$/.test(resolved.protocol) ? resolved.href : null;
+    }
     if (url.hostname.endsWith('duckduckgo.com')) return null;      // an internal link, an ad or a "more results" link
     return /^https?:$/.test(url.protocol) ? url.href : null;
   } catch { return null; }

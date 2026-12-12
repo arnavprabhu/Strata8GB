@@ -8,13 +8,16 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, resolve, sep } from 'node:path';
 
 export const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
 export const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_IMAGES = 4;
+
+const UPLOAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUploadId = id => typeof id === 'string' && UPLOAD_ID_RE.test(id);
 
 const safeName = name => String(name ?? 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file';
 
@@ -47,12 +50,30 @@ export function parseMultipart(body, contentType) {
 const typeFromBytes = b => (b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png' : b.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'image/jpeg' : b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP' ? 'image/webp' : null);
 
 export function createUploads({ dir, folderOf, attachments }) {
-  mkdirSync(dir, { recursive: true });
+  const rootDir = resolve(dir);
+  const rootPrefix = rootDir.endsWith(sep) ? rootDir : rootDir + sep;
+  mkdirSync(rootDir, { recursive: true });
   const index = new Map();   // id -> { id, chatId, name, type, size, file }
-  const metaFile = id => join(dir, id + '.json');
+  const isContainedRegularFile = filePath => {
+    const resolved = resolve(filePath);
+    if (!resolved.startsWith(rootPrefix)) return false;
+    try {
+      const st = lstatSync(resolved);
+      return st.isFile() && !st.isSymbolicLink();
+    } catch { return false; }
+  };
+  const metaFile = id => join(rootDir, id + '.json');
   const load = id => {
+    if (!isUploadId(id)) return null;
     if (index.has(id)) return index.get(id);
-    try { const m = JSON.parse(readFileSync(metaFile(id), 'utf8')); index.set(id, m); return m; } catch { return null; }
+    const path = metaFile(id);
+    if (!isContainedRegularFile(path)) return null;
+    try {
+      const m = JSON.parse(readFileSync(path, 'utf8'));
+      if (!m || typeof m !== 'object') return null;
+      index.set(id, m);
+      return m;
+    } catch { return null; }
   };
 
   /** Store one file; returns what the page needs to show it. */
@@ -63,7 +84,7 @@ export function createUploads({ dir, folderOf, attachments }) {
     if (real) {
       if (f.bytes.length > MAX_IMAGE_BYTES) throw Object.assign(new Error(`The picture "${safeName(f.name)}" is bigger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB. Choose a smaller one.`), { code: 'too-big' });
       const id = randomUUID();
-      const file = join(dir, id + '.' + IMAGE_TYPES[real]);
+      const file = join(rootDir, id + '.' + IMAGE_TYPES[real]);
       writeFileSync(file, f.bytes);
       const meta = { id, chatId, name: safeName(f.name), type: real, size: f.bytes.length, file, kind: 'image' };
       writeFileSync(metaFile(id), JSON.stringify(meta)); index.set(id, meta);
@@ -101,24 +122,34 @@ export function createUploads({ dir, folderOf, attachments }) {
     },
     /** The picture of an upload as { bytes, type, name }, for the page and for the model. */
     image(id) {
-      const m = load(String(id));
+      if (!isUploadId(id)) return null;
+      const m = load(id);
       if (!m || m.kind !== 'image') return null;
-      try { return { bytes: readFileSync(m.file), type: m.type, name: m.name, chatId: m.chatId }; } catch { return null; }
+      if (m.id !== undefined && m.id !== id) return null;
+      if (typeof m.type !== 'string' || !Object.hasOwn(IMAGE_TYPES, m.type)) return null;
+      const expectedFile = join(rootDir, `${id}.${IMAGE_TYPES[m.type]}`);
+      if (typeof m.file !== 'string' || resolve(m.file) !== expectedFile) return null;
+      if (!isContainedRegularFile(expectedFile)) return null;
+      try { return { bytes: readFileSync(expectedFile), type: m.type, name: m.name, chatId: m.chatId }; } catch { return null; }
     },
     /** The pictures a message names (imageIds), as data addresses the engine and the agent take. */
     dataUrls(chatId, ids) {
       const list = Array.isArray(ids) ? ids : [];
       if (list.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} pictures per message.`);
+      const expectedChatId = typeof chatId === 'string' && chatId.length > 0 ? chatId : null;
       return list.map(id => {
+        if (!isUploadId(id)) throw new Error('A picture is no longer available. Attach it again.');
         const img = this.image(id);
-        if (!img || (img.chatId && chatId && img.chatId !== chatId)) throw new Error('A picture is no longer available. Attach it again.');
+        if (!img || typeof img.chatId !== 'string' || !img.chatId || !expectedChatId || img.chatId !== expectedChatId) {
+          throw new Error('A picture is no longer available. Attach it again.');
+        }
         return { url: `data:${img.type};base64,${img.bytes.toString('base64')}`, name: img.name };
       });
     },
     /** Remove uploads older than a day (the folder never grows without end). */
     sweep(maxAgeMs = 24 * 3600_000) {
       let removed = 0;
-      for (const f of readdirSync(dir)) { const p = join(dir, f); try { if (Date.now() - statSync(p).mtimeMs > maxAgeMs) { unlinkSync(p); removed += 1; } } catch { /* gone already */ } }
+      for (const f of readdirSync(rootDir)) { const p = join(rootDir, f); try { if (Date.now() - statSync(p).mtimeMs > maxAgeMs) { unlinkSync(p); removed += 1; } } catch { /* gone already */ } }
       return removed;
     },
   };
