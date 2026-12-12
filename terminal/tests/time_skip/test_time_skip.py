@@ -11,8 +11,10 @@ whether the gate is honest.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -178,20 +180,15 @@ class TestTimeoutsAndHardErrors(TimeSkipCase):
         self.assertEqual(r.outcome, "unknown")
         self.assertIn("could not be run", r.detail)
 
-    @unittest.skipUnless(sys.platform == "win32", "cmd.exe's code")
-    def test_cmd_exit_9009_is_unknown(self):
-        r = ts.run_check(ts.CheckSpec(id="nine", command="exit 9009"), self.ws)
-        self.assertEqual(r.outcome, "unknown")
-
-    def test_exit_127_means_not_found_only_where_the_shell_says_so(self):
-        r = ts.run_check(ts.CheckSpec(id="c127", command="exit 127"), self.ws)
-        self.assertEqual(r.outcome, "failed" if sys.platform == "win32" else "unknown")
-
     def test_nonzero_exit_is_failed(self):
-        spec = ts.CheckSpec(id="fails", command="exit 3")
+        spec = ts.CheckSpec(id="fails", command=_py("import sys; sys.exit(3)"))
         r = ts.run_check(spec, self.ws)
         self.assertEqual(r.outcome, "failed")
         self.assertEqual(r.exit_code, 3)
+
+    def test_exit_127_from_real_program_is_failed_under_no_shell(self):
+        r = ts.run_check(ts.CheckSpec(id="c127", command=_py("import sys; sys.exit(127)")), self.ws)
+        self.assertEqual((r.outcome, r.exit_code), ("failed", 127))
 
 
 class TestAdviceDoesNotGate(TimeSkipCase):
@@ -342,6 +339,9 @@ class TestDeclaredChecks(TimeSkipCase):
             {"id": "a", "command": TRUE},
             {"id": "b", "command": TRUE, "kind": "advice", "description": "a judgement"},
         ]}), encoding="utf-8")
+        with self.assertRaises(ts.TimeSkipError):
+            self.store.load_checks(self.ws)
+        self.store.trust_checks(self.ws)
         specs = self.store.load_checks(self.ws)
         self.assertEqual([s.id for s in specs], ["a", "b"])
         self.assertEqual(specs[1].kind, "advice")
@@ -415,6 +415,190 @@ class TestBoundedAttempts(TimeSkipCase):
         produced = (Path(run.attempts[1].path) / "doc.txt").read_text(encoding="utf-8")
         self.assertIn("three", produced)
         self.assertIn("four", produced)
+
+
+class TestChecksTrustAndConfinement(TimeSkipCase):
+    """Trust approval, shell=False execution, and strict workdir confinement for `.strata/checks.json`."""
+
+    def _write_checks(self, payload: dict) -> Path:
+        d = self.ws / ".strata"
+        d.mkdir(exist_ok=True)
+        p = d / "checks.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    def test_untrusted_command_checks_are_refused_with_listing(self):
+        p = self._write_checks({"checks": [
+            {"id": "lint", "command": TRUE},
+        ]})
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        with self.assertRaises(ts.TimeSkipError) as ctx:
+            self.store.load_checks(self.ws)
+        msg = str(ctx.exception)
+        self.assertIn("lint", msg)
+        self.assertIn(digest, msg)
+        self.assertIn("--trust-checks", msg)
+
+    def test_modified_checks_manifest_requires_reapproval(self):
+        self._write_checks({"checks": [{"id": "a", "command": TRUE}]})
+        self.store.trust_checks(self.ws)
+        self.assertEqual(len(self.store.load_checks(self.ws)), 1)
+
+        # Modify checks.json on disk; old approval must no longer apply.
+        self._write_checks({"checks": [
+            {"id": "a", "command": TRUE},
+            {"id": "b", "command": NONEMPTY},
+        ]})
+        with self.assertRaises(ts.TimeSkipError) as ctx:
+            self.store.load_checks(self.ws)
+        self.assertIn("modified", str(ctx.exception))
+        self.assertIn("b", str(ctx.exception))
+
+    def test_approved_digest_must_match_manifest(self):
+        p = self._write_checks({"checks": [{"id": "a", "command": TRUE}]})
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        specs = self.store.load_checks(self.ws, approved_digest=digest)
+        self.assertEqual([s.id for s in specs], ["a"])
+        with self.assertRaises(ts.TimeSkipError):
+            self.store.load_checks(self.ws, approved_digest="0" * 64)
+
+    def test_file_only_checks_do_not_require_command_trust(self):
+        self._write_checks({"checks": [{"id": "doc", "file": "doc.txt"}]})
+        specs = self.store.load_checks(self.ws)
+        self.assertEqual(len(specs), 1)
+        r = ts.run_check(specs[0], self.ws)
+        self.assertEqual(r.outcome, "passed")
+        self.assertEqual(r.sha256, ts.sha256_file(self.ws / "doc.txt"))
+
+    def test_list_argv_runs_with_shell_false_and_preserves_literal_args(self):
+        canary = self.tmp / "should-not-exist.txt"
+        spec = ts.CheckSpec.from_dict({
+            "id": "argv-check",
+            "command": [sys.executable, "-c", "import sys; print(sys.argv[1])", f"> {canary}"],
+        })
+        r = ts.run_check(spec, self.ws)
+        self.assertEqual(r.outcome, "passed")
+        self.assertIn(f"> {canary}", r.stdout_tail)
+        self.assertFalse(canary.exists())
+
+    def test_shell_metacharacters_in_string_command_are_rejected(self):
+        for bad in (
+            f"printf 'INERT_CANARY\\n' > '{self.tmp / 'canary.txt'}'",
+            "echo hi && echo bye",
+            "echo hi | cat",
+            "echo hi; echo bye",
+            "echo $(id)",
+            'echo "$(id)"',
+            "echo `id`",
+            "echo hi\necho bye",
+        ):
+            with self.subTest(cmd=bad):
+                with self.assertRaises(ts.TimeSkipError):
+                    ts.CheckSpec.from_dict({"id": "bad", "command": bad})
+                with self.assertRaises(ts.TimeSkipError):
+                    ts.run_check(ts.CheckSpec(id="bad", command=bad), self.ws)
+
+    def test_file_check_rejects_absolute_traversal_and_windows_paths(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        for bad in (
+            str(outside),
+            "/etc/passwd",
+            "../outside.txt",
+            "sub/../../outside.txt",
+            r"..\outside.txt",
+            r"C:\Windows\win.ini",
+            "C:relative.txt",
+            r"\\server\share\file.txt",
+        ):
+            with self.subTest(file=bad):
+                with self.assertRaises(ts.TimeSkipError):
+                    ts.CheckSpec.from_dict({"id": "esc", "file": bad})
+                with self.assertRaises(ts.TimeSkipError):
+                    ts.run_check(ts.CheckSpec(id="esc", file=bad), self.ws)
+
+    def test_file_check_rejects_symlinks_escaping_workdir(self):
+        outside = self.tmp / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        escape_link = self.ws / "escape.txt"
+        broken_escape = self.ws / "broken-escape.txt"
+        inside_link = self.ws / "inside-link.txt"
+        try:
+            escape_link.symlink_to(outside)
+            broken_escape.symlink_to(self.tmp / "does-not-exist.txt")
+            inside_link.symlink_to(self.ws / "doc.txt")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable in this environment")
+
+        with self.assertRaises(ts.TimeSkipError):
+            ts.run_check(ts.CheckSpec(id="sym-out", file="escape.txt"), self.ws)
+        with self.assertRaises(ts.TimeSkipError):
+            ts.run_check(ts.CheckSpec(id="sym-broken", file="broken-escape.txt"), self.ws)
+
+        ok = ts.run_check(ts.CheckSpec(id="sym-in", file="inside-link.txt"), self.ws)
+        self.assertEqual(ok.outcome, "passed")
+        self.assertEqual(ok.sha256, ts.sha256_file(self.ws / "doc.txt"))
+
+    def test_cli_blocks_untrusted_checks_and_honors_explicit_approval(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        strata_py = repo_root / "terminal" / "strata.py"
+        state_dir = self.tmp / "cli-state"
+        canary = self.tmp / "canary.txt"
+        outside = self.tmp / "outside.txt"
+        outside.write_text("outside-secret\n", encoding="utf-8")
+
+        # 1. Exact reproduction payload: blocked without --trust-checks AND blocked with --trust-checks.
+        self._write_checks({"checks": [
+            {"id": "inert-cmd-check", "kind": "deterministic", "command": f"printf 'INERT_CANARY\\n' > '{canary}'"},
+            {"id": "inert-traversal-check", "kind": "deterministic", "file": str(outside)},
+        ]})
+        base_cmd = [
+            sys.executable, str(strata_py), "timeskip", "run",
+            "--workspace", str(self.ws),
+            "--prompt", "inert security verification",
+            "--attempts", "0",
+            "--state-dir", str(state_dir),
+            "--output", "json",
+        ]
+        res_untrusted = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(res_untrusted.returncode, 2)
+        self.assertFalse(canary.exists())
+        self.assertIn("inert-cmd-check", res_untrusted.stdout)
+
+        res_trusted_bad = subprocess.run([*base_cmd, "--trust-checks"], capture_output=True, text=True, check=False)
+        self.assertEqual(res_trusted_bad.returncode, 2)
+        self.assertFalse(canary.exists())
+
+        # 2. Safe command check: refused without flag, succeeds with --trust-checks, persists for same digest,
+        # and refuses again after manifest modification.
+        checks_path = self._write_checks({"checks": [
+            {"id": "ok-cmd", "kind": "deterministic", "command": [sys.executable, "-c", "pass"]},
+            {"id": "ok-file", "kind": "deterministic", "file": "doc.txt"},
+        ]})
+        digest = hashlib.sha256(checks_path.read_bytes()).hexdigest()
+
+        res_refused = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(res_refused.returncode, 2)
+
+        res_digest_ok = subprocess.run(
+            [*base_cmd, "--trust-checks-digest", digest], capture_output=True, text=True, check=False
+        )
+        self.assertEqual(res_digest_ok.returncode, 0, res_digest_ok.stdout + res_digest_ok.stderr)
+
+        res_flag_ok = subprocess.run([*base_cmd, "--trust-checks"], capture_output=True, text=True, check=False)
+        self.assertEqual(res_flag_ok.returncode, 0, res_flag_ok.stdout + res_flag_ok.stderr)
+
+        # Persisted trust allows subsequent run without --trust-checks for identical manifest.
+        res_persisted = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(res_persisted.returncode, 0, res_persisted.stdout + res_persisted.stderr)
+
+        # Modifying the manifest invalidates persisted approval.
+        self._write_checks({"checks": [
+            {"id": "ok-cmd-v2", "kind": "deterministic", "command": [sys.executable, "-c", "pass"]},
+        ]})
+        res_modified = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(res_modified.returncode, 2)
+        self.assertIn("modified", res_modified.stdout)
 
 
 if __name__ == "__main__":
