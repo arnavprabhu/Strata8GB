@@ -143,29 +143,11 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 ## Fork GitHub Actions Policy
 
-All 13 upstream workflow files under `.github/workflows/` are kept unmodified from upstream `Niko1221/Strata` so upstream merges and rebases apply cleanly with zero workflow conflicts and local validation (`python3 tools/check --only docs` and workflow unit tests) passes.
+`Strata8GB` runs a single fork-scoped Linux CI workflow, [`.github/workflows/check.yml`](../.github/workflows/check.yml), on GitHub-hosted `ubuntu-24.04` runners instead of carrying upstream's triage bots, self-hosted Intel runner, GHCR image publisher, or Windows/macOS/GPU matrices:
 
-Workflow execution on this fork is controlled in **GitHub Actions repository settings** rather than by editing or deleting `.github/workflows/*.yml`:
-
-- **Enabled (core CI gates on `main` and pull requests):**
-  - `check.yml` — fast CPU, Python, and host checks (`tools/check`)
-  - `docs.yml` — documentation link, manifest, capability table, and settings checks
-  - `backends.yml` — CUDA, HIP, SYCL, and Metal compile checks
-  - `snapshot.yml` — config snapshot verification (`terminal/tests/snapshot`)
-- **Disabled in GitHub Actions settings (upstream triage and self-hosted hardware):**
-  - `intake.yml` — upstream issue/PR intake bot and scheduled triage sweep
-  - `reopen.yml` — upstream `/reopen` bot workflow
-  - `title-area.yml` — upstream issue/PR title-area gate
-  - `intel-runner.yml` — self-hosted Intel hardware runner (`[self-hosted, Linux, X64, Intel]`)
-- **Manual-only / path-scoped upstream workflows (kept unmodified):**
-  - `docker-images.yml` — manual `workflow_dispatch` only (`push` defaults to `false`)
-  - `metal-build.yml`, `scripts-test.yml`, `terminal-minimal-server.yml`, `terminal-portable-monitor.yml` — path-scoped upstream checks
-
-To apply the disabled list in GitHub repository settings (**Actions → Select workflow → `...` → Disable workflow**) or via GitHub CLI:
-
-```bash
-gh workflow disable intake.yml
-gh workflow disable reopen.yml
-gh workflow disable title-area.yml
-gh workflow disable intel-runner.yml
-```
+- **Enabled fork CI workflow:**
+  - `check.yml` — runs `python tools/check --strict` across all Linux-capable default steps (`docs`, `cmake-cpu`, `py-tests`, `py-serve`, `py-tools`, `app-gate`, and `host-typecheck,host-test,host-build,snapshot`) on pushes to `main`, every pull request (no path filters), and manual `workflow_dispatch`.
+- **Excluded upstream-only workflows (kept out of `.github/workflows/`):**
+  - Triage/bot workflows (`intake.yml`, `reopen.yml`, `title-area.yml`), self-hosted hardware (`intel-runner.yml`), GHCR publishing (`docker-images.yml`), and redundant/non-Linux matrices (`backends.yml`, `docs.yml`, `metal-build.yml`, `scripts-test.yml`, `snapshot.yml`, `terminal-minimal-server.yml`, `terminal-portable-monitor.yml`).
+- **Contract enforcement:**
+  - `terminal/tests/terminal/test_fork_ci_contract.py` pins this policy in CI (read-only `contents: read` permissions, GitHub-hosted `ubuntu-*` runners only, no secrets or publishing, `persist-credentials: false`, and full `--strict` coverage of default `tools/check` steps except `py-optional`).
