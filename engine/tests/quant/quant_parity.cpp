@@ -25,7 +25,7 @@
 //
 // usage: quant_parity [--rows N] [--type NAME] [--verbose] [--golden FILE] [--dump-group KEY] [--write-golden FILE] [--regen-check]
 //   --write-golden FILE  write this flavour's golden lines (the reference digests of the linked ggml) to FILE; tests/quant/make_golden.sh uses it
-//   --regen-check        GCC 13.x on x86 only (exit 77 = skipped elsewhere): the linked ggml regenerates this flavour's stored lines byte for byte
+//   --regen-check        GCC 13.x / MSVC 19.4x on x86 with a pinned non-native ggml-cpu contract only (exit 77 = skipped elsewhere): the linked ggml regenerates this flavour's stored lines byte for byte
 // exit 0 = every comparison of the gate leg bit-identical
 #include <cmath>
 #include <cstdint>
@@ -49,6 +49,10 @@
 
 #ifndef STRATA_QUANT_GOLDEN_FILE
 #define STRATA_QUANT_GOLDEN_FILE ""
+#endif
+
+#ifndef STRATA_GGML_NATIVE
+#define STRATA_GGML_NATIVE 0
 #endif
 
 namespace sq = strata::quant;
@@ -122,6 +126,7 @@ constexpr bool kRegenHere = true;
 constexpr bool kRegenHere = false;
 #endif
 #endif
+constexpr bool kGgmlNative = (STRATA_GGML_NATIVE != 0);
 constexpr int kGoldenRows = 24;   // the golden file holds the default --rows
 
 sq::Arith oracle_arith() {
@@ -659,6 +664,10 @@ int main(int argc, char** argv) {
     if (regen_check && !kRegenHere) {
         std::printf("quant_parity --regen-check: SKIPPED: the golden lines are made by GCC 13.x (family gcc) and MSVC 19.4x (family msvc) on x86; this is %s\n",
                     compiler_name().c_str());
+        return 77;
+    }
+    if (regen_check && kGgmlNative) {
+        std::printf("quant_parity --regen-check: SKIPPED: ggml-cpu was built with GGML_NATIVE=ON, which does not match the pinned portable golden contract (configure with -DSTRATA_PORTABLE=ON or -DSTRATA_ISA_FLOOR=avx|none)\n");
         return 77;
     }
     ggml_cpu_init();
