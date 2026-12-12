@@ -242,7 +242,7 @@ const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
 const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
 
-function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
+async function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
   const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
   if (name === 'memory_remember') {
     const out = cognitiveMemoryStore.remember({
@@ -278,7 +278,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
   }
   if (name === 'workspace_search') {
     const blockedFolders = agentTools.profileView().blockedFolders ?? [];
-    const { stats, results } = workspaceIndexManager.searchWorkspace({
+    const { stats, results } = await workspaceIndexManager.searchWorkspace({
       workspacePath: wsPath,
       query: args.query,
       pathFilter: args.path_filter ?? null,
@@ -1317,7 +1317,7 @@ async function api(req, res, path, method, url) {
       ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
       ?? { workspacePath: WORKSPACE };
     try {
-      const out = executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
+      const out = await executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
       return json(res, 200, out);
     } catch (e) {
       return error(res, 400, e.message ?? 'Memory tool failed.');
@@ -1372,7 +1372,7 @@ async function api(req, res, path, method, url) {
     const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     try {
-      const out = workspaceIndexManager.searchWorkspace({
+      const out = await workspaceIndexManager.searchWorkspace({
         workspacePath: wsPath,
         query: body.query,
         pathFilter: body.pathFilter ?? null,
@@ -2300,7 +2300,7 @@ async function api(req, res, path, method, url) {
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
     if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
-      try { workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
+      try { await workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
       try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
     }
     return json(res, 200, { ok: true });
@@ -3121,7 +3121,7 @@ const shutdown = async () => {
   server.closeAllConnections?.();
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
   cognitiveMemoryStore.close();
-  workspaceIndexManager.close();
+  try { await workspaceIndexManager.close(); } catch { /* ignore */ }
   await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };
