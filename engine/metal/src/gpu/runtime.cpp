@@ -28,6 +28,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -36,6 +37,16 @@ namespace strata::gpu {
 namespace {
 
 constexpr int kFlushEvery = 4096;   // dispatches per command buffer before an automatic commit
+
+struct AutoreleaseScope {
+    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+    AutoreleaseScope() = default;
+    ~AutoreleaseScope() {
+        if (pool) pool->release();
+    }
+    AutoreleaseScope(const AutoreleaseScope&) = delete;
+    AutoreleaseScope& operator=(const AutoreleaseScope&) = delete;
+};
 
 struct Alloc {
     MTL::Buffer* buf = nullptr;
@@ -64,8 +75,14 @@ struct Op {
 }  // namespace
 
 struct EventImpl {
-    MTL::SharedEvent* ev = nullptr;   // the recording stream's timeline
+    MTL::SharedEvent* ev = nullptr;   // retained reference to the recording stream's timeline
     uint64_t value = 0;               // 0: never recorded (complete, as a fresh CUDA event)
+    EventImpl() = default;
+    ~EventImpl() {
+        if (ev) ev->release();
+    }
+    EventImpl(const EventImpl&) = delete;
+    EventImpl& operator=(const EventImpl&) = delete;
 };
 
 struct GraphImpl {
@@ -136,26 +153,36 @@ StreamImpl* S(Stream s) {
 }
 
 /// The allocation that holds GPU address `p` (or CPU address `p` of a host allocation), with the offset into it.
-const Alloc* find(const void* p, size_t* off) {
-    Runtime& r = rt();
-    std::lock_guard<std::mutex> lk(r.mu);
+std::optional<Alloc> find_locked(const Runtime& r, const void* p, size_t* off) {
     const uint64_t a = (uint64_t) (uintptr_t) p;
     auto it = r.by_gpu.upper_bound(a);
     if (it != r.by_gpu.begin()) {
         --it;
-        if (a < it->first + it->second.bytes) { *off = a - it->first; return &it->second; }
+        if (a < it->first + it->second.bytes) { *off = a - it->first; return it->second; }
     }
     auto ic = r.by_cpu.upper_bound((uintptr_t) p);
     if (ic != r.by_cpu.begin()) {
         --ic;
-        const Alloc& al = r.by_gpu[ic->second];
-        if ((uintptr_t) p < ic->first + al.bytes) { *off = (uintptr_t) p - ic->first; return &al; }
+        auto ig = r.by_gpu.find(ic->second);
+        if (ig != r.by_gpu.end() && (uintptr_t) p < ic->first + ig->second.bytes) {
+            *off = (uintptr_t) p - ic->first;
+            return ig->second;
+        }
     }
-    return nullptr;
+    return std::nullopt;
 }
 
+std::optional<Alloc> find(const void* p, size_t* off) {
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lk(r.mu);
+    return find_locked(r, p, off);
+}
+
+// The pools below wrap only the calls that create or end Metal objects: encoder() runs on every dispatch, and its
+// common path (the encoder is already open) autoreleases nothing, so it pushes no pool.
 MTL::CommandBuffer* open_cb(StreamImpl* s) {
     if (!s->cb) {
+        AutoreleaseScope pool;
         s->cb = s->q->commandBufferWithUnretainedReferences();
         s->cb->retain();
         ++rt().stats.command_buffers;
@@ -163,14 +190,24 @@ MTL::CommandBuffer* open_cb(StreamImpl* s) {
     return s->cb;
 }
 void end_encoder(StreamImpl* s) {
-    if (s->enc) { s->enc->endEncoding(); s->enc = nullptr; }
+    if (s->enc) {
+        AutoreleaseScope pool;
+        s->enc->endEncoding();
+        s->enc->release();
+        s->enc = nullptr;
+    }
 }
 MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
-    if (!s->enc) s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+    if (!s->enc) {
+        AutoreleaseScope pool;
+        s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+        if (s->enc) s->enc->retain();
+    }
     return s->enc;
 }
 void flush(StreamImpl* s) {
     if (!s->cb) return;
+    AutoreleaseScope pool;
     end_encoder(s);
     s->cb->encodeSignalEvent(s->tl, ++s->submitted);
     s->cb->commit();
@@ -184,7 +221,7 @@ Error wait_value(MTL::SharedEvent* ev, uint64_t v) {
     return kSuccess;
 }
 
-void check_purged(const Alloc* a, const char* what) {
+void check_purged(const std::optional<Alloc>& a, const char* what) {
     if (a && a->purged) {
         std::fprintf(stderr, "strata metal runtime: a %s touches a device allocation of %.1f MB that was given back "
                              "(STRATA_METAL_KEEP_HOST_WEIGHTS=1 keeps it)\n", what, a->bytes / 1e6);
@@ -195,9 +232,10 @@ void check_purged(const Alloc* a, const char* what) {
 }
 
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
+    AutoreleaseScope pool;
     size_t od = 0, os = 0;
-    const Alloc* ad = find(dst, &od);
-    const Alloc* as = find(src, &os);
+    const std::optional<Alloc> ad = find(dst, &od);
+    const std::optional<Alloc> as = find(src, &os);
     check_purged(ad, "copy");
     check_purged(as, "copy");
     if (ad && as) {   // buffer to buffer: a blit, in stream order
@@ -219,8 +257,9 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
 }
 
 Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
+    AutoreleaseScope pool;
     size_t off = 0;
-    const Alloc* a = find(p, &off);
+    const std::optional<Alloc> a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
     check_purged(a, "fill");
     end_encoder(s);
@@ -244,8 +283,14 @@ Error encode_dispatch(StreamImpl* s, const Op& o) {
 }
 
 Error record_event(EventImpl* e, StreamImpl* s) {
+    if (!e) return fail(kErrorInvalidValue);
     flush(s);   // CUDA submits on launch: a recorded event must become complete without a further call
-    e->ev = s->tl;
+    if (e->ev != s->tl) {
+        MTL::SharedEvent* old = e->ev;
+        e->ev = s->tl;
+        if (e->ev) e->ev->retain();
+        if (old) old->release();
+    }
     e->value = s->submitted;
     return kSuccess;
 }
@@ -297,16 +342,21 @@ Error free_alloc(void* p) {
     if (!p) return kSuccess;
     Runtime& r = rt();
     size_t off = 0;
-    const Alloc* a = find(p, &off);
+    const std::optional<Alloc> a = find(p, &off);
     if (!a || off != 0) return fail(kErrorInvalidValue);
     device_synchronize();   // as cudaFree: the GPU is done with it
-    std::lock_guard<std::mutex> lk(r.mu);
-    MTL::Buffer* b = a->buf;
-    const uint64_t g = a->gpu;
-    r.by_cpu.erase((uintptr_t) a->cpu);
-    r.by_gpu.erase(g);
-    r.rs->removeAllocation(b);
-    r.rs->commit();
+    MTL::Buffer* b = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        size_t off2 = 0;
+        const std::optional<Alloc> cur = find_locked(r, p, &off2);
+        if (!cur || off2 != 0 || cur->buf != a->buf) return fail(kErrorInvalidValue);
+        b = cur->buf;
+        r.by_cpu.erase((uintptr_t) cur->cpu);
+        r.by_gpu.erase(cur->gpu);
+        r.rs->removeAllocation(b);
+        r.rs->commit();
+    }
     b->release();
     return kSuccess;
 }
@@ -316,7 +366,7 @@ Error free_alloc(void* p) {
 // ---------------------------------------------------------------------------------------------------- runtime.hpp
 void* host_view(const void* p) {
     size_t off = 0;
-    const Alloc* a = find(p, &off);
+    const std::optional<Alloc> a = find(p, &off);
     return a ? a->cpu + off : nullptr;
 }
 
@@ -380,6 +430,7 @@ Error runtime_version(int* v) { *v = 0; return kSuccess; }
 Error device_can_access_peer(int* v, int, int) { *v = 0; return kSuccess; }
 Error device_enable_peer_access(int, unsigned) { return fail(kErrorUnsupported); }
 Error get_device_properties(DeviceProp* p, int dev) {
+    AutoreleaseScope pool;
     if (dev != 0) return fail(kErrorInvalidValue);
     *p = DeviceProp{};
     MTL::Device* d = rt().dev;
@@ -422,7 +473,7 @@ Error host_register(void* p, size_t bytes, unsigned) {
 Error host_unregister(void* p) { return free_alloc(p); }
 Error host_device_pointer_raw(void** dev, void* host) {
     size_t off = 0;
-    const Alloc* a = find(host, &off);
+    const std::optional<Alloc> a = find(host, &off);
     if (!a) return fail(kErrorInvalidValue);
     *dev = (void*) (uintptr_t) (a->gpu + off);
     return kSuccess;
@@ -517,6 +568,7 @@ Error launch_host_func(Stream st, HostFn fn, void* arg) {
 
 Error event_create(Event* e, unsigned) { *e = new EventImpl; return kSuccess; }
 Error event_destroy(Event e) {
+    if (!e) return kSuccess;
     delete e;
     return kSuccess;
 }
@@ -575,6 +627,7 @@ namespace metal {
 MTL::Device* device() { return rt().dev; }
 
 MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err) {
+    AutoreleaseScope pool;
     Runtime& r = rt();
     const std::string key = std::string(source_name) + "::" + function;
     std::lock_guard<std::mutex> lk(r.mu);
