@@ -19,8 +19,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.mcp import MAX_CONCURRENCY_LIMIT, McpCancelled, McpHub, hub_from_config, settings_from  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, mcp_round_workers, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "serve" / "mcp_fake_server.py")
@@ -325,6 +325,33 @@ class Config(unittest.TestCase):
         with self.assertRaises(SystemExit):
             hub_from_config({}, os.path.join(tempfile.gettempdir(), "strata-no-such-mcp.json"))
 
+    def test_max_concurrency(self):
+        """mcp.max_concurrency reaches the hub (it used to be dropped as an unknown key); unset means 1, sequential."""
+        servers = {"mcp_servers": {"x": {"command": "a"}}}
+        self.assertEqual(hub_from_config(servers).settings["max_concurrency"], 1)
+        self.assertEqual(McpHub({}).settings["max_concurrency"], 1)
+        for value, want in ((1, 1), (4, 4), (4.0, 4), (MAX_CONCURRENCY_LIMIT, MAX_CONCURRENCY_LIMIT)):
+            with self.subTest(value=value):
+                self.assertEqual(settings_from({"mcp": {"max_concurrency": value}}), {"max_concurrency": want})
+                hub = hub_from_config({**servers, "mcp": {"max_concurrency": value}})
+                self.assertEqual(hub.settings["max_concurrency"], want)
+                self.assertIs(type(hub.settings["max_concurrency"]), int)
+        for value in (0, -1, 1.5, MAX_CONCURRENCY_LIMIT + 1, 1000, True, False, "4", None, [2]):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as ctx:
+                hub_from_config({**servers, "mcp": {"max_concurrency": value}})
+            self.assertIn("mcp.max_concurrency", str(ctx.exception))
+
+    def test_round_workers(self):
+        """The pool size: the setting, never more than the round's calls or the limit; anything odd runs sequentially."""
+        self.assertEqual(mcp_round_workers({}, 5), 1)
+        self.assertEqual(mcp_round_workers({"max_concurrency": 1}, 5), 1)
+        self.assertEqual(mcp_round_workers({"max_concurrency": 4}, 8), 4)
+        self.assertEqual(mcp_round_workers({"max_concurrency": 4}, 2), 2)
+        self.assertEqual(mcp_round_workers({"max_concurrency": 4}, 1), 1)
+        self.assertEqual(mcp_round_workers({"max_concurrency": 999}, 999), MAX_CONCURRENCY_LIMIT)
+        for odd in (None, 0, -3, 2.5, True, "8"):
+            self.assertEqual(mcp_round_workers({"max_concurrency": odd}, 8), 1, odd)
+
 
 # ------------------------------------------------------------------------------------------------ the tool loop
 class ToolLoop(unittest.TestCase):
@@ -346,6 +373,16 @@ class ToolLoop(unittest.TestCase):
             self.httpd.server_close()
         self.hub.close()
         del os.environ["FAKE_MCP_LOG"]
+
+    def use_config(self, **mcp):
+        """Replace the hub with one built the way `strata serve` builds it: a run config's mcp_servers and mcp block."""
+        self.hub.close()
+        self.hub = hub_from_config({"mcp_servers": {"fake": stdio(), "broken": stdio("--crash-at-start")},
+                                    "mcp": {"timeout_s": 10, "max_result_chars": 500, "max_rounds": 2, **mcp}})
+        self.hub.start(wait=True)
+
+    def logged(self):
+        return [json.loads(line) for line in Path(self.log.name).read_text().splitlines() if line.strip()]
         os.unlink(self.log.name)
 
     def start(self, *scripts, delay_s=0.0):
@@ -575,8 +612,83 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 1)                # no second round
         self.assertFalse(self.svc.status["busy"])
 
+    def test_default_runs_a_round_sequentially(self):
+        """No mcp.max_concurrency: a round's calls run one after another, each call announced right before its result,
+        exactly as before the setting existed."""
+        self.use_config()
+        self.assertEqual(self.hub.settings["max_concurrency"], 1)
+        script = multi_call_script(("fake__sleep", {"seconds": 0.3}), ("fake__echo", {"text": "second"}),
+                                   ("fake__sleep", {"seconds": 0.3}))
+        self.start(script, "</think>\n\nIn order.")
+        t0 = time.monotonic()
+        code, text = self.post({"strata_mcp": True})
+        elapsed = time.monotonic() - t0
+        self.assertEqual(code, 200, text)
+        self.assertGreaterEqual(elapsed, 0.6, "two 0.3 s sleeps ran at the same time")
+        mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
+        self.assertEqual([m["event"] for m in mcp],
+                         ["start", "start", "start", "call", "result", "call", "result", "call", "result"])
+        ids = [m["id"] for m in mcp if m["event"] == "start"]
+        self.assertEqual([m["id"] for m in mcp if m["event"] in ("call", "result")],
+                         [ids[0], ids[0], ids[1], ids[1], ids[2], ids[2]])
+        self.assertEqual([e["call"] for e in self.logged() if "call" in e], ["sleep", "echo", "sleep"])
+        second = self.engine.prompt_text(1)
+        self.assertLess(second.index("<tool_response>\nslept\n</tool_response>"),
+                        second.index("<tool_response>\nsecond\n</tool_response>"))
+
+    def test_default_stop_skips_the_rest_of_the_round(self):
+        """No mcp.max_concurrency: Stop during the first of two calls cancels it and the second never starts."""
+        self.use_config()
+        self.start(multi_call_script(("fake__sleep", {"seconds": 8}), ("fake__echo", {"text": "never"})),
+                   "</think>\n\nnever")
+        body = {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True, "strata_mcp": True}
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        r = urllib.request.urlopen(req, timeout=30)
+        calls = 0
+        for raw in r:
+            calls += b'"event": "call"' in raw
+            if calls:
+                break
+        r.close()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 6 and not any("cancelled" in e for e in self.logged()):
+            time.sleep(0.1)
+        self.assertTrue(any("cancelled" in e for e in self.logged()))
+        time.sleep(0.5)
+        self.assertEqual([e["call"] for e in self.logged() if "call" in e], ["sleep"])
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertFalse(self.svc.status["busy"])
+
+    def test_parallel_errors_keep_their_place(self):
+        """mcp.max_concurrency 4: failing tools give error results in their own place while the other calls succeed;
+        the model reads all of them in call order and the turn goes on."""
+        self.use_config(max_concurrency=4)
+        script = multi_call_script(("fake__sleep", {"seconds": 0.3}), ("fake__fail", {}),
+                                   ("fake__fail", {}), ("fake__echo", {"text": "fine"}))
+        self.start(script, "</think>\n\nMixed.")
+        code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        cs = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in cs if "strata_mcp" in c]
+        call_ids = [m["id"] for m in mcp if m["event"] == "call"]
+        results = {m["id"]: m for m in mcp if m["event"] == "result"}
+        self.assertEqual(len(call_ids), 4)
+        self.assertEqual([results[i]["ok"] for i in call_ids], [True, False, False, True])
+        self.assertIn("failed on purpose", results[call_ids[1]]["text"])
+        self.assertIn("failed on purpose", results[call_ids[2]]["text"])
+        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
+        second = self.engine.prompt_text(1)
+        self.assertEqual(second.count("<tool_response>\nerror: it failed on purpose"), 2)
+        order = [second.index("<tool_response>\nslept"), second.index("<tool_response>\nerror: it failed on purpose"),
+                 second.rindex("<tool_response>\nerror: it failed on purpose"), second.index("<tool_response>\nfine")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("Mixed.", "".join(c["choices"][0]["delta"].get("content") or "" for c in cs))
+
     def test_parallel_tool_calls_speedup_stdio_and_http(self):
-        """Eight 0.25 s calls in one round run concurrently (well under sequential ~2.0 s) on stdio and HTTP."""
+        """mcp.max_concurrency 8: eight 0.25 s calls in one round run concurrently (well under sequential ~2.0 s) on
+        stdio and HTTP."""
+        self.use_config(max_concurrency=8)
         script = multi_call_script(*[("fake__sleep", {"seconds": 0.25}) for _ in range(8)])
         self.start(script, "</think>\n\nAll eight finished.")
         t0 = time.monotonic()
@@ -592,8 +704,9 @@ class ToolLoop(unittest.TestCase):
 
         # Also verify Streamable HTTP transport runs the 8 calls in parallel.
         http_mcp = fake.http_server(0)
-        http_hub = McpHub({"web": {"url": f"http://127.0.0.1:{http_mcp.server_address[1]}/mcp"}},
-                          {"timeout_s": 10, "max_result_chars": 500, "max_rounds": 2})
+        http_hub = hub_from_config({"mcp_servers": {"web": {"url": f"http://127.0.0.1:{http_mcp.server_address[1]}/mcp"}},
+                                    "mcp": {"timeout_s": 10, "max_result_chars": 500, "max_rounds": 2,
+                                            "max_concurrency": 8}})
         http_hub.start(wait=True)
         http_srv = None
         try:
@@ -626,7 +739,9 @@ class ToolLoop(unittest.TestCase):
             http_mcp.server_close()
 
     def test_parallel_tool_results_preserve_call_order(self):
-        """Fast calls finish and stream their result first, while the model sees <tool_response> in original call order."""
+        """mcp.max_concurrency 3: fast calls finish and stream their result first, while the model sees
+        <tool_response> in original call order."""
+        self.use_config(max_concurrency=3)
         script = multi_call_script(
             ("fake__sleep", {"seconds": 0.35}),
             ("fake__echo", {"text": "fast-second"}),
@@ -652,8 +767,9 @@ class ToolLoop(unittest.TestCase):
         self.assertLess(pos_echo, pos_add)
 
     def test_stop_during_parallel_tools(self):
-        """Closing SSE during parallel slow calls cancels active calls, skips queued ones, and stops the loop."""
-        self.hub.settings["max_concurrency"] = 2
+        """mcp.max_concurrency 2: closing SSE during parallel slow calls cancels active calls, skips queued ones, and
+        stops the loop."""
+        self.use_config(max_concurrency=2)
         script = multi_call_script(*[("fake__sleep", {"seconds": 8}) for _ in range(4)])
         self.start(script, "</think>\n\nnever")
         body = {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True, "strata_mcp": True}
@@ -692,7 +808,9 @@ class ToolLoop(unittest.TestCase):
         self.assertFalse(self.svc.status["busy"])
 
     def test_parallel_heartbeat_and_event_ids(self):
-        """Slow parallel tools emit : keep-alive comments and match start/call/result IDs in stream & non-stream."""
+        """mcp.max_concurrency 2: slow parallel tools emit : keep-alive comments and match start/call/result IDs in
+        stream & non-stream."""
+        self.use_config(max_concurrency=2)
         script = multi_call_script(
             ("fake__sleep", {"seconds": 1.35}),
             ("fake__sleep", {"seconds": 1.35}),
