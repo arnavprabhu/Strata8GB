@@ -5,7 +5,7 @@
     {
       "name": "cpu-check",
       "displayName": "CPU check build (no GPU, no network)",
-      "description": "The fast check: the CPU-only engine pieces and every test that needs no GPU and no model, the conversation cache and park pool tests included. STRATA_NATIVE_EXPERTS=OFF, so ggml is not needed. tools/check runs this preset.",
+      "description": "The minimal CPU check: the CPU-only engine pieces and every test that needs no GPU and no model, the conversation cache and park pool tests included. STRATA_NATIVE_EXPERTS=OFF, so ggml is not needed.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
@@ -18,7 +18,7 @@
     {
       "name": "cpu-check-native",
       "displayName": "CPU check build with the native expert tests",
-      "description": "As cpu-check plus the native (IQ) expert kernels and their tests. The ggml oracle is the vendored third_party/strata-ggml (no download); -DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout> replaces it (tests only).",
+      "description": "As cpu-check plus the native (IQ) expert kernels and their tests. The ggml oracle is the vendored third_party/strata-ggml (no download); -DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout> replaces it (tests only). tools/check runs this preset.",
       "inherits": "cpu-check",
       "cacheVariables": {
         "STRATA_NATIVE_EXPERTS": "ON",
@@ -74,6 +74,34 @@
       }
     },
     {
+      "name": "cuda-test",
+      "displayName": "CUDA test build (all CUDA and GPU engine tests)",
+      "description": "As cuda-compile with STRATA_BUILD_TESTS=ON so all CUDA, GPU engine, and host-guard tests compile and register with CTest. Host guards run without a GPU via ctest --preset cuda-test-host.",
+      "inherits": "cuda-compile",
+      "cacheVariables": {
+        "STRATA_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "q4lite-sm89-check",
+      "displayName": "Qwen4 q4_lite sm_89 build + CUDA spill guard (no GPU needed)",
+      "description": "Builds the q4_lite sm_89 CUDA engine, registers cuda_spill_guard and builds q4_8gb_budget_parity_test, without the full GPU test targets. Run from engine/: cmake --preset, cmake --build --preset and ctest --preset read this file from the working directory.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_Q6K_EXPERTS": "ON",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_CUDA_SPILL_GUARD": "ON",
+        "STRATA_Q4_8GB_PARITY_TEST": "ON"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -87,6 +115,15 @@
         "STRATA_PORTABLE": "ON",
         "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1201"
       }
+    },
+    {
+      "name": "hip-test",
+      "displayName": "HIP test build (all HIP and GPU engine tests)",
+      "description": "As hip-compile with STRATA_BUILD_TESTS=ON so all HIP, GPU engine, and host-guard tests compile and register with CTest. Host guards run without a GPU via ctest --preset hip-test-host.",
+      "inherits": "hip-compile",
+      "cacheVariables": {
+        "STRATA_BUILD_TESTS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -95,7 +132,10 @@
     { "name": "cpu-tsan", "configurePreset": "cpu-tsan", "jobs": 0 },
     { "name": "cpu-asan-ubsan", "configurePreset": "cpu-asan-ubsan", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
-    { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
+    { "name": "cuda-test", "configurePreset": "cuda-test", "jobs": 0 },
+    { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata", "q4_8gb_budget_parity_test"], "jobs": 0 },
+    { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "hip-test", "configurePreset": "hip-test", "jobs": 0 }
   ],
   "testPresets": [
     {
@@ -108,6 +148,37 @@
       "name": "cpu-check-native",
       "configurePreset": "cpu-check-native",
       "inherits": "cpu-check"
+    },
+    {
+      "name": "cuda-test",
+      "configurePreset": "cuda-test",
+      "output": { "outputOnFailure": true, "shortProgress": true },
+      "execution": { "timeout": 300, "noTestsAction": "error", "jobs": 4 }
+    },
+    {
+      "name": "cuda-test-host",
+      "configurePreset": "cuda-test",
+      "inherits": "cuda-test",
+      "filter": { "include": { "label": "^host-guard$" } }
+    },
+    {
+      "name": "hip-test",
+      "configurePreset": "hip-test",
+      "output": { "outputOnFailure": true, "shortProgress": true },
+      "execution": { "timeout": 300, "noTestsAction": "error", "jobs": 4 }
+    },
+    {
+      "name": "hip-test-host",
+      "configurePreset": "hip-test",
+      "inherits": "hip-test",
+      "filter": { "include": { "label": "^host-guard$" } }
+    },
+    {
+      "name": "q4lite-sm89-check",
+      "configurePreset": "q4lite-sm89-check",
+      "filter": { "include": { "name": "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test" } },
+      "output": { "outputOnFailure": true, "shortProgress": true },
+      "execution": { "timeout": 600, "noTestsAction": "error" }
     },
     {
       "name": "cpu-tsan",
