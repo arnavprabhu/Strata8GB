@@ -48,20 +48,27 @@ struct Call {
 };
 struct StepLog {
     int D = -1;
-    Call mtp;      // the first MTP call (the fix rows, then x)
-    Call verify;   // the verify window [x, d1 .. dD]
+    bool staged = true;   // false: the merged guard returned before the first staging
+    Call mtp;             // the first MTP call (the fix rows, then x)
+    Call verify;          // the verify window [x, d1 .. dD]
 };
 
 // The pinned-staging order of Engine::spec_step (src/qwen35/q36_engine.cu): the first MTP call stages its tokens in
 // hpin[16..] and its position in hpin[1]; the verify window restages the same words.  `drain` applies the engine's
-// zero-draft synchronize (mtp_verify_staging_needs_drain); false is the order before the fix.
+// zero-draft synchronize (mtp_verify_staging_needs_drain); false is the order before the fix.  `guard` models the
+// merged early return before the clamps and the staging (pos >= ctx).
 StepLog spec_step_model(int32_t x_tok, const std::vector<int32_t>& fix, int D, int64_t pos, int64_t ctx, bool hybrid,
-                        bool drain) {
+                        bool drain, bool guard = false) {
     constexpr int kVerify = 8, kRebalanceEvery = 32;
     int32_t hpin[64] = {};
     int32_t tok_m[kVerify] = {}, pos0_m = 0, pick_m = 0, tok[kVerify] = {}, pos0 = 0;
     DeferredStream st;
     StepLog log;
+    if (guard && pos >= ctx) {   // the #46 repick parameter does not change this: nothing runs at or past ctx
+        log.D = 0;
+        log.staged = false;
+        return log;
+    }
     D = clamp_mtp_drafts(D, pos, ctx, kVerify);
     if (hybrid) D = clamp_mtp_drafts_hybrid(D, pos, kRebalanceEvery);
     log.D = D;
@@ -196,6 +203,20 @@ int main() {
     {
         const StepLog ok = spec_step_model(7, {}, 3, 255, 256, false, true);
         check(ok.D == 0 && ok.mtp.pos0 == 255 && same(ok.mtp.toks, {7}), "no fix: MTP row x at 255");
+    }
+
+    // The merged spec_step's #32 guard runs beside #46's repick parameter: at pos >= ctx it returns 0 before the clamps,
+    // the staging and any host verification, so no MTP row or verify window is written at or past ctx.
+    {
+        for (int64_t pos : {256, 300}) {
+            const StepLog guarded = spec_step_model(13, {11, 12}, 3, pos, 256, false, true, true);
+            check(guarded.D == 0 && !guarded.staged, "merged guard: at or past ctx the step returns 0 before staging");
+            check(guarded.mtp.pos0 == -1 && guarded.verify.pos0 == -1,
+                  "merged guard: no MTP row and no verify window at or past ctx");
+        }
+        const StepLog merged = spec_step_model(13, {11, 12}, 3, 255, 256, false, true, true);
+        check(merged.D == 0 && merged.staged && merged.mtp.pos0 == 253 && same(merged.mtp.toks, {11, 12, 13}),
+              "merged guard: inside ctx the clamped zero-draft step still replays the fix rows");
     }
 
     // With drafts nothing changes: the first read-back drains the copies before the staging is reused.

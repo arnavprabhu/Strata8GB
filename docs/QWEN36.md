@@ -69,7 +69,13 @@ slower read. The default is one decode window per chunk.
 
 **MTP drafts.** A request that has the engine to itself keeps its MTP drafts. With several requests the batch window has
 no drafts unless `--batch-mtp` is in the config's `args` (opt-in). Each slot's window then also carries the proposal its
-MTP block made, one per slot, up to the rows to spare in the 8-row window.
+MTP block made, one per slot, up to the rows to spare in the 8-row window. By default, sampled (`temperature > 0`) and
+penalized requests decode one token at a time without drafts. Setting `STRATA_Q36_MTP_SAMPLED=1` (opt-in) enables MTP
+drafts for both single-request (`--mtp N`) and batch (`--batch-mtp`) serving while preserving exact host-verified
+output distributions: single-request decoding verifies each row against host logits and the rolling reply history
+(penalized greedy when `temperature <= 0`, exact speculative rejection sampling via `spec_row()` when `temperature > 0`),
+and batch `--batch-mtp` verifies row `r0` on the host and samples the accepted bonus token at row `r0 + 1` with the
+updated reply history. Unpenalized greedy requests stay on the zero-copy GPU argmax path either way.
 
 **What a slot costs.** Each slot keeps its own cache in VRAM: 1.5 GB at a context of 32K (fp32 keys and values of the 10
 attention layers and the MTP block, 45 KB per token) and 0.07 GB of recurrent state. Setup writes the context for one
@@ -131,7 +137,7 @@ More numbers are in [History](#history--older-measurements).
 ## Limits
 
 - Eight slots at most (the window holds 8 rows). `--batch-mtp` shares those rows between slots and proposals.
-- A sampling request in a batch decodes one token per window without proposals.
+- By default, a sampling or penalized request decodes one token per window without proposals; set `STRATA_Q36_MTP_SAMPLED=1` to enable exact host-verified MTP drafts for single-request and `--batch-mtp` serving.
 - `logit_bias` is not available on this engine path. The server refuses a request that has it (as it does with
   `--batch` for Flash-Next).
 - A slot that stopped being alone goes back to the solo path only through the server's own hand-over. The MTP block's

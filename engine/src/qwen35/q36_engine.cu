@@ -4707,7 +4707,7 @@ struct Engine {
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+                  const std::atomic<bool>* cancel = nullptr, const std::function<int32_t(int)>* repick = nullptr) {
         if (pos >= ctx) {
             drafts.clear();
             return 0;
@@ -4772,7 +4772,15 @@ struct Engine {
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         int a = 0;
-        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+        if (repick != nullptr) {   // host verification (penalized greedy or exact speculative sampling): row r follows x, d0 .. d_{r-1}
+            for (;;) {
+                hpin[2 + a] = (*repick)(a);
+                if (a == D || hpin[2 + a] != drafts[(size_t) a]) break;
+                ++a;
+            }
+        } else {
+            while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+        }
         if (cancel != nullptr && cancel->load()) a = 0;
         for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
         commit(a + 1);
@@ -5374,37 +5382,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
 }
 
 // ------------------------------------------------------------------------------------------------ sampling
+using strata::qwen35::Dist;
 using strata::qwen35::Sampling;
-
-int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
-    strata::qwen35::apply_penalties(lg, s, hist);
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-    idx.resize((size_t) kk);
-    std::vector<double> p(idx.size());
-    const double mx = lg[(size_t) idx[0]];
-    double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) idx[i]] - mx) / s.temperature));
-    size_t keep = idx.size();
-    double cum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        if (p[i] / sum < s.min_p * (p[0] / sum)) { keep = i; break; }
-        cum += p[i] / sum;
-        if (cum >= s.top_p) { keep = i + 1; break; }
-    }
-    keep = std::max<size_t>(1, keep);
-    double tot = 0;
-    for (size_t i = 0; i < keep; ++i) tot += p[i];
-    std::uniform_real_distribution<double> u(0.0, tot);
-    double r = u(rng);
-    for (size_t i = 0; i < keep; ++i) {
-        if ((r -= p[i]) <= 0) return idx[i];
-    }
-    return idx[keep - 1];
-}
+using strata::qwen35::apply_penalties;
+using strata::qwen35::sample;
+using strata::qwen35::spec_row;
 
 std::vector<int32_t> parse_ids(const char* s) {
     std::vector<int32_t> v;
@@ -5637,7 +5619,14 @@ struct Serve {
             bool done = false;
             int y = y0;
             for (int j = 0; j < rows_kept; ++j) {
-                if (j == 1) y = E.rows_pick[r0 + 1];
+                if (j == 1) {
+                    if (sl.smp.needs_logits()) {
+                        E.host_logits_row(r0 + 1, lg);
+                        y = sample(lg, sl.smp, sl.hist, sl.rng);
+                    } else {
+                        y = E.rows_pick[r0 + 1];
+                    }
+                }
                 ss.live.push_back(fed[j]);
                 std::printf("BT %d %d\n", b, y);
                 ++sl.produced;
@@ -5980,11 +5969,32 @@ struct Serve {
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
-        // text); sampled ones, and requests beside others, one token at a time
-        // (STRATA_Q36_MTP_SAMPLED=1: opt-in toggle allowing sampled requests to utilize MTP speculative drafting)
+        // text); sampled / penalized ones, and requests beside others, one token at a time unless STRATA_Q36_MTP_SAMPLED=1
+        // (opt-in: penalized greedy verifies each row on host; temperature > 0 uses exact speculative rejection sampling)
         static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
         const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
-        std::vector<int32_t> fix, drafts;
+        std::vector<int32_t> fix, drafts, spec_h;
+        Dist spec_dist;
+        // penalized greedy (temperature <= 0 with penalties): row r follows x and drafts 0 .. r - 1
+        const std::function<int32_t(int)> repick_g = [&](int r) -> int32_t {
+            if (r == 0) {
+                spec_h = hist;
+                spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+            }
+            E.host_logits_row(r, lg);
+            apply_penalties(lg, smp, spec_h.data(), hist.size() + (size_t) r);
+            return (int32_t) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+        };
+        // sampled (temperature > 0): exact speculative sampling; row r returns draft[r] iff accepted, else replacement, or bonus at r == D
+        const std::function<int32_t(int)> repick_s = [&](int r) -> int32_t {
+            if (r == 0) {
+                spec_h = hist;
+                spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+            }
+            E.host_logits_row(r, lg);
+            return (int32_t) spec_row(lg, smp, spec_h.data(), hist.size() + (size_t) r,
+                                      r < (int) drafts.size() ? drafts[(size_t) r] : -1, rng, spec_dist);
+        };
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
@@ -6041,7 +6051,9 @@ struct Serve {
             if (!emit(nx)) break;
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const std::function<int32_t(int)>* repick =
+                    !smp.needs_logits() ? nullptr : smp.temperature > 0.f ? &repick_s : &repick_g;
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, repick);
                 offered += E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
