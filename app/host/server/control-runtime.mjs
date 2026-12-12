@@ -147,6 +147,16 @@ const BOOT = {
   pictures: 'import os,sys;sys.path.insert(0,os.getcwd());from strata_control import pictures;sys.exit(pictures.main(sys.argv[1:]))',
 };
 
+const isAlreadyExited = err => err?.code === 'ESRCH';
+const killChild = (child, sig, context) => {
+  try {
+    if (sig === undefined) child.kill();
+    else child.kill(sig);
+  } catch (err) {
+    if (!isAlreadyExited(err)) console.error(`[strata control] ${context} failed:`, err?.message ?? err);
+  }
+};
+
 /** Run one CLI command of Control (or, with `boot`, one of its modules). Resolves { code, json, text, stderr }; rejects only if it cannot start or times out. */
 export function runCli(control, args, { env = process.env, timeoutMs = 60_000, spawnProcess = spawn, components, acquire = false, onLine = null, signal = null, boot = null, track = null } = {}) {
   return new Promise((resolveRun, reject) => {
@@ -154,15 +164,15 @@ export function runCli(control, args, { env = process.env, timeoutMs = 60_000, s
       cwd: control.dir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
       env: controlEnvironment(control, { env, acquire, ...(components ? { components } : {}) }),
     });
-    if (track) { try { track(child); } catch { /* a tracker must not break a call */ } }
+    if (track) { try { track(child); } catch (err) { console.error('[strata control] child tracker failed:', err?.message ?? err); } }
     if (signal) {
-      if (signal.aborted) { try { child.kill(); } catch { /* gone */ } }
-      else signal.addEventListener('abort', () => { try { child.kill(); } catch { /* gone */ } }, { once: true });
+      if (signal.aborted) killChild(child, undefined, 'abort kill');
+      else signal.addEventListener('abort', () => killChild(child, undefined, 'abort kill'), { once: true });
     }
     let out = '', err = '', done = false, pending = '';
     const finish = (fn, value) => { if (done) return; done = true; clearTimeout(alarm); fn(value); };
     const alarm = setTimeout(() => {
-      try { child.kill(); } catch { /* already gone */ }
+      killChild(child, undefined, 'timeout kill');
       finish(reject, new ControlError(`Strata Control did not answer within ${Math.round(timeoutMs / 1000)} s (${args.slice(0, 2).join(' ')}).`, { code: 'control_timeout' }));
     }, timeoutMs);
     child.stdout.on('data', c => {
@@ -214,9 +224,17 @@ export function endChild(child) {
   try {
     if (process.platform === 'win32' && child.pid) { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 10_000 }); return; }
     child.kill('SIGTERM');
-    const later = setTimeout(() => { try { if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL'); } catch { /* gone */ } }, 2000);
+    const later = setTimeout(() => {
+      try {
+        if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
+      } catch (err) {
+        if (!isAlreadyExited(err)) console.error('[strata control] SIGKILL child failed:', err?.message ?? err);
+      }
+    }, 2000);
     later.unref?.();
-  } catch { /* already gone */ }
+  } catch (err) {
+    if (!isAlreadyExited(err)) console.error('[strata control] endChild failed:', err?.message ?? err);
+  }
 }
 
 /** Operations the app uses. `run` is injectable so the host's tests need no Python; `log` (a line writer) makes every call write its start, its end and how long it took. */

@@ -1,7 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
-#include "strata/core/dflash2_draft_plan.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/core/geometry.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -698,10 +698,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        const int eff_draft = [&] {
-            static const int cap = [] { const char* e = std::getenv("STRATA_DF2_MAX_DRAFTS"); return e ? std::atoi(e) : 0; }();
-            return dflash2_effective_drafts(ndraft_, cap, tree_mode_);
-        }();
+        const int eff_draft = effective_drafts();
         native_quantize_q8_1(fn_ + N_, xq_, N_, eff_draft, cs);   // rows 1..eff_draft, the head's format
         df2_quant_rows(fn_ + N_, N_, eff_draft, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
@@ -937,6 +934,10 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     n_catchup_rows += replayed;
     ms_catchup += ms_since(t0);
     return true;
+}
+
+int Dflash2Drafter::effective_drafts() const {
+    return dflash2_effective_drafts(ndraft_, tree_mode_, dflash2_env_max_drafts());
 }
 
 void Dflash2Drafter::set_max_drafts(int n) {
@@ -1468,7 +1469,10 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
-    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    for (int i = 0; i < kDrafts; ++i) {
+        ((volatile int32_t*) h_out_)[i] = -1;
+        ((volatile float*) h_out_)[16 + i] = 0.0f;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
@@ -1487,6 +1491,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;
     launch_n_ = n_new;
+    launch_eff_draft_ = effective_drafts();
     launch_pos0_ = pos0;
     launched_ = true;
     return true;
@@ -1497,15 +1502,15 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     launched_ = false;
     const OnDevice on_device(device_);
     const int n_new = launch_n_;
+    const int eff_draft = launch_eff_draft_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
-    for (int i = 0; i < kDrafts; ++i) {
-        const bool made = i < ndraft_;
-        drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
-        if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
-    }
+    dflash2_mask_outputs(kDrafts, eff_draft,
+                         reinterpret_cast<const volatile int32_t*>(h_out_),
+                         reinterpret_cast<const volatile float*>(h_out_) + 16,
+                         drafts, probs);
     if (timing_) {
         float ms = 0;
         if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;

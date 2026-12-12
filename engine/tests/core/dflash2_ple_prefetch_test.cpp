@@ -1,5 +1,5 @@
-// tests/core/dflash2_draft_plan_test.cpp - CPU unit tests for STRATA_DF2_MAX_DRAFTS clamping and DFlash2 PLE window selection.
-#include "strata/core/dflash2_draft_plan.hpp"
+// tests/core/dflash2_ple_prefetch_test.cpp - CPU unit tests for DFlash2 PLE prefetch window selection.
+#include "strata/core/dflash2_ple_prefetch.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -16,26 +16,6 @@ int g_fails = 0;
             ++g_fails;                                                                 \
         }                                                                              \
     } while (0)
-
-void test_effective_drafts_clamping() {
-    // Unset / non-positive caps preserve full ndraft.
-    CHECK(dflash2_effective_drafts(7, 0, false) == 7);
-    CHECK(dflash2_effective_drafts(7, -3, false) == 7);
-
-    // Valid cap below ndraft clamps on non-tree runs.
-    CHECK(dflash2_effective_drafts(7, 1, false) == 1);
-    CHECK(dflash2_effective_drafts(7, 3, false) == 3);
-    CHECK(dflash2_effective_drafts(7, 6, false) == 6);
-
-    // Cap >= ndraft leaves ndraft unchanged.
-    CHECK(dflash2_effective_drafts(7, 7, false) == 7);
-    CHECK(dflash2_effective_drafts(7, 16, false) == 7);
-
-    // Tree mode ignores STRATA_DF2_MAX_DRAFTS completely.
-    CHECK(dflash2_effective_drafts(7, 1, true) == 7);
-    CHECK(dflash2_effective_drafts(7, 3, true) == 7);
-    CHECK(dflash2_effective_drafts(7, 0, true) == 7);
-}
 
 void test_ple_prefetch_window_selection() {
     // Chain-product draft_conf mode (takes precedence over spec_min_p).
@@ -68,8 +48,7 @@ void test_ple_prefetch_window_selection() {
 }  // namespace
 
 int main() {
-    test_effective_drafts_clamping();
     test_ple_prefetch_window_selection();
-    if (g_fails == 0) std::printf("dflash2_draft_plan_test: ok\n");
+    if (g_fails == 0) std::printf("dflash2_ple_prefetch_test: ok\n");
     return g_fails == 0 ? 0 : 1;
 }

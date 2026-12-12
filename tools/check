@@ -24,7 +24,7 @@ it is never reported as a pass.  The exit code is 1 when anything failed or time
     python tools/check --only cmake-cpu,py-tools
     python tools/check --skip host-build --json result.json
     python tools/check --list
-Backend, model and browser tests are separate commands (this fork's CPU CI workflow is .github/workflows/fork-ci.yml); they are not part of this one.
+Backend, model and browser tests are separate commands (see the CI workflows in .github/workflows); they are not part of this one.
 """
 import argparse
 import glob

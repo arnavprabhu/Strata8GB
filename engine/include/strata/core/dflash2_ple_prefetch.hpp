@@ -1,16 +1,10 @@
-// include/strata/core/dflash2_draft_plan.hpp - pure CPU-testable helpers for DFlash2 draft trimming and PLE prefetch window selection.
+// include/strata/core/dflash2_ple_prefetch.hpp - pure CPU-testable helper for the DFlash2 PLE prefetch window.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 
 namespace strata::core {
-
-/// Effective DFlash2 draft count after applying opt-in STRATA_DF2_MAX_DRAFTS clamping on non-tree runs.
-/// Tree mode always preserves the full `ndraft` count; non-positive caps or caps >= `ndraft` leave `ndraft` unchanged.
-inline constexpr int dflash2_effective_drafts(int ndraft, int max_drafts_cap, bool tree_mode) {
-    return (!tree_mode && max_drafts_cap >= 1 && max_drafts_cap < ndraft) ? max_drafts_cap : ndraft;
-}
 
 /// Number of drafted tokens (after the anchor token) whose PLE rows should be prefetched for the next verify window.
 /// Matches choose_window(): when `draft_conf > 0`, stops once the cumulative chain product drops below `draft_conf`;

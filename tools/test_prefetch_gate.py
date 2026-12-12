@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -154,6 +155,10 @@ def run_prefetch_gate(source: Path = DEFAULT_SOURCE) -> int:
 
 
 def test_prefetch_gate():
+    import pytest
+    compiler = os.environ.get('CXX', 'c++')
+    if shutil.which(compiler) is None:
+        pytest.skip(f'{compiler} not found; the prefetch gate test compiles a helper')
     assert run_prefetch_gate(DEFAULT_SOURCE) == 0
 
 

@@ -112,11 +112,16 @@ class OpenAIPictures(unittest.TestCase):
             self.assertIn("<tools>", prompt)
             self.assertTrue(prompt.endswith("<think>"))
 
-    def test_an_http_url_is_fetched(self):
+    def test_an_http_url_to_this_computer_is_refused_unfetched(self):
+        """#16: an image URL must resolve to global addresses only, so a link to 127.0.0.1 is a 400 before any
+        connection, on this engine's path too.  (A public URL is fetched: ImageSources in test_server.py, with the
+        resolver patched, since a test cannot reach the internet.)"""
         png = _make_png_bytes()
+        hits = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                hits.append(self.path)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/png")
                 self.send_header("Content-Length", str(len(png)))
@@ -131,9 +136,10 @@ class OpenAIPictures(unittest.TestCase):
             url = f"http://127.0.0.1:{srv.server_address[1]}/cat.png"
             with tempfile.TemporaryDirectory() as td, vision_harness(td) as h:
                 body = {"max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": "x"}]}]}
-                r = post_json(f"{h.base}/v1/chat/completions", body)
-                self.assertEqual(len(image_keys(h)), 1)
-                self.assertGreaterEqual(r["usage"]["prompt_tokens"], IMAGE_TOKENS)
+                code, err = post_error(f"{h.base}/v1/chat/completions", body)
+                self.assertEqual(code, 400, err)
+                self.assertEqual(err["error"]["message"], "the image URL is not allowed")
+            self.assertEqual(hits, [])
         finally:
             srv.shutdown()
 
