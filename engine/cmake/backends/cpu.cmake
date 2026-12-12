@@ -674,5 +674,27 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
+
+  if(NOT TARGET ple_reader_test)
+    # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
+    add_executable(ple_reader_test
+      src/ngram/ple_reader_test.cpp
+      src/kernels/ngram.cpp
+      src/ngram/ple_reader.cpp
+      src/platform/direct_file.cpp
+      src/platform/memory.cpp
+      src/artifact/dequant.cpp)
+    if(STRATA_ISA_FLOOR STREQUAL "avx")
+      if(MSVC)
+        set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+      else()
+        set_source_files_properties(src/kernels/ngram.cpp PROPERTIES
+                                    COMPILE_OPTIONS "-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+      endif()
+    endif()
+    target_link_libraries(ple_reader_test PRIVATE strata_artifact Threads::Threads)
+    add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+    set_tests_properties(ple_reader_selftest PROPERTIES TIMEOUT 600)
+  endif()
 endif()
 endmacro()
