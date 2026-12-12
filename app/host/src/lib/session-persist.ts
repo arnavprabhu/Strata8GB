@@ -121,15 +121,35 @@ export class TransportError extends Error {
   constructor(message: string, readonly status: number, readonly code: string | undefined, readonly network = false) { super(message); this.name = 'TransportError'; }
 }
 
-export interface HostChatEntry { id: string; rev: number; createdAt?: string | null; updatedAt?: string | null }
+export interface HostChatEntry {
+  id: string;
+  rev: number;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  bytes?: number;
+  title?: string;
+  defaultTitle?: boolean;
+  workspace?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  archivedAt?: string | null;
+  lastReadAt?: string | null;
+  messageCount?: number;
+  lastMessagePreview?: string;
+  hasRunningLoop?: boolean;
+  hasActiveTimeSkip?: boolean;
+  hasPendingReply?: boolean;
+}
 
 /** What the page asks of the host about chats (chat-sync.ts makes the real one; a test passes a fake). */
 export interface ChatTransport {
   list(): Promise<{ chats: HostChatEntry[]; damaged?: string[]; newer?: string[] }>;
   get(id: string): Promise<{ rev: number; session: Session } | null>;
   put(id: string, text: string, baseRev: number | null, opts?: { durable?: boolean }): Promise<{ rev: number; conflict: boolean }>;
-  remove(id: string): Promise<void>;
+  /** `baseRev` is the revision this window saw: the host refuses the removal if another window saved a newer copy since. */
+  remove(id: string, baseRev?: number | null): Promise<void>;
   importMany(sessions: Session[]): Promise<{ imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] }>;
+  search?(query: string, signal?: AbortSignal): Promise<{ ids: string[] }>;
 }
 
 export type FailureReason = 'disk-full' | 'permission' | 'offline' | 'other';
@@ -156,6 +176,12 @@ export function failureReason(error: unknown): FailureReason {
     if (e.code === 'permission' || e.status === 403) return 'permission';
   }
   return 'other';
+}
+
+/** A removal the host refused because another window saved a newer copy since this page last saw it. */
+function staleRevision(error: unknown): boolean {
+  const e = error as Partial<TransportError> | null;
+  return !!e && e.name === 'TransportError' && e.status === 409 && e.code === 'stale-rev';
 }
 
 export interface SessionWriterOptions {
@@ -245,6 +271,11 @@ export function createSessionWriter(options: SessionWriterOptions) {
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let pending: Session[] | null = null;
   let lastSessions: Session[] = [];
+  // The chats that were stubs when each list was scheduled. A list is a snapshot: a stub in it keeps its empty messages even after the
+  // chat is loaded (or arrives from another window) while the list waits, so the snapshot's stubs are never written, whatever the stub
+  // set says by the time it is sent. Only takeRemote takes a chat out of them: it puts the whole chat in place of the stub in those lists.
+  let pendingStubs = new Set<string>();
+  let lastStubs = new Set<string>();
   let running: Promise<SaveResult> | null = null;
   let rerun = false;
   let rerunDurable = false;
@@ -256,6 +287,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const sent = new Map<string, SessionFingerprint>();
   const revs = new Map<string, number>(options.known ?? []);
   const known = new Set<string>(revs.keys());
+  const stubs = new Set<string>();
   const failedIds = new Set<string>();
   // Chats another window changed (or removed) while a pass was writing: that pass's list is older than them, so it leaves them alone.
   const remoteDuringPass = new Set<string>();
@@ -272,33 +304,52 @@ export function createSessionWriter(options: SessionWriterOptions) {
 
   async function pass(durable = true): Promise<SaveResult> {
     const queued = pending;
+    const frozen = pendingStubs;
     pending = null;
+    pendingStubs = new Set();
     if (!queued) return lastResult;
     const sessions = options.prepare ? options.prepare(queued) : queued;
-    lastSessions = sessions;
     remoteDuringPass.clear();
+    lastSessions = sessions;
+    lastStubs = frozen;
+    const skip = (id: string) => stubs.has(id) || frozen.has(id);
     const ids = new Set(sessions.map(s => s.id));
     const failed: SaveFailure[] = [];
     let written = 0, deleted = 0;
 
-    // Removed chats first.
+    // Removed chats first (never delete an unhydrated stub absent from a partial list).
     for (const id of [...known]) {
-      if (ids.has(id) || remoteDuringPass.has(id)) continue;
+      if (ids.has(id) || stubs.has(id) || remoteDuringPass.has(id)) continue;
+      const expected = revs.get(id) ?? null;
       try {
-        await transport.remove(id);
+        await transport.remove(id, expected);
         known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++;
         if (remoteDuringPass.has(id) && lastSessions.some(s => s.id === id)) {
           // Another window saved a newer copy of this chat while the removal was on its way, and the page took it back (takeRemote).
           // The removal landed after it, so the host lost that copy: write it back at once, as a chat the host does not have (no old
-          // revision or fingerprint is kept), and durably, since it is the only copy left.
-          if (pending === null) pending = lastSessions;
+          // revision or fingerprint is kept), and durably, since it is the only copy left. The list keeps its frozen stubs.
+          if (pending === null) { pending = lastSessions; pendingStubs = lastStubs; }
           rerunDurable = true;
         }
       }
-      catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
+      catch (error) {
+        if (staleRevision(error)) {
+          // Another window saved a newer copy while this removal was already on its way: the host kept it instead of deleting it.
+          // Stop here, so an unopened chat is never lost by a delete that left before the reconnect brought it back. When this page
+          // has not heard of that copy yet, keep the id covered as a stub: a later list must not try to delete it, and the next
+          // reconnect (or the load of that stub) brings it in whole. A page that did register or adopt it meanwhile already has it.
+          if ((revs.get(id) ?? null) === expected) {
+            stubs.add(id);
+            sent.delete(id);
+          }
+          failedIds.delete(id);
+          continue;
+        }
+        failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) });
+      }
     }
     for (const s of sessions) {
-      if (remoteDuringPass.has(s.id)) continue;
+      if (skip(s.id) || remoteDuringPass.has(s.id)) continue;
       let meta = cache.get(s);
       let text: string | undefined;
       if (meta === undefined) {
@@ -315,7 +366,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
           // Another window changed or removed this chat while this older copy was on its way. The host kept the newer one: it stays
           // recorded. This copy landed after it: record what the host now has, and write the other window's state back at once.
           if ((revs.get(s.id) ?? 0) >= saved.rev) { failedIds.delete(s.id); continue; }
-          if (pending === null) pending = lastSessions;
+          if (pending === null) { pending = lastSessions; pendingStubs = lastStubs; }
           rerunDurable = true;
         }
         revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
@@ -331,7 +382,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
     if (!lastResult.ok) {
       // Tried again, a little later each time (up to a minute); the timer never keeps a closing page or process alive.
       failures = Math.min(failures + 1, 6);
-      retryTimer = setTimeout(() => { retryTimer = null; if (pending === null) pending = lastSessions; void flush(); }, Math.min(retryMs * 2 ** (failures - 1), 60_000));
+      retryTimer = setTimeout(() => { retryTimer = null; if (pending === null) { pending = lastSessions; pendingStubs = lastStubs; } void flush(); }, Math.min(retryMs * 2 ** (failures - 1), 60_000));
       (retryTimer as unknown as { unref?: () => void }).unref?.();
     } else failures = 0;
     options.onResult?.(lastResult);
@@ -342,7 +393,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
     if (timer !== null) { clearTimeout(timer); timer = null; }
     if (!enabled) return Promise.resolve(lastResult);
     // Nothing new, but a chat the host refused earlier: a flush tries it again.
-    if (pending === null && failedIds.size) pending = lastSessions;
+    if (pending === null && failedIds.size) { pending = lastSessions; pendingStubs = lastStubs; }
     if (running) { rerun = true; rerunDurable = rerunDurable || durable; return running; }
     running = (async () => {
       let result = lastResult;
@@ -374,6 +425,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
     const wait = timer === null ? delayFor(sessions) : 0;
     scheduled = sessions;
     pending = sessions;
+    pendingStubs = new Set(sessions.filter(s => stubs.has(s.id)).map(s => s.id));
     if (enabled && timer === null) timer = setTimeout(() => { timer = null; void flush({ durable: false }); }, wait);
   };
 
@@ -394,13 +446,26 @@ export function createSessionWriter(options: SessionWriterOptions) {
     /** A chat that was read from the host (or arrived from another window): its fingerprint and revision are what the host has. */
     adopt(session: Session, rev: number | null) {
       const meta = metaOf(session);
+      stubs.delete(session.id);
       known.add(session.id);
       if (rev === null) revs.delete(session.id); else revs.set(session.id, rev);
       sent.set(session.id, meta);
       failedIds.delete(session.id);
     },
+    /** Register an unhydrated metadata stub from index.json without serializing or fingerprinting; stubs are never written or auto-deleted. */
+    registerStub(id: string, rev: number | null) {
+      known.add(id);
+      stubs.add(id);
+      if (rev === null) revs.delete(id); else revs.set(id, rev);
+      sent.delete(id);
+      failedIds.delete(id);
+    },
+    /** A stub the person deleted: no longer protected, so the next save removes it on the host (and tries again if that fails). */
+    releaseStub(id: string) { stubs.delete(id); },
+    /** True while this chat id is tracked as an unhydrated metadata stub. */
+    isStub: (id: string) => stubs.has(id),
     /** A chat the host no longer has (removed from another window). */
-    forget(id: string) { known.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
+    forget(id: string) { known.delete(id); stubs.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
     /**
      * Another window changed this chat (`session`, already adopted) or removed it (null, already forgotten). Every list still waiting to
      * be written (scheduled, kept for a retry, or being written now) takes this state of the chat, so an older snapshot of the page can
@@ -419,17 +484,26 @@ export function createSessionWriter(options: SessionWriterOptions) {
       if (pending !== null) pending = patch(pending);
       lastSessions = patch(lastSessions);
       scheduled = patch(scheduled);
+      // Those lists now hold the whole chat, not the empty stub they were scheduled with, so their frozen stub sets no longer cover it:
+      // a removal of this window's that lands after it is then written back whole, not skipped as a stub. Still a stub here (not
+      // adopted): it stays covered. New sets, never changed in place: a pass under way keeps its own, which matches the list it sends.
+      if (session !== null && !stubs.has(id)) {
+        const without = (set: Set<string>) => { if (!set.has(id)) return set; const next = new Set(set); next.delete(id); return next; };
+        pendingStubs = without(pendingStubs);
+        lastStubs = without(lastStubs);
+      }
       if (running !== null) remoteDuringPass.add(id);
     },
     rev: (id: string) => revs.get(id) ?? 0,
     /** Compact fingerprint metadata currently recorded for a confirmed chat id (never retains full JSON). */
     sentInfo: (id: string): SessionFingerprint | null => sent.get(id) ?? null,
     /** True when the page holds a newer state of this chat than the host has (scheduled, in flight or refused). */
-    dirty(session: Session) { return !sameFingerprint(sent.get(session.id), metaOf(session)); },
+    dirty(session: Session) { if (stubs.has(session.id)) return false; return !sameFingerprint(sent.get(session.id), metaOf(session)); },
     /** The chats not confirmed by the host right now: what to keep if the page goes away this instant. */
     notOnHost(): Session[] {
       const list = pending ?? lastSessions;
-      return list.filter(s => !sameFingerprint(sent.get(s.id), metaOf(s)));
+      const frozen = pending ? pendingStubs : lastStubs;
+      return list.filter(s => !stubs.has(s.id) && !frozen.has(s.id) && !sameFingerprint(sent.get(s.id), metaOf(s)));
     },
   };
 }
