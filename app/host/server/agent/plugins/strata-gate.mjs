@@ -252,22 +252,32 @@ const UNSAFE_SYNTAX = /[;&<>`${}()]|\r|\n|--%|\bout-file\b|\bset-content\b|\badd
 
 /**
  * The command with every quoted text replaced by a plain stand-in, or null when it cannot be read safely. What is inside quotes is data
- * (a path like "C:\Users\x\Q&A", a pattern like 'a|b'), so an & ; | ( ) < > or { in it must not decide anything. Two things still can:
- * inside double quotes a $ or a backtick expands (a variable, a sub-command), and an unterminated quote means the text was not understood.
- * Either one gives null, and the command asks as before.
+ * (a path like "C:\Users\x\Q&A", a pattern like 'a|b'), so an & ; | ( ) < > or { in it must not decide anything. Three things still can:
+ * inside double quotes a $ or a backtick expands (a variable, a sub-command), a backslash immediately before a double quote (\" or \\")
+ * is ambiguous across POSIX and PowerShell, and an unterminated quote means the text was not understood. PowerShell doubled-quote escapes
+ * ("" and '') are only recognised when `shell` is explicitly `'pwsh'`; otherwise adjacent quotes fail closed.
  * @param {string} text
  * @param {string[]} [quoted] when given, receives the text inside each quote, in order (the checks on operands read it)
+ * @param {'bash'|'pwsh'} [shell] the shell tool running the command; omitted defaults to strict fail-closed quoting
  * @returns {string|null}
  */
-export function maskQuotes(text, quoted) {
+export function maskQuotes(text, quoted, shell) {
+  const allowDoubled = shell === 'pwsh';
   let out = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c !== '"' && c !== "'") { out += c; continue; }
-    let end = text.indexOf(c, i + 1);
-    // PowerShell writes a quote inside a quoted text by doubling it ('it''s'): the text goes on past the pair.
-    while (end >= 0 && text[end + 1] === c) end = text.indexOf(c, end + 2);
+    let end = -1;
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] !== c) continue;
+      if (c === '"' && text[j - 1] === '\\') return null;
+      // PowerShell writes a quote inside a quoted text by doubling it ('it''s'): the text goes on past the pair.
+      if (allowDoubled && text[j + 1] === c) { j++; continue; }
+      end = j;
+      break;
+    }
     if (end < 0) return null;
+    if (!allowDoubled && end === i + 1) return null;
     if (c === '"' && /[$`]/.test(text.slice(i + 1, end))) return null;
     // A quoted text is a whole word. One glued to other characters (--out"put"=f, "a"b) or one that starts with a dash could hide an option from the
     // word checks below (git diff "--output=f" writes a file), so those are not understood either.
@@ -284,14 +294,15 @@ export function maskQuotes(text, quoted) {
  * Whether a shell command only reads. Conservative by design: one unrecognised word or option and the answer is no.
  * Quoted text is data and is looked at after it has been set aside (maskQuotes): Get-ChildItem "C:\Users\x\Q&A" only lists.
  * @param {string} command
+ * @param {'bash'|'pwsh'} [shell]
  * @returns {boolean}
  */
-export function isReadOnlyShell(command) {
+export function isReadOnlyShell(command, shell) {
   const text = String(command ?? '').trim();
   if (!text || text.length > 600) return false;
   if (SAFE_VERSION.test(text)) return true;
   const quoted = [];
-  const masked = maskQuotes(text, quoted);
+  const masked = maskQuotes(text, quoted, shell);
   if (masked === null || UNSAFE_SYNTAX.test(masked)) return false;
   let next = 0;
   const tokens = masked.split('|').map(segment => segment.trim()).map(segment => words(segment).map(w => (w === '"_"' ? { t: quoted[next++] ?? '', q: true } : { t: w, q: false })));
@@ -346,7 +357,7 @@ export function manualDecision(exec, options = {}) {
   if (WEB_TOOLS.has(tool)) return webDecision(exec, options);
   if (READ_ONLY_TOOLS.has(tool)) return null;
   if (SHELL_TOOLS.has(tool)) {
-    if (isReadOnlyShell(args.command)) return null;
+    if (isReadOnlyShell(args.command, tool)) return null;
     const what = args.description ? clip(args.description, 160) : clip(args.command, 160);
     return { kind: 'ask', reason: `Run a command that may change things: ${what}` };
   }
