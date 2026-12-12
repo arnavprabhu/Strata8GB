@@ -13,6 +13,13 @@ static int failed = 0;
 
 static constexpr int64_t mib(int64_t m) { return m << 20; }
 
+// Synthetic serve estimator resembling Prefill::bytes_needed (not the 2 MiB-aligned owned count): a base plus a linear
+// per-token term, deliberately not a multiple of 2 MiB.
+static uint64_t fake_need_bytes(int64_t chunk) {
+    // 1024 -> 670 MiB, 512 -> 414 MiB, 256 -> 286 MiB, 128 -> 222 MiB
+    return ((uint64_t) (158 + chunk / 2) << 20) | 12345u;
+}
+
 // Synthetic owned-buffer estimator resembling Prefill::bytes_needed_owned (2 MiB-aligned base + linear per-token term).
 static uint64_t fake_owned_bytes(int64_t chunk) {
     // Example 8 GB tight-card footprint: ~160 MiB base + ~0.5 MiB/token (rounded up to 2 MiB)
@@ -23,6 +30,18 @@ static uint64_t fake_owned_bytes(int64_t chunk) {
 }
 
 // ---- references: the exact formulas fork main 3736849f3 ran before the shared helper ----------------------------
+
+// fork main's serve ladder: 6144..512 tokens, margin fixed from the starting chunk, need = bytes_needed.
+template <typename NeedFn>
+static int64_t reference_serve_step_down(int64_t start_chunk, NeedFn&& need_bytes_fn, int64_t free_bytes) {
+    const int64_t headroom_bytes = serve_headroom_mib(start_chunk) << 20;
+    for (const int64_t c : {(int64_t) 6144, (int64_t) 4096, (int64_t) 3072, (int64_t) 2048,
+                            (int64_t) 1536, (int64_t) 1024, (int64_t) 512}) {
+        if (c >= start_chunk) continue;
+        if ((int64_t) need_bytes_fn(c) + headroom_bytes <= free_bytes) return c;
+    }
+    return 0;
+}
 
 struct RefSpill {
     int64_t chunk = 0;
@@ -73,38 +92,17 @@ static RefZeroSlot reference_zero_slot(int64_t free_bytes, OwnedBytesFn&& owned_
     return p;
 }
 
-// The fixed starting-chunk margin rule, written independently of select_step_down_chunk.
-template <typename NeedFn>
-static int64_t reference_fixed_margin_step_down(int64_t start_chunk, NeedFn&& need_bytes_fn, int64_t free_bytes) {
-    const int64_t headroom_bytes = serve_headroom_mib(start_chunk) << 20;
-    for (const int64_t c : kStepChunks) {
-        if (c >= start_chunk) continue;
-        if ((int64_t) need_bytes_fn(c) + headroom_bytes <= free_bytes) return c;
-    }
-    return 0;
-}
-
-// fork main's serve ladder, which stopped at 512 tokens and kept the starting chunk's margin.
-template <typename NeedFn>
-static int64_t reference_main_serve_step_down(int64_t start_chunk, NeedFn&& need_bytes_fn, int64_t free_bytes) {
-    const int64_t headroom_bytes = serve_headroom_mib(start_chunk) << 20;
-    for (const int64_t c : {(int64_t) 6144, (int64_t) 4096, (int64_t) 3072, (int64_t) 2048,
-                            (int64_t) 1536, (int64_t) 1024, (int64_t) 512}) {
-        if (c >= start_chunk) continue;
-        if ((int64_t) need_bytes_fn(c) + headroom_bytes <= free_bytes) return c;
-    }
-    return 0;
-}
-
 int main() {
-    // 1. Ordered chunk ladder and next_step_down transitions
+    // 1. Serve ladder and next_step_down transitions: 512 is the floor, for arithmetic and init-failure retries.
     CHECK(kStepChunks.size() == 9);
     CHECK(kStepChunks.front() == 6144);
     CHECK(kStepChunks.back() == 128);
-    CHECK(kMinChunk == 128);
-    for (size_t i = 1; i < kStepChunks.size(); ++i) {
-        CHECK(kStepChunks[i - 1] > kStepChunks[i]);
-    }
+    CHECK(kServeStepChunks.size() == 7);
+    CHECK(kServeStepChunks.front() == 6144);
+    CHECK(kServeStepChunks.back() == 512);
+    CHECK(kMinChunk == 512);
+    for (size_t i = 1; i < kStepChunks.size(); ++i) CHECK(kStepChunks[i - 1] > kStepChunks[i]);
+    for (size_t i = 1; i < kServeStepChunks.size(); ++i) CHECK(kServeStepChunks[i - 1] > kServeStepChunks[i]);
     CHECK(next_step_down(8192) == 6144);
     CHECK(next_step_down(6144) == 4096);
     CHECK(next_step_down(4096) == 3072);
@@ -112,11 +110,29 @@ int main() {
     CHECK(next_step_down(2048) == 1536);
     CHECK(next_step_down(1536) == 1024);
     CHECK(next_step_down(1024) == 512);
-    CHECK(next_step_down(512) == 256);
-    CHECK(next_step_down(256) == 128);
+    CHECK(next_step_down(768) == 512);
+    CHECK(next_step_down(513) == 512);
+    CHECK(next_step_down(512) == 0);   // fork main's retry loop had no smaller candidate
+    CHECK(next_step_down(256) == 0);
     CHECK(next_step_down(128) == 0);
     CHECK(next_step_down(64) == 0);
-    CHECK(next_step_down(768) == 512);
+    CHECK(next_step_down(0) == 0);
+
+    // The init-failure chain from every starting chunk reaches 512 and then refuses another retry.
+    {
+        constexpr int64_t starts[] = {16384, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256, 128};
+        for (const int64_t start : starts) {
+            int64_t c = start;
+            for (int steps = 0; steps < 32 && c > 512; ++steps) c = next_step_down(c);
+            if (start > 512) {
+                CHECK(c == 512);
+                CHECK(next_step_down(c) == 0);
+            } else {
+                CHECK(c == start);
+                CHECK(next_step_down(start) == 0);
+            }
+        }
+    }
 
     // 2. Serve keeps the headroom picked from the starting chunk, not a fresh tier per candidate
     CHECK(kServeHeadroomTightMib == 128);
@@ -131,54 +147,67 @@ int main() {
     CHECK(serve_headroom_mib(6144) == 512);
     CHECK(serve_headroom_mib(16384) == 512);
 
-    // 900 MiB free from a 1024-token start: 512 fits its own 128 MiB tier (544 MiB) but not the starting
-    // 512 MiB margin (928 MiB); 256 fits (800 MiB).  The candidate must use the starting margin.
-    CHECK(owned_stage_fits(fake_owned_bytes(512), mib(900), 128));
-    CHECK(!owned_stage_fits(fake_owned_bytes(512), mib(900), serve_headroom_mib(1024)));
+    // 900 MiB free from a 1024-token start: 512 fits its own 128 MiB tier (542 MiB) but not the starting
+    // 512 MiB margin (926 MiB); 256 fits (798 MiB), but serve stops at 512: refused, as fork main did.
+    CHECK(serve_stage_fits(fake_need_bytes(512), mib(900), 128));
+    CHECK(!serve_stage_fits(fake_need_bytes(512), mib(900), serve_headroom_mib(1024)));
     CHECK(select_step_down_chunk(1024, [&](int64_t c) {
-              return owned_stage_fits(fake_owned_bytes(c), mib(900), serve_headroom_mib(1024));
-          }) == 256);
+              return serve_stage_fits(fake_need_bytes(c), mib(900), serve_headroom_mib(1024));
+          }) == 0);
 
-    // A 512-token start keeps its 128 MiB margin below 512 too: 400 MiB free fits 128 (352 MiB), not 256 (416).
+    // A 1024-token start with 927 MiB free steps to 512 under the fixed margin; the 2 MiB-aligned owned count would not.
+    CHECK(serve_stage_fits(fake_need_bytes(512), mib(927), serve_headroom_mib(1024)));
+    CHECK(!serve_stage_fits(fake_owned_bytes(512), mib(927), serve_headroom_mib(1024)));
+    CHECK(select_step_down_chunk(1024, [&](int64_t c) {
+              return serve_stage_fits(fake_need_bytes(c), mib(927), serve_headroom_mib(1024));
+          }) == 512);
+
+    // A 512-token start keeps its 128 MiB margin below 512 too: 400 MiB free fits 128 (350 MiB), not 256 (414 MiB),
+    // but the serve ladder refuses a candidate below 512.
     CHECK(select_step_down_chunk(512, [&](int64_t c) {
-              return owned_stage_fits(fake_owned_bytes(c), mib(400), serve_headroom_mib(512));
-          }) == 128);
+              return serve_stage_fits(fake_need_bytes(c), mib(400), serve_headroom_mib(512));
+          }) == 0);
 
-    // Whole free-memory range: the helper equals the fixed-margin reference, and every step fork main could take.
+    // Whole free-memory range with two different byte estimates: the helper equals the fixed-margin reference,
+    // including every case where fork main refused a step (reference 0).
     {
-        constexpr int64_t starts[] = {128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192};
+        constexpr int64_t starts[] = {128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 16384};
         for (const int64_t start : starts) {
             for (int64_t free_b = 0; free_b <= mib(3000); free_b += mib(7)) {
-                const int64_t got = select_step_down_chunk(start, [&](int64_t c) {
-                    return owned_stage_fits(fake_owned_bytes(c), free_b, serve_headroom_mib(start));
-                });
-                CHECK(got == reference_fixed_margin_step_down(start, fake_owned_bytes, free_b));
-                const int64_t main_pick = reference_main_serve_step_down(start, fake_owned_bytes, free_b);
-                if (main_pick != 0) CHECK(got == main_pick);
-                if (got != 0) {
-                    CHECK(got < start);
-                    CHECK(owned_stage_fits(fake_owned_bytes(got), free_b, serve_headroom_mib(start)));
+                for (int estimate = 0; estimate < 2; ++estimate) {
+                    auto need = [&](int64_t c) -> uint64_t {
+                        return estimate == 0 ? fake_need_bytes(c) : fake_owned_bytes(c);
+                    };
+                    const int64_t got = select_step_down_chunk(start, [&](int64_t c) {
+                        return serve_stage_fits(need(c), free_b, serve_headroom_mib(start));
+                    });
+                    const int64_t want = reference_serve_step_down(start, need, free_b);
+                    CHECK(got == want);
+                    if (want == 0) CHECK(got == 0);
+                    if (got != 0) {
+                        CHECK(got < start);
+                        CHECK(got >= 512);
+                        CHECK(serve_stage_fits(need(got), free_b, serve_headroom_mib(start)));
+                    }
                 }
             }
         }
     }
 
-    // 3. owned_stage_fits boundary and overflow safety
-    CHECK(owned_stage_fits((uint64_t) mib(672), mib(672 + 512), 512));
-    CHECK(!owned_stage_fits((uint64_t) mib(672), mib(672 + 512) - 1, 512));
-    CHECK(owned_stage_fits((uint64_t) mib(416), mib(416 + 128), 128));
-    CHECK(!owned_stage_fits((uint64_t) mib(416), mib(416 + 128) - 1, 128));
-    CHECK(owned_stage_fits((uint64_t) mib(224), mib(224 + 96), 96));
-    CHECK(!owned_stage_fits((uint64_t) mib(224), mib(224 + 96) - 1, 96));
-    CHECK(owned_stage_fits((uint64_t) mib(512), mib(512), 0));
-    CHECK(!owned_stage_fits((uint64_t) mib(512), mib(512), 1));
-    CHECK(!owned_stage_fits(0, 0, 512));
-    CHECK(!owned_stage_fits(0, -1, 512));
-    CHECK(!owned_stage_fits(0, mib(1), -1));
-    CHECK(owned_stage_fits(0, mib(1), 0));
-    CHECK(!owned_stage_fits(std::numeric_limits<uint64_t>::max(), std::numeric_limits<int64_t>::max(), 0));
-    CHECK(!owned_stage_fits(0, std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()));
-    CHECK(owned_stage_fits(0, std::numeric_limits<int64_t>::max(), 512));
+    // 3. serve_stage_fits boundary and overflow safety
+    CHECK(serve_stage_fits((uint64_t) mib(672), mib(672 + 512), 512));
+    CHECK(!serve_stage_fits((uint64_t) mib(672), mib(672 + 512) - 1, 512));
+    CHECK(serve_stage_fits((uint64_t) mib(416), mib(416 + 128), 128));
+    CHECK(!serve_stage_fits((uint64_t) mib(416), mib(416 + 128) - 1, 128));
+    CHECK(serve_stage_fits((uint64_t) mib(512), mib(512), 0));
+    CHECK(!serve_stage_fits((uint64_t) mib(512), mib(512), 1));
+    CHECK(!serve_stage_fits(0, 0, 512));
+    CHECK(!serve_stage_fits(0, -1, 512));
+    CHECK(!serve_stage_fits(0, mib(1), -1));
+    CHECK(serve_stage_fits(0, mib(1), 0));
+    CHECK(!serve_stage_fits(std::numeric_limits<uint64_t>::max(), std::numeric_limits<int64_t>::max(), 0));
+    CHECK(!serve_stage_fits(0, std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()));
+    CHECK(serve_stage_fits(0, std::numeric_limits<int64_t>::max(), 512));
 
     CHECK(owned_buffer_mib(0, 0) == 0);
     CHECK(owned_buffer_mib(0) == 64);
@@ -238,6 +267,25 @@ int main() {
         CHECK(first.slots == 1);
         CHECK(first.own_mib == 352);
         CHECK(first.floor_mib == 100);
+    }
+
+    // 4 MiB blobs, a 200 MiB draft head and a 200-slot minimum: the spill pick follows the exact main formula.
+    {
+        constexpr int64_t blob = mib(4);
+        constexpr int64_t extra = mib(200);
+        constexpr int64_t late = 256;
+        for (const int64_t free_mib : {1000, 1300, 2000}) {
+            const SpillPick got = select_spill_fallback(mib(free_mib), extra, blob, 200, late, fake_owned_bytes);
+            const RefSpill want = reference_spill(mib(free_mib), extra, blob, 200, late, fake_owned_bytes);
+            CHECK(got.chunk == want.chunk);
+            CHECK(got.slots == want.slots);
+            CHECK(got.own_mib == want.own_mib);
+        }
+        // 1000 MiB free: 200 MiB draft head leaves 800; 1024 needs 736+256+100 = 1092 -> no; 512 needs 480+256+100 = 836
+        // -> no; 256 needs 352+256+100 = 708 -> 23 slots, so 256 is picked.
+        const SpillPick tight = select_spill_fallback(mib(1000), extra, blob, 200, late, fake_owned_bytes);
+        CHECK(tight.chunk == 256);
+        CHECK(tight.slots == (mib(1000 - 200 - 708)) / blob);
     }
 
     // A per-call policy may reach 128 tokens and use another floor; the defaults above stay untouched.
@@ -300,6 +348,20 @@ int main() {
         const int64_t at_128 = mib(288 + 96);
         CHECK(select_zero_slot_fallback(at_128, fake_owned_bytes).chunk == 128);
         CHECK(select_zero_slot_fallback(at_128 - 1, fake_owned_bytes).chunk == 0);
+    }
+
+    // 4 MiB blobs, a 200 MiB draft head and the 1000/1300/2000 MiB free points: 0-slot uses own + 96 only,
+    // exactly as fork main did (no late allocation, draft head or pipeline price here).
+    {
+        for (const int64_t free_mib : {1000, 1300, 2000}) {
+            const ZeroSlotPick got = select_zero_slot_fallback(mib(free_mib), fake_owned_bytes);
+            const RefZeroSlot want = reference_zero_slot(mib(free_mib), fake_owned_bytes);
+            CHECK(got.chunk == want.chunk);
+            CHECK(got.own_mib == want.own_mib);
+        }
+        CHECK(select_zero_slot_fallback(mib(1000), fake_owned_bytes).chunk == 512);
+        CHECK(select_zero_slot_fallback(mib(1300), fake_owned_bytes).chunk == 512);
+        CHECK(select_zero_slot_fallback(mib(2000), fake_owned_bytes).chunk == 512);
     }
 
     // A per-call policy may price a larger set with another floor; the defaults stay untouched.

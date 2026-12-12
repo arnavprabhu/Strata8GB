@@ -13889,9 +13889,9 @@ int main(int argc, char** argv) {
         {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
             // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then failed to
-            // launch on gfx1201 and the prompt hung).  `bytes_needed_owned` matches `init`'s 2 MiB-aligned owned
-            // allocations.  The margin is picked once from the starting chunk and kept across every candidate step, as
-            // fork main does; a fresh tier per candidate would use less headroom below 512 tokens than the start did.
+            // launch on gfx1201 and the prompt hung).  `bytes_needed` is the same count `init` makes.  The margin is
+            // picked once from the starting chunk and kept across every candidate step, as fork main does; a fresh tier
+            // per candidate would use less headroom below 512 tokens than the start did.
             const int64_t start_headroom_mib = strata::program::owned_prefill::serve_headroom_mib(o.prefill_chunk);
             auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
                 for (size_t i = 0; i <= stages.size(); ++i) {
@@ -13901,8 +13901,8 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
-                    const uint64_t need = strata::prefill::Prefill::bytes_needed_owned(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
-                    if (!strata::program::owned_prefill::owned_stage_fits(need, (int64_t) fb, start_headroom_mib)) {
+                    const uint64_t need = strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
+                    if (!strata::program::owned_prefill::serve_stage_fits(need, (int64_t) fb, start_headroom_mib)) {
                         dev_out = dev < 0 ? 0 : dev; need_out = (int64_t) need; free_out = (int64_t) fb;
                         return false;
                     }

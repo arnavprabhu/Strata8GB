@@ -1,9 +1,9 @@
 // include/strata/program/owned_prefill_policy.hpp - shared owned-prefill chunk step-down and budget policy (header-only, no GPU).
 //
-// Both the auto-cache low-VRAM fallbacks (owned-prefill spill and 0-slot ExpertCache) and serve-mode owned prompt-path
-// sizing/retry share one ordered chunk ladder and owned-buffer accounting (Prefill::bytes_needed_owned).  The defaults
-// are the ones fork main ships: the spill fallback keeps its 100 MiB floor and 256-token minimum, the 0-slot fallback
-// keeps its 96 MiB floor and 128-token minimum, and serve keeps the margin picked from the starting chunk across every
+// The auto-cache low-VRAM fallbacks (owned-prefill spill and 0-slot ExpertCache) price `bytes_needed_owned`; serve prices
+// `bytes_needed`, the same count `Prefill::init` makes.  Each has the ladder and limits fork main 3736849f3 shipped: the
+// spill fallback keeps its 100 MiB floor and 256-token minimum, the 0-slot fallback keeps its 96 MiB floor and 128-token
+// minimum, and serve stops at 512 tokens with the margin picked once from the starting chunk and kept across every
 // candidate step.  A caller may pass a policy per call; there is no environment switch for these rules.
 #pragma once
 
@@ -14,11 +14,15 @@
 
 namespace strata::program::owned_prefill {
 
-/// Ordered chunk ladder for owned-prefill step-down and fallback selection (largest to smallest).
+/// Ordered chunk ladder the auto-cache fallbacks select from (largest to smallest).
 inline constexpr std::array<int64_t, 9> kStepChunks = {6144, 4096, 3072, 2048, 1536, 1024, 512, 256, 128};
 
-/// Lowest supported owned-prefill chunk size in tokens.
-inline constexpr int64_t kMinChunk = kStepChunks.back();
+/// Serve-mode ladder: fork main 3736849f3's `kStepChunks`, which stopped at 512 tokens for both the arithmetic
+/// step-down and the prompt-path init retries.
+inline constexpr std::array<int64_t, 7> kServeStepChunks = {6144, 4096, 3072, 2048, 1536, 1024, 512};
+
+/// Lowest serve-mode chunk in tokens; a failed 512-token init has no smaller retry.
+inline constexpr int64_t kMinChunk = kServeStepChunks.back();
 
 /// Serve-mode headroom (MiB) chosen once from the starting chunk and kept across every candidate step: a 512-token
 /// starting chunk or less is the tight-card path, a larger one keeps the normal floor.  This is the rule fork main
@@ -47,29 +51,30 @@ inline constexpr int64_t owned_buffer_mib(uint64_t owned_bytes, int64_t margin_m
     return (int64_t) (mib > cap ? cap : mib) + margin_mib;
 }
 
-/// True when `owned_bytes` (from `Prefill::bytes_needed_owned`) plus `headroom_mib` fits in `free_bytes`.
-/// Overflow-safe: an owned or headroom figure that cannot be represented never fits.
-inline constexpr bool owned_stage_fits(uint64_t owned_bytes, int64_t free_bytes, int64_t headroom_mib) noexcept {
+/// True when `need_bytes` (from `Prefill::bytes_needed` for serve) plus `headroom_mib` fits in `free_bytes`.
+/// Overflow-safe: a need or headroom figure that cannot be represented never fits.
+inline constexpr bool serve_stage_fits(uint64_t need_bytes, int64_t free_bytes, int64_t headroom_mib) noexcept {
     if (free_bytes <= 0 || headroom_mib < 0) return false;
     const uint64_t free_u = (uint64_t) free_bytes;
-    if (owned_bytes > free_u) return false;
+    if (need_bytes > free_u) return false;
     const uint64_t head_u = (uint64_t) headroom_mib;
     if (head_u > (std::numeric_limits<uint64_t>::max() >> 20)) return false;
-    return (head_u << 20) <= free_u - owned_bytes;
+    return (head_u << 20) <= free_u - need_bytes;
 }
 
-/// Next strictly smaller chunk below `current_chunk` in `kStepChunks`, or 0 if no smaller candidate exists.
+/// Next strictly smaller serve chunk below `current_chunk` in `kServeStepChunks`, or 0 at the 512-token floor.
 inline constexpr int64_t next_step_down(int64_t current_chunk) noexcept {
-    for (const int64_t c : kStepChunks) {
+    for (const int64_t c : kServeStepChunks) {
         if (c < current_chunk) return c;
     }
     return 0;
 }
 
-/// Largest chunk strictly smaller than `current_chunk` in `kStepChunks` for which `fits_fn(chunk)` returns true, or 0.
+/// Largest serve chunk strictly smaller than `current_chunk` in `kServeStepChunks` for which `fits_fn(chunk)` is true,
+/// or 0.  It never returns a chunk below 512 tokens.
 template <typename FitsFn>
 inline int64_t select_step_down_chunk(int64_t current_chunk, FitsFn&& fits_fn) {
-    for (const int64_t c : kStepChunks) {
+    for (const int64_t c : kServeStepChunks) {
         if (c < current_chunk && fits_fn(c)) return c;
     }
     return 0;
