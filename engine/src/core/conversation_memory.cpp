@@ -194,7 +194,7 @@ CacheCredit reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
 // group), and the usage and credit of the topmost visible group (the root of this namespace - what a container's own
 // limit is measured over).
 struct CgroupScan {
-    struct Limit { uint64_t limit, current; CacheCredit credit; };
+    struct Limit { uint64_t limit, current; CacheCredit credit; bool hard = true; };
     std::vector<Limit> limits;
     std::optional<uint64_t> root_current;
     uint64_t root_credit = 0;
@@ -222,10 +222,12 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
         out.any_files = true;
         const CacheCredit credit = reclaimable_cache(dirs[i], current.n, v1);
         if (i == 0) { out.root_current = current.n; out.root_credit = credit.inactive; }
-        for (const Value& v : limits) {
+        for (size_t k = 0; k < limits.size(); ++k) {
+            const Value& v = limits[k];
             if (v.kind != Value::number) continue;
             if (v1 && v.n >= (1ull << 62)) continue;   // v1's "unlimited" is a number near 2^63
-            out.limits.push_back({v.n, current.n, credit});
+            const bool is_hard = v1 || k == 0;          // v2 index 0 is memory.max; index 1 is memory.high (soft)
+            out.limits.push_back({v.n, current.n, credit, is_hard});
         }
     }
     return true;
@@ -286,17 +288,104 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     return true;
 }
 
-std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std::optional<uint64_t> total,
-                                         const CgroupScan& cg, uint64_t explicit_limit, bool inactive_only,
-                                         std::optional<uint64_t> own_mapped) {
-    if (!available) return {};
-    HostMemoryReading r;
+struct StartupCgroupStat {
+    uint64_t current = 0;
+    uint64_t inactive_file = 0;
+    uint64_t file_dirty = 0;
+    uint64_t file_writeback = 0;
+    uint64_t file = 0;
+    bool valid = false;
+};
+
+bool read_startup_cgroup_stat(const fs::path& path, uint64_t current, StartupCgroupStat& stat, std::string& raw_text) {
+    std::ifstream input(path / "memory.stat");
+    if (!input) return false;
+    std::ostringstream buf;
+    buf << input.rdbuf();
+    raw_text = buf.str();
+
+    std::istringstream text(raw_text);
+    bool inactive_file = false, file_dirty = false, file_writeback = false, file = false;
+    std::string line;
+    while (std::getline(text, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        uint64_t value = 0;
+        if (!(fields >> key >> value)) return false;
+        fields >> std::ws;
+        if (!fields.eof()) return false;
+        if (key == "inactive_file") {
+            if (inactive_file) return false;
+            inactive_file = true;
+            stat.inactive_file = value;
+        } else if (key == "file_dirty") {
+            if (file_dirty) return false;
+            file_dirty = true;
+            stat.file_dirty = value;
+        } else if (key == "file_writeback") {
+            if (file_writeback) return false;
+            file_writeback = true;
+            stat.file_writeback = value;
+        } else if (key == "file") {
+            if (file) return false;
+            file = true;
+            stat.file = value;
+        }
+    }
+    if (!text.eof() || !inactive_file || !file_dirty || !file_writeback) return false;
+    stat.current = current;
+    stat.valid = true;
+    return true;
+}
+
+bool startup_cgroup_fallback_room(uint64_t limit, const StartupCgroupStat& stat, uint64_t& bytes, uint64_t& credit_out) {
+    bytes = 0;
+    credit_out = 0;
+    if (!stat.valid) return false;
+    uint64_t reclaimable = std::min(std::max(stat.file, stat.inactive_file), stat.current);
+    reclaimable = stat.file_dirty >= reclaimable ? 0 : reclaimable - stat.file_dirty;
+    reclaimable = stat.file_writeback >= reclaimable ? 0 : reclaimable - stat.file_writeback;
+    reclaimable -= std::min(reclaimable / 2, limit / 64);
+    credit_out = reclaimable;
+    const uint64_t usage_after_reclaim = stat.current - reclaimable;
+    bytes = usage_after_reclaim < limit ? limit - usage_after_reclaim : 0;
+    return true;
+}
+
+bool apply_explicit_limit(HostMemoryReading& r, std::optional<uint64_t> available, std::optional<uint64_t> total,
+                          std::optional<uint64_t> root_current, uint64_t root_credit, uint64_t explicit_limit) {
+    if (explicit_limit == 0) return true;
+    uint64_t used = 0, credit = 0;
+    if (root_current) { used = *root_current; credit = root_credit; }
+    else if (total && available && *total >= *available) used = *total - *available;
+    else { r.why = "cannot determine memory usage for --memory-limit-mib"; return false; }
+    const uint64_t net = used - credit;
+    const uint64_t room = explicit_limit > net ? explicit_limit - net : 0;
+    if (room <= r.available) {   // a tie goes to the operator's number: it is the one that names the real cap
+        r.available = room;
+        r.source = MemorySource::flag;
+        r.limit = explicit_limit;
+        r.current = used;
+        r.credit = credit;
+    }
+    r.cgroup_limit = std::min(r.cgroup_limit, explicit_limit);
+    return true;
+}
+
+bool combine(std::optional<uint64_t> available, std::optional<uint64_t> total,
+             const CgroupScan& cg, uint64_t explicit_limit, bool inactive_only,
+             std::optional<uint64_t> own_mapped, HostMemoryReading& r,
+             uint64_t commit = ~uint64_t{0}) {
+    r = HostMemoryReading{};
+    r.commit = commit;
+    if (!available) { r.why = "MemAvailable is not in /proc/meminfo"; return false; }
     r.mem_available = *available;
     r.available = *available;
     r.source = MemorySource::meminfo;
     r.limit = total.value_or(0);
     r.current = total && *total >= *available ? *total - *available : 0;
     for (const CgroupScan::Limit& l : cg.limits) {
+        if (l.hard) r.cgroup_limit = std::min(r.cgroup_limit, l.limit);
         const uint64_t credit = cache_credit_for_limit(l.credit, l.limit, total, inactive_only, own_mapped);
         const uint64_t used = l.current - credit;   // credit <= current
         const uint64_t room = l.limit > used ? l.limit - used : 0;
@@ -308,22 +397,143 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
             r.credit = credit;
         }
     }
-    if (explicit_limit != 0) {
-        uint64_t used = 0, credit = 0;
-        if (cg.root_current) { used = *cg.root_current; credit = cg.root_credit; }
-        else if (total && *total >= *available) used = *total - *available;
-        else return {};
-        const uint64_t net = used - credit;
-        const uint64_t room = explicit_limit > net ? explicit_limit - net : 0;
-        if (room <= r.available) {   // a tie goes to the operator's number: it is the one that names the real cap
-            r.available = room;
-            r.source = MemorySource::flag;
-            r.limit = explicit_limit;
-            r.current = used;
-            r.credit = credit;
+    return apply_explicit_limit(r, available, total, cg.root_current, cg.root_credit, explicit_limit);
+}
+
+bool sample_startup_linux(const MemoryProbePaths& paths, uint64_t explicit_limit, HostMemoryReading& m) {
+    m = HostMemoryReading{};
+    std::ifstream info(paths.meminfo);
+    std::string line;
+    uint64_t bytes = 0;
+    std::optional<uint64_t> mem_total;
+    while (std::getline(info, line)) {
+        std::istringstream fields(line);
+        std::string key, unit;
+        uint64_t value = 0;
+        if (fields >> key >> value >> unit && key == "MemAvailable:" && unit == "kB" &&
+            value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = value * 1024;
+        else if (key == "MemTotal:" && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) mem_total = value * 1024;
+    }
+    if (bytes == 0) { m.why = "MemAvailable is not in /proc/meminfo"; return false; }
+    const uint64_t raw_available = bytes;
+    if (const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats); arc > 0)
+        bytes = bytes > std::numeric_limits<uint64_t>::max() - arc ? std::numeric_limits<uint64_t>::max() : bytes + arc;
+
+    m.mem_available = bytes;
+    m.available = bytes;
+    m.source = MemorySource::meminfo;
+    m.limit = mem_total.value_or(0);
+    m.current = mem_total && *mem_total >= raw_available ? *mem_total - raw_available : 0;
+
+    const bool inactive_only = mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE"));
+    std::ifstream groups(paths.self_cgroup);
+    if (!groups) { m.why = "/proc/self/cgroup cannot be read"; return false; }
+    const fs::path root(paths.cgroup_root);
+    bool v2 = false;
+    std::string v1_path;
+    std::optional<uint64_t> root_current;
+    uint64_t root_credit = 0;
+
+    while (std::getline(groups, line)) {
+        if (line.rfind("0::/", 0) != 0) {
+            const size_t c1 = line.find(':'), c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
+            if (c2 == std::string::npos) continue;
+            std::istringstream ctl(line.substr(c1 + 1, c2 - c1 - 1));
+            for (std::string c; std::getline(ctl, c, ',');)
+                if (c == "memory") v1_path = line.substr(c2 + 1);
+            continue;
+        }
+        if (!fs::exists(root / "cgroup.controllers")) continue;
+        auto path = (root / line.substr(4)).lexically_normal();
+        if (path.string().rfind(root.string(), 0) != 0) {
+            m.why = "the process's cgroup path leaves the cgroup mount";
+            return false;
+        }
+        if (!fs::is_directory(path)) path = root;
+        v2 = true;
+        while (path.string().rfind(root.string(), 0) == 0) {
+            if (!fs::exists(path / "memory.max")) {
+                if (path == root) break;
+                path = path.parent_path();
+                continue;
+            }
+            std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
+            std::string limit;
+            uint64_t current = 0;
+            const bool readable = bool(limit_file >> limit) && bool(current_file >> current);
+            if (!readable) { m.why = "a cgroup's memory.max or memory.current cannot be read"; return false; }
+            if (path == root) {
+                root_current = current;
+                root_credit = reclaimable_cache(path, current, false).inactive;
+            }
+            if (limit != "max") {
+                uint64_t cap = 0;
+                const auto parsed = std::from_chars(limit.data(), limit.data() + limit.size(), cap);
+                if (parsed.ec != std::errc{} || parsed.ptr != limit.data() + limit.size()) {
+                    m.why = "a cgroup's memory.max is not a number";
+                    return false;
+                }
+                StartupCgroupStat stat;
+                std::string stat_text;
+                if (!read_startup_cgroup_stat(path, current, stat, stat_text)) {
+                    m.why = "a cgroup's memory.stat has no counters";
+                    return false;
+                }
+                uint64_t cgroup_available = 0;
+                uint64_t credit = 0;
+                if (!startup_cgroup_fallback_room(cap, stat, cgroup_available, credit)) {
+                    m.why = "a cgroup's counters do not add up";
+                    return false;
+                }
+                const ArenaCgroupRoom room = arena_cgroup_room(cap, current, stat_text, mem_total, inactive_only);
+                if (room.applies) {
+                    cgroup_available = room.room;
+                    credit = room.credit;
+                }
+                if (cgroup_available < m.available) {
+                    m.available = cgroup_available;
+                    m.source = MemorySource::cgroup;
+                    m.limit = cap;
+                    m.current = current;
+                    m.credit = credit;
+                }
+                m.cgroup_limit = std::min(m.cgroup_limit, cap);
+            }
+            if (path == root) break;
+            path = path.parent_path();
         }
     }
-    return r;
+    if (!v2 && !v1_path.empty()) {
+        const fs::path mroot = root / "memory";
+        auto path = (mroot / v1_path.substr(v1_path.rfind('/', 0) == 0 ? 1 : 0)).lexically_normal();
+        while (path.string().rfind(mroot.string(), 0) == 0) {
+            std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
+            uint64_t cap = 0, usage = 0;
+            if (limit_file >> cap && usage_file >> usage) {
+                if (path == mroot) {
+                    root_current = usage;
+                    root_credit = reclaimable_cache(path, usage, true).inactive;
+                }
+                if (cap < (1ull << 62)) {
+                    std::ifstream stat_file(path / "memory.stat");
+                    std::ostringstream stat_text;
+                    if (stat_file) stat_text << stat_file.rdbuf();
+                    const ArenaCgroupRoom room = arena_cgroup_room_v1(cap, usage, stat_text.str(), inactive_only);
+                    if (room.room < m.available) {
+                        m.available = room.room;
+                        m.source = MemorySource::cgroup;
+                        m.limit = cap;
+                        m.current = usage;
+                        m.credit = room.credit;
+                    }
+                    m.cgroup_limit = std::min(m.cgroup_limit, cap);
+                }
+            }
+            if (path == mroot) break;
+            path = path.parent_path();
+        }
+    }
+    return apply_explicit_limit(m, std::optional<uint64_t>(raw_available), mem_total, root_current, root_credit, explicit_limit);
 }
 
 } // namespace
@@ -375,11 +585,16 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
 void set_memory_limit_bytes(uint64_t bytes) { g_memory_limit_bytes.store(bytes, std::memory_order_relaxed); }
 uint64_t memory_limit_bytes() { return g_memory_limit_bytes.load(std::memory_order_relaxed); }
 
-std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit) {
+bool sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit, HostMemoryReading& out,
+                        HostMemoryPolicy policy) {
+    out = HostMemoryReading{};
+    if (policy == HostMemoryPolicy::Startup) {
+        return sample_startup_linux(paths, explicit_limit, out);
+    }
     std::ifstream avail_file(paths.meminfo);
-    if (!avail_file) return {};
+    if (!avail_file) { out.why = "/proc/meminfo cannot be read"; return false; }
     std::optional<uint64_t> available = conversation_mem_available(avail_file);
-    if (!available) return {};
+    if (!available) { out.why = "MemAvailable is not in /proc/meminfo"; return false; }
     if (const uint64_t arc = zfs_arc_reclaimable_bytes(paths.zfs_arcstats); arc > 0)   // #5519: the ZFS ARC gives its share back
         available = *available > std::numeric_limits<uint64_t>::max() - arc ? std::numeric_limits<uint64_t>::max() : *available + arc;
     std::ifstream total_file(paths.meminfo);
@@ -389,7 +604,7 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     if (!scan_cgroups(paths, cg)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
         // 0.1.41 used), once-warned.  With a cap the usage cannot be told, so the sample stays unknown.
-        if (explicit_limit != 0) return {};
+        if (explicit_limit != 0) { out.why = "cgroup memory files could not be read or parsed"; return false; }
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
             std::fprintf(stderr, "[strata] memory guard: the cgroup memory files could not be read or parsed, using "
@@ -405,39 +620,64 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
             own_mapped = own_evictable_mapped_bytes(text.str(), locked_own_file_bytes());
         }
     }
-    return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE")), own_mapped);
+    return combine(available, total, cg, explicit_limit, mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE")), own_mapped, out);
 }
 
-std::optional<HostMemoryReading> sample_host_memory() {
+bool sample_host_memory(HostMemoryReading& out, HostMemoryPolicy policy) {
+    out = HostMemoryReading{};
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof status;
     // #1607: the commit limit (RAM + page file) refuses an allocation while physical RAM is still free
-    if (!GlobalMemoryStatusEx(&status)) return {};
+    if (!GlobalMemoryStatusEx(&status)) { out.why = "GlobalMemoryStatusEx failed"; return false; }
     // #5742: the commit with the room the page files may still grow by (a page file set to 8 GB initial and 32 GB
     // maximum read as 8 GB turned the automatic conversation cache off on a 40 GB machine)
     const uint64_t commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
                                                                strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
-    return combine(std::min<uint64_t>(status.ullAvailPhys, commit), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
+    const uint64_t base_avail = policy == HostMemoryPolicy::Startup
+        ? (uint64_t) status.ullAvailPhys
+        : std::min<uint64_t>((uint64_t) status.ullAvailPhys, commit);
+    return combine(base_avail, (uint64_t) status.ullTotalPhys, CgroupScan{}, memory_limit_bytes(), true, std::nullopt, out, commit);
 #elif defined(__linux__)
-    return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes());
+    return sample_host_memory(MemoryProbePaths{}, memory_limit_bytes(), out, policy);
 #elif defined(__APPLE__)
+    (void) policy;
     // The rule of metal/src/engine/arena_budget.h's arena_avail(): free + purgeable pages, plus the inactive and speculative
     // ones only up to the file-backed page count (other programs' inactive anonymous memory is what compresses or swaps).
     vm_statistics64_data_t vs{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return {};
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) {
+        out.why = "host_statistics64 failed";
+        return false;
+    }
     uint64_t total = 0;
     size_t len = sizeof total;
-    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) return {};
+    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) {
+        out.why = "sysctlbyname(hw.memsize) failed";
+        return false;
+    }
     const uint64_t pg = (uint64_t) vm_page_size;
     const uint64_t available = ((uint64_t) vs.free_count + vs.purgeable_count) * pg +
                                std::min<uint64_t>(((uint64_t) vs.inactive_count + vs.speculative_count) * pg,
                                                   (uint64_t) vs.external_page_count * pg);
-    return combine(available, total, CgroupScan{}, memory_limit_bytes(), true, std::nullopt);
+    return combine(available, total, CgroupScan{}, memory_limit_bytes(), true, std::nullopt, out);
 #else
-    return {};
+    (void) policy;
+    out.why = "host memory sampling is unsupported on this platform";
+    return false;
 #endif
+}
+
+std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit) {
+    HostMemoryReading r;
+    if (!sample_host_memory(paths, explicit_limit, r, HostMemoryPolicy::Guard)) return {};
+    return r;
+}
+
+std::optional<HostMemoryReading> sample_host_memory() {
+    HostMemoryReading r;
+    if (!sample_host_memory(r, HostMemoryPolicy::Guard)) return {};
+    return r;
 }
 
 std::optional<uint64_t> available_host_bytes() {

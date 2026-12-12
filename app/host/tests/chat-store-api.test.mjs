@@ -79,6 +79,28 @@ test('the chat routes: named page only, other sites refused, save / read / list 
   } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
 
+test('a delete names the revision it saw: once another window saved a newer copy, the host keeps that copy', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'strata-chats-delete-rev-'));
+  const h = await startHost(home);
+  try {
+    await fetch(`${h.base}/api/chats/s_keep`, { method: 'PUT', headers: named('w1'), body: JSON.stringify(chat('s_keep', 1, 5)) });
+    const newer = { ...chat('s_keep', 2, 5), title: 'written in another window' };
+    await fetch(`${h.base}/api/chats/s_keep`, { method: 'PUT', headers: named('w2'), body: JSON.stringify(newer) });
+
+    const refused = await fetch(`${h.base}/api/chats/s_keep`, { method: 'DELETE', headers: named('w1', { 'x-strata-base-rev': '1' }) });
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json()).code, 'stale-rev');
+    const kept = await (await fetch(`${h.base}/api/chats/s_keep`, { headers: named('w1') })).json();
+    assert.equal(kept.rev, 2, 'the newer revision stays');
+    assert.equal(kept.session.title, newer.title);
+    assert.equal(kept.session.messages.length, 2);
+
+    const removed = await (await fetch(`${h.base}/api/chats/s_keep`, { method: 'DELETE', headers: named('w2', { 'x-strata-base-rev': '2' }) })).json();
+    assert.deepEqual(removed, { id: 's_keep', removed: true });
+    assert.equal((await (await fetch(`${h.base}/api/chats`, { headers: named('w1') })).json()).chats.length, 0);
+  } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
+});
+
 test('a save in one window is announced to the others on the event stream, with the name of the window that made it', async () => {
   const home = await mkdtemp(join(tmpdir(), 'strata-chats-events-'));
   const h = await startHost(home);
