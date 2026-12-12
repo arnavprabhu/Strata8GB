@@ -20,12 +20,14 @@ import { installFakeHostFetch, storeTransport } from './helpers/fake-host-chats.
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 
+// Each bundle gets its own module: the same text imported twice is one module in Node, whose chats would carry over between tests.
+let bundles = 0;
 async function bundle(entry, plugins = []) {
   const result = await build({
     entryPoints: [here(entry)], bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent',
     alias: { react: here('./helpers/react-stub.mjs') }, loader: { '.json': 'json' }, plugins,
   });
-  return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
+  return import(`data:text/javascript;base64,${Buffer.from(`${result.outputFiles[0].text}\n// bundle ${++bundles}\n`).toString('base64')}`);
 }
 
 const persist = await bundle('../src/lib/session-persist.ts');
@@ -416,13 +418,15 @@ test('bootstrap() overlaps GET /api/chats with core shell fetches instead of wai
  * A store over `count` host chats with a fake host fetch that can fail (503), lose a file (404) or hold the GET of one chat, a mock
  * client that records every streamed turn, and a picture queue the test can see (the real one lives in IndexedDB).
  */
-async function lazyStoreHarness(count = 30) {
+async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new Map([[HOST_FLAG_KEY, '1']]) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'strata-lazy-fail-'));
   const chatStore = createChatStore({ dir });
   for (let i = 0; i < count; i++) {
     const id = `s_${String(i).padStart(3, '0')}`;
-    await chatStore.save(id, JSON.stringify(makeChat(id, i)));
+    await chatStore.save(id, JSON.stringify(makeChat(id, i, extra(id, i))));
   }
+  // A chat opened by an earlier test leaves its address in the shared location, which would load that chat at start.
+  if (globalThis.location) globalThis.location.hash = '';
   const fake = installFakeHostFetch(chatStore);
   const hostFetch = globalThis.fetch;
   const failing = new Map();   // id -> status answered to GET /api/chats/:id
@@ -441,7 +445,7 @@ async function lazyStoreHarness(count = 30) {
     }
     return hostFetch(url, init);
   };
-  setupBrowserGlobals(new Map([[HOST_FLAG_KEY, '1']]));
+  setupBrowserGlobals(browser);
   globalThis.__streamPosts = [];
   globalThis.__photoQueues = new Map();
   const mockClient = {
@@ -651,5 +655,163 @@ test('sessionWriter.releaseStub lets a deleted stub be removed on the host, trie
     assert.equal(JSON.parse(await store.read('s_a')).session.messages.length, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sessionWriter never writes a stub from a list scheduled before the chat loaded; later edits and deletes still go through', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-stale-stub-'));
+  try {
+    const store = createChatStore({ dir });
+    await store.save('s_a', JSON.stringify(makeChat('s_a', 1)));
+    await store.save('s_b', JSON.stringify(makeChat('s_b', 2)));
+    const base = storeTransport(store, TransportError);
+    let refuseA = 1;
+    const puts = [];
+    const transport = {
+      ...base,
+      put: (id, text, rev, opts) => {
+        puts.push(id);
+        if (id === 's_a' && refuseA-- > 0) return Promise.reject(new TransportError('busy', 503, 'busy'));
+        return base.put(id, text, rev, opts);
+      },
+    };
+    const writer = createSessionWriter({ transport, retryMs: 5, delayMs: 10_000 });
+    writer.enable();
+    const fullA = JSON.parse(await store.read('s_a')).session;
+    writer.adopt(fullA, 1);
+    writer.registerStub('s_b', 1);
+    const stubB = { ...makeChat('s_b', 2), messages: [] };
+    // A change to s_a is queued while s_b is still a stub (the list holds the empty stub)...
+    const editedA = { ...fullA, title: 'A edited' };
+    writer.schedule([editedA, stubB]);
+    // ...then s_b loads (or another window saves it) before the list is sent.
+    const fullB = JSON.parse(await store.read('s_b')).session;
+    writer.adopt(fullB, 1);
+    assert.equal(writer.isStub('s_b'), false);
+    assert.deepEqual(writer.notOnHost().map(s => s.id), ['s_a'], 'the stale stub is never kept as a last-moment copy');
+    const first = await writer.flush();
+    assert.equal(first.ok, false, 'the first save of s_a is refused, so the same list is sent again');
+    for (let i = 0; i < 100 && JSON.parse(await store.read('s_a')).session.title !== 'A edited'; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(JSON.parse(await store.read('s_a')).session.title, 'A edited', 'the real edit in the same list is saved');
+    assert.equal(puts.filter(id => id === 's_b').length, 0, 'the stub in the old list is never sent, first try or retry');
+    assert.equal(JSON.parse(await store.read('s_b')).session.messages.length, 2, 's_b keeps both messages');
+    assert.deepEqual(writer.notOnHost(), []);
+
+    // A later edit of the loaded chat is a new list: saved whole.
+    writer.schedule([editedA, { ...fullB, title: 'B edited' }]);
+    assert.equal((await writer.flush()).ok, true);
+    const savedB = JSON.parse(await store.read('s_b')).session;
+    assert.equal(savedB.title, 'B edited');
+    assert.equal(savedB.messages.length, 2);
+    // A real delete still removes it.
+    writer.schedule([editedA]);
+    assert.equal((await writer.flush()).ok, true);
+    assert.equal(await store.read('s_b'), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a save queued while a chat was a stub does not overwrite that chat after another window\'s change loads it', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    const id = 's_012';
+    assert.equal(store.isSessionHydrated(id), false);
+    const open = store.getState().sessions.find(s => store.isSessionHydrated(s.id) && s.messages.length > 0);
+    store.selectSession(open.id);
+    await h.settle();
+    // A change that waits (saved "soon"): its list holds the stub of s_012.
+    store.selectRemoteModel(null);
+    const other = await h.onDisk(id);
+    other.title = 'edited in another window';
+    const { rev } = await h.chatStore.save(id, JSON.stringify(other), { baseRev: 1 });
+    await store.applyChatChange(id, rev, false);
+    assert.equal(store.isSessionHydrated(id), true);
+    await store.flushSessions();
+    assert.equal(h.writesTo(id), 0, 'the stub in the waiting list is not written');
+    const disk = await h.onDisk(id);
+    assert.equal(disk.messages.length, 2, 'both messages stay on disk');
+    assert.equal(disk.title, 'edited in another window');
+
+    store.renameSession(id, 'renamed here');
+    await h.settle();
+    assert.equal((await h.onDisk(id)).title, 'renamed here', 'an edit after the load is saved');
+    assert.equal((await h.onDisk(id)).messages.length, 2);
+    store.deleteSession(id);
+    await h.settle();
+    assert.equal(await h.chatStore.read(id), null, 'a delete after the load goes through');
+  } finally {
+    h.done();
+  }
+});
+
+test('a chat moved from the browser and left as a stub is not taken as loaded: a failed load sends nothing, a retry sends its history', async () => {
+  const legacy = makeChat('s_100', 1);
+  const h = await lazyStoreHarness(30, { browser: new Map([[persist.LEGACY_SESSIONS_KEY, JSON.stringify([legacy])]]) });
+  const { store } = h;
+  try {
+    const id = 's_100';
+    assert.ok(await h.onDisk(id), 'the browser chat was moved to the host');
+    assert.equal(store.getState().sessions.find(s => s.id === id).messages.length, 0, 'it is shown as a stub');
+    assert.equal(store.isSessionHydrated(id), false, 'a stub is never counted as loaded');
+    h.failing.set(id, 503);
+    store.selectSession(id);
+    await store.sendMessage('For this chat');
+    await h.settle();
+    assert.ok(h.fake.calls.some(c => c.method === 'GET' && c.path === `/api/chats/${id}`), 'the chat is asked for before a send');
+    assert.equal(globalThis.__streamPosts.length, 0, 'nothing is sent while it has not loaded');
+    assert.equal(h.writesTo(id), 0);
+    assert.equal((await h.onDisk(id)).messages.length, 2);
+
+    h.failing.delete(id);
+    await store.sendMessage('For this chat');
+    assert.equal(globalThis.__streamPosts.length, 1);
+    assert.equal(globalThis.__streamPosts[0].body.history.length, 2, 'the model gets the two moved messages');
+  } finally {
+    h.done();
+  }
+});
+
+test('a lazily loaded chat shows and sends its saved API model, and a pick or a switch made while it loads is not overwritten', async () => {
+  const saved = { connectionId: 'c1', modelId: 'm1' };
+  const h = await lazyStoreHarness(30, { extra: (id) => (id === 's_003' ? {} : { preferences: { remoteModel: saved } }) });
+  const { store } = h;
+  try {
+    // Opened as a stub: once it loads, the open chat shows its model and the send uses it.
+    assert.equal(store.isSessionHydrated('s_012'), false);
+    store.selectSession('s_012');
+    await store.ensureSessionHydrated('s_012');
+    assert.deepEqual(store.getState().remoteModel, saved);
+    await store.sendMessage('For this chat');
+    assert.deepEqual(globalThis.__streamPosts[0].body.remoteModel, saved);
+    await h.settle();
+    assert.deepEqual((await h.onDisk('s_012')).preferences.remoteModel, saved);
+
+    // The local model picked while the chat loads: kept on screen and saved to the chat.
+    let release;
+    h.held.set('s_014', new Promise(r => { release = r; }));
+    store.selectSession('s_014');
+    store.selectRemoteModel(null);
+    release();
+    await store.ensureSessionHydrated('s_014');
+    await h.settle();
+    assert.equal(store.getState().remoteModel, null, 'the pick made while loading stays');
+    assert.equal((await h.onDisk('s_014')).preferences.remoteModel, null, 'and is saved to the chat');
+
+    // Another chat opened while the first loads keeps its own choice.
+    await store.ensureSessionHydrated('s_003');
+    let release2;
+    h.held.set('s_016', new Promise(r => { release2 = r; }));
+    store.selectSession('s_016');
+    store.selectSession('s_003');
+    release2();
+    await store.ensureSessionHydrated('s_016');
+    assert.equal(store.getState().activeSession, 's_003');
+    assert.equal(store.getState().remoteModel, null, 'the chat now open keeps its own (local) model');
+    store.selectSession('s_016');
+    assert.deepEqual(store.getState().remoteModel, saved, 'the loaded chat shows its model when opened again');
+  } finally {
+    h.done();
   }
 });

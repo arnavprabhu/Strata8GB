@@ -445,12 +445,18 @@ const listeners = new Set<() => void>();
 /** Chats with a turn in flight: the abort handle, and whether the host is running it as an agent turn. */
 const liveTurns = new Map<string, { abort: AbortController; agent: boolean }>();
 
+/** The chat the person picked a model for since it was opened (a stub that loads later keeps that pick, see restoreModelAfterLoad). */
+let remoteModelPickedFor: string | null = null;
+const sameRemoteModel = (a: RemoteModelSelection | null | undefined, b: RemoteModelSelection | null | undefined) =>
+  (a ?? null) === (b ?? null) || (!!a && !!b && a.connectionId === b.connectionId && a.modelId === b.modelId);
+
 function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
   const before = state.activeSession;
   const next = typeof patch === 'function' ? patch(state) : patch;
   state = { ...state, ...next };
   // Opening another chat shows that chat's model choice and whether that chat is mid-turn.
   if (state.activeSession !== before) {
+    remoteModelPickedFor = null;
     const chosen = state.sessions.find(s => s.id === state.activeSession)?.preferences?.remoteModel ?? null;
     state = { ...state, remoteModel: 'remoteModel' in next ? state.remoteModel : chosen, streaming: !!state.activeSession && liveTurns.has(state.activeSession) };
   }
@@ -483,6 +489,7 @@ export function selectRemoteModel(remoteModel: RemoteModelSelection | null) {
   if (remoteModel && !state.providers?.connections.some(c => c.id === remoteModel.connectionId && c.models.some(m => m.id === remoteModel.modelId))) return;
   set({ remoteModel });
   const id = state.activeSession;
+  remoteModelPickedFor = id;
   if (id) patchSession(id, s => ({ ...s, preferences: { ...s.preferences, remoteModel } }));
   try { localStorage.removeItem('strata.remote-model.v1'); } catch { /* The old global choice is retired. */ }
 }
@@ -1660,6 +1667,7 @@ export async function ensureSessionHydrated(id: string): Promise<Session | null>
         sessionWriter.adopt(fixed, got.rev);
         hydratedIds.add(id);
         set({ sessions: state.sessions.map(s => (s.id === id ? fixed : s)) });
+        restoreModelAfterLoad(id, fixed);
         return fixed;
       }
       return null;
@@ -1671,6 +1679,19 @@ export async function ensureSessionHydrated(id: string): Promise<Session | null>
   })();
   hydrating.set(id, work);
   return work;
+}
+
+/**
+ * A stub has no preferences, so opening one shows the local model. Once its messages (and preferences) are here, the open chat shows
+ * its own model choice again, unless the person picked a model for it meanwhile (that pick is saved to the chat when it loads) or moved
+ * to another chat (that chat's choice stays).
+ */
+function restoreModelAfterLoad(id: string, session: Session) {
+  if (state.activeSession !== id || remoteModelPickedFor === id) return;
+  const chosen = session.preferences?.remoteModel ?? null;
+  if (sameRemoteModel(state.remoteModel, chosen)) return;
+  set({ remoteModel: chosen });
+  saveUiResumeSnapshot({ activeSession: id, remoteModel: chosen });
 }
 
 /**
@@ -1729,6 +1750,8 @@ export async function loadChatsFromHost() {
       hydratedIds.add(s.id);
       if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev);
     } else {
+      // The page's own copy (the browser's old chats, moved to the host just now) was replaced by the stub: its messages are not here.
+      hydratedIds.delete(s.id);
       sessionWriter.registerStub(s.id, rev ?? null);
     }
   }
@@ -1763,10 +1786,12 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
   const fresh = state.sessions.find(s => s.id === id);
   if (fresh && (liveTurns.has(id) || sessionWriter.dirty(fresh))) return;
   const fixed = fixSession(got.session);
+  const wasStub = isStubbed(id);
   sessionWriter.adopt(fixed, got.rev);
   hydratedIds.add(id);
   const next = fresh ? state.sessions.map(s => (s.id === id ? fixed : s)) : [...state.sessions, fixed].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   set({ sessions: next });
+  if (wasStub) restoreModelAfterLoad(id, fixed);
 }
 
 /** After the host was away: refresh metadata stubs from GET /api/chats and fetch full bodies in bounded batches only for hydrated chats whose rev increased. */
@@ -1786,6 +1811,7 @@ async function syncChatsFromHost() {
       }
     } else if (!here || (!liveTurns.has(entry.id) && !sessionWriter.dirty(here))) {
       nextById.set(entry.id, stubSessionFromEntry(entry));
+      hydratedIds.delete(entry.id);
       sessionWriter.registerStub(entry.id, entry.rev);
     }
   }
