@@ -6539,7 +6539,8 @@ class LostStep(unittest.TestCase):
 
 class ImageSources(unittest.TestCase):
     """What an image source may name: never a network path (Windows signs in to the host at the first look), a URL up
-    to IMAGE_URL_MAX and downloaded outside the request FIFO, a file on this computer not for a page of another site."""
+    to IMAGE_URL_MAX of a global address and downloaded outside the request FIFO, and a file on this computer only with
+    allow_local_images on a direct loopback request."""
 
     NETWORK = [r"\\host\share\x.png", "//host/share/x.png", r"\\?\UNC\host\share\x.png", r"\\.\UNC\host\share\x.png",
                r"\??\UNC\host\share\x.png", r"/\host\share\x.png", "file://host/share/x.png",

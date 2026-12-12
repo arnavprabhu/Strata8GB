@@ -566,6 +566,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `api_keys`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
+| `allow_local_images` | `false` | `true` (or `--allow-local-images`) lets a request that comes straight from this computer name an image file by its path. Remote, proxied and cross-site requests are still refused. Send a `data:` URL instead where you can. See [What the server will not read](#sending-a-picture). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
 
@@ -1191,8 +1192,8 @@ On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU en
 
 ### Sending a picture
 
-Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
-`http(s)://` URL or a local file path).
+Terminal chat: type `/image <path>`, press Enter, then type your question. The chat program reads the file itself and sends
+it as a `data:` URL. OpenAI API: an `image_url` part with a `data:` URL (base64) or an `http(s)://` URL.
 
 ```python
 import base64
@@ -1205,8 +1206,42 @@ r = client.chat.completions.create(model="strata", messages=[{"role": "user", "c
 print(r.choices[0].message.content)
 ```
 
-Anthropic API: an `image` block with a `base64` (or `url`) source. JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last
-ones are converted to PNG first). Chat apps with image upload work the same way.
+Anthropic API: an `image` block with a `base64` (or `url`) source. Responses API: an `input_image` part with a `data:` or
+`http(s)://` URL. JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last ones are converted to PNG first). Chat apps with
+image upload work the same way.
+
+**What the server will not read.** Two checks guard the image sources of every request, on `/v1/chat/completions`,
+`/v1/messages` and `/v1/responses`:
+
+- **Files on this computer are refused by default.** A plain path (`C:\pics\a.png`, `/home/me/a.png`) or a `file://` URL
+  gets a 400: `local image file paths are not allowed: send a data: or http(s):// image URL`. A file that exists, one that
+  cannot be read and one that is missing get the same answer, so a request cannot find out which files you have. Earlier
+  versions read a path from any request without the `Origin` of another site; a client that still sends paths needs one
+  of the ways below.
+- **An image link must point to the internet.** The server looks up the link's address before it connects, and refuses
+  this computer, your home or office network, link-local and cloud metadata addresses (`169.254.169.254`), and every
+  address of a name when one of them is such an address (`the image URL is not allowed`). It connects to the address it
+  checked, checks each redirect the same way, follows at most 3, and uses no proxy. A link that cannot be fetched gets
+  `the image URL could not be read`, without the network error. `--offline` refuses image links altogether.
+
+**Sending a file from your own computer.** In order of preference:
+
+1. **Read the file in your client and send it as a `data:` URL** (the Python example above). This works everywhere: on
+   this computer, over your network and through a tunnel. It is what the Terminal chat and the app do.
+2. **Put the picture on a web server on the internet** and send its `http(s)://` link. A link to `localhost` or to your own
+   network is refused (above).
+3. **Opt in to file paths** with `--allow-local-images`, or `"allow_local_images": true` in the config (off by default; a
+   value other than `true` or `false` stops the start). Only for a program on this computer that cannot send `data:` URLs.
+   Even then a path is read only when the request comes straight from this computer (the client's address is
+   `127.0.0.1` or `::1`), carries no `Origin` of another site (Strata's own page and `trusted_origins` are not another
+   site), and carries no proxy header (`X-Strata-Remote`, `Forwarded`, `X-Forwarded-*`, `CF-Connecting-IP`, `CF-Ray`,
+   `True-Client-IP`, `X-Real-IP`). So a request through the app's shared address, a Cloudflare tunnel, a reverse proxy,
+   another device or a page of another site is still refused. Network paths
+   (`\\host\share`, `//host/share`, `file://host/...`) are never read. The opt-in does not change the image-link check.
+
+The desktop app refuses a non-`data:`, non-`http(s)://` image source itself before the engine sees it when a request comes
+through its shared address, a tunnel, a page of another site or another device, and tells the engine the request came from
+outside (`X-Strata-Remote: 1`).
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers

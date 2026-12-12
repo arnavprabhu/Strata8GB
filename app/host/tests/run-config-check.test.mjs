@@ -183,3 +183,11 @@ test('inkling_budget_cap (#7133: false keeps a client\'s full thinking budget) i
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], inkling_budget_cap: 'no' }));
   assert.ok(bad.issues.some(i => i.key === 'inkling_budget_cap'), 'a string is reported');
 });
+
+test('allow_local_images (opt-in: a direct loopback request may name an image file on this computer) is a known key and must be true or false', () => {
+  assert.ok(KNOWN_KEYS.has('allow_local_images'));
+  const ok = checkRunConfig(JSON.stringify({ exe: 'x', args: [], allow_local_images: true }));
+  assert.equal(ok.issues.filter(i => i.key === 'allow_local_images').length, 0, JSON.stringify(ok.issues));
+  const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], allow_local_images: 'true' }));
+  assert.ok(bad.issues.some(i => i.key === 'allow_local_images' && i.level === 'error'), 'a string is reported');
+});

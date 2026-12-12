@@ -10,10 +10,12 @@ plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo
 text engine uses (serve/images.py).
 Tools from MCP servers (serve/mcp.py, `"mcp_servers"` in the config or --mcp-config) are offered only to requests that
 ask for them with `"strata_mcp": true` - the web app does; other clients see exactly the API they always saw.
-Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
-data, http(s) URLs or local file paths) go through `strata-vision` (the model's mmproj file) and reach the engine as
-embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
-converted to PNG first with Pillow.
+Images (optional, when the config has a "vision" entry): OpenAI image_url parts, Anthropic image blocks and Responses
+input_image parts (base64 data: URLs or http(s) URLs) go through `strata-vision` (the model's mmproj file) and reach the
+engine as embeddings (`GENI`).  Local file paths and file:// URLs are refused unless --allow-local-images /
+"allow_local_images": true is set, and then only for direct loopback requests (Handler._no_local_images); an http(s) URL
+must resolve to global addresses only (Vision._validate_image_url, redirects checked again).  JPEG/PNG/BMP/GIF go
+straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are converted to PNG first with Pillow.
 A request whose prompt alone does not fit the engine's context is REJECTED with 400, never truncated.  When the prompt
 fits but prompt plus max tokens does not (Claude Code asks for 32000, the Harness for 16384), max tokens is shortened to
 the room left (less CTX_SLACK) and the thinking budget follows it; `--no-fit-max-tokens` / `"fit_max_tokens": false`
@@ -9424,7 +9426,7 @@ def make_handler(svc: Service):
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
-                self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
+                self._no_local_images(messages)              # as on the chat route: no local image path unless opted in
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
@@ -10665,7 +10667,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
-    svc.allow_local_images = a.allow_local_images or cfg.get("allow_local_images") is True
+    cfg_local_images = cfg.get("allow_local_images")
+    if cfg_local_images is not None and not isinstance(cfg_local_images, bool):   # "true" in quotes would stay off without a word
+        raise SystemExit(f'[strata] config "allow_local_images" must be true or false, not {cfg_local_images!r}')
+    svc.allow_local_images = bool(a.allow_local_images or cfg_local_images is True)
+    if svc.allow_local_images:
+        print("[strata] allow_local_images: direct loopback requests may name image files on this computer "
+              "(requests with a foreign Origin or proxy headers still may not)", flush=True)
     try:
         svc.allowed_hosts = allowed_hosts_of(cfg.get("allowed_hosts"), os.environ.get("STRATA_ALLOWED_HOSTS", ""))
     except ValueError as e:

@@ -51,7 +51,7 @@ Like any download, each connection below shows the other side your IP address an
 | Outside model services | The service you add (OpenAI, Anthropic, OpenRouter, a server on your network and others) | Only for chats with that model, and only after you add its key |
 | Cloudflare tunnel | Cloudflare, through the `cloudflared` program | Only while you have the tunnel on, and Strata makes an API key for it unless you pass `--no-api-key` (then it warns that anyone who finds the address can use your model) |
 | Tailscale, local network | Not Strata's traffic. Strata only reads Tailscale's status and shows the address | Only if you choose that access in `strata launch` |
-| An image link in an API request | The address in the link | Only when a program sends your server a request with an `http(s)` image link. `--offline` refuses it |
+| An image link in an API request | The address in the link | Only when a program sends your server a request with an `http(s)` image link. A link to this computer or to a private network address is refused before any connection. `--offline` refuses every link |
 | Remote tool servers (MCP) | The address you put in the run config | Only when you add one |
 | A website you open in the app's preview pane | That website | Only when you type an address into **Open a website** |
 | Share to X or Reddit (Monitor screenshot) | Your browser opens x.com or reddit.com with a caption and a link to the Strata page | Only when you click it. The screenshot is saved to your disk, not uploaded |
@@ -85,6 +85,10 @@ That is the full list found in the code. Some details:
   storage on your disk. Models are in the folder you chose.
 - **API keys** you save for outside services are kept in a file that only your user account can open. They are not
   encrypted. (`app/host/server/model-providers.mjs`)
+- **A request cannot make the server read your files.** An image named by a file path or a `file://` URL is refused by
+  default. `--allow-local-images` (or `"allow_local_images": true`) allows it only for requests that come straight from
+  this computer, never through a shared address, a tunnel, a proxy or a web page
+  ([DETAILS.md](DETAILS.md#sending-a-picture); `terminal/serve/server.py`, `_no_local_images`).
 - **The server listens on `127.0.0.1`**, this PC only. The app fixes that address (`STRATA_BIND=127.0.0.1`), and the engine
   server's default is the same (`terminal/serve/server.py`, the `--host` option).
 - **Sharing needs a key.** The app's "Share with other devices" and the Cloudflare tunnel will not start without an API

@@ -533,5 +533,169 @@ class LocalImagePaths(unittest.TestCase):
                 self.assertEqual(st, 400, body)
 
 
+class CombinedImageGuards(unittest.TestCase):
+    """The two image guards together, through the real loader (Vision.load / Vision.download): the local-path guard
+    (default off, opt-in only for direct loopback) and the image-URL guard (no loopback, private or metadata address).
+    Turning the local-path opt-in on must not relax the URL guard, and the URL guard must not let a file through."""
+
+    PATHS = ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+    PNG = b"\x89PNG\r\n\x1a\nlocal-file-marker"           # not the data: picture's bytes
+
+    def setUp(self):
+        import http.server
+        import tempfile
+        import threading
+        from serve.server import Vision
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.png = self.tmp / "local.png"
+        self.png.write_bytes(self.PNG)
+
+        hits = self.hits = []
+
+        class Canary(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"\x89PNG\r\n\x1a\n")
+
+        self.canary = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Canary)
+        threading.Thread(target=self.canary.serve_forever, daemon=True).start()
+
+        class LoadingVision:                  # encode() reads the source the way the real reader does
+            def __init__(self, d):
+                self.dir = Path(d)
+                self.read = []
+
+            def encode(self, source):
+                data = source if isinstance(source, bytes) else Vision.load(source)
+                self.read.append(data)
+                p = self.dir / "img.sve"
+                p.write_bytes(b"rows")
+                return p, 1
+
+        self.vision = LoadingVision(self.tmp)
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=self.vision)
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.canary.shutdown()
+        self.canary.server_close()
+        self._tmp.cleanup()
+
+    post = LocalImagePaths.post
+    payload = LocalImagePaths.payload
+
+    def sources(self):
+        loopback_url = f"http://127.0.0.1:{self.canary.server_address[1]}/marker.png"
+        return {"path": str(self.png), "file_url": "file://" + str(self.png), "loopback_url": loopback_url,
+                "metadata_url": "http://169.254.169.254/latest/meta-data/x.png", "network_path": "//host/share/x.png",
+                "data": "data:image/png;base64,iVBORw0KGgo="}
+
+    def outcome(self, path, src, headers=None):
+        status, body = self.post(path, self.payload(path, src), headers)
+        return status, (body.get("error") or {}).get("message", "")
+
+    def test_default_refuses_files_and_internal_urls_and_takes_data(self):
+        from serve.server import LOCAL_IMAGE_REFUSED
+        src = self.sources()
+        for path in self.PATHS:
+            for name in ("path", "file_url", "network_path"):
+                with self.subTest(path=path, src=name):
+                    self.assertEqual(self.outcome(path, src[name]), (400, LOCAL_IMAGE_REFUSED))
+            for name in ("loopback_url", "metadata_url"):
+                with self.subTest(path=path, src=name):
+                    status, msg = self.outcome(path, src[name])
+                    self.assertEqual(status, 400, msg)
+                    self.assertEqual(msg, "the image URL is not allowed")
+            with self.subTest(path=path, src="data"):
+                self.assertEqual(self.outcome(path, src["data"])[0], 200)
+        self.assertEqual(self.hits, [])
+        self.assertNotIn(self.PNG, self.vision.read)            # only the data: picture was read
+
+    def test_opt_in_reads_a_local_file_but_keeps_the_url_guard(self):
+        self.svc.allow_local_images = True
+        src = self.sources()
+        for path in self.PATHS:
+            for name in ("path", "file_url"):
+                with self.subTest(path=path, src=name):
+                    self.assertEqual(self.outcome(path, src[name])[0], 200)
+            with self.subTest(path=path, src="network_path"):
+                status, msg = self.outcome(path, src["network_path"])
+                self.assertEqual(status, 400, msg)
+                self.assertIn("network paths", msg)
+            for name in ("loopback_url", "metadata_url"):
+                with self.subTest(path=path, src=name):
+                    self.assertEqual(self.outcome(path, src[name]), (400, "the image URL is not allowed"))
+        self.assertEqual(self.hits, [])
+        self.assertEqual(self.vision.read.count(self.PNG), 2 * len(self.PATHS))
+
+    def test_opt_in_still_refuses_files_for_remote_or_proxied_requests(self):
+        from serve.server import LOCAL_IMAGE_REFUSED
+        self.svc.allow_local_images = True
+        self.svc.cors_origins = ["*"]
+        src = self.sources()
+        for headers in ({"Origin": "https://untrusted.example"}, {"X-Strata-Remote": "1"},
+                        {"X-Forwarded-For": "203.0.113.5"}, {"CF-Connecting-IP": "203.0.113.5"}):
+            for path in self.PATHS:
+                with self.subTest(path=path, headers=headers):
+                    self.assertEqual(self.outcome(path, src["path"], headers), (400, LOCAL_IMAGE_REFUSED))
+                    self.assertEqual(self.outcome(path, src["loopback_url"], headers),
+                                     (400, "the image URL is not allowed"))
+        self.assertEqual(self.hits, [])
+        self.assertNotIn(self.PNG, self.vision.read)
+
+
+class AllowLocalImagesConfig(unittest.TestCase):
+    """--allow-local-images and "allow_local_images" in the config reach the service; a value that is not true or false
+    stops the start with a line instead of staying off without a word."""
+
+    def run_main(self, cfg, argv=()):
+        import tempfile
+        import serve.server as S
+        seen = {}
+
+        class Reached(Exception):
+            pass
+
+        def fake_serve(svc, host=None, port=None):
+            seen["allow"] = svc.allow_local_images
+            raise Reached
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(S, "serve", fake_serve), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            p = Path(d) / "cfg.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            try:
+                S.main(["--engine", "mock", "--port", "0", "--config", str(p), *argv])
+            except Reached:
+                pass
+        return seen.get("allow"), out.getvalue()
+
+    def test_off_by_default_and_on_by_config_or_flag(self):
+        self.assertEqual(self.run_main({})[0], False)
+        self.assertEqual(self.run_main({"allow_local_images": False})[0], False)
+        allow, out = self.run_main({"allow_local_images": True})
+        self.assertIs(allow, True)
+        self.assertIn("allow_local_images", out)
+        self.assertIs(self.run_main({}, ["--allow-local-images"])[0], True)
+
+    def test_a_value_that_is_not_true_or_false_stops(self):
+        for value in ("true", 1, "yes"):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as cm:
+                self.run_main({"allow_local_images": value})
+            self.assertIn("allow_local_images", str(cm.exception.code))
+
+
 if __name__ == "__main__":
     unittest.main()
