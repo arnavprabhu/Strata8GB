@@ -550,7 +550,9 @@ if(STRATA_BUILD_TESTS)
     # same weights (synthetic; needs STRATA_ORACLE_GGML_DIR = a ggml with the trellis types, else it reports and fails)
     add_executable(native_hadamard_test src/kernels/cpu/native_hadamard_test.cpp)
     target_link_libraries(native_hadamard_test PRIVATE strata_kernels_cpu strata_artifact)
-    add_test(NAME native_hadamard_test COMMAND native_hadamard_test)
+    add_test(NAME native_hadamard_q8_0_test COMMAND native_hadamard_test --q8_0)
+    set_tests_properties(native_hadamard_q8_0_test PROPERTIES TIMEOUT 300)
+    add_test(NAME native_hadamard_test COMMAND native_hadamard_test --trellis)
     set_tests_properties(native_hadamard_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # the CPU trellis kernels (tq_cpu.hpp): AVX2 / AVX-512 vs the scalar kernel bit for bit, vs ggml-cpu's vec_dot
     # and to_float, plain and with the Hadamard rotation; `tq_cpu_parity --bench` is the micro-benchmark
@@ -576,11 +578,14 @@ if(STRATA_BUILD_TESTS)
   # The pack is a REQUIRED input, not an optional one: this test compares against a real expert blob, and a
   # missing file would otherwise be reported as a pass by a test that skipped everything.
   strata_add_pack_test(expert_parity pack/full/experts.bin expert_parity --selftest)
+  add_test(NAME expert_parity_synthetic COMMAND expert_parity --synthetic --selftest)
+  set_tests_properties(expert_parity_synthetic PROPERTIES SKIP_RETURN_CODE 77)
 
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE strata_kernels_cpu)
   strata_add_pack_test(pool_test pack/full/experts.bin pool_test --selftest)
-  set_tests_properties(pool_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME pool_test_synthetic COMMAND pool_test --synthetic --selftest)
+  set_tests_properties(pool_test_synthetic PROPERTIES SKIP_RETURN_CODE 77)
   # ISA-independent ExpertPool::run_range correctness and park/wake stress (runs on AVX2, ARM64, no model)
   add_executable(pool_range_test src/kernels/cpu/pool_range_test.cpp)
   target_link_libraries(pool_range_test PRIVATE strata_kernels_cpu)

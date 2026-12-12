@@ -7,6 +7,7 @@
 // The bench measures the speculation model's `extra_use_cost`: the CPU time of each extra token routed to an
 // expert, as a fraction of reading the expert once (tools/spec_economics.py assumes 0.2).
 #include "strata/kernels/cpu/expert.hpp"
+#include "synthetic_q2_blob.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -33,11 +34,7 @@ void rows_path(const uint8_t* blob, const c::ActQ* const* a1, int n, float* cons
 }
 
 void make_blob(uint8_t* b, std::mt19937& rng) {
-    for (size_t i = 0; i < c::O_GU_SCALES; ++i) b[i] = (uint8_t) rng();              // codes
-    for (size_t i = c::O_GU_SCALES; i < c::BLOB; i += 2) {                            // fp16 scales ~0.004-0.016
-        const uint16_t h = (uint16_t) (0x1C00 + rng() % 0x0800);
-        std::memcpy(b + i, &h, 2);
-    }
+    c::test_util::fill_synthetic_q2_blob(b, rng);
 }
 
 double now_ms() {

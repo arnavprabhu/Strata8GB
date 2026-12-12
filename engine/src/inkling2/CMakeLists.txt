@@ -189,6 +189,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_host_sk_test ${_ink_engine_root}/tests/core/ink_host_sk_test.cpp)
   target_link_libraries(ink_host_sk_test PRIVATE strata_inkling_core)
   add_test(NAME ink_host_sk_test COMMAND ink_host_sk_test)
+
+  if(EXISTS "${_ink_engine_root}/tests/quant/ink_gguf_transcode_test.cpp")
+    add_executable(ink_gguf_transcode_test ${_ink_engine_root}/tests/quant/ink_gguf_transcode_test.cpp)
+    target_link_libraries(ink_gguf_transcode_test PRIVATE strata_inkling_core)
+    add_test(NAME ink_gguf_transcode_test COMMAND ink_gguf_transcode_test)
+  endif()
 endif()
 
 # Optional GPU backend plug-ins (automatically wired when backend lane lands its subfolder!)
