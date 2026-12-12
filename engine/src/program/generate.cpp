@@ -13100,16 +13100,28 @@ int main(int argc, char** argv) {
                                  "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
     }
-    // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
-    // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
-    auto share_default_ok = [&]() -> bool {
-        strata::prefill::share_rules::ShareMemory sm;
+    // 0.1.42 (H11): the default and `auto` CPU share are armed only when the host has the memory for it.  One line says
+    // why not; an explicit numeric STRATA_PREFILL_CPU_SHARE (0 < x <= 1) is kept armed with a warning when memory is short.
+    // `paths`: the prompt paths that get the CPU pool and so pin their own share buffers (one card: 1; a layer split:
+    // CUDA0's plus one per stage).  An explicit --memory-limit-mib whose RAM cannot be read refuses (fails closed).
+    auto share_default_ok = [&](int64_t paths) -> bool {
+        namespace sr = strata::prefill::share_rules;
+        sr::ShareMemory sm;
+        const auto mem = strata::core::sample_host_memory();
         strata::core::detail::HostMemory hm;
-        if (strata::core::detail::host_available_memory(hm)) {
-            sm.avail_ram = hm.available;
-            sm.avail_commit = hm.commit == ~uint64_t{0} ? strata::prefill::share_rules::kUnknown : hm.commit;
-        }
-        sm.buffer_bytes = (uint64_t) (1024 + 8 * g.n_expert) * (uint64_t) g.n_embd * 4 + (256ull << 20);
+        const bool have_raw = strata::core::detail::host_available_memory(hm);
+        sr::set_share_ram(sm, mem ? mem->available : sr::kUnknown, have_raw ? hm.available : sr::kUnknown,
+                          strata::core::memory_limit_bytes() != 0);
+        if (have_raw) sm.avail_commit = hm.commit == ~uint64_t{0} ? sr::kUnknown : hm.commit;
+        // the staged chunk is never larger than the prompt chunk (Prefill::init sizes cpu_x at min(chunk, the limit));
+        // --prefill auto may still raise the chunk and the head alias may take up to 2,048 tokens, so those count in full
+        const int64_t chunk_bound = o.prefill_auto ? 0
+                                  : o.prefill_head_alias ? std::max<int64_t>(o.prefill_chunk, 2048) : o.prefill_chunk;
+        sm.buffer_bytes = sr::share_run_buffer_bytes(
+            strata::prefill::Prefill::cpu_share_max_tokens(), chunk_bound,
+            strata::prefill::Prefill::cpu_share_expert_width(),
+            strata::prefill::Prefill::cpu_share_rows_max(),
+            g.n_expert, g.n_embd, g.n_expert_used, paths);
         if (srcp == &src) {
             const auto& lay = strata::kernels::cpu::expert_layout();
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -13121,9 +13133,12 @@ int main(int argc, char** argv) {
         if (v.arm) return true;
         const char* ev = std::getenv("STRATA_PREFILL_CPU_SHARE");
         if (ev == nullptr)
-            std::fprintf(stderr, "strata: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
-                                 "turns it on anyway\n", v.why.c_str());
-        else if (std::strcmp(ev, "0") != 0)
+            std::fprintf(stderr, "strata: the CPU prefill share is not armed by default: %s. Set an explicit fraction "
+                                 "(e.g. STRATA_PREFILL_CPU_SHARE=0.5) to force it anyway\n", v.why.c_str());
+        else if (std::strcmp(ev, "auto") == 0)
+            std::fprintf(stderr, "strata: STRATA_PREFILL_CPU_SHARE=auto is disarmed: %s. Set an explicit fraction "
+                                 "(e.g. STRATA_PREFILL_CPU_SHARE=0.5) to force it anyway\n", v.why.c_str());
+        else if (std::atof(ev) > 0.0)
             std::fprintf(stderr, "strata: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
                                  "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
                          ev, v.why.c_str());
@@ -13214,8 +13229,10 @@ int main(int argc, char** argv) {
                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
                          (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
         const bool share_layout = serve_share_layout;
-        if (share_pool && (share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work && !share_default_ok()) {
-            share_has_work = false;   // H11: host memory gate refused the default share
+        if (share_pool && (strata::prefill::Prefill::cpu_share_on() ||
+                           ((share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work)) &&
+            !share_default_ok(1 + (int64_t) stages.size())) {
+            share_has_work = false;   // H11: host memory gate refused the default / auto share
             strata::prefill::Prefill::disarm_default_cpu_share();
         }
         if (share_pool && share_layout && share_has_work && !stages.empty() && multi_gpu && std::getenv("STRATA_PREFILL_CPU_SHARE") == nullptr)
@@ -25577,10 +25594,14 @@ int main(int argc, char** argv) {
     if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)
-    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
-        !multi_gpu && !o.no_pool && o.batch <= 0 &&
-        strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
-        share_default_ok());   // H11   // before the chunk below sizes the loan
+    // Arm before share_default_ok() so link-rule chunk limits and expert widths are reflected in buffer_bytes,
+    // then disarm default / auto sharing if the host memory gate refuses (keeping numeric overrides armed).
+    const bool gen_share_pool = !multi_gpu && !o.no_pool;
+    const bool gen_share_default = gen_share_pool && o.batch <= 0 &&
+        strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));
+    strata::prefill::Prefill::arm_cpu_share(gen_share_pool, gen_share_default);   // before the chunk below sizes the loan
+    if (gen_share_pool && strata::prefill::Prefill::cpu_share_on() && !share_default_ok(1))
+        strata::prefill::Prefill::disarm_default_cpu_share();   // H11
     bool kvg_started = false;   // the elastic K/V took this run's cells
     double prefill_batched_ms = 0;
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");

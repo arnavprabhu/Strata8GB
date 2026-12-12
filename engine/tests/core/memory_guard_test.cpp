@@ -1,6 +1,7 @@
 // available_host_bytes(): MemAvailable, the cgroup limits above this process, and the operator's cap, on fixture
 // directories standing in for /proc/meminfo, /proc/self/cgroup and /sys/fs/cgroup.  CPU only, no GPU.
 #include "strata/core/conversation_memory.hpp"
+#include "strata/prefill/share_rules.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -176,6 +177,39 @@ int main() {
                 }
                 check(!f.sample(100 * GiB), "malformed cgroup file is unknown with the cap too");
             }
+        }
+        // PR #22 review: the CPU prefill share gate under an explicit --memory-limit-mib 2048 with 1 GiB in use, 8 GiB
+        // MemAvailable and a malformed memory.high.  The capped sample is unknown; the raw MemAvailable (8 GiB, which
+        // knows no cap) must not stand in for it: the default and `auto` share fail closed.
+        {
+            namespace sr = strata::prefill::share_rules;
+            Fixture fc;
+            fc.meminfo(32 * GiB, 8 * GiB);
+            fc.self("0::/g");
+            fc.put("cgroup/g/memory.max", "max\n"); fc.put("cgroup/g/memory.high", "garbage\n");
+            fc.put("cgroup/g/memory.current", 1 * GiB);
+            fc.put("cgroup/memory.max", "max\n"); fc.put("cgroup/memory.current", 1 * GiB);   // the cap's usage: 1 GiB
+            const uint64_t cap = 2048 * MiB;
+            const auto capped = fc.sample(cap);
+            check(!capped, "share gate fixture: malformed memory.high under a cap is unknown");
+            sr::ShareMemory sm;
+            sm.buffer_bytes = 616 * MiB;
+            sr::set_share_ram(sm, capped ? capped->available : sr::kUnknown, 8 * GiB, cap != 0);
+            check(sm.cap_unreadable && sm.avail_ram == sr::kUnknown, "share gate: an unreadable cap is not replaced by MemAvailable");
+            const auto v = sr::default_share_memory_verdict(sm);
+            check(!v.arm && v.why.find("--memory-limit-mib") != std::string::npos, "share gate: an unreadable cap refuses (fails closed)");
+            // the same machine without the cap: MemAvailable alone, as before, and 8 GiB is room enough
+            const auto uncapped = fc.sample();
+            check(uncapped && uncapped->available == 8 * GiB, "share gate fixture: no cap, MemAvailable alone");
+            sr::set_share_ram(sm, uncapped->available, 8 * GiB, false);
+            check(!sm.cap_unreadable && sr::default_share_memory_verdict(sm).arm, "share gate: no cap arms on MemAvailable");
+            // a readable memory.high under the cap: the capped figure (2048 - 1024 MiB) is what counts, and it is short
+            fc.put("cgroup/g/memory.high", "max\n");
+            const auto ok = fc.sample(cap);
+            check(ok && ok->available == 1024 * MiB, "share gate fixture: the cap leaves 1 GiB");
+            sr::set_share_ram(sm, ok->available, 8 * GiB, true);
+            check(!sm.cap_unreadable && sm.avail_ram == 1024 * MiB && !sr::default_share_memory_verdict(sm).arm,
+                  "share gate: the capped figure, not MemAvailable, refuses");
         }
         Fixture f;
         f.self("0::/g");
