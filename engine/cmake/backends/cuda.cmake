@@ -133,6 +133,8 @@ macro(strata_cuda_pf_own)
       message(STATUS "Strata: Blackwell mxf4nvf4 + mxf8f6f4 prompt & hardware FP4 decode kernels enabled (${_strata_fp4_archs})")
     else()
       add_library(strata_pf_fp4 STATIC src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp src/prefill/moe_fp8_mxf_tc_absent.cpp src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
+      # host-only stand-ins: no SASS, so the spill guard leaves this library out (it would read as "cannot run")
+      set_property(TARGET strata_pf_fp4 PROPERTY STRATA_NO_SASS TRUE)
     endif()
     target_include_directories(strata_pf_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(strata_pf_fp4 PUBLIC strata_quant ${_strata_gpu_runtime_target})
@@ -310,14 +312,23 @@ macro(strata_cuda_prompt_tests)
 endmacro()
 
 # the CUDA local-memory spill check of the kernel libraries (cuobjdump)
+option(STRATA_CUDA_SPILL_GUARD "Register the cuda_spill_guard CTest check for CUDA kernel libraries" ON)
 macro(strata_cuda_spill_guard)
-if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+if(STRATA_ENABLE_CUDA AND STRATA_CUDA_SPILL_GUARD AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  enable_testing()
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    # static archives only: each member keeps its own per-image ptxas note, which the toolkit-scoped baseline needs. A
+    # device-linked (-rdc) image or a linked executable can merge several objects' notes (tools/check_cuda_spills.py, Limit)
     set(_strata_spill_libs)
     foreach(_t strata_kernels strata_core strata_engine strata_prefill strata_qwen35 strata_pf_own strata_pf_fp4)
       if(TARGET ${_t})
-        list(APPEND _strata_spill_libs $<TARGET_FILE:${_t}>)
+        # a host-only stub (the FP4 kernels on a build without sm_120/121) has no SASS to judge: passing it would turn the
+        # whole check into "skipped" (77) and hide the other libraries' verdict
+        get_target_property(_strata_no_sass ${_t} STRATA_NO_SASS)
+        if(NOT _strata_no_sass)
+          list(APPEND _strata_spill_libs $<TARGET_FILE:${_t}>)
+        endif()
       endif()
     endforeach()
     add_test(NAME cuda_spill_guard COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_cuda_spills.py
@@ -326,10 +337,31 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND NOT S
     if(NOT WIN32)   # its stand-in demanglers are sh scripts
       add_test(NAME check_cuda_spills_unit COMMAND ${Python3_EXECUTABLE} -m unittest tools.test_check_cuda_spills
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/..)   # the repository root: tools/ left engine/ in the 0.2.16 layout move
-      set_tests_properties(check_cuda_spills_unit PROPERTIES LABELS "host-guard")
+      # its real-object tests build with the toolkit (and host compiler) CMake selected for this build, not whichever nvcc
+      # comes first on PATH: on a machine with CUDA 12.x on PATH and 13.x selected they would otherwise skip or judge
+      # another toolkit's objects
+      set(_strata_spill_unit_env "STRATA_TEST_CUDA_BIN=${CUDAToolkit_BIN_DIR}")
+      if(CMAKE_CUDA_HOST_COMPILER)
+        list(APPEND _strata_spill_unit_env "STRATA_TEST_NVCC_CCBIN=${CMAKE_CUDA_HOST_COMPILER}")
+      endif()
+      set_tests_properties(check_cuda_spills_unit PROPERTIES LABELS "host-guard" ENVIRONMENT "${_strata_spill_unit_env}")
     endif()
   else()
     message(STATUS "strata: no python3 - the cuda_spill_guard test is NOT registered")
   endif()
+endif()
+endmacro()
+
+# the 8 GB / 256K KV sizing mirror (include/strata/core/kv_budget.hpp) against the production qsa_state_bytes and kv_block_bytes:
+# CUDA builds with tests, or any CUDA build with -DSTRATA_Q4_8GB_PARITY_TEST=ON (the q4lite-sm89-check preset). No GPU needed.
+option(STRATA_Q4_8GB_PARITY_TEST "Build and register q4_8gb_budget_parity_test (the 8 GB KV sizing mirror against the engine's own sizing)" OFF)
+macro(strata_q4_8gb_budget_parity)
+if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND (STRATA_BUILD_TESTS OR STRATA_Q4_8GB_PARITY_TEST) AND TARGET strata_engine)
+  enable_testing()
+  add_executable(q4_8gb_budget_parity_test tests/q4lite/q4_8gb_budget_parity_test.cpp)
+  target_link_libraries(q4_8gb_budget_parity_test PRIVATE strata_engine)
+  add_test(NAME q4_8gb_budget_parity_test COMMAND q4_8gb_budget_parity_test)
+  # plain arithmetic on the host: no GPU, so it runs with the host guards (ctest --preset cuda-test-host)
+  set_tests_properties(q4_8gb_budget_parity_test PROPERTIES TIMEOUT 120 LABELS "host-guard")
 endif()
 endmacro()

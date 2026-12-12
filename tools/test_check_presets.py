@@ -56,6 +56,32 @@ class TestCMakePresets(unittest.TestCase):
         self.assertNotIn("filter", self.test["cuda-test"])
         self.assertNotIn("filter", self.test["hip-test"])
 
+    def test_gpu_presets_and_q4lite_check_coexist(self):
+        """#31's q4lite-sm89-check is kept beside #37's cuda-test/hip-test and #33's sanitizer presets in every section."""
+        for section in (self.configure, self.build, self.test):
+            for name in ("q4lite-sm89-check", "cuda-test", "hip-test", "cpu-tsan", "cpu-asan-ubsan"):
+                self.assertIn(name, section)
+        self.assertEqual(self.build["q4lite-sm89-check"]["targets"], ["strata", "q4_8gb_budget_parity_test"])
+        self.assertEqual(self.test["q4lite-sm89-check"]["filter"]["include"]["name"],
+                         "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test")
+
+
+class TestCudaHostGuardRegistration(unittest.TestCase):
+    """cmake/backends/cuda.cmake: the GPU-free CUDA checks carry the host-guard label, so cuda-test-host runs them, and the spill
+    unit tests build their real objects with the toolkit CMake selected, not the first nvcc on PATH."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "engine", "cmake", "backends", "cuda.cmake"), encoding="utf-8") as f:
+            self.text = f.read()
+
+    def test_the_budget_parity_test_is_a_host_guard(self):
+        self.assertRegex(self.text, r'set_tests_properties\(q4_8gb_budget_parity_test PROPERTIES[^)]*LABELS "host-guard"')
+
+    def test_the_spill_unit_tests_use_the_selected_toolkit(self):
+        self.assertIn('"STRATA_TEST_CUDA_BIN=${CUDAToolkit_BIN_DIR}"', self.text)
+        self.assertRegex(self.text, r'set_tests_properties\(check_cuda_spills_unit PROPERTIES LABELS "host-guard" '
+                                    r'ENVIRONMENT "\$\{_strata_spill_unit_env\}"\)')
+
 
 # the explicit --only lists of the fork's Linux CI matrix (PR #34's .github/workflows/check.yml, `only:` per job)
 CI_MATRIX_ONLY = ["docs", "cmake-cpu", "py-tests", "py-serve", "py-tools", "app-gate", "host-typecheck,host-test,host-build"]
