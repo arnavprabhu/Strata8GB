@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import test from 'node:test';
+
+import { createWorkspaceIndexManager } from '../server/workspace-index.mjs';
+import { createWorkspaceIndexCore } from '../server/workspace-index-worker.mjs';
+
+function cleanup(dir) {
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+function createSyntheticWorkspace(root, fileCount) {
+  mkdirSync(join(root, 'src'), { recursive: true });
+  for (let i = 0; i < fileCount; i++) {
+    const sub = join(root, 'src', `mod_${String(Math.floor(i / 50)).padStart(2, '0')}`);
+    mkdirSync(sub, { recursive: true });
+    const lines = [
+      `// Synthetic module ${i} for workspace indexing benchmark and equivalence tests`,
+      `export class HandlerService${i} {`,
+      `  constructor(config) {`,
+      `    this.config = config;`,
+      `    this.id = ${i};`,
+      `  }`,
+      `  computeMetric${i}(items) {`,
+      `    let total = 0;`,
+      `    for (const item of items) {`,
+      `      total += Number(item?.weight ?? 1) * (${(i % 7) + 1});`,
+      `    }`,
+      `    return { id: this.id, total, tag: 'metric_${i}' };`,
+      `  }`,
+      `}`,
+      `export function runPipeline${i}(payload) {`,
+      `  const svc = new HandlerService${i}({ retries: 3 });`,
+      `  return svc.computeMetric${i}(payload?.items ?? []);`,
+      `}`,
+    ];
+    writeFileSync(join(sub, `handler_${i}.mjs`), lines.join('\n') + '\n');
+  }
+}
+
+test('worker-thread searchWorkspace produces identical stats and results to synchronous core', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-equiv-'));
+  const ws = join(root, 'repo');
+  const secretDir = join(ws, 'private');
+  const syncDataDir = join(root, 'data-sync');
+  const workerDataDir = join(root, 'data-worker');
+  mkdirSync(join(ws, 'src'), { recursive: true });
+  mkdirSync(secretDir, { recursive: true });
+
+  // Multi-chunk file to verify deduplication (max 2 chunks per file unless filtered)
+  const longLines = [];
+  for (let i = 0; i < 160; i++) {
+    if (i % 40 === 0) longLines.push(`export function batchProcessor${i}(records) {`);
+    else if (i % 40 === 39) longLines.push('}');
+    else longLines.push(`  const token_${i} = records.map(r => r.telemetryKey + ${i});`);
+  }
+  writeFileSync(join(ws, 'src', 'batch.mjs'), longLines.join('\n') + '\n');
+  writeFileSync(join(ws, 'src', 'auth.mjs'), [
+    'export function verifyBearerToken(headerValue, expectedSecret) {',
+    '  return headerValue === `Bearer ${expectedSecret}`;',
+    '}',
+  ].join('\n') + '\n');
+  writeFileSync(join(ws, 'README.md'), '# Architecture\n\nTelemetry batch processing and bearer authentication.\n');
+  writeFileSync(join(secretDir, 'keys.txt'), 'SECRET_KEY_VALUE = "do-not-index"\n');
+
+  const syncCore = createWorkspaceIndexCore({ dataDir: syncDataDir });
+  const workerMgr = createWorkspaceIndexManager({ dataDir: workerDataDir });
+  const blockedFolders = [{ path: secretDir, forms: [secretDir] }];
+
+  try {
+    const queries = [
+      { workspacePath: ws, query: 'verifyBearerToken', blockedFolders },
+      { workspacePath: ws, query: 'telemetryKey batchProcessor', limit: 6, blockedFolders },
+      { workspacePath: ws, query: 'telemetryKey', pathFilter: 'batch.mjs', limit: 6, blockedFolders },
+      { workspacePath: ws, query: 'bearer authentication', blockedFolders },
+      { workspacePath: ws, query: 'SECRET_KEY_VALUE', blockedFolders },
+    ];
+
+    for (const q of queries) {
+      const expected = syncCore.searchWorkspace(q);
+      const actual = await workerMgr.searchWorkspace(q);
+      assert.deepEqual(actual, expected, `mismatch for query "${q.query}"`);
+    }
+  } finally {
+    syncCore.close();
+    await workerMgr.close();
+    cleanup(root);
+  }
+});
+
+test('error and security parity: empty query, invalid workspacePath, blockedFolders, and missing path', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-err-'));
+  const ws = join(root, 'repo');
+  const secretDir = join(ws, 'secrets');
+  mkdirSync(secretDir, { recursive: true });
+  writeFileSync(join(ws, 'index.mjs'), 'export const visibleToken = 42;\n');
+  writeFileSync(join(secretDir, 'vault.mjs'), 'export const vaultSecret = "HIDDEN_TOKEN";\n');
+
+  const mgr = createWorkspaceIndexManager({ dataDir: join(root, 'data') });
+  try {
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: ws, query: '   ' }),
+      { message: 'Enter a search query for workspace_search.' },
+    );
+
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: '', query: 'visibleToken' }),
+      { message: 'A valid workspace folder is required for workspace_search.' },
+    );
+
+    await assert.rejects(
+      () => mgr.syncWorkspace('   '),
+      { message: 'A valid workspace folder is required for workspace_search.' },
+    );
+
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: ws, query: 'visibleToken', blockedFolders: [{ path: ws, forms: [ws] }] }),
+      { message: 'This folder is blocked in Settings → Tools.' },
+    );
+
+    const missing = await mgr.searchWorkspace({ workspacePath: join(root, 'does-not-exist'), query: 'anything' });
+    assert.deepEqual(missing, { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] });
+
+    const blockedSub = await mgr.searchWorkspace({
+      workspacePath: ws,
+      query: 'HIDDEN_TOKEN',
+      blockedFolders: [{ path: secretDir, forms: [secretDir] }],
+    });
+    assert.equal(blockedSub.results.length, 0, 'blocked subfolder must never be indexed or returned');
+  } finally {
+    await mgr.close();
+    cleanup(root);
+  }
+});
+
+test('concurrent sync deduplication, concurrent searches, and removeWorkspace WAL/SHM cleanup', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-conc-'));
+  const ws = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  createSyntheticWorkspace(ws, 40);
+
+  const mgr = createWorkspaceIndexManager({ dataDir, maxOpenDbs: 4 });
+  try {
+    // Concurrent syncWorkspace calls share one sync pass
+    const [s1, s2, s3] = await Promise.all([
+      mgr.syncWorkspace(ws),
+      mgr.syncWorkspace(ws),
+      mgr.syncWorkspace(ws),
+    ]);
+    assert.equal(s1.indexedFiles, 40);
+    assert.equal(s1.updatedFiles, 40);
+    assert.deepEqual(s2, s1);
+    assert.deepEqual(s3, s1);
+
+    // Concurrent searchWorkspace calls + removeWorkspace serialized cleanly
+    const searchP1 = mgr.searchWorkspace({ workspacePath: ws, query: 'computeMetric12' });
+    const searchP2 = mgr.searchWorkspace({ workspacePath: ws, query: 'runPipeline25' });
+    const removeP = mgr.removeWorkspace(ws);
+
+    const [r1, r2, removed] = await Promise.all([searchP1, searchP2, removeP]);
+    assert.equal(r1.results[0]?.file, 'src/mod_00/handler_12.mjs');
+    assert.equal(r2.results[0]?.file, 'src/mod_00/handler_25.mjs');
+    assert.equal(removed, true);
+    assert.equal(mgr._openCount(), 0);
+
+    const wsDbDir = join(dataDir, 'memory', 'workspaces');
+    const leftover = existsSync(wsDbDir)
+      ? readdirSync(wsDbDir).filter(f => f.endsWith('.db') || f.endsWith('-wal') || f.endsWith('-shm'))
+      : [];
+    assert.deepEqual(leftover, [], 'removeWorkspace must unlink .db, -wal, and -shm files');
+  } finally {
+    await mgr.close();
+    cleanup(root);
+  }
+});
+
+test('worker crash recovery rejects in-flight requests and lazily spawns a fresh worker on next call', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-crash-'));
+  const ws = join(root, 'repo');
+  createSyntheticWorkspace(ws, 80);
+
+  const mgr = createWorkspaceIndexManager({ dataDir: join(root, 'data') });
+  try {
+    // First call spawns worker
+    const initial = await mgr.searchWorkspace({ workspacePath: ws, query: 'runPipeline5' });
+    assert.equal(initial.results[0]?.file, 'src/mod_00/handler_5.mjs');
+
+    const firstWorker = mgr._getWorker();
+    assert.ok(firstWorker, 'worker should be active after first call');
+
+    // Start a forced sync and abruptly terminate the worker to simulate an unexpected crash
+    const inFlight = mgr.syncWorkspace(ws, { force: true });
+    const rejectionAssertion = assert.rejects(
+      () => inFlight,
+      /Workspace index worker exited unexpectedly/,
+    );
+    const keepAlive = setTimeout(() => {}, 60_000);
+    try {
+      await firstWorker.terminate();
+      await rejectionAssertion;
+    } finally {
+      clearTimeout(keepAlive);
+    }
+    assert.equal(mgr._openCount(), 0);
+
+    // Next call must lazily spawn a fresh worker and succeed
+    const recovered = await mgr.searchWorkspace({ workspacePath: ws, query: 'runPipeline10' });
+    assert.equal(recovered.results[0]?.file, 'src/mod_00/handler_10.mjs');
+    assert.ok(mgr._getWorker() && mgr._getWorker() !== firstWorker, 'a fresh worker should be spawned after crash');
+
+    // close() is idempotent
+    await mgr.close();
+    await mgr.close();
+    assert.equal(mgr._getWorker(), null);
+  } finally {
+    await mgr.close();
+    cleanup(root);
+  }
+});
+
+test('regression guard: 500-file cold syncWorkspace keeps main-thread 10ms heartbeat max tick gap under 50ms', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-guard-'));
+  const ws = join(root, 'repo');
+  createSyntheticWorkspace(ws, 500);
+
+  const mgr = createWorkspaceIndexManager({ dataDir: join(root, 'data') });
+  let maxGap = 0;
+  let lastTick = performance.now();
+  const timer = setInterval(() => {
+    const now = performance.now();
+    const gap = now - lastTick;
+    if (gap > maxGap) maxGap = gap;
+    lastTick = now;
+  }, 10);
+
+  try {
+    const stats = await mgr.syncWorkspace(ws);
+    assert.equal(stats.indexedFiles, 500);
+    assert.equal(stats.updatedFiles, 500);
+    assert.ok(maxGap < 50, `expected main-thread heartbeat max tick gap < 50ms, got ${maxGap.toFixed(1)}ms`);
+  } finally {
+    clearInterval(timer);
+    await mgr.close();
+    cleanup(root);
+  }
+});
