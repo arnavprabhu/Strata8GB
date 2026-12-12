@@ -19,16 +19,23 @@ bool ple_try_partial_hit_gather(PlePartialHitContext& ctx, const uint32_t* rows,
                                 float* out, std::string& err, bool& out_ok) {
     using strata::kernels::PLE_HEAD_DIM;
     using strata::kernels::PLE_N_HEADS;
-    static constexpr size_t kMaxPrefetchCap = 16;
 
-    if (n_tokens == 0 || n_tokens > ctx.max_prefetch || n_tokens > kMaxPrefetchCap || ctx.n_prefetch == 0) {
+    if (ctx.n_prefetch == 0) {
         return false;
     }
+    if (n_tokens == 0) {
+        for (size_t i = 0; i < ctx.n_prefetch; ++i) {
+            ctx.reader.cancel(ctx.prefetch_tickets[i]);
+        }
+        ctx.n_prefetch = 0;
+        out_ok = true;
+        return true;
+    }
 
-    int matched[kMaxPrefetchCap];
-    size_t n_miss_tok = 0;
-    uint32_t miss_rows[kMaxPrefetchCap * PLE_N_HEADS];
-    size_t miss_pos[kMaxPrefetchCap];
+    std::vector<int> matched(n_tokens, -1);
+    std::vector<uint32_t> miss_rows;
+    std::vector<size_t> miss_pos;
+    std::vector<uint8_t> slot_used(ctx.n_prefetch, 0);
     for (size_t t = 0; t < n_tokens; ++t) {
         size_t i = 0;
         while (i < ctx.n_prefetch &&
@@ -36,24 +43,35 @@ bool ple_try_partial_hit_gather(PlePartialHitContext& ctx, const uint32_t* rows,
                            sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
         if (i < ctx.n_prefetch) {
             matched[t] = (int) i;
+            slot_used[i] = 1;
         } else {
-            matched[t] = -1;
-            std::memcpy(miss_rows + n_miss_tok * PLE_N_HEADS, rows + t * PLE_N_HEADS,
-                        sizeof(uint32_t) * PLE_N_HEADS);
-            miss_pos[n_miss_tok++] = t;
+            const uint32_t* tok_rows = rows + t * PLE_N_HEADS;
+            miss_rows.insert(miss_rows.end(), tok_rows, tok_rows + PLE_N_HEADS);
+            miss_pos.push_back(t);
         }
     }
 
-    if (n_miss_tok >= n_tokens) return false;
+    for (size_t i = 0; i < ctx.n_prefetch; ++i) {
+        if (!slot_used[i]) ctx.reader.cancel(ctx.prefetch_tickets[i]);
+    }
+
+    const size_t n_miss_tok = miss_pos.size();
+    if (n_miss_tok >= n_tokens) {
+        ctx.n_prefetch = 0;
+        return false;
+    }
 
     std::vector<uint8_t> miss_raw;
     strata::ngram::PleReader::Ticket miss_ticket{};
     if (n_miss_tok > 0) {
         miss_raw.resize(n_miss_tok * (size_t) PLE_N_HEADS * ctx.rb);
-        miss_ticket = ctx.reader.issue(miss_rows, n_miss_tok * (size_t) PLE_N_HEADS, miss_raw.data());
+        miss_ticket = ctx.reader.issue(
+            miss_rows.data(), miss_rows.size(), miss_raw.data(),
+            strata::ngram::PleReader::Priority::Urgent);
     }
     bool collect_ok = true;
     for (size_t i = 0; i < ctx.n_prefetch; ++i) {
+        if (!slot_used[i]) continue;
         std::string ignored;
         if (!ctx.reader.collect(ctx.prefetch_tickets[i], collect_ok ? err : ignored))
             collect_ok = false;
