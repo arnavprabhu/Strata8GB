@@ -210,6 +210,150 @@ int main() {
         check(near.verify.pos0 + (int64_t) near.verify.toks.size() <= 256, "clamped verify window inside ctx");
     }
 
+    // ---- fallback flush: the MTP cells below the decode position survive a single-token fallback ----------------
+    // Engine::flush_mtp replays the pending fix rows (the drafts the last window accepted) and the fallback token
+    // before E.process overwrites hmain / hlast; Engine::spec_step writes the same rows and then its drafts.  A model of
+    // those write ranges (not of the stream: the staging order is above) keeps the invariant a later draft reads: every
+    // MTP cell below the position the decode stands at holds the token the conversation has there.  A hole does not
+    // change the text (the window verifies every draft), but nothing repairs it later: the drafts after it stay worse.
+    // The Serve solo loop flushes on every fallback, which is what the sampled turn (no STRATA_Q36_MTP_SAMPLED) and the
+    // turn that waits beside batch slots go through for each token before they draft again.
+    struct MtpKv {
+        std::vector<int32_t> want;   // the token of each cell
+        std::vector<int32_t> cell;   // the token whose MTP cell was last written there (-1: never written)
+        explicit MtpKv(int n) : want((size_t) n), cell((size_t) n, -1) {
+            for (int i = 0; i < n; ++i) want[(size_t) i] = 1000 + i;
+        }
+        void write(int64_t p, int32_t t) {
+            if (p >= 0 && p < (int64_t) cell.size()) cell[(size_t) p] = t;
+        }
+        bool holds(int64_t pos) const {   // every cell below pos holds its token
+            for (int64_t p = 0; p < pos && p < (int64_t) cell.size(); ++p)
+                if (cell[(size_t) p] != want[(size_t) p]) return false;
+            return true;
+        }
+    };
+
+    // One Engine::spec_step: the first MTP call writes the rows [pos - fix.size(), pos] (the pending fix rows, then x),
+    // one chained call follows per later draft at pos + 1 .. pos + D - 1, `accept` drafts pass the window and the
+    // position moves by accept + 1.  A rejected proposal is a token the conversation does not have at that cell.
+    auto kv_spec = [](MtpKv& kv, int64_t pos, int D, const std::vector<int32_t>& fix, int accept,
+                      const std::vector<int32_t>* proposals = nullptr) -> int64_t {
+        const int64_t ctx = (int64_t) kv.want.size();
+        D = strata::qwen35::clamp_mtp_drafts(D, pos, ctx, 8);
+        if (pos >= ctx) return pos;
+        const int64_t n = (int64_t) fix.size();
+        for (int64_t i = 0; i < n; ++i) kv.write(pos - n + i, fix[(size_t) i]);
+        kv.write(pos, kv.want[(size_t) pos]);
+        for (int d = 1; d < D; ++d) {
+            const int32_t t = proposals != nullptr ? (*proposals)[(size_t) (d - 1)] : kv.want[(size_t) (pos + d)];
+            kv.write(pos + d, t);
+        }
+        if (accept < 0) accept = 0;
+        if (accept > D) accept = D;
+        return pos + accept + 1;
+    };
+    // Engine::flush_mtp: nothing when the block is not loaded, drafts are off or the position is outside the cache;
+    // else the pending fix rows (clamped to pos) and the fallback token x at pos, seeded by hmain rows 0 .. n - 1, hlast.
+    auto kv_flush = [](MtpKv& kv, int64_t pos, int32_t x, const std::vector<int32_t>& fix, bool has_mtp = true,
+                       int mtp_d = 3) {
+        if (!has_mtp || mtp_d <= 0 || pos >= (int64_t) kv.want.size()) return;
+        const int64_t n = strata::qwen35::mtp_flush_fix_count(fix.size(), pos);
+        for (int64_t i = 0; i < n; ++i) kv.write(pos - n + i, fix[(size_t) i]);
+        kv.write(pos, x);
+    };
+    // The fix of the step after kv_spec(.., accept): the accepted drafts, oldest first (positions pos - accept .. pos - 1).
+    auto kv_fix = [](const MtpKv& kv, int64_t pos, int accept) {
+        std::vector<int32_t> f;
+        for (int i = accept; i >= 1; --i) f.push_back(kv.want[(size_t) (pos - i)]);
+        return f;
+    };
+    // A prompt of six cells: process's MTP call writes every prompt cell before the first decode step.
+    auto kv_prompt = [](MtpKv& kv, int64_t n) {
+        for (int64_t p = 0; p < n; ++p) kv.write(p, kv.want[(size_t) p]);
+    };
+
+    // A speculative stretch, then a fallback: its fix replay fills the cell a full acceptance leaves pending.
+    {
+        MtpKv kv(24);
+        kv_prompt(kv, 6);
+        int64_t pos = 6;
+        pos = kv_spec(kv, pos, 3, {}, 2);                       // cell 6, drafts 7 and 8; accepts 2
+        check(pos == 9 && kv.holds(pos), "spec: every cell below the new position is written");
+        pos = kv_spec(kv, pos, 3, kv_fix(kv, pos, 2), 3);       // redo 7, 8 and x 9; drafts 10 and 11; accepts 3
+        check(pos == 13, "spec: a full acceptance moves by D + 1");
+        check(!kv.holds(pos) && kv.holds(pos - 1),
+              "spec: a full acceptance leaves the last accepted cell for the next replay");
+        kv_flush(kv, pos, kv.want[(size_t) pos], kv_fix(kv, pos, 3));   // the fallback: redo 10 .. 12 and x 13
+        ++pos;
+        check(pos == 14 && kv.holds(pos), "fallback: the fix replay fills the pending cell and x");
+        kv_flush(kv, pos, kv.want[(size_t) pos], {});
+        ++pos;
+        check(kv.holds(pos), "fallback: with no pending fix only x is written");
+    }
+
+    // A sampled turn without STRATA_Q36_MTP_SAMPLED: spec is off, so every token is a fallback.  The flush is still
+    // needed: the next turn (or the same request once it is alone again) reuses the session and drafts from its cache.
+    {
+        MtpKv kv(24);
+        kv_prompt(kv, 6);
+        int64_t pos = 6;
+        for (int i = 0; i < 5; ++i) {
+            kv_flush(kv, pos, kv.want[(size_t) pos], {});
+            ++pos;
+        }
+        check(pos == 11 && kv.holds(pos), "sampled turn: every fallback token stays in the MTP cache");
+        const int64_t next = kv_spec(kv, pos, 3, {}, 2);
+        check(kv.holds(next), "sampled turn: the later greedy turn drafts from a contiguous cache");
+    }
+
+    // Solo beside batch slots: while a slot decodes the solo turn falls back on every token (n_active > 0); when it is
+    // alone again the same request takes speculative steps, so those fallback tokens must have left the cache contiguous.
+    {
+        MtpKv kv(24);
+        kv_prompt(kv, 6);
+        int64_t pos = 6;
+        for (int i = 0; i < 3; ++i) {
+            kv_flush(kv, pos, kv.want[(size_t) pos], {});
+            ++pos;
+        }
+        const int64_t next = kv_spec(kv, pos, 3, {}, 2);   // the slots finish: the solo turn drafts again
+        check(kv.holds(next), "solo beside batch slots: the drafts after the slots finish read a clean cache");
+    }
+
+    // Near ctx: the draft count clamps to the room, the last fallback writes the last cell, and a flush at pos == ctx,
+    // with no MTP block or with no drafts, writes nothing.
+    {
+        MtpKv kv(16);
+        kv_prompt(kv, 8);
+        int64_t pos = 8;
+        pos = kv_spec(kv, pos, 7, {}, 6);   // room 7: D stays 7, accepts 6 -> 15
+        check(pos == 15 && kv.holds(pos), "near ctx: the verified window still leaves no hole below its position");
+        kv_flush(kv, pos, kv.want[(size_t) pos], {});   // the last fallback: x at 15
+        ++pos;
+        check(pos == 16 && kv.holds(pos), "near ctx: the last fallback writes the last cell");
+        kv_flush(kv, 16, 777, {});                      // at ctx: no write
+        kv_flush(kv, 3, 777, {}, false, 3);             // no MTP block: no write
+        kv_flush(kv, 3, 777, {}, true, 0);              // no drafts: no write
+        check(kv.holds(16), "flush: outside the cache, without the block or without drafts, nothing moves");
+    }
+
+    // The hole the flush prevents: after a full acceptance the fallback token (and the pending last accepted cell) are
+    // below the new position; skipping the flush and processing the token leaves them out of the MTP cache for good.
+    {
+        MtpKv kv(24);
+        kv_prompt(kv, 6);
+        int64_t pos = kv_spec(kv, 6, 3, {}, 3);            // accepts 3 -> 10, cell 9 pending for the next replay
+        const std::vector<int32_t> fix = kv_fix(kv, pos, 3);
+        MtpKv skipped = kv;                                // the same cache, without the fallback flush
+        int64_t skip_pos = pos;
+        ++skip_pos;                                        // E.process at 10 (no flush)
+        check(!skipped.holds(skip_pos), "skipping the fallback flush leaves a hole below the new position");
+        kv_flush(kv, pos, kv.want[(size_t) pos], fix);     // the flush the fallback makes: redo 7 .. 9 and x 10
+        ++pos;
+        check(kv.holds(pos), "the fallback flush fills exactly that hole");
+    }
+
     if (g_fails == 0) std::printf("q36_mtp_bounds_test: ok\n");
     return g_fails == 0 ? 0 : 1;
 }
