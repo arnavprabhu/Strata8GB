@@ -133,6 +133,46 @@ bool check_dot(const DotKernel& k, std::string* why) {
     return true;
 }
 
+bool check_dot_x4(const DotX4Kernel& k, std::string* why) {
+    const TypeInfo* ti = type_info(k.weight);
+    const TypeInfo* ai = type_info(k.act);
+    if (ti == nullptr || ai == nullptr || k.fn == nullptr) return false;
+    const int unit = ti->blck > ai->blck ? ti->blck : ai->blck;
+    const int counts[] = {1, 2, 3, 5};
+    const size_t pads[] = {0, 64};
+    Rng r((uint64_t) k.weight * 1000 + 47);
+    for (int c : counts) {
+        const int n = unit * c;
+        const size_t wrow = (size_t) (n / ti->blck) * ti->bytes;
+        for (int rep = 0; rep < 3; ++rep) {
+            std::vector<uint8_t> w_rows[4];
+            for (int row = 0; row < 4; ++row) w_rows[row] = make_weights(k.weight, n, r);
+            const std::vector<uint8_t> a = make_act(k.act, n, r);
+            float ref[4] = {};
+            for (int row = 0; row < 4; ++row) dot_ref(k.weight, n, &ref[row], w_rows[row].data(), a.data());
+            for (size_t pad : pads) {
+                const size_t stride = wrow + pad;
+                std::vector<uint8_t> wbuf(4 * stride, 0xA5);
+                for (int row = 0; row < 4; ++row) std::memcpy(wbuf.data() + (size_t) row * stride, w_rows[row].data(), wrow);
+                float got[4] = {};
+                k.fn(n, got, wbuf.data(), stride, a.data());
+                for (int row = 0; row < 4; ++row) {
+                    if (!same_float(ref[row], got[row])) {
+                        if (why) {
+                            char buf[200];
+                            std::snprintf(buf, sizeof buf, "%s: n=%d row=%d stride=%zu reference %.9g (%08x) kernel %.9g (%08x)", k.name, n, row, stride,
+                                          ref[row], f32_to_bits(ref[row]), got[row], f32_to_bits(got[row]));
+                            *why = buf;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool check_act(const ActKernel& k, std::string* why) {
     const TypeInfo* ti = type_info(k.act);
     if (ti == nullptr) return false;
@@ -171,6 +211,7 @@ uint64_t key(int kind, Type t, Arith a, Isa i) { return ((uint64_t) kind << 32) 
 }  // namespace
 
 bool selfcheck(const DotKernel& k, std::string* why) { return check_dot(k, why); }
+bool selfcheck(const DotX4Kernel& k, std::string* why) { return check_dot_x4(k, why); }
 bool selfcheck(const ActKernel& k, std::string* why) { return check_act(k, why); }
 
 const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept {
@@ -190,6 +231,32 @@ const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept {
         if (!known) {
             std::string why;
             ok = check_dot(*k, &why);
+            if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
+            std::lock_guard<std::mutex> lk(vd.mu);
+            vd.v.emplace_back(kk, ok);
+        }
+        if (ok) return k;
+    }
+    return nullptr;
+}
+
+const DotX4Kernel* checked_dot_x4_kernel(Type w, Arith a) noexcept {
+    const DotX4Kernel* v[16];
+    const int n = dot_x4_kernels(w, a, v, 16);
+    for (int i = 0; i < n; ++i) {
+        const DotX4Kernel* k = v[i];
+        if (!isa_ok(k->isa)) continue;
+        Verdicts& vd = verdicts();
+        const uint64_t kk = key(2, w, a, k->isa);
+        bool known = false, ok = false;
+        {
+            std::lock_guard<std::mutex> lk(vd.mu);
+            for (auto& e : vd.v)
+                if (e.first == kk) known = true, ok = e.second;
+        }
+        if (!known) {
+            std::string why;
+            ok = check_dot_x4(*k, &why);
             if (!ok) std::fprintf(stderr, "strata: quant self-check failed, kernel dropped: %s\n", why.c_str());
             std::lock_guard<std::mutex> lk(vd.mu);
             vd.v.emplace_back(kk, ok);

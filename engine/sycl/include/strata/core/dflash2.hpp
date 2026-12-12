@@ -9,6 +9,7 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/session.hpp"
 
 #include <cstdint>
@@ -109,6 +110,18 @@ private:
     void stage(int n_ctx, int64_t pos0, int block_n, int64_t block_s, int32_t anchor);
 
     int device_ = -1;
+    // Deterministic teardown order (C++ destroys members in reverse declaration order):
+    // ~Dflash2Drafter() syncs cs first; then exec[] -> buffers -> cs are destroyed.
+    struct Owned {
+        GpuStream cs;
+        DeviceBuffer<uint8_t> blob, slab, dhead;
+        DeviceBuffer<int32_t> dvocab;
+        DeviceBuffer<float> logits;
+        HostBuffer<int8_t> h_logq;
+        HostBuffer<float> h_logd;
+        PolledHostBuffer<int32_t> h_meta, h_out;
+        GpuGraphExec exec[kRows + 1];
+    } owned_;
     sycl::queue* cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;

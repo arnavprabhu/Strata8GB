@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -124,14 +125,100 @@ constexpr int split_share_env_of(const char* v) { return v == nullptr || v[0] ==
 // the default is not armed.  An explicit STRATA_PREFILL_CPU_SHARE is the user's: it is armed and the engine only warns.
 constexpr uint64_t kShareRamMargin = 3ull << 30;     // RAM kept free beside the share's own buffers and the file pages
 constexpr uint64_t kShareCommitFloor = 4ull << 30;   // Windows commit kept free (the #1607 floor)
+constexpr uint64_t kShareScratchReserve = 256ull << 20;   // host scratch reserve beside pinned staging buffers
+constexpr int64_t kShareRowsMaxDefault = 16384;           // default per-layer row cap (matches prefill.cpp kShareRowsMax)
 constexpr uint64_t kUnknown = ~uint64_t{0};
+
+/// Host bytes the CPU prefill share allocates for staged chunks up to `chunk_limit` tokens with experts of up to
+/// `expert_nt` tokens, capped at `rows_max` rows per layer: pinned `cpu_x` (chunk_limit x n_embd floats),
+/// `cpu_rows` (rows x n_embd floats), `cpu_ones` (rows floats), plus `scratch_reserve`.
+/// When `n_expert_used > 0`, `rows` is also capped at `chunk_limit * n_expert_used` to match Prefill::init() exactly.
+constexpr uint64_t share_buffer_bytes(int64_t chunk_limit, int expert_nt, int64_t rows_max,
+                                      int64_t n_expert, int64_t n_embd,
+                                      uint64_t scratch_reserve = kShareScratchReserve,
+                                      int64_t n_expert_used = 0) {
+    const uint64_t ts = chunk_limit > 0 ? (uint64_t) chunk_limit : 1ull;
+    const uint64_t nt = expert_nt > 0 ? (uint64_t) expert_nt : 8ull;
+    const uint64_t ne = n_expert > 0 ? (uint64_t) n_expert : 0ull;
+    const uint64_t embd = n_embd > 0 ? (uint64_t) n_embd : 0ull;
+    uint64_t rows = nt * ne;
+    if (rows_max > 0 && rows > (uint64_t) rows_max) rows = (uint64_t) rows_max;
+    if (n_expert_used > 0) {
+        const uint64_t tk = ts * (uint64_t) n_expert_used;
+        if (rows > tk) rows = tk;
+    }
+    const uint64_t cpu_x_bytes = ts * embd * sizeof(float);
+    const uint64_t cpu_rows_bytes = rows * embd * sizeof(float);
+    const uint64_t cpu_ones_bytes = rows * sizeof(float);
+    return cpu_x_bytes + cpu_rows_bytes + cpu_ones_bytes + scratch_reserve;
+}
+
+/// The tokens one prompt path stages for the share: the share's limit, but no more than the prompt chunk that path is
+/// built for (Prefill::init sizes `cpu_x` at min(chunk, cpu_share_max()) and the prompt path never stages more).
+/// `chunk_bound` <= 0: the chunk is not fixed yet (--prefill auto may still raise it), so the limit alone counts.
+constexpr int64_t share_staged_tokens(int64_t share_limit, int64_t chunk_bound) {
+    if (share_limit <= 0) share_limit = 1;
+    return chunk_bound > 0 && chunk_bound < share_limit ? chunk_bound : share_limit;
+}
+
+/// The staging rules the share's runtime buffers follow (prefill.cpp ring_slots / run_impl), kept here so a test can drive
+/// them without a GPU.  `staged_ring_slots`: the ring of a layout for chunks of `T` tokens on the generic (CUDA) rule.
+/// `env_set`: STRATA_PREFILL_RING is set, and `r` is its value (else the override, budget or measured slot count);
+/// STRATA_PREFILL_RING=`stage` keeps every chunk on the staged walk, whatever its size.  `stream_floor`: stream_all_min().
+constexpr int staged_ring_slots(bool env_set, int r, int cap, int64_t T, int64_t stream_floor, int stage) {
+    if (env_set && r == stage) return stage;
+    const int big = r < 16 ? 16 : r > cap ? cap : r;
+    return T >= stream_floor ? big : stage;
+}
+/// Does a chunk of `T` tokens stream every non-resident expert (run_impl's `stream_all`)?  `ring`: the layout's ring.
+constexpr bool chunk_streams_all(int ring, int stage, int64_t T, int64_t stream_floor, bool has_src) {
+    return ring > stage && T >= stream_floor && has_src;
+}
+/// May a chunk of `T` tokens take the CPU pool for the share (run_impl's pool hold)?  Only a staged chunk, and only up to
+/// the share's limit (cpu_share_max()): Prefill::init and the start-up host-memory gate size the share's pinned buffers
+/// for at most that many tokens, and the activation buffer is regrown to the chunk's T x n_embd floats when it is short.
+/// Without the limit here, a staging override (STRATA_PREFILL_RING=8, or STRATA_PREFILL_STREAM_MIN above the limit)
+/// staged larger chunks and pinned their full size at run time, past what the gate admitted.  On the default rules the
+/// stream floor is the limit itself, so every staged chunk is already below it and nothing changes there.
+constexpr bool chunk_takes_share_pool(int64_t T, bool stream_all, int64_t share_limit) {
+    return !stream_all && T <= (share_limit > 0 ? share_limit : 1);
+}
+
+/// Host bytes every prompt path of the run allocates for the share: each path that gets the CPU pool (one card: 1;
+/// a layer split: CUDA0's plus one per stage) pins its own `cpu_x` / `cpu_rows` / `cpu_ones`, so the pinned part is
+/// counted once per path; the scratch reserve is the process's, counted once.
+constexpr uint64_t share_run_buffer_bytes(int64_t share_limit, int64_t chunk_bound, int expert_nt, int64_t rows_max,
+                                          int64_t n_expert, int64_t n_embd, int64_t n_expert_used, int64_t paths,
+                                          uint64_t scratch_reserve = kShareScratchReserve) {
+    const int64_t ts = share_staged_tokens(share_limit, chunk_bound);
+    const uint64_t pinned = share_buffer_bytes(ts, expert_nt, rows_max, n_expert, n_embd, 0, n_expert_used);
+    return pinned * (uint64_t) (paths > 0 ? paths : 1) + scratch_reserve;
+}
 
 struct ShareMemory {
     uint64_t avail_ram = kUnknown;       ///< RAM this process can get (cgroup-aware); kUnknown: not known
     uint64_t avail_commit = kUnknown;    ///< Windows commit left (RAM + page file); kUnknown elsewhere
     uint64_t buffer_bytes = 0;           ///< host bytes the share itself allocates (pinned buffers, scratch)
     uint64_t inplace_bytes = 0;          ///< expert bytes the CPU would read as file pages (not in the GPU cache, not in RAM)
+    bool cap_unreadable = false;         ///< an explicit --memory-limit-mib cap is set but the RAM under it cannot be read
 };
+
+/// The RAM figure of the gate.  `capped`: core::sample_host_memory() (cgroup- and --memory-limit-mib-aware); `raw`:
+/// the platform's own reading (core::detail::host_available_memory), which knows no operator cap.  Without a cap the
+/// raw reading stands in for an unknown capped one, as before.  With a cap (`explicit_cap`) the raw reading is not
+/// bounded by it (a malformed memory.high leaves the sample unknown while MemAvailable says 8 GiB), so the gate fails
+/// closed: `cap_unreadable` refuses the default and `auto` share; an explicit numeric share is still only warned about.
+inline void set_share_ram(ShareMemory& m, uint64_t capped, uint64_t raw, bool explicit_cap) {
+    m.cap_unreadable = false;
+    if (capped != kUnknown) {
+        m.avail_ram = capped;
+    } else if (explicit_cap) {
+        m.avail_ram = kUnknown;
+        m.cap_unreadable = true;
+    } else {
+        m.avail_ram = raw;
+    }
+}
 
 struct ShareVerdict {
     bool arm = true;
@@ -142,7 +229,11 @@ inline ShareVerdict default_share_memory_verdict(const ShareMemory& m) {
     ShareVerdict v;
     const double gib = 1073741824.0;
     char buf[300];
-    if (m.avail_ram != kUnknown && m.avail_ram < m.buffer_bytes + kShareRamMargin) {
+    if (m.cap_unreadable) {
+        std::snprintf(buf, sizeof buf, "the RAM left under the --memory-limit-mib cap cannot be read (the share needs %.2f GiB "
+                      "and %.1f GiB left over)", (double) m.buffer_bytes / gib, (double) kShareRamMargin / gib);
+        v.arm = false;
+    } else if (m.avail_ram != kUnknown && m.avail_ram < m.buffer_bytes + kShareRamMargin) {
         std::snprintf(buf, sizeof buf, "only %.1f GiB of RAM is free (the share needs %.2f GiB and %.1f GiB left over)",
                       (double) m.avail_ram / gib, (double) m.buffer_bytes / gib, (double) kShareRamMargin / gib);
         v.arm = false;
@@ -157,6 +248,30 @@ inline ShareVerdict default_share_memory_verdict(const ShareMemory& m) {
     }
     if (!v.arm) v.why = buf;
     return v;
+}
+
+/// The prompt path's runtime fallback (a pinned buffer of the share cannot be had mid-prompt): the buffers it still holds
+/// are given back, but only once nothing can touch them.  `wait_transfers` waits for every copy that may still read or
+/// write them (the activation copy on its own stream, the rows' and scales' copies on the prompt stream) and returns
+/// false when that cannot be confirmed; the buffers are then kept (freed by Prefill::release, as before) rather than
+/// freed under a copy.  `free_buf` frees one buffer (core::host_free_tracked: the pin budget is uncharged).  Returns
+/// true when nothing is held any more.  Buffers already gone are skipped, so a second call waits for nothing.
+template <class T, class Wait, class Free>
+bool release_share_pinned(T*& x, size_t& x_n, T*& rows, size_t& rows_n, T*& ones, size_t& ones_n,
+                          Wait&& wait_transfers, Free&& free_buf) {
+    if (x == nullptr && rows == nullptr && ones == nullptr) {
+        x_n = rows_n = ones_n = 0;
+        return true;
+    }
+    if (!wait_transfers()) return false;
+    T** ptrs[3] = {&x, &rows, &ones};
+    size_t* sizes[3] = {&x_n, &rows_n, &ones_n};
+    for (int i = 0; i < 3; ++i) {
+        if (*ptrs[i] != nullptr) free_buf(*ptrs[i]);
+        *ptrs[i] = nullptr;
+        *sizes[i] = 0;
+    }
+    return true;
 }
 
 }  // namespace strata::prefill::share_rules
