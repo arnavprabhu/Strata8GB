@@ -35,6 +35,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -583,7 +584,7 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming (docs/kv-streaming-design.md): 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
-uint64_t g_kv_host_bytes = 0;
+std::atomic<uint64_t> g_kv_host_bytes{0};
 
 // The KV host copy: pinned and device-mapped. cudaHostAlloc is the default, but under WSL2 the driver caps what
 // cudaHostAlloc(Mapped) may pin at about 1 GiB in all, while cudaHostRegister of ordinary memory is not capped there:
@@ -591,12 +592,21 @@ uint64_t g_kv_host_bytes = 0;
 // under_wddm() does (/dev/dxg, the device its GPU goes through to the Windows driver), the copy is anonymous memory
 // registered Portable|Mapped before any page is touched, which also leaves WSL's small cudaHostAlloc budget to the
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
-// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first. Like the cudaHostAlloc
-// copy it lives as long as the process.
-uint8_t* kv_host_alloc(uint64_t bytes) {
-    auto host_alloc = [](uint64_t n) -> uint8_t* {
+// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first.  The cudaHostAlloc
+// method follows the state's PinPolicy: the engine's own session may take the held headroom back (as it always
+// did), a --batch slot may not.  Registering never touches the headroom.
+uint8_t* kv_host_alloc(uint64_t bytes, strata::core::QsaState::KvHostAllocKind& kind, strata::core::PinPolicy pin) {
+    kind = strata::core::QsaState::KvHostAllocKind::None;
+    auto host_alloc = [&](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
-        if (strata::core::host_alloc_guarded((void**) &h, n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) return h;
+        const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
+        const cudaError_t e = pin == strata::core::PinPolicy::Optional
+                                  ? strata::core::host_alloc_optional((void**) &h, (size_t) n, flags)
+                                  : strata::core::host_alloc_guarded((void**) &h, (size_t) n, flags);
+        if (e == cudaSuccess) {
+            kind = strata::core::QsaState::KvHostAllocKind::CudaHostAlloc;
+            return h;
+        }
         (void) cudaGetLastError();
         return nullptr;
     };
@@ -608,10 +618,10 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
         if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
         return std::filesystem::exists("/dev/dxg");
     }();
-    auto register_anon = [](uint64_t n) -> uint8_t* {
+    auto register_anon = [&](uint64_t n) -> uint8_t* {
         void* m = mmap(nullptr, (size_t) n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return nullptr;
-        if (cudaHostRegister(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        if (strata::core::pin_register(m, (size_t) n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             (void) cudaGetLastError();
             munmap(m, (size_t) n);
             return nullptr;
@@ -621,6 +631,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned with cudaHostRegister\n");
             said = true;
         }
+        kind = strata::core::QsaState::KvHostAllocKind::MmapRegistered;
         return (uint8_t*) m;
     };
     if (register_first) {
@@ -630,6 +641,21 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
     if (uint8_t* h = host_alloc(bytes)) return h;
     return register_anon(bytes);
 #endif
+}
+
+void kv_host_free(void* ptr, size_t bytes, strata::core::QsaState::KvHostAllocKind kind) {
+    if (ptr == nullptr) return;
+    if (kind == strata::core::QsaState::KvHostAllocKind::CudaHostAlloc) {
+        strata::core::host_free_tracked(ptr);
+    } else if (kind == strata::core::QsaState::KvHostAllocKind::MmapRegistered) {
+#ifndef _WIN32
+        (void) strata::core::pin_unregister(ptr);
+        (void) cudaGetLastError();
+        if (bytes > 0) (void) munmap(ptr, bytes);
+#else
+        (void) bytes;
+#endif
+    }
 }
 
 // ---- the elastic K/V (--kv-grow): one VMM range per state, each pool array at a chunk boundary in it
@@ -794,7 +820,24 @@ int64_t qsa_kv_resident_min() {
     }();
     return v;
 }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes.load(std::memory_order_relaxed); }
+
+void qsa_state_release(QsaState& st) {
+    if (st.owns_rope) {
+        strata::kernels::rope_table_release(st.cos_tab);
+        st.owns_rope = false;
+    }
+    st.host_kv_owner.reset();
+    st.host_step_owner.reset();
+    st.host_pos_owner.reset();
+    st.host = strata::kernels::KvHostPools{};
+    st.host_cpu_base = nullptr;
+    st.host_device_base = nullptr;
+    st.host_allocation_bytes = 0;
+    st.host_alloc_kind = QsaState::KvHostAllocKind::None;
+    st.host_step = nullptr;
+    st.host_pos = nullptr;
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
@@ -816,7 +859,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, PinPolicy pin) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -920,37 +963,62 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
-    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4, cudaHostAllocMapped | cudaHostAllocPortable) !=
-            cudaSuccess) {
+    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header.  A --batch slot's
+    // (PinPolicy::Optional) never hands the held headroom back: the slot is refused instead (pin_budget.hpp).
+    qsa_state_release(st);
+    auto pin_staging = [pin](void** p, size_t bytes) {
+        const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
+        return pin == PinPolicy::Optional ? strata::core::host_alloc_optional(p, bytes, flags)
+                                          : strata::core::host_alloc_guarded(p, bytes, flags);
+    };
+    if (pin_staging((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t)) != cudaSuccess) {
+        st.host_step = nullptr;
+        qsa_state_release(st);
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
+    st.host_step_owner = std::shared_ptr<void>(st.host_step, [](void* ptr) { strata::core::host_free_tracked(ptr); });
+    if (pin_staging((void**) &st.host_pos, (size_t) s.n_head * 4) != cudaSuccess) {
+        st.host_pos = nullptr;
+        qsa_state_release(st);
+        return 0;
+    }
+    st.host_pos_owner = std::shared_ptr<void>(st.host_pos, [](void* ptr) { strata::core::host_free_tracked(ptr); });
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     st.host_cpu_base = nullptr;
     st.host_device_base = nullptr;
     st.host_allocation_bytes = 0;
+    st.host_alloc_kind = QsaState::KvHostAllocKind::None;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
-        if ((h = kv_host_alloc(bytes)) == nullptr ||
+        QsaState::KvHostAllocKind kind = QsaState::KvHostAllocKind::None;
+        if ((h = kv_host_alloc(bytes, kind, pin)) == nullptr ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+            if (h != nullptr) {
+                (void) cudaGetLastError();
+                kv_host_free(h, (size_t) bytes, kind);
+            }
             // both cudaHostRegister and cudaHostAlloc were refused (kv_host_alloc): usually not enough free RAM
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far): RAM or the driver refused to pin it - lower the context, "
                                  "or run without --kv-resident\n", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
+                                 (double) g_kv_host_bytes.load(std::memory_order_relaxed) / 1073741824.0);
+            qsa_state_release(st);
             return 0;
         }
-        g_kv_host_bytes += bytes;
+        g_kv_host_bytes.fetch_add(bytes, std::memory_order_relaxed);
         st.host_cpu_base = h;
         st.host_device_base = d;
         st.host_allocation_bytes = (size_t) bytes;
+        st.host_alloc_kind = kind;
+        st.host_kv_owner = std::shared_ptr<void>(h, [bytes, kind](void* ptr) {
+            kv_host_free(ptr, (size_t) bytes, kind);
+            g_kv_host_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        });
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);

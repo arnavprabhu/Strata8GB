@@ -247,6 +247,26 @@ test('a chat is refused when it does not match its id or is not JSON; delete rem
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a removal that names a revision is refused after another window saved a newer copy, leaving that copy whole', async () => {
+  const dir = scratch();
+  try {
+    const store = createChatStore({ dir });
+    await store.save('s_a', text(chat('s_a', 2, 10)));
+    const newer = { ...chat('s_a', 3, 10), title: 'written in another window' };
+    await store.save('s_a', text(newer), { baseRev: 1 });
+
+    await assert.rejects(store.remove('s_a', { baseRev: 1 }), (e) => e.status === 409 && e.code === 'stale-rev');
+    assert.equal(store.rev('s_a'), 2, 'the newer revision stays');
+    assert.deepEqual((await readChat(store, 's_a')).session, newer);
+    assert.deepEqual(store.list().chats.map((c) => c.id), ['s_a'], 'the chat stays listed');
+
+    // The revision this window now has can still be deleted, as before.
+    assert.deepEqual(await store.remove('s_a', { baseRev: 2 }), { id: 's_a', removed: true });
+    assert.equal(await store.read('s_a'), null);
+    assert.deepEqual(store.list().chats, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('import: only chats the host does not have are taken, the ones it has are left alone, a bad one is reported', async () => {
   const dir = scratch();
   try {

@@ -23,7 +23,7 @@ import { workspaceIdForSession } from '../lib/session-workspace';
 import { Brand } from '../components/Brand';
 import { SidebarUpdateCard } from '../components/SidebarUpdateCard';
 import { DownloadsDock } from '../components/DownloadsPanel';
-import { addWorkspace, deleteDamagedChat, deleteSession, getSessionOverlayText, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore, useStreamingOverlayVersion } from '../lib/store';
+import { addWorkspace, deleteDamagedChat, deleteSession, getSessionOverlayText, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, searchChats, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore, useStreamingOverlayVersion } from '../lib/store';
 export function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
@@ -115,15 +115,29 @@ export function Sidebar({ containerRef }: {
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
     const menuSession = sessions.find(s => s.id === menuId);
     const q = query.trim().toLowerCase();
+    const [hostMatches, setHostMatches] = useState<Set<string> | null>(null);
+    useEffect(() => {
+        if (!q) {
+            setHostMatches(null);
+            return;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+            void searchChats(q, controller.signal).then(ids => {
+                if (!controller.signal.aborted) setHostMatches(new Set(ids));
+            });
+        }, 80);
+        return () => { clearTimeout(timer); controller.abort(); };
+    }, [q]);
     const overlayVersion = useStreamingOverlayVersion(Boolean(q));
     const matchesQuery = useCallback((s: Session) => {
-        if (!q) return true;
+        if (!q || hostMatches?.has(s.id)) return true;
         const overlayText = getSessionOverlayText(s.id);
         const haystack = overlayText
-            ? `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')} ${overlayText}`
-            : `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`;
+            ? `${sessionTitle(s)} ${s.lastMessagePreview ?? ''} ${s.messages.map(m => m.content).join(' ')} ${overlayText}`
+            : `${sessionTitle(s)} ${s.lastMessagePreview ?? ''} ${s.messages.map(m => m.content).join(' ')}`;
         return haystack.toLowerCase().includes(q);
-    }, [q, overlayVersion]);
+    }, [q, overlayVersion, hostMatches]);
     const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
     const matching = useMemo(() => sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions), [sessions, q, matchesQuery]);
     const allMatching = useMemo(() => (recentOpen ? sessions.filter(matchesQuery).sort(sortSessions) : []), [recentOpen, sessions, matchesQuery]);
@@ -267,7 +281,7 @@ function RecentChatLink({ session, active, slot, unread }: {
                 setOpen(false);
             }
         }}><Icon name="chat"/><span className="nav-chat-number" aria-hidden="true">{tr(slot)}</span>{unread ? <span className="nav-recent__dot" aria-hidden="true"/> : null}</a>
-    {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{session.messages.length ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
+    {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{(session.messages.length || session.messageCount) ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
   </>;
 }
 function NavLink({ route, label, icon, current, meta, badge }: {
