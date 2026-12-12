@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -34,19 +34,80 @@ test('validateBrowserTarget blocks cloud metadata, internal Strata ports, and ou
   writeFileSync(insideHtml, '<!doctype html><html><body>ok</body></html>', 'utf8');
   try {
     assert.throws(() => validateBrowserTarget('http://169.254.169.254/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:169.254.169.254]/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://[fd00:ec2::254]/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://[fe80::1]/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://metadata.google.internal./computeMetadata/v1/'), /metadata/);
+
     assert.throws(() => validateBrowserTarget('http://127.0.0.1:18791/api/chats', { hostPort: 18791 }), /internal API/);
+    assert.throws(() => validateBrowserTarget('http://127.0.0.2:18791/api/health', { hostPort: 18791 }), /internal API/);
+    assert.throws(() => validateBrowserTarget('http://localhost.:18791/api/health', { hostPort: 18791 }), /internal API/);
+    assert.throws(() => validateBrowserTarget('http://sub.localhost:18791/api/health', { hostPort: 18791 }), /internal API/);
+
     assert.throws(() => validateBrowserTarget('http://127.0.0.1:18500/v1/models', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://127.0.0.2:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://sub.localhost:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://localhost.:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://0.0.0.0:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::1]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:127.0.0.1]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:127.0.0.2]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:0.0.0.0]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+
     assert.throws(() => validateBrowserTarget('javascript:alert(1)'), /Unsupported browser protocol/);
     assert.throws(() => validateBrowserTarget('file:///C:/Windows/win.ini', { workspacePath: ws }), /outside|not exist/i);
 
     const allowedStage = validateBrowserTarget('http://127.0.0.1:18791/api/visual-browser/stage/abcdef1234567890', { hostPort: 18791 });
     assert.match(allowedStage.url, /\/api\/visual-browser\/stage\//);
 
+    const allowedPublic = validateBrowserTarget('https://example.com/docs', { hostPort: 18791, forbiddenPorts: [18500] });
+    assert.equal(allowedPublic.url, 'https://example.com/docs');
+
     const allowedLocal = validateBrowserTarget('index.html', { workspacePath: ws });
     assert.equal(allowedLocal.displayUrl, 'index.html');
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('validateBrowserTargetWithDns blocks hostnames resolving to loopback, unspecified, or metadata IPs', async () => {
+  const hostPort = 18791;
+  const forbiddenPorts = [18500];
+
+  await assert.rejects(
+    () => validateBrowserTargetWithDns(`http://rebind.example:${forbiddenPorts[0]}/canary`, {
+      hostPort,
+      forbiddenPorts,
+      lookup: async () => [{ address: '127.0.0.2', family: 4 }],
+    }),
+    /internal Strata engine/,
+  );
+
+  await assert.rejects(
+    () => validateBrowserTargetWithDns(`http://rebind-v6.example:${hostPort}/api/chats`, {
+      hostPort,
+      forbiddenPorts,
+      lookup: async () => [{ address: '::ffff:127.0.0.1', family: 6 }],
+    }),
+    /internal API/,
+  );
+
+  await assert.rejects(
+    () => validateBrowserTargetWithDns('http://meta.example/latest/meta-data', {
+      hostPort,
+      forbiddenPorts,
+      lookup: async () => [{ address: '93.184.216.34', family: 4 }, { address: '169.254.169.254', family: 4 }],
+    }),
+    /metadata/,
+  );
+
+  const allowed = await validateBrowserTargetWithDns('https://example.com/page', {
+    hostPort,
+    forbiddenPorts,
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  assert.equal(allowed.url, 'https://example.com/page');
 });
 
 test('shouldUseVisualBrowser detects search, URL browsing, and visual HTML design prompts while ignoring plain chat', () => {
@@ -267,5 +328,90 @@ test('headless CDP rejects cross-origin WebSocket upgrades with HTTP 403', async
   } finally {
     await manager.close();
     await new Promise(r => server.close(r));
+  }
+});
+
+test('headless CDP visual browser intercepts and blocks HTTP 302 redirects to forbidden ports and internal routes', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const http = await import('node:http');
+  let canaryHits = 0;
+  let internalApiHits = 0;
+
+  const canaryServer = http.createServer((_req, res) => {
+    canaryHits++;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('SECRET_CANARY');
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    if (req.url?.startsWith('/api/health')) {
+      internalApiHits++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(r => canaryServer.listen(0, '127.0.0.1', r));
+  await new Promise(r => hostServer.listen(0, '127.0.0.1', r));
+  const forbiddenPort = canaryServer.address().port;
+  const hostPort = hostServer.address().port;
+
+  const redirectServer = http.createServer((req, res) => {
+    if (req.url === '/go') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${forbiddenPort}/canary` });
+      res.end();
+      return;
+    }
+    if (req.url === '/go-internal') {
+      res.writeHead(302, { Location: `http://127.0.0.2:${hostPort}/api/health` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!doctype html><html><body>ok</body></html>');
+  });
+
+  await new Promise(r => redirectServer.listen(0, '127.0.0.1', r));
+  const redirectPort = redirectServer.address().port;
+
+  const manager = createVisualBrowserManager({
+    hostPort: () => hostPort,
+    forbiddenPorts: () => [forbiddenPort],
+    animationDelayMs: 10,
+  });
+
+  try {
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_redirect_test',
+        name: 'browser_open',
+        args: { url: `http://127.0.0.1:${redirectPort}/go` },
+      }),
+      /internal Strata engine|blocked/i,
+    );
+    assert.equal(canaryHits, 0, 'forbidden port canary server must never receive a request via HTTP 302 redirect');
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_redirect_test',
+        name: 'browser_open',
+        args: { url: `http://127.0.0.1:${redirectPort}/go-internal` },
+      }),
+      /internal API|blocked/i,
+    );
+    assert.equal(internalApiHits, 0, 'internal host API route must never receive a request via HTTP 302 redirect');
+  } finally {
+    await manager.close();
+    await new Promise(r => redirectServer.close(r));
+    await new Promise(r => hostServer.close(r));
+    await new Promise(r => canaryServer.close(r));
   }
 });
