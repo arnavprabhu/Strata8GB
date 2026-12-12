@@ -1,6 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
+#include "strata/core/dflash2_draft_plan.hpp"
 #include "strata/core/geometry.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -699,7 +700,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         const int eff_draft = [&] {
             static const int cap = [] { const char* e = std::getenv("STRATA_DF2_MAX_DRAFTS"); return e ? std::atoi(e) : 0; }();
-            return (!tree_mode_ && cap >= 1 && cap < ndraft_) ? cap : ndraft_;
+            return dflash2_effective_drafts(ndraft_, cap, tree_mode_);
         }();
         native_quantize_q8_1(fn_ + N_, xq_, N_, eff_draft, cs);   // rows 1..eff_draft, the head's format
         df2_quant_rows(fn_ + N_, N_, eff_draft, xqp_, xdp_, cs);   // and the selector projection's
