@@ -2,6 +2,10 @@
 
 `hy4_cpu_k512.cpp` (the AVX-512 CPU expert kernels) was added to the CMake target but not to the lines of `.github/workflows/intel-runner.yml` (the B70 Hy4 job) and
 `tools/hy4/build_hy4_hip_linux.sh`, which list the host objects by hand. This pins that no host source of the target can be missing from them again.
+
+Strata8GB carries no self-hosted Intel runner workflow (intel-runner.yml was removed with the upstream-only workflows), so the hand-written
+builds checked here are the HIP and SYCL scripts, plus any workflow under .github/workflows that compiles the Hy4 host sources by hand
+(none in this fork today; one that comes back is checked the same way).
 """
 from __future__ import annotations
 
@@ -11,9 +15,21 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 CMAKE = REPO / "engine" / "src" / "hy4flash" / "run" / "CMakeLists.txt"
-HAND_BUILDS = [REPO / ".github" / "workflows" / "intel-runner.yml", REPO / "tools" / "hy4" / "build_hy4_hip_linux.sh", REPO / "engine" / "src" / "hy4flash" / "sycl" / "build_hy4_sycl.sh"]
+SCRIPT_BUILDS = [REPO / "tools" / "hy4" / "build_hy4_hip_linux.sh", REPO / "engine" / "src" / "hy4flash" / "sycl" / "build_hy4_sycl.sh"]
+WORKFLOWS = REPO / ".github" / "workflows"
 # the two that carry the engine-side files (reader, codecs) are compiled by their own lines; what matters is the hy4flash/run host sources
 HOST_SOURCES_OF_THE_TARGET = re.compile(r"add_executable\(strata-hy4 ([^)]*)\)", re.S)
+
+
+def workflow_builds() -> list[Path]:
+    """Workflows that compile the Hy4 host sources by hand (upstream's intel-runner.yml did; the fork has none)."""
+    if not WORKFLOWS.is_dir():
+        return []
+    return [p for p in sorted(WORKFLOWS.glob("*.y*ml")) if "hy4_cpu_experts.cpp" in p.read_text(encoding="utf-8")]
+
+
+def hand_builds() -> list[Path]:
+    return SCRIPT_BUILDS + workflow_builds()
 
 
 def target_host_sources() -> list[str]:
@@ -29,15 +45,20 @@ class Hy4HandBuildLines(unittest.TestCase):
         self.assertIn("hy4_cpu_experts.cpp", names)
         self.assertIn("hy4_cpu_k512.cpp", names)
 
+    def test_the_hip_and_sycl_hand_builds_are_in_the_tree(self):
+        """The fork dropped the Intel runner workflow, not the HIP and SYCL hand builds: both scripts must stay and be checked below."""
+        for path in SCRIPT_BUILDS:
+            self.assertTrue(path.is_file(), f"{path.relative_to(REPO)} is missing")
+
     def test_every_host_source_of_the_target_is_compiled_by_each_hand_written_build(self):
         names = target_host_sources()
-        for path in HAND_BUILDS:
+        for path in hand_builds():
             text = path.read_text(encoding="utf-8")
             for name in names:
                 self.assertIn(name, text, f"{path.relative_to(REPO)} does not compile {name}, which the CMake target builds")
 
     def test_the_k512_object_is_linked_not_only_compiled(self):
-        for path in HAND_BUILDS:
+        for path in hand_builds():
             text = path.read_text(encoding="utf-8")
             if path.suffix == ".sh" and path.name == "build_hy4_hip_linux.sh":
                 self.assertIn("hy4_cpu_k512.cpp", text)             # its loop compiles every listed file into objs[] that the link line takes

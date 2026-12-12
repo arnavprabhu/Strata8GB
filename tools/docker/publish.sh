@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Strata images of one release from its engine packages and, only with --push, push them to the registry.
-# The GitHub Actions workflow (.github/workflows/docker-images.yml) runs this script once per flavor; you can run it by hand too.
+# Strata8GB has no image-publishing workflow: a maintainer runs this script by hand (docs/DOCKER.md, "Publishing the images").
 #
 #   tools/docker/publish.sh --release-tag v0.2.7                        # builds every flavor the release has a package for; pushes nothing
 #   tools/docker/publish.sh --release-tag v0.2.7 --flavors cuda13,cuda12 --push
@@ -13,7 +13,7 @@
 #   2. tools/docker/build.sh builds <image>:<version>-<flavor> (the Dockerfile checks the package again, and that its libraries resolve).
 #   3. a short check that the image starts and the Terminal inside it reports the version.
 #   4. with --push: docker push of <image>:<version>-<flavor> and, unless --no-latest, <image>:latest-<flavor>. You must be logged in
-#      to the registry already (`docker login ghcr.io`; the workflow logs in with GITHUB_TOKEN).
+#      to the registry already (`docker login ghcr.io`).
 #
 #   --release-tag TAG    the release, for example v0.2.7; the image version is the tag without the leading v
 #   --source DIR|URL     use this folder or URL (with strata-feed.json, its .sig and the archives) instead of the GitHub release
