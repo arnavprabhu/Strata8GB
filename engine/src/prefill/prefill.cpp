@@ -6465,11 +6465,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
                         // failing the request.
+                        // The buffers it still holds go back to the host (and the pin budget) once no copy can touch them:
+                        // the activation copy on cpu_x_stream (this layer's, or a previous layer's the host never waited
+                        // for) and the rows' / scales' copies to the GPU on the prompt stream.  No CPU thread holds them
+                        // here: this layer's is not started yet and the previous layer's was joined (cpu_fut.get()).
+                        // If a wait fails they stay held, as before, and Prefill::release frees them.
                         auto cpu_share_off = [&](const char* what) {
                             m.cpu_dead = true;
                             cpu_maybe = false;
+                            const bool freed = strata::prefill::share_rules::release_share_pinned(
+                                m.cpu_x, m.cpu_x_n, m.cpu_rows, m.cpu_rows_n, m.cpu_ones, m.cpu_ones_n,
+                                [&]() -> bool {
+                                    bool ok = true;
+                                    if (m.cpu_x_stream != nullptr && cudaStreamSynchronize(m.cpu_x_stream) != cudaSuccess) ok = false;
+                                    if (m.cs != nullptr && cudaStreamSynchronize(m.cs) != cudaSuccess) ok = false;
+                                    if (!ok) (void) cudaGetLastError();
+                                    return ok;
+                                },
+                                [](float* p) { strata::core::host_free_tracked(p); });
                             std::fprintf(stderr, "prefill: the CPU share is off for this run: the host could not give %s "
-                                                 "(pinned memory budget or RAM is short); the GPU streams every expert\n", what);
+                                                 "(pinned memory budget or RAM is short); the GPU streams every expert%s\n", what,
+                                         freed ? "" : " (its other pinned buffers are kept until the prompt path is released: "
+                                                      "a copy could not be confirmed done)");
                         };
                         // auto shares only while the layers that share cost less per non-resident expert than their
                         // neighbours that do not.  #1282 (RX 7900 GRE + 5700X3D): every share lost, auto's 0.47 by

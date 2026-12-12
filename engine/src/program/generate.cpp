@@ -13101,23 +13101,26 @@ int main(int argc, char** argv) {
     }
     // 0.1.42 (H11): the default and `auto` CPU share are armed only when the host has the memory for it.  One line says
     // why not; an explicit numeric STRATA_PREFILL_CPU_SHARE (0 < x <= 1) is kept armed with a warning when memory is short.
-    auto share_default_ok = [&]() -> bool {
-        strata::prefill::share_rules::ShareMemory sm;
-        if (const auto mem = strata::core::sample_host_memory(); mem)
-            sm.avail_ram = mem->available;
+    // `paths`: the prompt paths that get the CPU pool and so pin their own share buffers (one card: 1; a layer split:
+    // CUDA0's plus one per stage).  An explicit --memory-limit-mib whose RAM cannot be read refuses (fails closed).
+    auto share_default_ok = [&](int64_t paths) -> bool {
+        namespace sr = strata::prefill::share_rules;
+        sr::ShareMemory sm;
+        const auto mem = strata::core::sample_host_memory();
         strata::core::detail::HostMemory hm;
-        if (strata::core::detail::host_available_memory(hm)) {
-            if (sm.avail_ram == strata::prefill::share_rules::kUnknown)
-                sm.avail_ram = hm.available;
-            sm.avail_commit = hm.commit == ~uint64_t{0} ? strata::prefill::share_rules::kUnknown : hm.commit;
-        }
-        sm.buffer_bytes = strata::prefill::share_rules::share_buffer_bytes(
-            strata::prefill::Prefill::cpu_share_max_tokens(),
+        const bool have_raw = strata::core::detail::host_available_memory(hm);
+        sr::set_share_ram(sm, mem ? mem->available : sr::kUnknown, have_raw ? hm.available : sr::kUnknown,
+                          strata::core::memory_limit_bytes() != 0);
+        if (have_raw) sm.avail_commit = hm.commit == ~uint64_t{0} ? sr::kUnknown : hm.commit;
+        // the staged chunk is never larger than the prompt chunk (Prefill::init sizes cpu_x at min(chunk, the limit));
+        // --prefill auto may still raise the chunk and the head alias may take up to 2,048 tokens, so those count in full
+        const int64_t chunk_bound = o.prefill_auto ? 0
+                                  : o.prefill_head_alias ? std::max<int64_t>(o.prefill_chunk, 2048) : o.prefill_chunk;
+        sm.buffer_bytes = sr::share_run_buffer_bytes(
+            strata::prefill::Prefill::cpu_share_max_tokens(), chunk_bound,
             strata::prefill::Prefill::cpu_share_expert_width(),
             strata::prefill::Prefill::cpu_share_rows_max(),
-            g.n_expert, g.n_embd,
-            strata::prefill::share_rules::kShareScratchReserve,
-            g.n_expert_used);
+            g.n_expert, g.n_embd, g.n_expert_used, paths);
         if (srcp == &src) {
             const auto& lay = strata::kernels::cpu::expert_layout();
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -13227,7 +13230,7 @@ int main(int argc, char** argv) {
         const bool share_layout = serve_share_layout;
         if (share_pool && (strata::prefill::Prefill::cpu_share_on() ||
                            ((share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work)) &&
-            !share_default_ok()) {
+            !share_default_ok(1 + (int64_t) stages.size())) {
             share_has_work = false;   // H11: host memory gate refused the default / auto share
             strata::prefill::Prefill::disarm_default_cpu_share();
         }
@@ -25596,7 +25599,7 @@ int main(int argc, char** argv) {
     const bool gen_share_default = gen_share_pool && o.batch <= 0 &&
         strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));
     strata::prefill::Prefill::arm_cpu_share(gen_share_pool, gen_share_default);   // before the chunk below sizes the loan
-    if (gen_share_pool && strata::prefill::Prefill::cpu_share_on() && !share_default_ok())
+    if (gen_share_pool && strata::prefill::Prefill::cpu_share_on() && !share_default_ok(1))
         strata::prefill::Prefill::disarm_default_cpu_share();   // H11
     bool kvg_started = false;   // the elastic K/V took this run's cells
     double prefill_batched_ms = 0;

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -152,12 +153,49 @@ constexpr uint64_t share_buffer_bytes(int64_t chunk_limit, int expert_nt, int64_
     return cpu_x_bytes + cpu_rows_bytes + cpu_ones_bytes + scratch_reserve;
 }
 
+/// The tokens one prompt path stages for the share: the share's limit, but no more than the prompt chunk that path is
+/// built for (Prefill::init sizes `cpu_x` at min(chunk, cpu_share_max()) and the prompt path never stages more).
+/// `chunk_bound` <= 0: the chunk is not fixed yet (--prefill auto may still raise it), so the limit alone counts.
+constexpr int64_t share_staged_tokens(int64_t share_limit, int64_t chunk_bound) {
+    if (share_limit <= 0) share_limit = 1;
+    return chunk_bound > 0 && chunk_bound < share_limit ? chunk_bound : share_limit;
+}
+
+/// Host bytes every prompt path of the run allocates for the share: each path that gets the CPU pool (one card: 1;
+/// a layer split: CUDA0's plus one per stage) pins its own `cpu_x` / `cpu_rows` / `cpu_ones`, so the pinned part is
+/// counted once per path; the scratch reserve is the process's, counted once.
+constexpr uint64_t share_run_buffer_bytes(int64_t share_limit, int64_t chunk_bound, int expert_nt, int64_t rows_max,
+                                          int64_t n_expert, int64_t n_embd, int64_t n_expert_used, int64_t paths,
+                                          uint64_t scratch_reserve = kShareScratchReserve) {
+    const int64_t ts = share_staged_tokens(share_limit, chunk_bound);
+    const uint64_t pinned = share_buffer_bytes(ts, expert_nt, rows_max, n_expert, n_embd, 0, n_expert_used);
+    return pinned * (uint64_t) (paths > 0 ? paths : 1) + scratch_reserve;
+}
+
 struct ShareMemory {
     uint64_t avail_ram = kUnknown;       ///< RAM this process can get (cgroup-aware); kUnknown: not known
     uint64_t avail_commit = kUnknown;    ///< Windows commit left (RAM + page file); kUnknown elsewhere
     uint64_t buffer_bytes = 0;           ///< host bytes the share itself allocates (pinned buffers, scratch)
     uint64_t inplace_bytes = 0;          ///< expert bytes the CPU would read as file pages (not in the GPU cache, not in RAM)
+    bool cap_unreadable = false;         ///< an explicit --memory-limit-mib cap is set but the RAM under it cannot be read
 };
+
+/// The RAM figure of the gate.  `capped`: core::sample_host_memory() (cgroup- and --memory-limit-mib-aware); `raw`:
+/// the platform's own reading (core::detail::host_available_memory), which knows no operator cap.  Without a cap the
+/// raw reading stands in for an unknown capped one, as before.  With a cap (`explicit_cap`) the raw reading is not
+/// bounded by it (a malformed memory.high leaves the sample unknown while MemAvailable says 8 GiB), so the gate fails
+/// closed: `cap_unreadable` refuses the default and `auto` share; an explicit numeric share is still only warned about.
+inline void set_share_ram(ShareMemory& m, uint64_t capped, uint64_t raw, bool explicit_cap) {
+    m.cap_unreadable = false;
+    if (capped != kUnknown) {
+        m.avail_ram = capped;
+    } else if (explicit_cap) {
+        m.avail_ram = kUnknown;
+        m.cap_unreadable = true;
+    } else {
+        m.avail_ram = raw;
+    }
+}
 
 struct ShareVerdict {
     bool arm = true;
@@ -168,7 +206,11 @@ inline ShareVerdict default_share_memory_verdict(const ShareMemory& m) {
     ShareVerdict v;
     const double gib = 1073741824.0;
     char buf[300];
-    if (m.avail_ram != kUnknown && m.avail_ram < m.buffer_bytes + kShareRamMargin) {
+    if (m.cap_unreadable) {
+        std::snprintf(buf, sizeof buf, "the RAM left under the --memory-limit-mib cap cannot be read (the share needs %.2f GiB "
+                      "and %.1f GiB left over)", (double) m.buffer_bytes / gib, (double) kShareRamMargin / gib);
+        v.arm = false;
+    } else if (m.avail_ram != kUnknown && m.avail_ram < m.buffer_bytes + kShareRamMargin) {
         std::snprintf(buf, sizeof buf, "only %.1f GiB of RAM is free (the share needs %.2f GiB and %.1f GiB left over)",
                       (double) m.avail_ram / gib, (double) m.buffer_bytes / gib, (double) kShareRamMargin / gib);
         v.arm = false;
@@ -183,6 +225,30 @@ inline ShareVerdict default_share_memory_verdict(const ShareMemory& m) {
     }
     if (!v.arm) v.why = buf;
     return v;
+}
+
+/// The prompt path's runtime fallback (a pinned buffer of the share cannot be had mid-prompt): the buffers it still holds
+/// are given back, but only once nothing can touch them.  `wait_transfers` waits for every copy that may still read or
+/// write them (the activation copy on its own stream, the rows' and scales' copies on the prompt stream) and returns
+/// false when that cannot be confirmed; the buffers are then kept (freed by Prefill::release, as before) rather than
+/// freed under a copy.  `free_buf` frees one buffer (core::host_free_tracked: the pin budget is uncharged).  Returns
+/// true when nothing is held any more.  Buffers already gone are skipped, so a second call waits for nothing.
+template <class T, class Wait, class Free>
+bool release_share_pinned(T*& x, size_t& x_n, T*& rows, size_t& rows_n, T*& ones, size_t& ones_n,
+                          Wait&& wait_transfers, Free&& free_buf) {
+    if (x == nullptr && rows == nullptr && ones == nullptr) {
+        x_n = rows_n = ones_n = 0;
+        return true;
+    }
+    if (!wait_transfers()) return false;
+    T** ptrs[3] = {&x, &rows, &ones};
+    size_t* sizes[3] = {&x_n, &rows_n, &ones_n};
+    for (int i = 0; i < 3; ++i) {
+        if (*ptrs[i] != nullptr) free_buf(*ptrs[i]);
+        *ptrs[i] = nullptr;
+        *sizes[i] = 0;
+    }
+    return true;
 }
 
 }  // namespace strata::prefill::share_rules

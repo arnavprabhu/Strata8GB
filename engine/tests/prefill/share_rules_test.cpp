@@ -1,6 +1,7 @@
 // The default CPU share is not armed when every expert is resident (#1595): no GPU, no model.
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "strata/prefill/share_rules.hpp"
 
@@ -161,6 +162,86 @@ int main() {
         const ShareVerdict sv = default_share_memory_verdict(scaled_est);
         CHECK(!sv.arm);
         CHECK(sv.why.find("RAM is free") != std::string::npos);
+    }
+    // PR #22 review: every prompt path pins its own buffers, and none stages more than its prompt chunk
+    {
+        const int64_t n_expert = 512, n_embd = 2560, k_used = 10, rows_max = kShareRowsMaxDefault;
+        const uint64_t MiB = 1ull << 20;
+        const uint64_t one_path = share_buffer_bytes(20480, 64, rows_max, n_expert, n_embd, 0, k_used);   // pinned only
+        CHECK(one_path == (200ull << 20) + (160ull << 20) + (64ull << 10));   // 360.06 MiB
+        // the staged tokens: the limit, no more than a fixed chunk; an unknown (auto) chunk counts the limit
+        CHECK(share_staged_tokens(20480, 0) == 20480);
+        CHECK(share_staged_tokens(20480, -1) == 20480);
+        CHECK(share_staged_tokens(20480, 4096) == 4096);
+        CHECK(share_staged_tokens(1024, 4096) == 1024);
+        CHECK(share_staged_tokens(0, 0) == 1);
+        // one path, unbounded chunk: the single-path figure the gate used (616.06 MiB)
+        const uint64_t single = share_run_buffer_bytes(20480, 0, 64, rows_max, n_expert, n_embd, k_used, 1);
+        CHECK(single == one_path + kShareScratchReserve);
+        // two-card split: CUDA0's path and one stage, each pins 360.06 MiB (720.13 MiB) beside one scratch reserve
+        const uint64_t split2 = share_run_buffer_bytes(20480, 0, 64, rows_max, n_expert, n_embd, k_used, 2);
+        CHECK(split2 == 2 * one_path + kShareScratchReserve);
+        CHECK(2 * one_path > 720 * MiB && 2 * one_path < 721 * MiB);
+        CHECK(share_run_buffer_bytes(20480, 0, 64, rows_max, n_expert, n_embd, k_used, 0) == single);   // paths <= 0: one
+        // the reviewer's case: 680 MiB above the margin admitted the single-path estimate, the two paths do not fit
+        ShareMemory sm;
+        sm.avail_ram = kShareRamMargin + 680 * MiB;
+        sm.buffer_bytes = single;
+        CHECK(default_share_memory_verdict(sm).arm);
+        sm.buffer_bytes = split2;
+        CHECK(!default_share_memory_verdict(sm).arm);
+        // a fixed 4,096-token chunk under a 20,480 limit: the buffers Prefill::init makes at that chunk, not the limit's
+        const uint64_t at4k = share_run_buffer_bytes(20480, 4096, 64, rows_max, n_expert, n_embd, k_used, 2);
+        CHECK(at4k == 2 * share_buffer_bytes(4096, 64, rows_max, n_expert, n_embd, 0, k_used) + kShareScratchReserve);
+        CHECK(at4k < split2);
+        sm.buffer_bytes = at4k;   // 2 x (40 + 160) MiB + 256 MiB = 656 MiB: fits in 680
+        CHECK(default_share_memory_verdict(sm).arm);
+    }
+    // PR #22 review: an explicit --memory-limit-mib cap that cannot be read fails closed (no fallback to raw RAM)
+    {
+        const uint64_t MiB = 1ull << 20;
+        ShareMemory sm;
+        sm.buffer_bytes = 616 * MiB;
+        set_share_ram(sm, kUnknown, 8192 * MiB, true);   // cap 2048 MiB, memory.high malformed: sample unknown; MemAvailable 8 GiB
+        CHECK(sm.cap_unreadable);
+        CHECK(sm.avail_ram == kUnknown);
+        const ShareVerdict v = default_share_memory_verdict(sm);
+        CHECK(!v.arm);
+        CHECK(v.why.find("--memory-limit-mib") != std::string::npos);
+        set_share_ram(sm, kUnknown, 8192 * MiB, false);   // no cap: the raw reading stands in, as before
+        CHECK(!sm.cap_unreadable && sm.avail_ram == 8192 * MiB);
+        CHECK(default_share_memory_verdict(sm).arm);
+        set_share_ram(sm, 1024 * MiB, 8192 * MiB, true);   // cap readable: its figure, never the raw one
+        CHECK(!sm.cap_unreadable && sm.avail_ram == 1024 * MiB);
+        CHECK(!default_share_memory_verdict(sm).arm);
+        set_share_ram(sm, kUnknown, kUnknown, false);   // nothing known, no cap: unknown, the gate does not refuse on RAM
+        CHECK(!sm.cap_unreadable && sm.avail_ram == kUnknown);
+        CHECK(default_share_memory_verdict(sm).arm);
+    }
+    // PR #22 review: the runtime fallback gives the held pinned buffers back only after their copies are done
+    {
+        float a[4] = {}, b[4] = {}, c[4] = {};
+        float *x = a, *rows = b, *ones = c;
+        size_t xn = 4, rn = 4, on = 4;
+        std::vector<std::string> log;
+        auto wait_ok = [&]() { log.push_back("wait"); return true; };
+        auto freer = [&](float* p) { log.push_back(p == a ? "free x" : p == b ? "free rows" : p == c ? "free ones" : "free ?"); };
+        CHECK(release_share_pinned(x, xn, rows, rn, ones, on, wait_ok, freer));
+        CHECK(log.size() == 4 && log[0] == "wait" && log[1] == "free x" && log[2] == "free rows" && log[3] == "free ones");
+        CHECK(x == nullptr && rows == nullptr && ones == nullptr && xn == 0 && rn == 0 && on == 0);
+        log.clear();
+        CHECK(release_share_pinned(x, xn, rows, rn, ones, on, wait_ok, freer));   // nothing held: no wait, no free
+        CHECK(log.empty());
+        // only some held (the rows buffer failed after the activations were pinned): the held one is freed, after the wait
+        x = a; xn = 4; rows = nullptr; rn = 0; ones = nullptr; on = 0;
+        CHECK(release_share_pinned(x, xn, rows, rn, ones, on, wait_ok, freer));
+        CHECK(log.size() == 2 && log[0] == "wait" && log[1] == "free x" && x == nullptr && xn == 0);
+        // a wait that cannot be confirmed keeps every buffer (freed later by Prefill::release), never frees under a copy
+        log.clear();
+        x = a; xn = 4; rows = b; rn = 4;
+        auto wait_fail = [&]() { log.push_back("wait"); return false; };
+        CHECK(!release_share_pinned(x, xn, rows, rn, ones, on, wait_fail, freer));
+        CHECK(log.size() == 1 && x == a && rows == b && xn == 4 && rn == 4);
     }
     if (failed == 0) std::printf("share_rules_test: ok\n");
     return failed ? 1 : 0;
