@@ -178,9 +178,11 @@ std::optional<Alloc> find(const void* p, size_t* off) {
     return find_locked(r, p, off);
 }
 
+// The pools below wrap only the calls that create or end Metal objects: encoder() runs on every dispatch, and its
+// common path (the encoder is already open) autoreleases nothing, so it pushes no pool.
 MTL::CommandBuffer* open_cb(StreamImpl* s) {
-    AutoreleaseScope pool;
     if (!s->cb) {
+        AutoreleaseScope pool;
         s->cb = s->q->commandBufferWithUnretainedReferences();
         s->cb->retain();
         ++rt().stats.command_buffers;
@@ -188,24 +190,24 @@ MTL::CommandBuffer* open_cb(StreamImpl* s) {
     return s->cb;
 }
 void end_encoder(StreamImpl* s) {
-    AutoreleaseScope pool;
     if (s->enc) {
+        AutoreleaseScope pool;
         s->enc->endEncoding();
         s->enc->release();
         s->enc = nullptr;
     }
 }
 MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
-    AutoreleaseScope pool;
     if (!s->enc) {
+        AutoreleaseScope pool;
         s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
         if (s->enc) s->enc->retain();
     }
     return s->enc;
 }
 void flush(StreamImpl* s) {
-    AutoreleaseScope pool;
     if (!s->cb) return;
+    AutoreleaseScope pool;
     end_encoder(s);
     s->cb->encodeSignalEvent(s->tl, ++s->submitted);
     s->cb->commit();
