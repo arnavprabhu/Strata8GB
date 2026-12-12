@@ -37,8 +37,8 @@ import { endPreviewDeferral } from './recovery';
 import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot } from './ui-resume';
 import { applyBrowserViewEvent, closeBrowserSession, forgetBrowserView, hasActiveBrowserView } from './browser-view';
 import { mcpToolsPatch } from './mcp-tools-switch';
-import { createSessionWriter, exportSessions, purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
-import { createHttpTransport, hydrateChats, keepLastMomentCopy, WINDOW_ID } from './chat-sync';
+import { createSessionWriter, exportSessions, purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type HostChatEntry, type SaveResult, type StorageLike } from './session-persist';
+import { createHttpTransport, hydrateChats, keepLastMomentCopy, stubSessionFromEntry, WINDOW_ID } from './chat-sync';
 import { copyText } from './clipboard';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, tr, validLanguage, type Language } from './i18n';
 /**
@@ -72,7 +72,7 @@ import type {
   WorkspaceFile,
   ToolDraft,
 } from './types';
-import { navigate, type Route } from './router';
+import { navigate, parseLocation, type Route } from './router';
 import { estimate, execution, contextTokens } from './experience';
 
 export interface Toast {
@@ -1035,10 +1035,22 @@ export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string)
  * and deleted in the same load. Otherwise the chats archived seven days ago or more are deleted (not the one a turn is running in).
  */
 export function pruneExpiredArchivedSessions(now = Date.now()): number {
-  const stamp = stampLegacyArchivedSessions(state.sessions, new Date(now).toISOString());
+  const nowIso = new Date(now).toISOString();
+  const stamp = stampLegacyArchivedSessions(state.sessions, nowIso);
   if (stamp.stamped) {
+    const stampedStubIds = state.sessions
+      .filter(s => s.archived && !s.archivedAt && !hydratedIds.has(s.id) && sessionWriter.isStub(s.id))
+      .map(s => s.id);
     persistSessions(stamp.sessions);
     set({ sessions: stamp.sessions });
+    for (const id of stampedStubIds) {
+      void ensureSessionHydrated(id).then(hydrated => {
+        if (!hydrated || !hydrated.archived || hydrated.archivedAt) return;
+        const sessions = state.sessions.map(s => (s.id === id ? { ...s, archivedAt: nowIso } : s));
+        persistSessions(sessions);
+        set({ sessions });
+      });
+    }
     return 0;
   }
   const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
@@ -1048,19 +1060,14 @@ export function pruneExpiredArchivedSessions(now = Date.now()): number {
 }
 
 export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
-  const sessions = state.sessions.map((s) => {
-    if (s.id !== id) return s;
+  mutateSession(id, (s) => {
     const nextArchived = !s.archived;
     return { ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined };
   });
-  persistSessions(sessions);
-  set({ sessions });
 }
 
 export function togglePin(id: string) {
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s));
-  persistSessions(sessions);
-  set({ sessions });
+  mutateSession(id, (s) => ({ ...s, pinned: !s.pinned }));
 }
 
 export function setActiveWorkspace(id: string) {
@@ -1183,7 +1190,7 @@ export async function bootstrap() {
   applyPrefs();
   try {
     let chatsTimer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
+    const chatsPromise = Promise.race([
       loadChatsFromHost(),
       new Promise<never>((_, reject) => { chatsTimer = setTimeout(() => reject(new Error('The chats did not load in time')), bootstrapTiming.timeoutMs); }),
     ]).catch(() => { sessionWriter.enable(); }).finally(() => clearTimeout(chatsTimer));
@@ -1197,7 +1204,8 @@ export async function bootstrap() {
       imageModels: soft<ImageModelLibrary>('/api/image-models'),
       runtime: soft<RuntimeModels>('/api/runtime'),
     };
-    const [setup, library, engine, serving, workspaceState] = await Promise.all([
+    const [, setup, library, engine, serving, workspaceState] = await Promise.all([
+      chatsPromise,
       getWithRetry<SetupState>('/api/setup'),
       getWithRetry<ModelLibrary>('/api/models'),
       getWithRetry<EngineConfig>('/api/engine'),
@@ -1589,30 +1597,116 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.a
 }
 
 let chatsRead = false;
+/** Sessions whose full message bodies are loaded in `state.sessions`. All other host chats remain metadata stubs until needed. */
+const hydratedIds = new Set<string>(state.sessions.map(s => s.id));
+const hydrating = new Map<string, Promise<Session | null>>();
+
+export function isSessionHydrated(id: string): boolean {
+  return hydratedIds.has(id);
+}
+
+/** Search chats on the host by title and message content (covers unhydrated chats without downloading them). */
+export async function searchChats(query: string, signal?: AbortSignal): Promise<string[]> {
+  if (!query.trim() || !chatTransport.search) return [];
+  try {
+    const res = await chatTransport.search(query, signal);
+    return Array.isArray(res?.ids) ? res.ids : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Idempotently hydrate an unhydrated chat stub via GET /api/chats/:id and adopt it into sessionWriter. */
+export async function ensureSessionHydrated(id: string): Promise<Session | null> {
+  if (!id) return null;
+  const existing = state.sessions.find(s => s.id === id);
+  if (!existing) return null;
+  if (hydratedIds.has(id)) return existing;
+  const inflight = hydrating.get(id);
+  if (inflight) return inflight;
+  const work = (async () => {
+    try {
+      const got = await chatTransport.get(id);
+      if (!got) {
+        hydratedIds.add(id);
+        return state.sessions.find(s => s.id === id) ?? null;
+      }
+      const fixed = fixSession(got.session);
+      if (!state.sessions.some(s => s.id === id)) return null;
+      sessionWriter.adopt(fixed, got.rev);
+      hydratedIds.add(id);
+      set({ sessions: state.sessions.map(s => (s.id === id ? fixed : s)) });
+      return fixed;
+    } catch {
+      return state.sessions.find(s => s.id === id) ?? null;
+    } finally {
+      hydrating.delete(id);
+    }
+  })();
+  hydrating.set(id, work);
+  return work;
+}
+
 /**
- * The first read of the chats at start, and again after the host came back: the host's files become the chats shown (the browser's
- * old chats are handed over first, once), then saving starts. A host that does not answer leaves the page as it is.
+ * Mutate one session safely. If the session is still an unhydrated stub, apply the change optimistically in memory
+ * (sessionWriter ignores stubs so it can never write an empty stub to disk) and hydrate first before persisting.
+ */
+function mutateSession(id: string, fn: (s: Session) => Session, soon = false) {
+  if (!hydratedIds.has(id) && sessionWriter.isStub(id)) {
+    const optimistic = state.sessions.map(s => (s.id === id ? fn(s) : s));
+    set({ sessions: optimistic });
+    void ensureSessionHydrated(id).then(hydrated => {
+      if (!hydrated) return;
+      const sessions = state.sessions.map(s => (s.id === id ? fn(s) : s));
+      persistSessions(sessions, soon);
+      set({ sessions });
+    });
+    return;
+  }
+  const sessions = state.sessions.map(s => (s.id === id ? fn(s) : s));
+  persistSessions(sessions, soon);
+  set({ sessions });
+}
+
+/**
+ * The first read of the chats at start, and again after the host came back: the host's index becomes the sidebar list
+ * and only the active/resumed chat body is fetched immediately; remaining chats hydrate on demand.
  */
 export async function loadChatsFromHost() {
   if (chatsRead) { await syncChatsFromHost(); return; }
+  const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
+  const hashLoc = typeof window !== 'undefined' && window.location?.hash ? parseLocation(window.location.hash) : null;
+  const hashChatId = hashLoc?.route === 'chat' ? hashLoc.param : null;
   const result = await hydrateChats({
     transport: chatTransport, browser: browserStorage, current: state.sessions,
     isLive: id => liveTurns.has(id),
+    eagerIds: entries => {
+      const wanted = hashChatId ?? state.activeSession ?? resumed?.activeSession ?? null;
+      if (wanted && entries.some(e => e.id === wanted)) return [wanted];
+      return entries[0] ? [entries[0].id] : [];
+    },
   });
   if (result.offline) {
     // Show the browser's old copy so the person can still read; saves are retried until the host answers.
     if (!state.sessions.length) { try { set({ sessions: readBrowserSessions(browserStorage).sessions.map(fixSession) }); } catch { /* none */ } }
-    for (const s of state.sessions) sessionWriter.adopt(s, null);
+    for (const s of state.sessions) { hydratedIds.add(s.id); sessionWriter.adopt(s, null); }
     sessionWriter.enable();
     pruneExpiredArchivedSessions();
     return;
   }
   chatsRead = true;
   purgeMigratedBrowserSessions(browserStorage);
-  const sessions = result.sessions.map(fixSession);
-  for (const s of sessions) { const rev = result.revs.get(s.id); if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev); }
+  const sessions = result.sessions.map(s => (result.hydratedIds.has(s.id) ? fixSession(s) : s));
+  for (const s of sessions) {
+    const rev = result.revs.get(s.id);
+    if (result.hydratedIds.has(s.id)) {
+      hydratedIds.add(s.id);
+      if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev);
+    } else {
+      sessionWriter.registerStub(s.id, rev ?? null);
+    }
+  }
   set({ sessions, damagedChats: result.damaged, newerChats: result.newer });
-  const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
   if (!state.activeSession && resumed?.activeSession && sessions.some(s => s.id === resumed.activeSession)) {
     set({ activeSession: resumed.activeSession });
   }
@@ -1631,6 +1725,7 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
     const damaged = state.damagedChats.includes(id) ? state.damagedChats.filter(d => d !== id) : null;
     if (here && !liveTurns.has(id) && !sessionWriter.dirty(here)) {
       sessionWriter.forget(id);
+      hydratedIds.delete(id);
       set({ sessions: state.sessions.filter(s => s.id !== id), ...(state.activeSession === id ? { activeSession: null } : {}), ...(damaged ? { damagedChats: damaged } : {}) });
     } else if (damaged) set({ damagedChats: damaged });
     return;
@@ -1641,19 +1736,59 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
   if (!got) return;
   const fresh = state.sessions.find(s => s.id === id);
   if (fresh && (liveTurns.has(id) || sessionWriter.dirty(fresh))) return;
-  sessionWriter.adopt(got.session, got.rev);
-  const next = fresh ? state.sessions.map(s => (s.id === id ? got.session : s)) : [...state.sessions, got.session].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  const fixed = fixSession(got.session);
+  sessionWriter.adopt(fixed, got.rev);
+  hydratedIds.add(id);
+  const next = fresh ? state.sessions.map(s => (s.id === id ? fixed : s)) : [...state.sessions, fixed].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   set({ sessions: next });
 }
 
-/** After the host was away: take over what other windows saved or removed meanwhile. */
+/** After the host was away: refresh metadata stubs from GET /api/chats and fetch full bodies in bounded batches only for hydrated chats whose rev increased. */
 async function syncChatsFromHost() {
   const list = await chatTransport.list().catch(() => null);
   if (!list) return;
   const onHost = new Set(list.chats.map(c => c.id));
-  for (const entry of list.chats) await applyChatChange(entry.id, entry.rev, false);
-  for (const s of state.sessions) if (!onHost.has(s.id) && sessionWriter.rev(s.id) > 0) await applyChatChange(s.id, null, true);
-  set({ damagedChats: list.damaged ?? [], newerChats: list.newer ?? [] });   // a file deleted in another window leaves the list here (#5421)
+  const byId = new Map(state.sessions.map(s => [s.id, s]));
+  const toRefresh: HostChatEntry[] = [];
+  const nextById = new Map(byId);
+
+  for (const entry of list.chats) {
+    const here = byId.get(entry.id);
+    if (here && hydratedIds.has(entry.id)) {
+      if (entry.rev > sessionWriter.rev(entry.id) && !liveTurns.has(entry.id) && !sessionWriter.dirty(here)) {
+        toRefresh.push(entry);
+      }
+    } else if (!here || (!liveTurns.has(entry.id) && !sessionWriter.dirty(here))) {
+      nextById.set(entry.id, stubSessionFromEntry(entry));
+      sessionWriter.registerStub(entry.id, entry.rev);
+    }
+  }
+  for (const s of state.sessions) {
+    if (!onHost.has(s.id) && sessionWriter.rev(s.id) > 0 && !liveTurns.has(s.id) && !sessionWriter.dirty(s)) {
+      sessionWriter.forget(s.id);
+      hydratedIds.delete(s.id);
+      nextById.delete(s.id);
+    }
+  }
+  const merged = [...nextById.values()].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || a.id.localeCompare(b.id));
+  const activeGone = state.activeSession && !nextById.has(state.activeSession);
+  set({
+    sessions: merged,
+    ...(activeGone ? { activeSession: null } : {}),
+    damagedChats: list.damaged ?? [],
+    newerChats: list.newer ?? [],
+  });
+  if (toRefresh.length) {
+    let cursor = 0;
+    const worker = async () => {
+      for (;;) {
+        const entry = toRefresh[cursor++];
+        if (!entry) return;
+        await applyChatChange(entry.id, entry.rev, false);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, toRefresh.length) }, worker));
+  }
   sessionWriter.enable();
 }
 
@@ -1687,6 +1822,7 @@ export function newSession(): Session {
       ...(state.remoteModel ? { remoteModel: state.remoteModel } : {}),
     },
   };
+  hydratedIds.add(session.id);
   const sessions = [session, ...state.sessions];
   persistSessions(sessions);
   set({ sessions, activeSession: session.id });
@@ -1754,15 +1890,14 @@ export function selectSession(id: string) {
   set(change ? { activeSession: id, activeWorkspace: workspace } : { activeSession: id });
   saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target?.previewOpen ?? null });
   if (change) void loadWorkspaceFiles();
+  if (target && !hydratedIds.has(id)) void ensureSessionHydrated(id);
   markRead(id);
 }
 
 /** Records that a conversation has been looked at. */
 export function markRead(id: string) {
   const at = new Date().toISOString();
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, lastReadAt: at } : s));
-  persistSessions(sessions);
-  set({ sessions });
+  mutateSession(id, (s) => ({ ...s, lastReadAt: at }));
 }
 
 /**
@@ -1773,19 +1908,35 @@ export function markRead(id: string) {
  */
 export function isUnread(s: Session, activeSession: string | null): boolean {
   if (s.id === activeSession) return false;
-  if (!s.lastReadAt) return s.messages.length > 0;
+  if (!s.lastReadAt) return (s.messages.length || s.messageCount || 0) > 0;
   return s.updatedAt > s.lastReadAt;
 }
 
 export function deleteSession(id: string) {
   const removed = state.sessions.find((s) => s.id === id);
+  const wasStub = !hydratedIds.has(id) && sessionWriter.isStub(id);
+  hydratedIds.delete(id);
   const sessions = state.sessions.filter((s) => s.id !== id);
   persistSessions(sessions);
   set({ sessions, activeSession: state.activeSession === id ? (sessions[0]?.id ?? null) : state.activeSession });
   if (hasActiveBrowserView(id)) void closeBrowserSession(id);
   else forgetBrowserView(id);
   dropChatPhotoQueue(id);
-  if (removed) {
+  if (wasStub) {
+    // Hydrate to clean up any orphan photos, then remove on the host directly (sessionWriter skips stubs).
+    void (async () => {
+      try {
+        const got = await chatTransport.get(id).catch(() => null);
+        if (got?.session) {
+          const keptPhotoIds = new Set(state.sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
+          const orphanPhotoIds = (got.session.messages ?? []).flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
+          if (orphanPhotoIds.length) void deleteStoredChatPhotos(orphanPhotoIds);
+        }
+        await chatTransport.remove(id);
+        sessionWriter.forget(id);
+      } catch { /* best-effort delete when offline */ }
+    })();
+  } else if (removed) {
     const keptPhotoIds = new Set(sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
     const orphanPhotoIds = removed.messages.flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
     if (orphanPhotoIds.length) void deleteStoredChatPhotos(orphanPhotoIds);
@@ -1798,23 +1949,31 @@ export function deleteSession(id: string) {
 export function moveSession(id: string, workspaceId: string): boolean {
   const result = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
   if (result.refused) return false;
-  persistSessions(result.sessions);
   const follow = state.activeSession === id && state.activeWorkspace !== workspaceId;
+  if (!hydratedIds.has(id) && sessionWriter.isStub(id)) {
+    set(follow ? { sessions: result.sessions, activeWorkspace: workspaceId } : { sessions: result.sessions });
+    if (follow) void loadWorkspaceFiles();
+    void ensureSessionHydrated(id).then(hydrated => {
+      if (!hydrated) return;
+      const moved = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
+      if (moved.refused) return;
+      persistSessions(moved.sessions);
+      set({ sessions: moved.sessions });
+    });
+    return true;
+  }
+  persistSessions(result.sessions);
   set(follow ? { sessions: result.sessions, activeWorkspace: workspaceId } : { sessions: result.sessions });
   if (follow) void loadWorkspaceFiles();
   return true;
 }
 
 export function renameSession(id: string, title: string) {
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, title, defaultTitle: false } : s));
-  persistSessions(sessions);
-  set({ sessions });
+  mutateSession(id, (s) => ({ ...s, title, defaultTitle: false }));
 }
 
 function patchSession(id: string, fn: (s: Session) => Session, soon = true) {
-  const sessions = state.sessions.map((s) => (s.id === id ? fn(s) : s));
-  persistSessions(sessions, soon);
-  set({ sessions });
+  mutateSession(id, fn, soon);
 }
 
 export function dismissAgent(sessionId: string, agentId: string) {
@@ -2343,6 +2502,9 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
 
   let sessionId = reattach ?? state.activeSession;
   if (!sessionId) sessionId = newSession().id;
+  if (!hydratedIds.has(sessionId) && sessionWriter.isStub(sessionId)) {
+    await ensureSessionHydrated(sessionId);
+  }
 
   const quoteSources = takeQuoteSources(body);   // #5993: the numbers of a numbered quote and the messages they came from
   const userMsg: ChatMessage = { id: uid('m'), role: 'user', content: options.shown ?? body, at: new Date().toISOString(),...(pictures.length?{photos:pictures}:{}),...(options.markdown?{markdown:true}:{}),...(quoteSources?{quotes:quoteSources}:{}) };
@@ -2757,6 +2919,10 @@ let sessionsResumed = false;
 async function resumeSessions() {
   if (sessionsResumed) return;
   sessionsResumed = true;
+  const resumeStubIds = state.sessions
+    .filter(s => !hydratedIds.has(s.id) && (s.hasRunningLoop || s.hasActiveTimeSkip))
+    .map(s => s.id);
+  if (resumeStubIds.length) await Promise.allSettled(resumeStubIds.map(id => ensureSessionHydrated(id)));
   for (const session of state.sessions) for (const run of session.timeSkips ?? []) { scheduleTimeSkip(session.id, run); if (run.job && !run.completedAt) { markTurn(session.id, { abort: new AbortController(), agent: false }); void followTimeSkip(session.id, run.id); } }
   // A loop lives in the window: one the last window left "running" has ended, and the board says so.
   if (state.sessions.some(s => s.loop?.state === 'running')) {
@@ -2777,6 +2943,10 @@ async function takeOverTurns() {
   let running: { chatId: string; requestId?: string; wake?: boolean }[] = [];
   let woken: { chatId: string; requestId: string }[] = [];
   try { const active = await api.get<{ turns: { chatId: string; requestId?: string; wake?: boolean }[]; woken?: { chatId: string; requestId: string }[] }>('/api/chat/active'); running = active.turns; woken = active.woken ?? []; } catch { /* an older host, or none reachable: nothing to take over */ }
+  const activeStubIds = new Set<string>();
+  for (const t of running) if (state.sessions.some(s => s.id === t.chatId) && !hydratedIds.has(t.chatId)) activeStubIds.add(t.chatId);
+  for (const w of woken) if (state.sessions.some(s => s.id === w.chatId) && !hydratedIds.has(w.chatId)) activeStubIds.add(w.chatId);
+  if (activeStubIds.size) await Promise.allSettled([...activeStubIds].map(id => ensureSessionHydrated(id)));
   const live = new Set(running.map(t => t.chatId));
   for (const t of running) if (state.sessions.some(s => s.id === t.chatId) && !liveTurns.has(t.chatId)) void sendMessage('', { reattach: t.chatId, ...(t.wake && t.requestId ? { requestId: t.requestId, wake: true } : {}) });
   // Replies the agent began by itself while no page was open (a background command finished), read whole.
@@ -2785,6 +2955,14 @@ async function takeOverTurns() {
   for (const w of woken) if (state.sessions.some(s => s.id === w.chatId) && !live.has(w.chatId)) wokenByChat.set(w.chatId, [...(wokenByChat.get(w.chatId) ?? []), w.requestId]);
   for (const [chatId, requestIds] of wokenByChat) if (!liveTurns.has(chatId)) void requestIds.reduce<Promise<unknown>>((before, requestId) => before.then(() => sendMessage('', { reattach: chatId, requestId, wake: true })), Promise.resolve());
   // Cut-off replies of chats with no turn running: the most recent few, asked once each.
+  const pendingStubIds = state.sessions
+    .filter(s => !live.has(s.id) && !liveTurns.has(s.id))
+    .slice()
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+    .slice(0, 12)
+    .filter(s => !hydratedIds.has(s.id) && s.hasPendingReply)
+    .map(s => s.id);
+  if (pendingStubIds.length) await Promise.allSettled(pendingStubIds.map(id => ensureSessionHydrated(id)));
   const cut = state.sessions.filter(s => !live.has(s.id) && !liveTurns.has(s.id)).slice().sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 12).flatMap(s => {
     const last = s.messages[s.messages.length - 1];
     return last?.role === 'assistant' && last.requestId && last.usageSource === undefined && !last.local ? [{ id: s.id, requestId: last.requestId }] : [];

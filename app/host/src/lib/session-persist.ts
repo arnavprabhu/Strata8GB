@@ -121,7 +121,25 @@ export class TransportError extends Error {
   constructor(message: string, readonly status: number, readonly code: string | undefined, readonly network = false) { super(message); this.name = 'TransportError'; }
 }
 
-export interface HostChatEntry { id: string; rev: number; createdAt?: string | null; updatedAt?: string | null }
+export interface HostChatEntry {
+  id: string;
+  rev: number;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  bytes?: number;
+  title?: string;
+  defaultTitle?: boolean;
+  workspace?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  archivedAt?: string | null;
+  lastReadAt?: string | null;
+  messageCount?: number;
+  lastMessagePreview?: string;
+  hasRunningLoop?: boolean;
+  hasActiveTimeSkip?: boolean;
+  hasPendingReply?: boolean;
+}
 
 /** What the page asks of the host about chats (chat-sync.ts makes the real one; a test passes a fake). */
 export interface ChatTransport {
@@ -130,6 +148,7 @@ export interface ChatTransport {
   put(id: string, text: string, baseRev: number | null, opts?: { durable?: boolean }): Promise<{ rev: number; conflict: boolean }>;
   remove(id: string): Promise<void>;
   importMany(sessions: Session[]): Promise<{ imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] }>;
+  search?(query: string, signal?: AbortSignal): Promise<{ ids: string[] }>;
 }
 
 export type FailureReason = 'disk-full' | 'permission' | 'offline' | 'other';
@@ -250,6 +269,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const sent = new Map<string, SessionFingerprint>();
   const revs = new Map<string, number>(options.known ?? []);
   const known = new Set<string>(revs.keys());
+  const stubs = new Set<string>();
   const failedIds = new Set<string>();
 
   const metaOf = (s: Session): SessionFingerprint => {
@@ -271,13 +291,14 @@ export function createSessionWriter(options: SessionWriterOptions) {
     const failed: SaveFailure[] = [];
     let written = 0, deleted = 0;
 
-    // Removed chats first.
+    // Removed chats first (never delete an unhydrated stub absent from a partial list).
     for (const id of [...known]) {
-      if (ids.has(id)) continue;
+      if (ids.has(id) || stubs.has(id)) continue;
       try { await transport.remove(id); known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++; }
       catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
     }
     for (const s of sessions) {
+      if (stubs.has(s.id)) continue;
       let meta = cache.get(s);
       let text: string | undefined;
       if (meta === undefined) {
@@ -360,22 +381,33 @@ export function createSessionWriter(options: SessionWriterOptions) {
     /** A chat that was read from the host (or arrived from another window): its fingerprint and revision are what the host has. */
     adopt(session: Session, rev: number | null) {
       const meta = metaOf(session);
+      stubs.delete(session.id);
       known.add(session.id);
       if (rev === null) revs.delete(session.id); else revs.set(session.id, rev);
       sent.set(session.id, meta);
       failedIds.delete(session.id);
     },
+    /** Register an unhydrated metadata stub from index.json without serializing or fingerprinting; stubs are never written or auto-deleted. */
+    registerStub(id: string, rev: number | null) {
+      known.add(id);
+      stubs.add(id);
+      if (rev === null) revs.delete(id); else revs.set(id, rev);
+      sent.delete(id);
+      failedIds.delete(id);
+    },
+    /** True while this chat id is tracked as an unhydrated metadata stub. */
+    isStub: (id: string) => stubs.has(id),
     /** A chat the host no longer has (removed from another window). */
-    forget(id: string) { known.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
+    forget(id: string) { known.delete(id); stubs.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
     rev: (id: string) => revs.get(id) ?? 0,
     /** Compact fingerprint metadata currently recorded for a confirmed chat id (never retains full JSON). */
     sentInfo: (id: string): SessionFingerprint | null => sent.get(id) ?? null,
     /** True when the page holds a newer state of this chat than the host has (scheduled, in flight or refused). */
-    dirty(session: Session) { return !sameFingerprint(sent.get(session.id), metaOf(session)); },
+    dirty(session: Session) { if (stubs.has(session.id)) return false; return !sameFingerprint(sent.get(session.id), metaOf(session)); },
     /** The chats not confirmed by the host right now: what to keep if the page goes away this instant. */
     notOnHost(): Session[] {
       const list = pending ?? lastSessions;
-      return list.filter(s => !sameFingerprint(sent.get(s.id), metaOf(s)));
+      return list.filter(s => !stubs.has(s.id) && !sameFingerprint(sent.get(s.id), metaOf(s)));
     },
   };
 }

@@ -15,9 +15,9 @@ export const WINDOW_ID = `w_${Math.random().toString(36).slice(2, 10)}${Date.now
 
 export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch(...args)): ChatTransport {
   const headers = (extra: Record<string, string> = {}) => ({ 'x-strata-client': 'ui', 'x-strata-window': WINDOW_ID, ...extra });
-  async function call(method: string, path: string, init: { body?: string; headers?: Record<string, string> } = {}): Promise<Response> {
+  async function call(method: string, path: string, init: { body?: string; headers?: Record<string, string>; signal?: AbortSignal } = {}): Promise<Response> {
     let res: Response;
-    try { res = await fetchImpl(`${BASE()}${path}`, { method, headers: headers(init.headers), body: init.body }); }
+    try { res = await fetchImpl(`${BASE()}${path}`, { method, headers: headers(init.headers), body: init.body, signal: init.signal }); }
     catch (e) { throw new TransportError(e instanceof Error ? e.message : 'The host did not answer.', 0, 'offline', true); }
     if (res.ok) return res;
     let code: string | undefined, message = `Request failed (${res.status})`;
@@ -42,14 +42,47 @@ export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch
       const res = await call('POST', '/api/chats/import', { body: JSON.stringify({ sessions }), headers: { 'content-type': 'application/json' } });
       return await res.json() as { imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] };
     },
+    async search(query, signal) {
+      const res = await call('GET', `/api/chats/search?q=${encodeURIComponent(query)}`, { signal });
+      return await res.json() as { ids: string[] };
+    },
+  };
+}
+
+/** Build a lightweight unhydrated Session stub from an enriched index.json entry. */
+export function stubSessionFromEntry(entry: HostChatEntry): Session {
+  const now = new Date().toISOString();
+  const createdAt = typeof entry.createdAt === 'string' && entry.createdAt ? entry.createdAt : (typeof entry.updatedAt === 'string' && entry.updatedAt ? entry.updatedAt : now);
+  const updatedAt = typeof entry.updatedAt === 'string' && entry.updatedAt ? entry.updatedAt : createdAt;
+  return {
+    id: entry.id,
+    title: typeof entry.title === 'string' && entry.title ? entry.title : 'New conversation',
+    ...(typeof entry.defaultTitle === 'boolean' ? { defaultTitle: entry.defaultTitle } : {}),
+    createdAt,
+    updatedAt,
+    messages: [],
+    workspace: typeof entry.workspace === 'string' ? entry.workspace : '',
+    tokensIn: 0,
+    tokensOut: 0,
+    ...(entry.pinned ? { pinned: true } : {}),
+    ...(entry.archived ? { archived: true } : {}),
+    ...(typeof entry.archivedAt === 'string' && entry.archivedAt ? { archivedAt: entry.archivedAt } : {}),
+    ...(typeof entry.lastReadAt === 'string' && entry.lastReadAt ? { lastReadAt: entry.lastReadAt } : {}),
+    ...(typeof entry.messageCount === 'number' ? { messageCount: entry.messageCount } : {}),
+    ...(typeof entry.lastMessagePreview === 'string' ? { lastMessagePreview: entry.lastMessagePreview } : {}),
+    ...(entry.hasRunningLoop ? { hasRunningLoop: true } : {}),
+    ...(entry.hasActiveTimeSkip ? { hasActiveTimeSkip: true } : {}),
+    ...(entry.hasPendingReply ? { hasPendingReply: true } : {}),
   };
 }
 
 export interface HydrateResult {
-  /** The chats to show: the host's, newest first, with this page's own newer ones kept. */
+  /** The chats to show: the host's, newest first, with this page's own newer ones kept. Unhydrated chats are metadata stubs. */
   sessions: Session[];
-  /** [id, rev] of every chat read from the host. */
+  /** [id, rev] of every chat indexed on the host. */
   revs: Map<string, number>;
+  /** Chat ids whose full message bodies are loaded in `sessions` (everything else is an unhydrated stub). */
+  hydratedIds: Set<string>;
   /** The host could not be asked: `sessions` is what the page had, nothing was moved. */
   offline: boolean;
   /** Chats moved from the browser's storage to the host this time. */
@@ -99,6 +132,8 @@ export async function hydrateChats(opts: {
   isLive?: (id: string) => boolean;
   /** Whether a chat in memory has changes the host does not have yet. */
   isDirty?: (session: Session) => boolean;
+  /** Chat ids to hydrate eagerly on startup (defaults to the first/most recent entry). Everything else stays a metadata stub. */
+  eagerIds?: Iterable<string> | ((entries: HostChatEntry[]) => Iterable<string>);
   /** For tests: this window's name, the clock and the wait while another window moves the browser's chats. */
   windowId?: string;
   now?: () => number;
@@ -141,25 +176,53 @@ export async function hydrateChats(opts: {
       if (failed.length) releaseHandover(browser, mine);
       else { try { browser.setItem(HOST_FLAG_KEY, '1'); } catch { /* the flag is a courtesy; the host skips what it has */ } }
     }
-    const fromHost = await readAll(transport, list.chats);
-    const revs = new Map([...fromHost].map(([id, v]) => [id, v.rev]));
+    const wantIds = new Set<string>();
+    if (opts.eagerIds) {
+      const resolved = typeof opts.eagerIds === 'function' ? opts.eagerIds(list.chats) : opts.eagerIds;
+      for (const id of resolved) if (id) wantIds.add(id);
+    } else if (list.chats[0]) {
+      wantIds.add(list.chats[0].id);
+    }
+    const eagerEntries = list.chats.filter(e => wantIds.has(e.id));
+    const fromHost = eagerEntries.length ? await readAll(transport, eagerEntries) : new Map<string, { rev: number; session: Session }>();
+    const revs = new Map<string, number>();
+    for (const entry of list.chats) {
+      const remote = fromHost.get(entry.id);
+      revs.set(entry.id, remote ? remote.rev : entry.rev);
+    }
+    const hydratedIds = new Set<string>();
     const mine = new Map(opts.current.map(s => [s.id, s]));
     const merged: Session[] = [];
     for (const entry of list.chats) {
       const remote = fromHost.get(entry.id);
       const local = mine.get(entry.id);
-      if (!remote) { if (local) merged.push(local); continue; }
-      merged.push(local && (isLive(entry.id) || isDirty(local) || newer(local.updatedAt, remote.session.updatedAt)) ? local : remote.session);
-      mine.delete(entry.id);
+      if (remote) {
+        merged.push(local && (isLive(entry.id) || isDirty(local) || newer(local.updatedAt, remote.session.updatedAt)) ? local : remote.session);
+        hydratedIds.add(entry.id);
+        mine.delete(entry.id);
+      } else if (wantIds.has(entry.id)) {
+        if (local) { merged.push(local); hydratedIds.add(entry.id); mine.delete(entry.id); }
+      } else {
+        const stub = stubSessionFromEntry(entry);
+        if (local && (isLive(entry.id) || isDirty(local) || newer(local.updatedAt, stub.updatedAt))) {
+          merged.push(local);
+          hydratedIds.add(entry.id);
+        } else {
+          merged.push(stub);
+        }
+        mine.delete(entry.id);
+      }
     }
     // Chats only this page has (made while the host was being read): kept, and saved when the writer starts.
     const hostIds = new Set(list.chats.map(c => c.id));
     const onlyHere = opts.current.filter(s => !hostIds.has(s.id));
+    for (const s of onlyHere) hydratedIds.add(s.id);
     const sessions = [...onlyHere, ...merged];
     const recovered = takeLastMomentCopy(browser, sessions, revs);
-    return { sessions: recovered.sessions, revs, offline: false, moved, failed, recovered: recovered.ids, damaged: list.damaged ?? [], newer: list.newer ?? [] };
+    for (const id of recovered.ids) hydratedIds.add(id);
+    return { sessions: recovered.sessions, revs, hydratedIds, offline: false, moved, failed, recovered: recovered.ids, damaged: list.damaged ?? [], newer: list.newer ?? [] };
   } catch (e) {
-    if (isTransportError(e)) return { sessions: opts.current, revs: new Map(), offline: true, moved, failed, recovered: [], damaged: [], newer: [] };
+    if (isTransportError(e)) return { sessions: opts.current, revs: new Map(), hydratedIds: new Set(opts.current.map(s => s.id)), offline: true, moved, failed, recovered: [], damaged: [], newer: [] };
     throw e;
   }
 }
