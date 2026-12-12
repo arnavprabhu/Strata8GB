@@ -37,7 +37,9 @@ function makeReactStub() {
   `;
 }
 
-async function loadStore() {
+let freshStores = 0;
+/** `fresh`: a module of its own (its own chat list and save timer), for tests that start from a host of their own. */
+async function loadStore({ fresh = false } = {}) {
   const entry = fileURLToPath(new URL('../src/lib/store.ts', import.meta.url));
   const result = await build({
     entryPoints: [entry],
@@ -60,7 +62,8 @@ async function loadStore() {
       },
     }],
   });
-  return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
+  const text = result.outputFiles[0].text + (fresh ? `\n// fresh store ${++freshStores}\n` : '');
+  return import(`data:text/javascript;base64,${Buffer.from(text).toString('base64')}`);
 }
 
 async function loadChatMetrics() {
@@ -375,10 +378,12 @@ test('scheduled streaming checkpoints save the visible overlay reply with no str
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { installFakeHostFetch } = await import('./helpers/fake-host-chats.mjs');
-  const { createChatStore } = await import('../server/chat-store.mjs');
+  const { createChatStore, realIo } = await import('../server/chat-store.mjs');
 
   const dir = mkdtempSync(join(tmpdir(), 'strata-overlay-checkpoint-'));
-  const chatStore = createChatStore({ dir });
+  // A slow disk (each file takes 15 ms to land, on the real clock): the test waits for the host's writes, not for a number of turns.
+  const realSetTimeout = globalThis.setTimeout;
+  const chatStore = createChatStore({ dir, io: { ...realIo, rename: async (...args) => { await new Promise((r) => realSetTimeout(r, 15)); return realIo.rename(...args); } } });
   const fake = installFakeHostFetch(chatStore);
   const prevStorage = globalThis.localStorage;
   const kept = new Map([['strata.chats.host.v1', '1']]);
@@ -388,6 +393,8 @@ test('scheduled streaming checkpoints save the visible overlay reply with no str
   };
   // Fake setTimeout only: the host's file writes are real I/O, so wait for them with setImmediate turns.
   const turnOver = () => new Promise((r) => setImmediate(r));
+  // Every save the page has started is on disk, and the page has taken the host's answers.
+  const settle = async () => { await turnOver(); await chatStore.idle(); await turnOver(); };
   const until = async (cond, what) => {
     for (let i = 0; i < 5000 && !cond(); i++) await turnOver();
     assert.ok(cond(), `timed out waiting for ${what}`);
@@ -425,7 +432,7 @@ test('scheduled streaming checkpoints save the visible overlay reply with no str
     const before = checkpoints().length;
     t.mock.timers.tick(16_000);
     await until(() => checkpoints().length > before, 'the first checkpoint');
-    for (let i = 0; i < 200; i++) await turnOver();
+    await settle();
     assert.equal((await onDisk(s.id)).content, 'visible before checkpoint', 'the checkpoint holds the visible reply, not an empty message');
     assert.strictEqual(store.getState().sessions, sessionsAfterStart, 'a checkpoint must not replace state.sessions');
     assert.equal(store.getStreamingOverlay(s.id, assistantId)?.content, 'visible before checkpoint', 'the overlay stays live');
@@ -437,14 +444,14 @@ test('scheduled streaming checkpoints save the visible overlay reply with no str
     const second = checkpoints().length;
     t.mock.timers.tick(31_000);
     await until(() => checkpoints().length > second, 'the second checkpoint');
-    for (let i = 0; i < 200; i++) await turnOver();
+    await settle();
     assert.equal((await onDisk(s.id)).content, 'visible before checkpoint and after.');
     assert.strictEqual(store.getState().sessions, sessionsAfterStart);
 
     // Nothing new: no further writes.
     const idle = fake.calls.filter((c) => c.method === 'PUT').length;
     t.mock.timers.tick(60_000);
-    for (let i = 0; i < 200; i++) await turnOver();
+    await settle();
     assert.equal(fake.calls.filter((c) => c.method === 'PUT').length, idle, 'an unchanged overlay schedules no more saves');
 
     emitFrame({ type: 'delta', text: ' End.' });
@@ -465,4 +472,192 @@ test('scheduled streaming checkpoints save the visible overlay reply with no str
     globalThis.__testApiGet = null;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/**
+ * A page of its own on a host of its own (a real chat store on a slow disk), with only setTimeout faked. `other` is a second window:
+ * it writes the host directly and tells this page, as the host's chat event does.
+ */
+async function streamingPage(t, { failSaveOnce = null } = {}) {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { installFakeHostFetch } = await import('./helpers/fake-host-chats.mjs');
+  const { createChatStore, realIo, ChatStoreError } = await import('../server/chat-store.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'strata-overlay-remote-'));
+  const realSetTimeout = globalThis.setTimeout;
+  const chatStore = createChatStore({ dir, io: { ...realIo, rename: async (...args) => { await new Promise((r) => realSetTimeout(r, 15)); return realIo.rename(...args); } } });
+  const failing = { id: null };
+  const hostSide = Object.create(chatStore);
+  hostSide.save = (id, text, opts) => {
+    if (failing.id === id) { failing.id = null; return Promise.reject(new ChatStoreError('The disk is full.', 507, 'disk-full')); }
+    return chatStore.save(id, text, opts);
+  };
+  const fake = installFakeHostFetch(hostSide);
+  const prevStorage = globalThis.localStorage;
+  const kept = new Map([['strata.chats.host.v1', '1']]);
+  globalThis.localStorage = {
+    getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: (k) => { kept.delete(k); },
+    key: (i) => [...kept.keys()][i] ?? null, get length() { return kept.size; },
+  };
+  globalThis.__testApiGet = async () => ({ turns: [], woken: [] });
+  const turnOver = () => new Promise((r) => setImmediate(r));
+  const settle = async () => { await turnOver(); await chatStore.idle(); await turnOver(); };
+  const until = async (cond, what) => {
+    for (let i = 0; i < 5000 && !cond(); i++) await turnOver();
+    assert.ok(cond(), `timed out waiting for ${what}`);
+  };
+  const store = await loadStore({ fresh: true });
+  await store.loadChatsFromHost();
+  await sleep(50);
+  const b = store.newSession();   // a chat this page has, that another window will change or remove
+  await store.flushSessions();
+  const a = store.newSession();   // the chat that streams
+  await store.flushSessions();
+  await settle();
+
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let emitFrame, finishStream = () => {};
+  globalThis.__testStreamPost = async (_path, _body, onFrame) => {
+    emitFrame = onFrame;
+    await new Promise((resolve) => { finishStream = resolve; });
+  };
+  const turn = store.sendMessage('remote while streaming');
+  await until(() => emitFrame, 'the stream to start');
+  emitFrame({ type: 'start', model: 'qwen-test' });
+  const assistantId = store.getState().sessions.find((x) => x.id === a.id).messages.at(-1).id;
+  if (failSaveOnce === 'a') failing.id = a.id;
+
+  const readHost = async (id) => { const text = await chatStore.read(id); return text === null ? null : JSON.parse(text).session; };
+  const other = {
+    async save(session) {
+      const prev = await chatStore.read(session.id);
+      const { rev } = await chatStore.save(session.id, JSON.stringify(session), { baseRev: prev ? JSON.parse(prev).rev : null });
+      await store.applyChatChange(session.id, rev, false);
+    },
+    async remove(id) { await chatStore.remove(id); await store.applyChatChange(id, null, true); },
+  };
+  return {
+    store, chatStore, fake, a, b, assistantId, other, readHost, settle, until,
+    emit: (frame) => emitFrame(frame),
+    checkpoints: () => fake.calls.filter((c) => c.method === 'PUT' && c.headers['x-strata-save-mode'] === 'checkpoint'),
+    writesOf: (id) => fake.calls.filter((c) => (c.method === 'PUT' || c.method === 'DELETE') && c.path === `/api/chats/${id}`),
+    async finish() {
+      emitFrame({ type: 'done', tokensIn: 3, tokensOut: 6, durationMs: 50, usageSource: 'reported' });
+      finishStream();
+      await turn;
+      await store.flushSessions();
+      await settle();
+    },
+    cleanup: async () => {
+      t.mock.timers.reset();
+      finishStream();
+      await turn.catch(() => {});
+      await chatStore.idle();
+      fake.restore();
+      globalThis.localStorage = prevStorage;
+      globalThis.__testApiGet = null;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('a chat made in another window while a reply streams survives the streaming checkpoint (another delta after it)', async (t) => {
+  const p = await streamingPage(t);
+  try {
+    p.emit({ type: 'delta', text: 'visible before' });
+    t.mock.timers.tick(100);
+    t.mock.timers.tick(5_000);
+    const made = { id: 's_other_window', title: 'new in a different window', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), workspace: '', tokensIn: 0, tokensOut: 0, messages: [{ id: 'm_keep', role: 'user', content: 'keep me', at: new Date().toISOString() }] };
+    await p.other.save(made);
+    assert.ok(p.store.getState().sessions.some((x) => x.id === made.id), 'the page shows the new chat');
+    p.emit({ type: 'delta', text: ' and after it.' });
+    t.mock.timers.tick(100);
+    const before = p.checkpoints().length;
+    t.mock.timers.tick(11_000);
+    await p.until(() => p.checkpoints().length > before, 'the checkpoint');
+    await p.settle();
+    assert.deepEqual(p.writesOf(made.id), [], 'the checkpoint neither removes nor rewrites the other window\'s chat');
+    assert.equal((await p.readHost(made.id))?.title, made.title);
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'visible before and after it.', 'the checkpoint still holds the visible reply');
+    await p.finish();
+    assert.equal((await p.readHost(made.id))?.messages.length, 1, 'and the turn end keeps it too');
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'visible before and after it.');
+  } finally { await p.cleanup(); }
+});
+
+test('a chat changed in another window while a reply streams is not overwritten by the checkpoint (no delta after it), and the checkpoint is not re-armed', async (t) => {
+  const p = await streamingPage(t);
+  try {
+    p.emit({ type: 'delta', text: 'streaming' });
+    t.mock.timers.tick(100);   // the overlay flush arms the checkpoint (due 15 s after it)
+    t.mock.timers.tick(10_000);
+    const writesB = p.writesOf(p.b.id).length;
+    const changed = { ...(await p.readHost(p.b.id)), title: 'renamed in a different window', messages: [{ id: 'm_there', role: 'user', content: 'written there', at: new Date().toISOString() }] };
+    await p.other.save(changed);
+    assert.equal(p.store.getState().sessions.find((x) => x.id === p.b.id).title, changed.title, 'the page took the change');
+    const before = p.checkpoints().length;
+    t.mock.timers.tick(4_000);
+    await p.settle();
+    assert.equal(p.checkpoints().length, before, 'nothing is written before the checkpoint is due');
+    t.mock.timers.tick(1_000);
+    await p.until(() => p.checkpoints().length > before, 'the checkpoint at its first deadline');
+    await p.settle();
+    assert.deepEqual(p.writesOf(p.b.id).slice(writesB), [], 'the checkpoint does not write the older copy of the changed chat');
+    const onHost = await p.readHost(p.b.id);
+    assert.equal(onHost.title, changed.title);
+    assert.deepEqual(onHost.messages.map((m) => m.content), ['written there']);
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'streaming');
+    await p.finish();
+    assert.equal((await p.readHost(p.b.id)).title, changed.title, 'nor does the turn end');
+  } finally { await p.cleanup(); }
+});
+
+test('a chat removed in another window while a reply streams is not written back by the checkpoint', async (t) => {
+  const p = await streamingPage(t);
+  try {
+    p.emit({ type: 'delta', text: 'streaming' });
+    t.mock.timers.tick(100);
+    const writesB = p.writesOf(p.b.id).length;
+    await p.other.remove(p.b.id);
+    assert.equal(p.store.getState().sessions.some((x) => x.id === p.b.id), false);
+    const before = p.checkpoints().length;
+    t.mock.timers.tick(16_000);
+    await p.until(() => p.checkpoints().length > before, 'the checkpoint');
+    await p.settle();
+    assert.equal(await p.readHost(p.b.id), null, 'the removed chat stays removed');
+    assert.deepEqual(p.writesOf(p.b.id).slice(writesB).filter((c) => c.method === 'PUT'), [], 'no write of the removed chat');
+    await p.finish();
+    assert.equal(await p.readHost(p.b.id), null);
+  } finally { await p.cleanup(); }
+});
+
+test('a checkpoint that failed and is tried again does not undo what another window did meanwhile, and the streaming chat still saves', async (t) => {
+  const p = await streamingPage(t, { failSaveOnce: 'a' });
+  try {
+    p.emit({ type: 'delta', text: 'streaming' });
+    t.mock.timers.tick(100);
+    const before = p.checkpoints().length;
+    t.mock.timers.tick(16_000);
+    await p.until(() => p.checkpoints().length > before, 'the failed checkpoint');
+    await p.settle();
+    assert.notEqual((await p.readHost(p.a.id)).messages.at(-1)?.content, 'streaming', 'the first checkpoint was refused');
+    // Before the retry (8 s later): another window makes a chat and changes b.
+    const made = { id: 's_made_there', title: 'made there', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), workspace: '', tokensIn: 0, tokensOut: 0, messages: [] };
+    await p.other.save(made);
+    const changed = { ...(await p.readHost(p.b.id)), title: 'renamed there' };
+    await p.other.save(changed);
+    const writesB = p.writesOf(p.b.id).length;
+    const retries = p.writesOf(p.a.id).length;
+    t.mock.timers.tick(8_000);
+    await p.until(() => p.writesOf(p.a.id).length > retries, 'the retry');
+    await p.settle();
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'streaming', 'the retry saves the streaming chat');
+    assert.deepEqual(p.writesOf(made.id), [], 'the retry neither removes nor rewrites the new chat');
+    assert.equal(p.writesOf(p.b.id).length, writesB, 'the retry does not write the older copy of b');
+    assert.equal((await p.readHost(p.b.id)).title, 'renamed there');
+    await p.finish();
+    assert.ok(await p.readHost(made.id));
+    assert.equal((await p.readHost(p.b.id)).title, 'renamed there');
+  } finally { await p.cleanup(); }
 });

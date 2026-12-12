@@ -1838,6 +1838,8 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
     const damaged = state.damagedChats.includes(id) ? state.damagedChats.filter(d => d !== id) : null;
     if (here && !liveTurns.has(id) && !sessionWriter.dirty(here)) {
       sessionWriter.forget(id);
+      // A save already waiting (a streaming checkpoint, a retry) was taken before this delete: it must not write the chat back.
+      sessionWriter.takeRemote(id, null);
       set({ sessions: state.sessions.filter(s => s.id !== id), ...(state.activeSession === id ? { activeSession: null } : {}), ...(damaged ? { damagedChats: damaged } : {}) });
     } else if (damaged) set({ damagedChats: damaged });
     return;
@@ -1849,6 +1851,9 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
   const fresh = state.sessions.find(s => s.id === id);
   if (fresh && (liveTurns.has(id) || sessionWriter.dirty(fresh))) return;
   sessionWriter.adopt(got.session, got.rev);
+  // A save already waiting (a streaming checkpoint, a retry) was taken before this change: it must neither remove a chat it did not
+  // know of yet nor write its older copy over this one. Its deadline stays as it was.
+  sessionWriter.takeRemote(id, got.session);
   const next = fresh ? state.sessions.map(s => (s.id === id ? got.session : s)) : [...state.sessions, got.session].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   set({ sessions: next });
 }

@@ -457,3 +457,131 @@ test('prepare: a scheduled save writes the list as it is when the save runs, and
   for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
   assert.equal(tr.puts, 1);
 });
+
+/** A host in memory that records each write and removal; `gate` can hold a write until the test lets it land. */
+function memoryHost() {
+  const files = new Map();   // id -> { rev, session }
+  const ops = [];
+  let gate = null;
+  let failNext = null;
+  return {
+    files, ops,
+    hold(id) { let open; const p = new Promise(r => { open = r; }); gate = { id, p, open }; return gate; },
+    failOnce(id) { failNext = id; },
+    /** Another window saves or removes a chat: the host changes, nothing of this writer is involved. */
+    remoteSave(session) { const rev = (files.get(session.id)?.rev ?? 0) + 1; files.set(session.id, { rev, session }); return rev; },
+    remoteRemove(id) { files.delete(id); },
+    transport: {
+      async put(id, text, baseRev) {
+        ops.push(['put', id, baseRev]);
+        if (failNext === id) { failNext = null; throw Object.assign(new TransportError('The disk is full.', 507, 'disk-full')); }
+        if (gate && gate.id === id) { const g = gate; gate = null; await g.p; }
+        const rev = (files.get(id)?.rev ?? 0) + 1;
+        files.set(id, { rev, session: JSON.parse(text) });
+        return { rev, conflict: false };
+      },
+      async remove(id) { ops.push(['remove', id]); files.delete(id); },
+    },
+  };
+}
+const turns = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+
+test('takeRemote: a scheduled save neither removes a chat made in another window nor writes an older copy over one changed or removed there; the deadline stays', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = memoryHost();
+  const writer = createSessionWriter({ transport: h.transport, delayMs: 15_000, maxDelayMs: 30_000 });
+  const a = chat('s_a', 2, 10), b = chat('s_b', 2, 10), c = chat('s_c', 2, 10);
+  for (const s of [a, b, c]) writer.adopt(s, h.remoteSave(s));
+  const mine = { ...a, title: 'renamed here' };   // a change of this window, scheduled
+  writer.schedule([mine, b, c]);
+  t.mock.timers.tick(10_000);
+  // Meanwhile, in another window: a new chat, a change to b, and c removed.
+  const d = chat('s_d', 1, 10);
+  writer.adopt(d, h.remoteSave(d)); writer.takeRemote(d.id, d);
+  const b2 = { ...b, title: 'changed there', messages: [...b.messages, { id: 'b-x', role: 'user', content: 'there' }] };
+  writer.adopt(b2, h.remoteSave(b2)); writer.takeRemote(b2.id, b2);
+  h.remoteRemove(c.id); writer.forget(c.id); writer.takeRemote(c.id, null);
+  assert.equal(writer.isScheduled(), true);
+  await turns();
+  assert.deepEqual(h.ops, [], 'taking another window\'s change writes nothing by itself');
+  t.mock.timers.tick(4_999);
+  await turns();
+  assert.deepEqual(h.ops, [], 'the deadline is not moved earlier');
+  t.mock.timers.tick(1);
+  await turns();
+  assert.deepEqual(h.ops, [['put', 's_a', 1]], 'the save goes when it was due (not re-armed), with this window\'s change only');
+  assert.equal(h.files.get('s_a').session.title, 'renamed here', 'the page\'s own change is written');
+  assert.equal(h.files.get('s_b').session.title, 'changed there');
+  assert.equal(h.files.get('s_b').session.messages.length, 3);
+  assert.ok(h.files.has('s_d'), 'the new chat is not removed');
+  assert.equal(h.files.has('s_c'), false, 'the removed chat is not written back');
+  assert.deepEqual(writer.notOnHost(), []);
+});
+
+test('takeRemote: a save tried again after a failure uses the other window\'s state, not the list of the failed pass', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = memoryHost();
+  const writer = createSessionWriter({ transport: h.transport, delayMs: 15_000, maxDelayMs: 30_000, retryMs: 8_000 });
+  const a = chat('s_a', 2, 10), b = chat('s_b', 2, 10), c = chat('s_c', 2, 10);
+  for (const s of [a, b, c]) writer.adopt(s, h.remoteSave(s));
+  const mine = { ...a, title: 'renamed here' };
+  h.failOnce('s_a');
+  writer.schedule([mine, b, c]);
+  t.mock.timers.tick(15_000);
+  await turns();
+  assert.deepEqual(writer.unsaved().map(s => s.id), ['s_a']);
+  // Before the retry: another window makes d, changes b and removes c.
+  const d = chat('s_d', 1, 10);
+  writer.adopt(d, h.remoteSave(d)); writer.takeRemote(d.id, d);
+  const b2 = { ...b, title: 'changed there' };
+  writer.adopt(b2, h.remoteSave(b2)); writer.takeRemote(b2.id, b2);
+  h.remoteRemove(c.id); writer.forget(c.id); writer.takeRemote(c.id, null);
+  h.ops.length = 0;
+  t.mock.timers.tick(8_000);
+  await turns();
+  assert.deepEqual(h.ops, [['put', 's_a', 1]], 'only the failed chat is written again');
+  assert.equal(h.files.get('s_a').session.title, 'renamed here');
+  assert.equal(h.files.get('s_b').session.title, 'changed there');
+  assert.ok(h.files.has('s_d'));
+  assert.equal(h.files.has('s_c'), false);
+  assert.deepEqual(writer.unsaved(), []);
+  // A flush with nothing new (the page going away) uses the same fresh list.
+  await writer.flush();
+  assert.deepEqual(h.ops, [['put', 's_a', 1]]);
+});
+
+test('takeRemote: a pass already writing leaves a chat another window changed meanwhile; an older copy that lands after it is put right at once', async () => {
+  const h = memoryHost();
+  const writer = createSessionWriter({ transport: h.transport });
+  const a = chat('s_a', 2, 10), b = chat('s_b', 2, 10), c = chat('s_c', 2, 10), e = chat('s_e', 2, 10);
+  for (const s of [a, b, c, e]) writer.adopt(s, h.remoteSave(s));
+  // 1) The pass is busy with a when b changes and c is removed elsewhere: it must not reach b or c with its older list.
+  const a1 = { ...a, title: 'a here' }, b1 = { ...b, title: 'b here' }, c1 = { ...c, title: 'c here' };
+  const gateA = h.hold('s_a');
+  writer.schedule([a1, b1, c1, e]);
+  const run = writer.flush();
+  await turns();
+  const b2 = { ...b, title: 'b there' };
+  writer.adopt(b2, h.remoteSave(b2)); writer.takeRemote(b2.id, b2);
+  h.remoteRemove(c.id); writer.forget(c.id); writer.takeRemote(c.id, null);
+  gateA.open();
+  await run;
+  assert.deepEqual(h.ops.map(o => o.slice(0, 2)), [['put', 's_a']]);
+  assert.equal(h.files.get('s_b').session.title, 'b there');
+  assert.equal(h.files.has('s_c'), false);
+  // 2) This window's older copy of e is on its way when e changes elsewhere, and lands after it: e is written back to the other window's state.
+  h.ops.length = 0;
+  const e1 = { ...e, title: 'e here (older list)' };
+  const gateE = h.hold('s_e');
+  writer.schedule([a1, b2, e1]);
+  const run2 = writer.flush();
+  await turns();
+  const e2 = { ...e, title: 'e there' };
+  writer.adopt(e2, h.remoteSave(e2)); writer.takeRemote(e2.id, e2);   // rev 2 on the host; the held write will be rev 3
+  gateE.open();
+  await run2;
+  assert.equal(h.files.get('s_e').session.title, 'e there', 'the other window\'s change is what the host keeps');
+  assert.deepEqual(h.ops.map(o => o.slice(0, 2)), [['put', 's_e'], ['put', 's_e']]);
+  assert.equal(writer.dirty(e2), false);
+  assert.equal(writer.rev('s_e'), 4);
+});
