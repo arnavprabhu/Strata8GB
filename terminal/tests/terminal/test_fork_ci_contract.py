@@ -187,5 +187,43 @@ class CheckWorkflow(unittest.TestCase):
                 self.assertTrue(any(s.startswith("host-") for s in only[:only.index("snapshot")]), entry["name"])
 
 
+def check_runs():
+    """(workflow, job, line, steps) for every tools/check call in every workflow; `--only "${{ matrix.X }}"` expands to the matrix's values."""
+    out = []
+    for path in workflows():
+        for name, job in (load(path).get("jobs") or {}).items():
+            matrix = (job.get("strategy") or {}).get("matrix") or {}
+            for step in steps(job):
+                run = str(step.get("run", ""))
+                for line in run.splitlines():
+                    if "tools/check" not in line:
+                        continue
+                    m = re.search(r'--only "?\$\{\{ matrix\.(\w+) \}\}"?', line)
+                    if m:
+                        key = m.group(1)
+                        values = [e[key] for e in matrix.get("include", []) if key in e] + list(matrix.get(key, []))
+                    else:
+                        m = re.search(r'--only "?([\w,-]+)"?', line)
+                        values = [m.group(1)] if m else []
+                    out.append((path.name, name, line.strip(), [s for v in values for s in str(v).split(",")]))
+    return out
+
+
+class OptInSteps(unittest.TestCase):
+    """The opt-in tools/check steps (the sanitizer builds) run in CI once each, with --strict like every other tools/check call."""
+
+    def test_every_tools_check_call_is_strict(self):
+        for wf, job, line, _ in check_runs():
+            with self.subTest(workflow=wf, job=job):
+                self.assertIn("--strict", line.split(), f"{wf}/{job}: a step that cannot start would pass quietly")
+
+    def test_each_opt_in_step_runs_in_exactly_one_job(self):
+        tc = tools_check()
+        runs = [s for _, _, _, steps_ in check_runs() for s in steps_]
+        for step in sorted(getattr(tc, "OPT_IN_STEPS", ())):
+            with self.subTest(step=step):
+                self.assertEqual(runs.count(step), 1, f"{step} must run once across the fork's workflows")
+
+
 if __name__ == "__main__":
     unittest.main()
