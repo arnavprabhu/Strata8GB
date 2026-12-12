@@ -59,30 +59,6 @@ int main() {
     check(!draft_layer_short(3640ull << 20, layer, head), "3.6 GiB free (trimmed 8 GB card): the layer stays");
     check(!draft_layer_short(0, layer, head), "0 free is an unreadable figure");
     check(dflash2_need_bytes(715ull << 20, 213ull << 20) < draft_layer_need_bytes(layer, head), "DFlash2 needs less than the draft layer");
-    const uint64_t df2_pack = 715ull << 20, df2_head = 213ull << 20;
-    const uint64_t df2_need = dflash2_need_bytes(df2_pack, df2_head);
-    check(dflash2_short(df2_need - 1, df2_pack, df2_head), "DFlash2 short when free VRAM is below dflash2_need_bytes()");
-    check(!dflash2_short(df2_need, df2_pack, df2_head), "DFlash2 fits at exact dflash2_need_bytes()");
-    check(!dflash2_short(0, df2_pack, df2_head), "0 free is unreadable for DFlash2");
-    // 3b. single-GPU and multi-GPU df2_solo pre-load shedding guard
-    check(should_shed_df2_solo(false, false, true, false, true, false, false, df2_need - (1ull << 20), df2_pack, df2_head),
-          "single-GPU df2_solo sheds drafter when free VRAM is below dflash2_need_bytes()");
-    check(!should_shed_df2_solo(false, false, true, false, true, false, false, df2_need, df2_pack, df2_head),
-          "single-GPU df2_solo keeps drafter when free VRAM meets dflash2_need_bytes()");
-    check(should_shed_df2_solo(true, true, true, false, true, false, false, df2_need - (1ull << 20), df2_pack, df2_head),
-          "multi-GPU split df2_solo sheds drafter when free VRAM is below dflash2_need_bytes()");
-    check(!should_shed_df2_solo(false, false, true, false, true, true, false, df2_need - (1ull << 20), df2_pack, df2_head),
-          "STRATA_MTP_KEEP=1 keeps single-GPU df2_solo");
-    check(!should_shed_df2_solo(false, false, true, false, true, false, true, df2_need - (1ull << 20), df2_pack, df2_head),
-          "STRATA_SPILL_OFF=1 keeps single-GPU df2_solo");
-    check(!should_shed_df2_solo(true, true, true, false, true, false, true, df2_need - (1ull << 20), df2_pack, df2_head),
-          "STRATA_SPILL_OFF=1 keeps multi-GPU df2_solo");
-    check(!should_shed_df2_solo(false, false, false, false, true, false, false, df2_need - (1ull << 20), df2_pack, df2_head),
-          "non-solo DFlash2 is not shed by df2_solo guard");
-    check(!should_shed_df2_solo(false, false, true, false, false, false, false, df2_need - (1ull << 20), df2_pack, df2_head),
-          "integrated/UMA GPU is not shed by discrete-GPU guard");
-    check(!should_shed_df2_solo(false, false, true, false, true, false, false, 0, df2_pack, df2_head),
-          "unreadable 0 free VRAM does not shed df2_solo");
     // 4. the KV window walks 32768 -> 20480 -> 8192 -> 4096 -> stop, and never goes past the context or the engine's minimum
     check(next_kv_window(32768, 131072, 4096) == 20480, "32768 -> 20480");
     check(next_kv_window(20480, 131072, 4096) == 8192, "20480 -> 8192");

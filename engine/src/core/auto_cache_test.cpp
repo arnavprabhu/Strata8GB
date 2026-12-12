@@ -1,7 +1,17 @@
+// src/core/auto_cache_test.cpp - the automatic expert cache's slot rule and its fallbacks (include/strata/core/auto_cache.hpp).
+//
+// The fallbacks were moved out of generate.cpp without changing what they print or size.  The `main_*` functions below are the
+// inline code of fork main 73dd2dc95 (engine/src/program/generate.cpp, the `o.expert_cache < 0` block), copied with only the
+// variables renamed to arguments; every rule in the header is checked against them over a grid, a seeded sweep and the
+// boundaries where a fallback starts or stops applying (Linux, Windows WDDM, STRATA_DEFAULTS=026, refusals included).
 #include "strata/core/auto_cache.hpp"
+#include "strata/core/low_vram_rules.hpp"
+#include "strata/program/owned_prefill_policy.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 using namespace strata::core;
 namespace {
@@ -11,260 +21,285 @@ void check(bool ok, const char* label) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
 constexpr int64_t MiB = 1ll << 20;
+
+// ---- fork main 73dd2dc95, inline (the oracle) ----
+struct MainInitial { int64_t slots; bool late_priced; int64_t post_late_b; int64_t post_extra_b; };
+// const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+int64_t main_reserve(int vram_reserve_mib, int64_t prefill_mib, int64_t mtp_bind, int64_t pipe_first) {
+    return (((int64_t) vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+}
+MainInitial main_initial(int64_t free_b, int vram_reserve_mib, int64_t prefill_mib, int64_t mtp_bind, int64_t pipe_first,
+                         int64_t blob, int64_t min_slots, int64_t profile_size, bool wddm_discrete, bool d026) {
+    const int64_t reserve = main_reserve(vram_reserve_mib, prefill_mib, mtp_bind, pipe_first);
+    const int64_t late_mib = wddm_late_alloc_mib(wddm_discrete, d026, kLateAllocMib);
+    AutoCacheSlots auto_slots = auto_cache_slots(free_b, reserve, blob, min_slots, late_mib);
+    MainInitial m{};
+    m.post_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
+    m.post_extra_b = (prefill_mib << 20) + mtp_bind + m.post_late_b;
+    int64_t slots = auto_slots.slots;
+    if (profile_size > 0) slots = std::min<int64_t>(slots, profile_size);
+    m.slots = slots;
+    m.late_priced = auto_slots.late_priced;
+    return m;
+}
+int64_t main_tight(int64_t free_b, int64_t reserve, int64_t blob, int64_t min_slots, int64_t profile_size, bool d026) {
+    AutoCacheSlots auto_slots = auto_cache_slots(free_b, reserve, blob, min_slots, d026 ? 0 : kLateAllocMib);
+    int64_t s3 = auto_slots.slots;
+    if (profile_size > 0) s3 = std::min<int64_t>(s3, profile_size);
+    return std::max<int64_t>(s3, 0);
+}
+struct MainShrink { bool applied; int r; int64_t slots; };
+MainShrink main_shrink(int64_t free_b, int vram_reserve_mib, int64_t prefill_mib, int64_t mtp_bind, int64_t pipe_first,
+                       int64_t blob, int64_t min_slots, int64_t profile_size) {
+    constexpr int kSmallReserveMibMain = 300;
+    MainShrink m{false, vram_reserve_mib, 0};
+    if (vram_reserve_mib > kSmallReserveMibMain) {
+        const int64_t fit_mib = (free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
+        if (fit_mib >= kSmallReserveMibMain) {
+            const int r = (int) std::min<int64_t>(fit_mib, vram_reserve_mib);
+            int64_t s2 = (free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
+            if (profile_size > 0) s2 = std::min<int64_t>(s2, profile_size);
+            m = {true, r, s2};
+        }
+    }
+    return m;
+}
+struct MainHead { int64_t slots; bool adapted; int reserve; };
+MainHead main_head(int64_t free_b, int64_t reserve, int vram_reserve_mib, int64_t prefill_mib, int64_t mtp_bind, int64_t pipe_first,
+                   int64_t blob, int64_t min_slots, int64_t profile_size, bool d026) {
+    constexpr int kSmallReserveMibMain = 300;
+    MainHead m{0, false, vram_reserve_mib};
+    AutoCacheSlots a2 = auto_cache_slots(free_b, reserve, blob, min_slots, d026 ? 0 : kLateAllocMib);
+    int64_t s4 = a2.slots;
+    if (profile_size > 0) s4 = std::min<int64_t>(s4, profile_size);
+    if (s4 < min_slots && m.reserve > kSmallReserveMibMain) {
+        const int64_t fit_mib = (free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
+        if (fit_mib >= kSmallReserveMibMain) {
+            const int r = (int) std::min<int64_t>(fit_mib, m.reserve);
+            s4 = (free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
+            if (profile_size > 0) s4 = std::min<int64_t>(s4, profile_size);
+            m.reserve = r;
+            m.adapted = true;
+        }
+    }
+    m.slots = std::max<int64_t>(s4, 0);
+    return m;
+}
+int64_t main_short(int64_t free_b, int vram_reserve_mib, bool reserve_given, int64_t prefill_mib, int64_t mtp_bind, int64_t pipe_first,
+                   int64_t blob, int64_t min_slots) {
+    constexpr int kSmallReserveMibMain = 300;
+    const int64_t at_reserve = reserve_given ? vram_reserve_mib : std::min(vram_reserve_mib, kSmallReserveMibMain);
+    const int64_t need_b = (((int64_t) at_reserve + prefill_mib) << 20) + mtp_bind + pipe_first + min_slots * blob;
+    return std::max<int64_t>(1, (need_b - free_b + (1 << 20) - 1) >> 20);
+}
+
+struct Case {
+    int64_t free_b; int reserve; int64_t prefill; int64_t mtp; int64_t pipe; int64_t blob; int64_t min_slots; int64_t profile;
+    bool wddm; bool d026; bool given;
+};
+int64_t mismatches = 0;
+const char* where = "";
+void expect(bool ok, const Case& c, const char* what) {
+    ++checks;
+    if (ok) return;
+    if (++mismatches <= 10)
+        std::fprintf(stderr, "MISMATCH (%s) %s: free=%lld reserve=%d prefill=%lld mtp=%lld pipe=%lld blob=%lld min=%lld profile=%lld wddm=%d 026=%d given=%d\n",
+                     where, what, (long long) c.free_b, c.reserve, (long long) c.prefill, (long long) c.mtp, (long long) c.pipe,
+                     (long long) c.blob, (long long) c.min_slots, (long long) c.profile, (int) c.wddm, (int) c.d026, (int) c.given);
+}
+// One case through every rule, against main.
+void parity(const Case& c) {
+    const int64_t late = wddm_late_alloc_mib(c.wddm, c.d026, kLateAllocMib);
+    AutoCacheBudget b = make_auto_cache_budget(c.reserve, c.prefill, c.mtp, c.pipe, late);
+    const int64_t reserve = main_reserve(c.reserve, c.prefill, c.mtp, c.pipe);
+    expect(b.reserve_b == reserve, c, "reserve bytes");
+    const MainInitial mi = main_initial(c.free_b, c.reserve, c.prefill, c.mtp, c.pipe, c.blob, c.min_slots, c.profile, c.wddm, c.d026);
+    const AutoCacheSlots s = plan_initial_slots(b, c.free_b, c.blob, c.min_slots, c.profile);
+    expect(s.slots == mi.slots && s.late_priced == mi.late_priced, c, "first sizing");
+    expect(b.post_cache_late_b == mi.post_late_b && b.post_cache_extra_b == mi.post_extra_b, c, "post-cache figures");
+    const AutoCacheBudget after_first = b;
+    expect(plan_tight_loan_slots(b, c.free_b, c.blob, c.min_slots, c.profile, c.d026) ==
+               main_tight(c.free_b, reserve, c.blob, c.min_slots, c.profile, c.d026), c, "tight loan");
+    if (c.reserve > (int) kSmallReserveMib) {   // the caller's guard, as on main
+        const MainShrink ms = main_shrink(c.free_b, c.reserve, c.prefill, c.mtp, c.pipe, c.blob, c.min_slots, c.profile);
+        const ReserveShrink rs = plan_reserve_shrink(b, c.free_b, c.blob, c.min_slots, c.reserve, c.profile);
+        expect(rs.applied == ms.applied, c, "reserve shrink applies");
+        if (ms.applied) expect(rs.reserve_mib == ms.r && rs.slots == ms.slots, c, "reserve shrink figures");
+    } else {
+        expect(!plan_reserve_shrink(b, c.free_b, c.blob, c.min_slots, c.reserve, c.profile).applied, c, "no shrink at or under 300 MiB");
+    }
+    const MainHead mh = main_head(c.free_b, reserve, c.reserve, c.prefill, c.mtp, c.pipe, c.blob, c.min_slots, c.profile, c.d026);
+    const HeadToHostPlan hh = plan_head_to_host(b, c.free_b, c.blob, c.min_slots, c.reserve, c.profile, c.d026);
+    expect(hh.slots == mh.slots && hh.reserve_shrunk == mh.adapted && hh.reserve_mib == mh.reserve, c, "head to host");
+    expect(auto_cache_short_mib(b, c.free_b, c.blob, c.min_slots, c.reserve, c.given) ==
+               main_short(c.free_b, c.reserve, c.given, c.prefill, c.mtp, c.pipe, c.blob, c.min_slots), c, "refusal short MiB");
+    expect(b.reserve_b == after_first.reserve_b && b.post_cache_extra_b == after_first.post_cache_extra_b &&
+               b.post_cache_late_b == after_first.post_cache_late_b, c, "fallbacks leave the first sizing's figures");
+}
+
+uint64_t lcg = 0x9e3779b97f4a7c15ull;
+uint64_t next_rand() { lcg = lcg * 6364136223846793005ull + 1442695040888963407ull; return lcg >> 17; }
 }
 
 int main() {
-    const int64_t blob = 2560ll * 1024;   // 2.5 MiB
-    const int64_t min_slots = 300;
-    // the A4000 of #4474: 9951 MiB free after the weights, 700 reserved + 184 draft head
-    const int64_t free_b = 9951 * MiB, reserve_b = (700 + 184) * MiB;
-    const AutoCacheSlots a = auto_cache_slots(free_b, reserve_b, blob, min_slots);
-    const AutoCacheSlots plain = auto_cache_slots(free_b, reserve_b, blob, min_slots, 0);
-    check(a.late_priced && !plain.late_priced, "the late allocation is priced by default and off with late_mib 0");
-    check(plain.slots == (free_b - reserve_b) / blob, "late_mib 0 is the old sizing");
-    check(a.slots == (free_b - reserve_b - kLateAllocMib * MiB) / blob, "the cache leaves reserve + late allocation");
-    check(plain.slots - a.slots == kLateAllocMib * MiB / blob || plain.slots - a.slots == kLateAllocMib * MiB / blob + 1,
-          "256 MiB fewer bytes: about 100 slots of 2.5 MiB");
-    // the card ends with the reserve: free - slots*blob - priced - 244 MiB unpriced >= reserve
-    check(free_b - a.slots * blob - (184 + 244) * MiB >= 700 * MiB - blob, "the end free is the reserve, not 241 MiB under it");
-    // a small card: not enough for min_slots after the late allocation -> the old sizing (#496 lowers the reserve elsewhere)
-    const AutoCacheSlots small = auto_cache_slots(1200 * MiB, 700 * MiB, blob, min_slots);
-    check(!small.late_priced && small.slots == (500 * MiB) / blob, "a card that cannot spare it keeps the old number");
-    const AutoCacheSlots tiny = auto_cache_slots(900 * MiB, 700 * MiB, blob, min_slots);
-    check(!tiny.late_priced && tiny.slots == 80, "less than min_slots stays as it was");
-    check(auto_cache_slots(500 * MiB, 700 * MiB, blob, min_slots).slots == 0, "a negative room is no slots");
-    check(auto_cache_slots(1000 * MiB, 700 * MiB, 0, min_slots).slots == 0, "no blob size: no slots, no division");
-    // exactly at the limit: min_slots after the late allocation
-    const int64_t edge_free = reserve_b + (kLateAllocMib * MiB) + min_slots * blob;
-    check(auto_cache_slots(edge_free, reserve_b, blob, min_slots).late_priced, "exactly min_slots after the late allocation: priced");
-    check(!auto_cache_slots(edge_free - 1, reserve_b, blob, min_slots).late_priced, "one byte less: the old sizing");
-
-    // --- AutoCacheBudget & reserve floor rules ---
-    constexpr uint64_t GiB = 1ull << 30;
-    check(auto_cache_reserve_floor_mib(true, 8 * GiB) == kWddmFloor6To8GMib, "WDDM 8 GB floor is 640 MiB");
-    check(auto_cache_reserve_floor_mib(true, 6 * GiB) == kWddmFloor6To8GMib, "WDDM 6 GB floor is 640 MiB");
-    check(auto_cache_reserve_floor_mib(true, 4 * GiB) == kWddmFloor4GMib, "WDDM 4 GB floor is 448 MiB");
-    check(auto_cache_reserve_floor_mib(true, 12 * GiB) == kWddmFloor10To12GMib, "WDDM 12 GB floor is 960 MiB");
-    check(auto_cache_reserve_floor_mib(true, 16 * GiB) == kWddmFloor16GPlusMib, "WDDM 16 GB floor is 1280 MiB");
-    check(auto_cache_reserve_floor_mib(true, 8 * GiB, "0") == kSmallReserveMib, "STRATA_WDDM_VRAM_FLOOR=0 restores 300 MiB floor");
-    check(auto_cache_reserve_floor_mib(false, 8 * GiB) == kSmallReserveMib, "Linux/TCC/UMA floor is 300 MiB");
-    check(auto_cache_reserve_floor_mib(true, 0) == kSmallReserveMib, "unreadable total VRAM falls back to 300 MiB floor");
-
-    // High-headroom 16 GB+ startup stays bit-for-bit identical
+    // ---- the slot rule (unchanged from main) ----
     {
-        AutoCacheBudget hi;
-        hi.vram_reserve_mib = 700;
-        hi.reserve_floor_mib = kSmallReserveMib;
-        hi.prefill_mib = 0;
-        hi.mtp_bind_b = 184 * MiB;
-        hi.pipe_first_b = 0;
-        hi.late_mib = wddm_late_alloc_mib(false, false, kLateAllocMib);
-        const int64_t hi_slots = plan_initial_slots(hi, free_b, blob, min_slots);
-        check(hi_slots == a.slots, "high-headroom plan_initial_slots matches auto_cache_slots bit-for-bit");
-        check(hi.late_priced == a.late_priced, "high-headroom late_priced matches");
-        check(hi.reserve_bytes() == reserve_b, "high-headroom reserve_bytes matches");
-        check(hi.post_cache_late_bytes() == kLateAllocMib * MiB, "high-headroom post_cache_late_bytes is 256 MiB");
-        check(hi.post_cache_extra_bytes() == (184 + kLateAllocMib) * MiB, "high-headroom post_cache_extra_bytes matches");
+        const int64_t blob = 2560ll * 1024;   // 2.5 MiB
+        const int64_t min_slots = 300;
+        // the A4000 of #4474: 9951 MiB free after the weights, 700 reserved + 184 draft head
+        const int64_t free_b = 9951 * MiB, reserve_b = (700 + 184) * MiB;
+        const AutoCacheSlots a = auto_cache_slots(free_b, reserve_b, blob, min_slots);
+        const AutoCacheSlots plain = auto_cache_slots(free_b, reserve_b, blob, min_slots, 0);
+        check(a.late_priced && !plain.late_priced, "the late allocation is priced by default and off with late_mib 0");
+        check(plain.slots == (free_b - reserve_b) / blob, "late_mib 0 is the old sizing");
+        check(a.slots == (free_b - reserve_b - kLateAllocMib * MiB) / blob, "the cache leaves reserve + late allocation");
+        check(plain.slots - a.slots == kLateAllocMib * MiB / blob || plain.slots - a.slots == kLateAllocMib * MiB / blob + 1,
+              "256 MiB fewer bytes: about 100 slots of 2.5 MiB");
+        check(free_b - a.slots * blob - (184 + 244) * MiB >= 700 * MiB - blob, "the end free is the reserve, not 241 MiB under it");
+        const AutoCacheSlots small = auto_cache_slots(1200 * MiB, 700 * MiB, blob, min_slots);
+        check(!small.late_priced && small.slots == (500 * MiB) / blob, "a card that cannot spare it keeps the old number");
+        const AutoCacheSlots tiny = auto_cache_slots(900 * MiB, 700 * MiB, blob, min_slots);
+        check(!tiny.late_priced && tiny.slots == 80, "less than min_slots stays as it was");
+        check(auto_cache_slots(500 * MiB, 700 * MiB, blob, min_slots).slots == 0, "a negative room is no slots");
+        check(auto_cache_slots(1000 * MiB, 700 * MiB, 0, min_slots).slots == 0, "no blob size: no slots, no division");
+        const int64_t edge_free = reserve_b + (kLateAllocMib * MiB) + min_slots * blob;
+        check(auto_cache_slots(edge_free, reserve_b, blob, min_slots).late_priced, "exactly min_slots after the late allocation: priced");
+        check(!auto_cache_slots(edge_free - 1, reserve_b, blob, min_slots).late_priced, "one byte less: the old sizing");
     }
 
-    // Fallback 1 (tight loan): WDDM 8 GB prices late_mib=192 and refreshes post_cache_extra_bytes()
+    const int64_t blob = 2560ll * 1024;
+    // ---- named cases: what an 8 GB card sees ----
     {
-        AutoCacheBudget b;
-        b.vram_reserve_mib = 640;
-        b.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        b.wddm_discrete = true;
-        b.mtp_bind_b = 180 * MiB;
-        b.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-        check(b.late_mib == kWddmLateAllocMib, "WDDM late_mib is 192 MiB");
-
-        // Free = 1400 MiB -> after reserve (640+180=820) + late (192) = 388 MiB = 155 slots.
-        // With min_slots=260, initial sizing cannot price late_mib (plain = 580/2.5 = 232 < 260).
-        const int64_t fb = 1400 * MiB;
-        const int64_t s0 = plan_initial_slots(b, fb, blob, 260);
-        check(s0 < 260 && !b.late_priced, "initial sizing under 260 slots leaves late_priced false");
-        check(b.post_cache_late_bytes() == 0, "before Fallback 1 post_cache_late_bytes is 0");
-
-        // Tight loan lowers min_slots to 150 -> 155 >= 150, so late_mib (192 MiB) IS priced!
-        const int64_t s1 = plan_tight_loan_fallback(b, fb, blob, 150);
-        check(s1 == (fb - b.reserve_bytes() - kWddmLateAllocMib * MiB) / blob, "Fallback 1 uses WDDM 192 MiB late_mib");
-        check(b.late_priced, "Fallback 1 refreshes late_priced to true");
-        check(b.vram_reserve_mib == 640, "Fallback 1 preserves WDDM 640 MiB reserve");
-        check(b.post_cache_late_bytes() == kWddmLateAllocMib * MiB, "Fallback 1 refreshes post_cache_late_bytes to 192 MiB");
-        check(b.post_cache_extra_bytes() == b.mtp_bind_b + kWddmLateAllocMib * MiB, "Fallback 1 refreshes post_cache_extra_bytes");
-
-        // STRATA_DEFAULTS=026 (late_mib = 0) never prices late alloc
-        AutoCacheBudget b026 = b;
-        b026.late_mib = wddm_late_alloc_mib(true, true, kLateAllocMib);
-        const int64_t s026 = plan_tight_loan_fallback(b026, fb, blob, 150);
-        check(!b026.late_priced && b026.post_cache_late_bytes() == 0, "STRATA_DEFAULTS=026 keeps late_priced false");
-        check(s026 == (fb - b026.reserve_bytes()) / blob, "STRATA_DEFAULTS=026 uses plain sizing");
+        // Linux 8 GB, 640 MiB reserve, 184 MiB draft head, room to spare: 256 MiB late priced, post-cache = head + late
+        AutoCacheBudget b = make_auto_cache_budget(640, 0, 184 * MiB, 0, wddm_late_alloc_mib(false, false, kLateAllocMib));
+        const AutoCacheSlots s = plan_initial_slots(b, 3000 * MiB, blob, 300, 0);
+        check(s.late_priced && s.slots == (3000 - 640 - 184 - 256) * MiB / blob, "Linux: 256 MiB late priced in the first sizing");
+        check(b.post_cache_late_b == 256 * MiB && b.post_cache_extra_b == (184 + 256) * MiB, "Linux: post-cache = head + late");
+    }
+    {
+        // Windows WDDM 8 GB: the reserve was raised to the 640 MiB floor before sizing; 192 MiB late in the first sizing only
+        const int wres = wddm_effective_reserve_mib(true, false, false, 450, 8ull << 30, nullptr);
+        check(wres == 640, "WDDM 8 GB floor is 640 MiB");
+        AutoCacheBudget b = make_auto_cache_budget(wres, 0, 184 * MiB, 0, wddm_late_alloc_mib(true, false, kLateAllocMib));
+        const AutoCacheSlots s = plan_initial_slots(b, 3000 * MiB, blob, 300, 0);
+        check(s.late_priced && b.post_cache_late_b == 192 * MiB, "WDDM: 192 MiB late in the first sizing");
+        // the tighter loan and the head-on-host retry price 256 MiB on WDDM too, as main did
+        const int64_t free_t = b.reserve_b + 256 * MiB + 40 * blob;
+        check(plan_tight_loan_slots(b, free_t, blob, 40, 0, false) == 40, "WDDM tight loan prices kLateAllocMib (256), not 192");
+        check(plan_tight_loan_slots(b, free_t - 1, blob, 40, 0, false) == (free_t - 1 - b.reserve_b) / blob,
+              "one byte less: the tight loan drops the late allocation");
+        check(plan_head_to_host(b, free_t, blob, 40, wres, 0, false).slots == 40, "WDDM head on host prices 256 MiB too");
+        // the shrink may still go to 300 MiB, under the WDDM floor, as on main
+        const int64_t free_s = (300 * MiB) + 184 * MiB + 300 * blob;
+        const ReserveShrink rs = plan_reserve_shrink(b, free_s, blob, 300, wres, 0);
+        check(rs.applied && rs.reserve_mib == 300 && rs.slots == 300, "WDDM: the shrink reaches 300 MiB, as before");
+    }
+    {
+        // STRATA_DEFAULTS=026: no late allocation anywhere
+        AutoCacheBudget b = make_auto_cache_budget(700, 0, 0, 0, wddm_late_alloc_mib(true, true, kLateAllocMib));
+        const AutoCacheSlots s = plan_initial_slots(b, 3000 * MiB, blob, 300, 0);
+        check(!s.late_priced && b.post_cache_late_b == 0 && b.post_cache_extra_b == 0, "026: nothing late in the first sizing");
+        check(plan_tight_loan_slots(b, 3000 * MiB, blob, 10, 0, true) == (2300 * MiB) / blob, "026: the tight loan prices nothing late");
+        check(auto_cache_fallback_late_mib(true) == 0 && auto_cache_fallback_late_mib(false) == 256, "fallback late: 0 with 026, else 256");
+    }
+    {
+        // the shrink does not count the late allocation: the reserve that leaves exactly min_slots beside the priced figures
+        AutoCacheBudget b = make_auto_cache_budget(640, 150, 184 * MiB, 64 * MiB, kLateAllocMib);
+        const int64_t free_b = (420 + 150 + 184 + 64) * MiB + 326 * blob;
+        (void) plan_initial_slots(b, free_b, blob, 326, 0);
+        check(b.post_cache_late_b == 0, "a card short of min_slots never priced the late allocation");
+        const ReserveShrink rs = plan_reserve_shrink(b, free_b, blob, 326, 640, 0);
+        check(rs.applied && rs.reserve_mib == 420 && rs.slots == 326, "the shrink leaves min_slots, late_mib not subtracted");
+        // what the write-and-shrink loop wants afterwards: the new reserve + pipe_first + the FIRST sizing's post-cache figures
+        const int64_t want = (rs.reserve_mib << 20) + 64 * MiB + b.post_cache_extra_b;
+        check(want == (420 + 64 + 150 + 184) * MiB, "the shrink loop's want has no late allocation added twice");
+        // boundaries: 300 exactly applies, 299 refuses; a reserve of 300 never shrinks
+        const int64_t f300 = (300 + 150 + 184 + 64) * MiB + 326 * blob;
+        check(plan_reserve_shrink(b, f300, blob, 326, 640, 0).applied, "fit exactly 300 MiB: shrinks");
+        check(!plan_reserve_shrink(b, f300 - 1, blob, 326, 640, 0).applied, "a byte under 300 MiB: the start refuses (as before)");
+        check(!plan_reserve_shrink(b, free_b, blob, 326, 300, 0).applied, "a 300 MiB reserve never shrinks");
+        check(plan_reserve_shrink(b, free_b, blob, 326, 301, 0).reserve_mib == 301, "the shrink never raises the reserve");
+        check(plan_reserve_shrink(b, free_b + 500 * MiB, blob, 326, 640, 40).slots == 40, "a profile caps the shrunk cache");
+    }
+    {
+        // the refusal line: how much is short
+        AutoCacheBudget b = make_auto_cache_budget(640, 0, 184 * MiB, 0, kLateAllocMib);
+        const int64_t need300 = (300 + 184) * MiB + 300 * blob;
+        check(auto_cache_short_mib(b, need300 - 10 * MiB, blob, 300, 640, false) == 10, "default reserve: priced at 300 MiB");
+        check(auto_cache_short_mib(b, need300 - 10 * MiB, blob, 300, 640, true) == 350, "a given reserve is priced as given");
+        check(auto_cache_short_mib(b, need300 - 60 * MiB, blob, 300, 250, false) == 10, "a default reserve under 300 MiB is priced as it is");
+        check(auto_cache_short_mib(b, need300 - 10 * MiB, blob, 300, 250, false) == 1, "never less than 1 MiB short");
+        check(auto_cache_short_mib(b, need300 - 10 * MiB - 1, blob, 300, 640, false) == 11, "a partial MiB rounds up");
+        check(auto_cache_short_mib(b, need300 * 2, blob, 300, 640, false) == 1, "a card with room still says at least 1 MiB");
+    }
+    {
+        // #48's spill and 0-slot rules, as generate.cpp calls them: a 100 MiB floor beside own + late; 96 MiB beside own only
+        namespace op = strata::program::owned_prefill;
+        auto owned = [](int64_t c) { return (uint64_t) (c * 600) << 10; };   // 600 KiB per token
+        const int64_t late = auto_cache_fallback_late_mib(false);
+        const op::SpillPick p = op::select_spill_fallback(2000 * MiB, 184 * MiB, blob, 5000, late, owned);
+        check(p.chunk == 1024 && p.floor_mib == 100 && p.late_mib == 256, "spill: 1024 tokens, 100 MiB floor, 256 MiB late (WDDM too)");
+        check(p.own_mib + p.late_mib + p.floor_mib == op::owned_buffer_mib(owned(1024)) + 256 + 100, "spill reserve = own + late + floor");
+        check(p.slots == (2000 * MiB - 184 * MiB - ((p.own_mib + 256 + 100) * MiB)) / blob, "spill cache: the rest after the priced figures");
+        const op::SpillPick p026 = op::select_spill_fallback(2000 * MiB, 184 * MiB, blob, 5000, auto_cache_fallback_late_mib(true), owned);
+        check(p026.late_mib == 0 && p026.slots == (2000 * MiB - 184 * MiB - ((p026.own_mib + 100) * MiB)) / blob, "spill with 026: no late");
+        const int64_t own512 = op::owned_buffer_mib(owned(512));
+        const op::ZeroSlotPick z = op::select_zero_slot_fallback((own512 + 96) * MiB, owned);
+        check(z.chunk == 512 && z.own_mib == own512 && z.floor_mib == 96, "0-slot: own + 96 MiB admits 512 tokens (no late, draft head or verifier)");
+        check(op::select_zero_slot_fallback((own512 + 96) * MiB - 1, owned).chunk < 512, "0-slot: a byte less steps down");
     }
 
-    // Fallback 2 (lower reserve): enforces WDDM 640 MiB floor and subtracts late_mib
-    {
-        // Case A: 8 GB WDDM starting at 700 MiB, room after min_slots + 192 MiB late is 500 MiB (< 640) -> MUST NOT lower reserve
-        AutoCacheBudget w;
-        w.vram_reserve_mib = 700;
-        w.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        w.wddm_discrete = true;
-        w.mtp_bind_b = 180 * MiB;
-        w.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-        const int64_t fb_tight = (500 + 180 + 192) * MiB + 200 * blob;
-        const ReserveFallbackResult r_blocked = plan_reserve_fallback(w, fb_tight, blob, 200);
-        check(!r_blocked.applied && w.vram_reserve_mib == 700, "Fallback 2 never breaches WDDM 640 MiB floor");
-
-        // Case B: 8 GB WDDM starting at 700 MiB, room after min_slots + 192 MiB late is 660 MiB (>= 640) -> lowers to 660, prices late_mib
-        const int64_t fb_fit = (660 + 180 + 192) * MiB + 200 * blob;
-        const ReserveFallbackResult r_ok = plan_reserve_fallback(w, fb_fit, blob, 200);
-        check(r_ok.applied && r_ok.new_reserve_mib == 660 && w.vram_reserve_mib == 660, "Fallback 2 lowers WDDM reserve to 660 MiB (>= 640)");
-        check(r_ok.slots == 200, "Fallback 2 subtracts 192 MiB late_mib from slot count");
-        check(w.late_priced && w.post_cache_late_bytes() == 192 * MiB, "Fallback 2 refreshes post_cache_late_bytes");
-        check(w.post_cache_extra_bytes() == (180 + 192) * MiB, "Fallback 2 refreshes post_cache_extra_bytes");
-
-        // Case C: Linux 8 GB (floor = 300 MiB, late_mib = 256 MiB) can lower to 420 MiB while still subtracting 256 MiB late_mib
-        AutoCacheBudget l;
-        l.vram_reserve_mib = 480;
-        l.reserve_floor_mib = auto_cache_reserve_floor_mib(false, 8 * GiB);
-        l.wddm_discrete = false;
-        l.mtp_bind_b = 180 * MiB;
-        l.late_mib = wddm_late_alloc_mib(false, false, kLateAllocMib);
-        const int64_t fb_lin = (420 + 180 + 256) * MiB + 200 * blob;
-        const ReserveFallbackResult r_lin = plan_reserve_fallback(l, fb_lin, blob, 200);
-        check(r_lin.applied && l.vram_reserve_mib == 420 && r_lin.slots == 200, "Linux Fallback 2 lowers to 420 MiB with 256 MiB late_mib subtracted");
-        check(l.late_priced && l.post_cache_extra_bytes() == (180 + 256) * MiB, "Linux Fallback 2 refreshes post_cache_extra_bytes");
+    // ---- parity grid against main ----
+    where = "grid";
+    const int reserves[] = {250, 300, 301, 448, 640, 700, 960, 1280, 2100};
+    const int64_t prefills[] = {0, 150, 643};
+    const int64_t mtps[] = {0, 184 * MiB, 213 * MiB + 12345};
+    const int64_t pipes[] = {0, 64 * MiB + 7};
+    const int64_t blobs[] = {2560ll * 1024, 1327360, 6815744};
+    const int64_t mins[] = {1, 40, 326};
+    const int64_t profiles[] = {0, 30, 400};
+    for (int wd = 0; wd < 2; ++wd)
+        for (int d = 0; d < 2; ++d)
+            for (int r : reserves)
+                for (int64_t pf : prefills)
+                    for (int64_t m : mtps)
+                        for (int64_t p : pipes)
+                            for (int64_t bl : blobs)
+                                for (int64_t mn : mins)
+                                    for (int64_t pr : profiles) {
+                                        const int64_t base = (((int64_t) r + pf) << 20) + m + p;
+                                        // the free figures where a rule switches: min_slots with and without each late figure, the 300 MiB fit
+                                        const int64_t pts[] = {
+                                            0, base / 2, base, base + mn * bl, base + mn * bl + 192 * MiB, base + mn * bl + 256 * MiB,
+                                            (300 + pf) * MiB + m + p + mn * bl, base + 4000 * MiB};
+                                        for (int64_t f0 : pts)
+                                            for (const int64_t dlt : std::initializer_list<int64_t>{-MiB, -1, 0, 1, MiB - 1}) {
+                                                const int64_t f = f0 + dlt;
+                                                if (f < 0) continue;
+                                                parity({f, r, pf, m, p, bl, mn, pr, wd != 0, d != 0, ((f >> 3) & 1) != 0});
+                                            }
+                                    }
+    // ---- seeded sweep ----
+    where = "sweep";
+    for (int i = 0; i < 200000; ++i) {
+        Case c{};
+        c.reserve = 200 + (int) (next_rand() % 3000);
+        c.prefill = (next_rand() % 3) == 0 ? 0 : (int64_t) (next_rand() % 1200);
+        c.mtp = (int64_t) (next_rand() % (600 * MiB));
+        c.pipe = (next_rand() % 2) ? 0 : (int64_t) (next_rand() % (300 * MiB));
+        c.blob = 256 * (int64_t) (1 + next_rand() % 40000);
+        c.min_slots = 1 + (int64_t) (next_rand() % 1200);
+        c.profile = (next_rand() % 2) ? 0 : (int64_t) (1 + next_rand() % 20000);
+        c.free_b = (int64_t) (next_rand() % (24000 * MiB));
+        c.wddm = next_rand() % 2;
+        c.d026 = next_rand() % 4 == 0;
+        c.given = next_rand() % 2;
+        parity(c);
     }
-
-    // Fallback 3 (owned small prefill buffers): preserves WDDM 640 MiB floor, no double-counting in keep_free/want
-    {
-        AutoCacheBudget w;
-        w.vram_reserve_mib = 700;
-        w.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        w.wddm_discrete = true;
-        w.mtp_bind_b = 180 * MiB;
-        w.pipe_first_b = 64 * MiB;
-        w.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-
-        const OwnedPrefillCandidate cands[3] = {
-            {1024, 520},
-            { 512, 320},
-            { 256, 200},
-        };
-        // Free = 1600 MiB -> fixed = mtp(180) + pipe(64) + late(192) + floor(640) = 1076 MiB.
-        // 1024: room = 1600 - 1076 - 520 = 4 MiB -> 1 slot (< 64)
-        //  512: room = 1600 - 1076 - 320 = 204 MiB -> 81 slots (>= 64) -> picked!
-        const int64_t fb = 1600 * MiB;
-        const OwnedPrefillFallbackResult of = plan_owned_prefill_fallback(w, fb, blob, 4096, cands, 3);
-        check(of.applied && of.chunk == 512 && of.own_mib == 320 && of.slots == (204 * MiB) / blob,
-              "Fallback 3 picks 512-token owned prefill chunk with >= 64 slots on WDDM");
-        check(w.vram_reserve_mib == 640, "Fallback 3 keeps WDDM vram_reserve_mib at 640 MiB (no folding of pick_own/pick_late)");
-        check(w.prefill_mib == 320, "Fallback 3 updates prefill_mib to pick_own");
-        check(w.late_priced && w.post_cache_late_bytes() == 192 * MiB, "Fallback 3 prices WDDM 192 MiB late_mib");
-        check(w.post_cache_extra_bytes() == (320 * MiB) + (180 * MiB) + (192 * MiB),
-              "Fallback 3 post_cache_extra_bytes equals prefill_mib + mtp_bind + post_cache_late_b");
-
-        // Verify downstream keep_free (sized_slots) and want (shrink loop) have zero double-counting:
-        const int64_t keep_free = (w.vram_reserve_mib << 20) + w.pipe_first_b + w.post_cache_extra_bytes();
-        const int64_t want = (w.vram_reserve_mib << 20) + w.pipe_first_b + w.post_cache_extra_bytes();
-        check(keep_free == want && keep_free == (640 + 64 + 320 + 180 + 192) * MiB,
-              "Fallback 3 keep_free and want have zero double-counting of pick_own or pick_late");
-        check((fb - keep_free) / blob == of.slots, "downstream sized_slots budget matches Fallback 3 slots exactly");
+    if (mismatches) {
+        std::fprintf(stderr, "FAIL: %lld cases differ from main\n", (long long) mismatches);
+        return 1;
     }
-
-    // Fallback 4 (head to host): recomputes from live AutoCacheBudget, enforces WDDM floor, refreshes post_cache_extra_bytes
-    {
-        // Case A: head-to-host frees enough VRAM that initial sizing succeeds with late_priced = true (192 MiB)
-        AutoCacheBudget w_direct;
-        w_direct.vram_reserve_mib = 640;
-        w_direct.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        w_direct.wddm_discrete = true;
-        w_direct.mtp_bind_b = 180 * MiB;
-        w_direct.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-        w_direct.late_priced = false;
-        const int64_t fb_direct = (640 + 180 + 192) * MiB + 220 * blob;
-        const HeadToHostFallbackResult h4_direct = plan_head_to_host_fallback(w_direct, fb_direct, blob, 200, 4096);
-        check(!h4_direct.reserve_adapted && h4_direct.slots == 220 && w_direct.vram_reserve_mib == 640,
-              "Fallback 4 direct recovery uses live AutoCacheBudget and WDDM 192 MiB late_mib");
-        check(w_direct.late_priced && w_direct.post_cache_late_bytes() == 192 * MiB &&
-              w_direct.post_cache_extra_bytes() == (180 + 192) * MiB,
-              "Fallback 4 direct recovery refreshes post_cache_late_bytes and post_cache_extra_bytes");
-
-        // Case B: plain < min_slots after head-to-host, fit_mib = 648 >= 640 -> lowers reserve to 648, subtracts 192 MiB late_mib
-        AutoCacheBudget w_lower;
-        w_lower.vram_reserve_mib = 900;
-        w_lower.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        w_lower.wddm_discrete = true;
-        w_lower.mtp_bind_b = 180 * MiB;
-        w_lower.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-        w_lower.late_priced = false;
-        const int64_t fb_after_head = 1520 * MiB;  // plain = (1520 - 1080)/2.5 = 176 < 200; fit_mib = 1520 - 180 - 500 - 192 = 648 >= 640
-        const HeadToHostFallbackResult h4 = plan_head_to_host_fallback(w_lower, fb_after_head, blob, 200, 4096);
-        check(h4.reserve_adapted && w_lower.vram_reserve_mib == 648 && w_lower.vram_reserve_mib >= 640,
-              "Fallback 4 enforces WDDM 640 MiB floor while lowering reserve to 648 MiB");
-        check(h4.slots == 200, "Fallback 4 yields 200 slots after subtracting 192 MiB late_mib");
-        check(w_lower.late_priced && w_lower.post_cache_late_bytes() == 192 * MiB, "Fallback 4 refreshes post_cache_late_bytes");
-        check(w_lower.post_cache_extra_bytes() == (180 + 192) * MiB, "Fallback 4 refreshes post_cache_extra_bytes");
-
-        // Case C: plain < min_slots and fit_mib < 640 -> refuses to breach WDDM 640 MiB floor
-        AutoCacheBudget w_floor;
-        w_floor.vram_reserve_mib = 700;
-        w_floor.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        w_floor.wddm_discrete = true;
-        w_floor.mtp_bind_b = 180 * MiB;
-        w_floor.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-        const int64_t fb_too_tight = 1350 * MiB;   // plain = (1350 - 880)/2.5 = 188 < 200; fit_mib = 478 < 640
-        const HeadToHostFallbackResult h4_floor = plan_head_to_host_fallback(w_floor, fb_too_tight, blob, 200, 4096);
-        check(!h4_floor.reserve_adapted && w_floor.vram_reserve_mib == 700,
-              "Fallback 4 never lowers WDDM reserve below 640 MiB floor");
-    }
-
-    // Fallback 5 (0-slot mode): accounts for mtp_bind, pipe_first, late_mib, and WDDM reserve_floor_mib
-    {
-        const OwnedPrefillCandidate zcands[3] = {
-            {512, 320},
-            {256, 200},
-            {128, 128},
-        };
-
-        // Windows WDDM 8 GB: need(own) = (own + 96 + 192 + 640) MiB + mtp(180) + pipe(64) = (own + 1172) MiB
-        AutoCacheBudget w;
-        w.vram_reserve_mib = 640;
-        w.reserve_floor_mib = auto_cache_reserve_floor_mib(true, 8 * GiB);
-        w.wddm_discrete = true;
-        w.mtp_bind_b = 180 * MiB;
-        w.pipe_first_b = 64 * MiB;
-        w.late_mib = wddm_late_alloc_mib(true, false, kLateAllocMib);
-
-        check(zero_slot_need_bytes(w, 320) == (320 + 96 + 192 + 640 + 180 + 64) * MiB,
-              "WDDM 0-slot need includes own + 96 + late_mib + mtp_bind + pipe_first + WDDM floor");
-
-        // 1380 MiB free: 512 needs 1492 (rejected), 256 needs 1372 (admitted!)
-        const ZeroSlotFallbackResult z_ok = plan_zero_slot_fallback(w, 1380 * MiB, zcands, 3);
-        check(z_ok.admitted && z_ok.chunk == 256 && z_ok.own_mib == 200, "WDDM 0-slot rejects 512 and admits 256");
-        check(w.prefill_mib == 200 && w.late_priced && w.post_cache_extra_bytes() == (200 + 180 + 192) * MiB,
-              "WDDM 0-slot refreshes prefill_mib and post_cache_extra_bytes");
-
-        // 1200 MiB free: even 128 needs 1300 MiB -> rejected cleanly
-        AutoCacheBudget w_reject = w;
-        w_reject.prefill_mib = 0;
-        const ZeroSlotFallbackResult z_no = plan_zero_slot_fallback(w_reject, 1200 * MiB, zcands, 3);
-        check(!z_no.admitted && w_reject.prefill_mib == 0, "WDDM 0-slot rejects all chunks when below WDDM floor + drafter + pipe + late");
-
-        // Linux (non-WDDM): omits WDDM reserve_floor_mib, still requires own + 96 + late(256) + mtp(180) + pipe(64) = own + 596 MiB
-        AutoCacheBudget l;
-        l.vram_reserve_mib = 480;
-        l.reserve_floor_mib = auto_cache_reserve_floor_mib(false, 8 * GiB);
-        l.wddm_discrete = false;
-        l.mtp_bind_b = 180 * MiB;
-        l.pipe_first_b = 64 * MiB;
-        l.late_mib = wddm_late_alloc_mib(false, false, kLateAllocMib);
-        check(zero_slot_need_bytes(l, 200) == (200 + 96 + 256 + 180 + 64) * MiB,
-              "Linux 0-slot need includes own + 96 + late_mib + mtp_bind + pipe_first without WDDM floor");
-        check(!plan_zero_slot_fallback(l, 700 * MiB, zcands, 3).admitted,
-              "Linux 0-slot rejects when free VRAM cannot fit 128-tok own + 96 + late + mtp_bind + pipe_first (724 MiB)");
-        const ZeroSlotFallbackResult zl = plan_zero_slot_fallback(l, 800 * MiB, zcands, 3);
-        check(zl.admitted && zl.chunk == 256 && zl.own_mib == 200, "Linux 0-slot admits 256-tok chunk at 800 MiB free");
-    }
-
-    std::printf("auto_cache_test: %d checks passed\n", checks);
+    std::printf("auto_cache_test: %d checks passed (parity with fork main 73dd2dc95)\n", checks);
     return 0;
 }

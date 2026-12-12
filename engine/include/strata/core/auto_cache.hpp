@@ -15,20 +15,12 @@
 // So the reserve is now honest: the cache leaves `reserve + kLateAllocMib`, and the card ends with about the reserve.
 #pragma once
 
-#include "strata/core/low_vram_rules.hpp"
-
-#include <algorithm>
-#include <cstddef>
 #include <cstdint>
 
 namespace strata::core {
 
 /// MiB the load allocates after the cache that no setting prices (see above; measured 244-247, a little margin).
 constexpr int64_t kLateAllocMib = 256;
-constexpr int64_t kSmallReserveMib = 300;
-constexpr int64_t kTightKeepSlots = 16;
-constexpr int64_t kSpillFloorMib = 100;
-constexpr int64_t kZeroSlotHeadroomMib = 96;
 
 struct AutoCacheSlots {
     int64_t slots = 0;       ///< the cache's slot count (of the largest blob), >= 0
@@ -52,187 +44,131 @@ inline AutoCacheSlots auto_cache_slots(int64_t free_b, int64_t reserve_b, int64_
     return r;
 }
 
-/// Active reserve floor (MiB) that auto-cache fallbacks must never cross.
-/// On Windows WDDM discrete GPUs (unless STRATA_WDDM_VRAM_FLOOR=0), preserves the WDDM safety floor;
-/// otherwise uses kSmallReserveMib (300 MiB).
-inline int64_t auto_cache_reserve_floor_mib(bool wddm_discrete, uint64_t total_vram_bytes,
-                                            const char* floor_env = nullptr) noexcept {
-    if (wddm_discrete && total_vram_bytes > 0 && !(floor_env != nullptr && floor_env[0] == '0')) {
-        return (int64_t) wddm_vram_safety_floor_mib(total_vram_bytes);
-    }
-    return kSmallReserveMib;
-}
+// ---- the auto cache's fallbacks (#496), as pure rules ----
+// Each rule below is the arithmetic generate.cpp ran inline, moved here unchanged so it can be tested without a GPU
+// (src/core/auto_cache_test.cpp checks each one against a copy of the inline code).  Nothing here changes a default:
+//  - the first sizing prices `late_mib` (wddm_late_alloc_mib: 192 on Windows WDDM, 256 elsewhere, 0 with STRATA_DEFAULTS=026);
+//  - the tighter loan and the head-on-host retry price kLateAllocMib (0 with 026) against the FIRST sizing's reserve, as before;
+//  - the reserve shrink leaves `min_slots` beside the priced figures only, never the late allocation (it is not counted twice);
+//  - the post-cache figures (what sized_slots keeps free and what the write-and-shrink loop wants) are the first sizing's.
+// The owned-prompt-buffer spill (a 100 MiB floor) and the 0-slot mode (a 96 MiB floor) stay in program/owned_prefill_policy.hpp (#48).
 
-/// Single source of truth for auto-cache VRAM reserve and post-cache allocation state across initial sizing
-/// and Fallbacks 1-5. Kept pure (no GPU runtime calls) so every transition is host-testable.
+/// The smallest reserve (MiB) the shrink goes down to, and the figure the "no VRAM is left" line prices.
+constexpr int64_t kSmallReserveMib = 300;
+/// The slots a tighter prompt-path loan leaves behind (128 by default).
+constexpr int64_t kTightKeepSlots = 16;
+
+/// What the first auto sizing priced, kept for the fallbacks and for the checks after the cache is written.
 struct AutoCacheBudget {
-    int64_t vram_reserve_mib = 0;
-    int64_t reserve_floor_mib = kSmallReserveMib;
-    int64_t prefill_mib = 0;
-    int64_t mtp_bind_b = 0;
-    int64_t pipe_first_b = 0;
-    int64_t late_mib = kLateAllocMib;
-    bool late_priced = false;
-    bool wddm_discrete = false;
-
-    int64_t reserve_bytes() const noexcept {
-        return ((vram_reserve_mib + prefill_mib) << 20) + mtp_bind_b + pipe_first_b;
-    }
-
-    int64_t post_cache_late_bytes() const noexcept {
-        return (late_priced && late_mib > 0) ? (late_mib << 20) : 0;
-    }
-
-    int64_t post_cache_extra_bytes() const noexcept {
-        return (prefill_mib << 20) + mtp_bind_b + post_cache_late_bytes();
-    }
+    int64_t reserve_b = 0;           ///< (reserve + prompt path's own buffers) MiB in bytes + draft-head binding + the second verifier
+    int64_t prefill_mib = 0;         ///< the prompt path's own buffers (0 when it borrows slots)
+    int64_t mtp_bind_b = 0;          ///< the draft heads bound after the cache
+    int64_t pipe_first_b = 0;        ///< --pipeline-windows' second verifier
+    int64_t late_mib = 0;            ///< the late allocation the first sizing priced (0: none)
+    int64_t post_cache_late_b = 0;   ///< late_mib in bytes when the first sizing left it out of the cache, else 0
+    int64_t post_cache_extra_b = 0;  ///< prefill + draft heads + post_cache_late_b: allocated after the cache (beside reserve + pipe_first)
 };
 
-struct ReserveFallbackResult {
+/// The budget before the first sizing (post-cache figures 0 until `plan_initial_slots`).
+inline AutoCacheBudget make_auto_cache_budget(int64_t vram_reserve_mib, int64_t prefill_mib, int64_t mtp_bind_b,
+                                              int64_t pipe_first_b, int64_t late_mib) noexcept {
+    AutoCacheBudget b;
+    b.reserve_b = ((vram_reserve_mib + prefill_mib) << 20) + mtp_bind_b + pipe_first_b;
+    b.prefill_mib = prefill_mib;
+    b.mtp_bind_b = mtp_bind_b;
+    b.pipe_first_b = pipe_first_b;
+    b.late_mib = late_mib;
+    return b;
+}
+
+/// The late allocation the tighter loan, the head-on-host retry and the owned-buffer spill price: kLateAllocMib, 0 with
+/// STRATA_DEFAULTS=026.  Not the WDDM figure: only the first sizing prices that.
+inline int64_t auto_cache_fallback_late_mib(bool defaults026) noexcept {
+    return defaults026 ? 0 : kLateAllocMib;
+}
+
+/// A profile caps the cache at its own length (`profile_len` 0: no profile).
+inline int64_t cap_to_profile(int64_t slots, int64_t profile_len) noexcept {
+    return profile_len > 0 && slots > profile_len ? profile_len : slots;
+}
+
+/// The first sizing: records whether the late allocation was left out (the post-cache figures) and returns the slots,
+/// capped to the profile (before the Metal cap and the clamp to 0 the caller applies).
+inline AutoCacheSlots plan_initial_slots(AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
+                                         int64_t profile_len) noexcept {
+    AutoCacheSlots s = auto_cache_slots(free_b, b.reserve_b, blob, min_slots, b.late_mib);
+    b.post_cache_late_b = s.late_priced ? (b.late_mib << 20) : 0;
+    b.post_cache_extra_b = (b.prefill_mib << 20) + b.mtp_bind_b + b.post_cache_late_b;
+    s.slots = cap_to_profile(s.slots, profile_len);
+    return s;
+}
+
+/// SHORT OF VRAM, a loan that leaves less: the slots with `tight_min_slots`, the first sizing's reserve and the fallback late
+/// allocation, capped to the profile, never below 0.  The post-cache figures are not changed.
+inline int64_t plan_tight_loan_slots(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t tight_min_slots,
+                                     int64_t profile_len, bool defaults026) noexcept {
+    const int64_t s = cap_to_profile(
+        auto_cache_slots(free_b, b.reserve_b, blob, tight_min_slots, auto_cache_fallback_late_mib(defaults026)).slots, profile_len);
+    return s > 0 ? s : 0;
+}
+
+struct ReserveShrink {
     bool applied = false;
-    int64_t new_reserve_mib = 0;
-    int64_t slots = 0;
+    int64_t reserve_mib = 0;   ///< the lowered reserve (MiB)
+    int64_t slots = 0;         ///< the cache at that reserve, capped to the profile
 };
 
-struct OwnedPrefillCandidate {
-    int64_t chunk = 0;
-    int64_t own_mib = 0;
-};
-
-struct OwnedPrefillFallbackResult {
-    bool applied = false;
-    int64_t chunk = 0;
-    int64_t own_mib = 0;
-    int64_t slots = 0;
-};
-
-struct HeadToHostFallbackResult {
-    int64_t slots = 0;
-    bool reserve_adapted = false;
-};
-
-struct ZeroSlotFallbackResult {
-    bool admitted = false;
-    int64_t chunk = 0;
-    int64_t own_mib = 0;
-};
-
-/// Initial auto-cache sizing from the live AutoCacheBudget state.
-inline int64_t plan_initial_slots(AutoCacheBudget& b, int64_t free_b, int64_t blob,
-                                  int64_t min_slots, int64_t profile_limit = 0) noexcept {
-    const AutoCacheSlots s = auto_cache_slots(free_b, b.reserve_bytes(), blob, min_slots, b.late_mib);
-    b.late_priced = s.late_priced;
-    int64_t slots = s.slots;
-    if (profile_limit > 0 && slots > profile_limit) slots = profile_limit;
-    return slots > 0 ? slots : 0;
+/// #496: the largest reserve, down to kSmallReserveMib, that still leaves `min_slots` beside the reserve, the prompt path's
+/// own buffers, the draft heads and the second verifier.  Not applied when the reserve is already kSmallReserveMib or less, or
+/// when even kSmallReserveMib leaves fewer than `min_slots` (the start then refuses or takes the next fallback).
+inline ReserveShrink plan_reserve_shrink(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
+                                         int64_t vram_reserve_mib, int64_t profile_len) noexcept {
+    ReserveShrink r;
+    if (blob <= 0 || vram_reserve_mib <= kSmallReserveMib) return r;
+    // C++ division (toward zero), as before: a negative remainder is never rounded down to a whole MiB
+    const int64_t fit_mib = (free_b - b.mtp_bind_b - b.pipe_first_b - min_slots * blob) / (1 << 20) - b.prefill_mib;
+    if (fit_mib < kSmallReserveMib) return r;
+    r.applied = true;
+    r.reserve_mib = fit_mib < vram_reserve_mib ? fit_mib : vram_reserve_mib;
+    r.slots = cap_to_profile((free_b - (((r.reserve_mib + b.prefill_mib) << 20) + b.mtp_bind_b + b.pipe_first_b)) / blob, profile_len);
+    return r;
 }
 
-/// Fallback 1: tighter prompt-path loan (keeps kTightKeepSlots instead of 128), recomputed with live late_mib.
-inline int64_t plan_tight_loan_fallback(AutoCacheBudget& b, int64_t free_b, int64_t blob,
-                                        int64_t tight_min_slots, int64_t profile_limit = 0) noexcept {
-    return plan_initial_slots(b, free_b, blob, tight_min_slots, profile_limit);
-}
+struct HeadToHostPlan {
+    int64_t slots = 0;          ///< the cache after the head moved, >= 0
+    bool reserve_shrunk = false;
+    int64_t reserve_mib = 0;    ///< the reserve after it (unchanged unless reserve_shrunk)
+};
 
-/// Fallback 2: shrink vram_reserve_mib down to at most reserve_floor_mib while subtracting late_mib.
-inline ReserveFallbackResult plan_reserve_fallback(AutoCacheBudget& b, int64_t free_b, int64_t blob,
-                                                   int64_t min_slots, int64_t profile_limit = 0) noexcept {
-    ReserveFallbackResult res;
-    if (blob <= 0 || b.vram_reserve_mib <= b.reserve_floor_mib) return res;
-    const int64_t late_mib = b.late_mib > 0 ? b.late_mib : 0;
-    const int64_t avail_b = free_b - b.mtp_bind_b - b.pipe_first_b - min_slots * blob - (late_mib << 20);
-    if (avail_b < 0) return res;
-    const int64_t fit_mib = (avail_b >> 20) - b.prefill_mib;
-    if (fit_mib < b.reserve_floor_mib) return res;
-    const int64_t r = std::min<int64_t>(fit_mib, b.vram_reserve_mib);
-    int64_t s2 = (free_b - (((r + b.prefill_mib + late_mib) << 20) + b.mtp_bind_b + b.pipe_first_b)) / blob;
-    if (profile_limit > 0 && s2 > profile_limit) s2 = profile_limit;
-    if (s2 < 0) s2 = 0;
-    b.vram_reserve_mib = r;
-    b.late_priced = (late_mib > 0);
-    res.applied = true;
-    res.new_reserve_mib = r;
-    res.slots = s2;
-    return res;
-}
-
-/// Fallback 3: owned small prefill buffers (1024/512/256 tokens). Updates prefill_mib and keeps
-/// vram_reserve_mib at max(kSpillFloorMib, reserve_floor_mib) without folding pick_own or pick_late into it.
-inline OwnedPrefillFallbackResult plan_owned_prefill_fallback(AutoCacheBudget& b, int64_t free_b, int64_t blob,
-                                                              int64_t profile_limit,
-                                                              const OwnedPrefillCandidate* candidates,
-                                                              size_t n_candidates) noexcept {
-    OwnedPrefillFallbackResult res;
-    if (blob <= 0 || candidates == nullptr || n_candidates == 0) return res;
-    const int64_t floor_mib = std::max<int64_t>(kSpillFloorMib, b.reserve_floor_mib);
-    const int64_t late_mib = b.late_mib > 0 ? b.late_mib : 0;
-    int64_t pick_chunk = 0, pick_slots = 0, pick_own = 0;
-    for (size_t i = 0; i < n_candidates; ++i) {
-        const int64_t c = candidates[i].chunk;
-        const int64_t own = candidates[i].own_mib;
-        const int64_t room = free_b - b.mtp_bind_b - b.pipe_first_b - ((own + late_mib + floor_mib) << 20);
-        int64_t s = room > 0 ? room / blob : 0;
-        if (profile_limit > 0 && s > profile_limit) s = profile_limit;
-        if (s >= 64 || (s >= 1 && pick_slots < 64)) {
-            pick_chunk = c;
-            pick_slots = s;
-            pick_own = own;
-        }
-        if (s >= 64) break;
-    }
-    if (pick_slots >= 1) {
-        b.prefill_mib = pick_own;
-        b.vram_reserve_mib = floor_mib;
-        b.late_priced = (late_mib > 0);
-        res.applied = true;
-        res.chunk = pick_chunk;
-        res.own_mib = pick_own;
-        res.slots = pick_slots;
-    }
-    return res;
-}
-
-/// Fallback 4: recompute cache capacity from live AutoCacheBudget after moving output head to host.
-inline HeadToHostFallbackResult plan_head_to_host_fallback(AutoCacheBudget& b, int64_t free_b, int64_t blob,
-                                                           int64_t min_slots, int64_t profile_limit = 0) noexcept {
-    HeadToHostFallbackResult res;
-    int64_t s4 = plan_initial_slots(b, free_b, blob, min_slots, profile_limit);
+/// SHORT OF VRAM, the output head on the host: the cache from the free VRAM after the move (the first sizing's reserve, the
+/// fallback late allocation), then the reserve shrink above when that still leaves fewer than `min_slots`.
+inline HeadToHostPlan plan_head_to_host(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
+                                        int64_t vram_reserve_mib, int64_t profile_len, bool defaults026) noexcept {
+    HeadToHostPlan h;
+    h.reserve_mib = vram_reserve_mib;
+    int64_t s4 = cap_to_profile(
+        auto_cache_slots(free_b, b.reserve_b, blob, min_slots, auto_cache_fallback_late_mib(defaults026)).slots, profile_len);
     if (s4 < min_slots) {
-        const ReserveFallbackResult rf = plan_reserve_fallback(b, free_b, blob, min_slots, profile_limit);
-        if (rf.applied) {
-            s4 = rf.slots;
-            res.reserve_adapted = true;
+        const ReserveShrink rs = plan_reserve_shrink(b, free_b, blob, min_slots, vram_reserve_mib, profile_len);
+        if (rs.applied) {
+            s4 = rs.slots;
+            h.reserve_shrunk = true;
+            h.reserve_mib = rs.reserve_mib;
         }
     }
-    res.slots = s4 > 0 ? s4 : 0;
-    return res;
+    h.slots = s4 > 0 ? s4 : 0;
+    return h;
 }
 
-/// Minimum free VRAM (bytes) required to admit a 0-slot owned prefill chunk.
-inline int64_t zero_slot_need_bytes(const AutoCacheBudget& b, int64_t own_mib) noexcept {
-    const int64_t late_mib = b.late_mib > 0 ? b.late_mib : 0;
-    const int64_t wddm_floor_b = b.wddm_discrete ? (b.reserve_floor_mib << 20) : 0;
-    return ((own_mib + kZeroSlotHeadroomMib + late_mib) << 20) + b.mtp_bind_b + b.pipe_first_b + wddm_floor_b;
-}
-
-/// Fallback 5: 0-slot mode admission check (512/256/128-token owned prefill chunks).
-inline ZeroSlotFallbackResult plan_zero_slot_fallback(AutoCacheBudget& b, int64_t free_b,
-                                                      const OwnedPrefillCandidate* candidates,
-                                                      size_t n_candidates) noexcept {
-    ZeroSlotFallbackResult res;
-    if (candidates == nullptr || n_candidates == 0) return res;
-    for (size_t i = 0; i < n_candidates; ++i) {
-        const int64_t c = candidates[i].chunk;
-        const int64_t own = candidates[i].own_mib;
-        if (zero_slot_need_bytes(b, own) <= free_b) {
-            res.admitted = true;
-            res.chunk = c;
-            res.own_mib = own;
-            b.prefill_mib = own;
-            b.late_priced = (b.late_mib > 0);
-            break;
-        }
-    }
-    return res;
+/// "No VRAM is left for the expert cache": how many MiB short the card is (at least 1).  The reserve priced is the one given on
+/// the command line, else at most kSmallReserveMib.
+inline int64_t auto_cache_short_mib(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
+                                    int64_t vram_reserve_mib, bool reserve_given) noexcept {
+    const int64_t at_reserve = reserve_given ? vram_reserve_mib
+                                             : (vram_reserve_mib < kSmallReserveMib ? vram_reserve_mib : kSmallReserveMib);
+    const int64_t need_b = ((at_reserve + b.prefill_mib) << 20) + b.mtp_bind_b + b.pipe_first_b + min_slots * blob;
+    const int64_t s = (need_b - free_b + (1 << 20) - 1) >> 20;
+    return s > 1 ? s : 1;
 }
 
 }  // namespace strata::core
