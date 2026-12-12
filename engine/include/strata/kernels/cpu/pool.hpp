@@ -314,6 +314,9 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
+    void native_gu_rows_for(int e, int r0, int r1);
+    void native_down_rows_for(int e, int r0, int r1);
+    void native_quant_expert(int e);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
     std::atomic<uint32_t> per_worker_epoch_{0};   // epoch of the current per-worker batch, or 0 (atomic so late-waking workers never race with the next batch's setup)
@@ -445,10 +448,10 @@ private:
     double slice_ms_[2] = {0.0, 0.0}; // accumulated per-slice drain time (host only)
     // BW-G, BW-11 option B (STRATA_POOL_DEP, on by default since 0.1.63, =0 turns it off): a native layer call as ONE batch (mode 7) instead of two phases with a barrier between them.  The batch's tasks are the experts' gate/up row
     // ranges (expert-major), then the experts' down row ranges.  A down task waits only for its own expert's gate/up tasks (counted in gu_left), and the first thread that gets there quantizes that
-    // expert's intermediate (native_quant_h, once: quant 0 -> 1 -> 2); so the workers that finish the gate/up rows early start on the experts that are ready instead of waiting for the slowest
-    // task of the phase, and the host does not quantize between the phases.  Every row is computed by the same kernel from the same bytes: the outputs are the two-phase batch's bits.
+    // expert's intermediate (act_quant_any for Q2_0 down, native_quant_h otherwise, once: quant 0 -> 1 -> 2); so the workers that finish the gate/up rows early start on the experts that are ready instead of waiting for the slowest
+    // task of the phase, and the host does not quantize between the phases.  Every row is computed by the same kernel from the same bytes (including Q2_0 gate/up and down kernels): the outputs are the two-phase batch's bits.
     // Every gate/up task has a lower index than every down task, a claim hands the indices out in order, and a gate/up task waits for nothing, so a waiting down task always waits for a task that is
-    // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices), not for Q2_0 down rows.
+    // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices) or static slices.
     struct alignas(64) DepExpert {
         std::atomic<int32_t> gu_left{0};
         std::atomic<int32_t> quant{0};

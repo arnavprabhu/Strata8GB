@@ -6539,7 +6539,8 @@ class LostStep(unittest.TestCase):
 
 class ImageSources(unittest.TestCase):
     """What an image source may name: never a network path (Windows signs in to the host at the first look), a URL up
-    to IMAGE_URL_MAX and downloaded outside the request FIFO, a file on this computer not for a page of another site."""
+    to IMAGE_URL_MAX of a global address and downloaded outside the request FIFO, and a file on this computer only with
+    allow_local_images on a direct loopback request."""
 
     NETWORK = [r"\\host\share\x.png", "//host/share/x.png", r"\\?\UNC\host\share\x.png", r"\\.\UNC\host\share\x.png",
                r"\??\UNC\host\share\x.png", r"/\host\share\x.png", "file://host/share/x.png",
@@ -6578,8 +6579,12 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
-                Vision.load(str(f))
+            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+                with self.assertRaises(ValueError) as e_unreadable:
+                    Vision.load(str(f))
+            with self.assertRaises(ValueError) as e_missing:
+                Vision.load(str(Path(d) / "missing.png"))
+            self.assertEqual(str(e_unreadable.exception), str(e_missing.exception))
 
     def test_a_url_is_read_up_to_the_cap(self):
         import http.server
@@ -6607,17 +6612,291 @@ class ImageSources(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            with mock.patch.object(server, "IMAGE_URL_MAX", 1000):
+            with mock.patch.object(server, "IMAGE_URL_MAX", 1000), \
+                 mock.patch.object(server.Vision, "_resolve_image_host", return_value=("127.0.0.1",)):
                 for q in ("", "?length"):
                     with self.subTest(q=q):
                         self.assertEqual(server.Vision.load(base + "/small" + q), b"x" * 100)
                         with self.assertRaisesRegex(ValueError, "is over"):
                             server.Vision.load(base + "/big" + q)
-                with self.assertRaisesRegex(ValueError, "could not be read: HTTP Error 404"):
+                with self.assertRaises(ValueError) as ctx:
                     server.Vision.load(base + "/missing")
+                self.assertEqual(str(ctx.exception), "the image URL could not be read")
+                self.assertNotIn("404", str(ctx.exception))
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_non_global_and_malformed_image_urls_are_refused_before_connect(self):
+        import socket
+        import serve.server as server
+
+        blocked = [
+            "http://127.0.0.1/x.png",
+            "http://[::1]/x.png",
+            "http://10.0.0.1/x.png",
+            "http://172.16.0.1/x.png",
+            "http://192.168.1.1/x.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/x.png",
+            "http://[::ffff:169.254.169.254]/x.png",
+            "http://224.0.0.1/x.png",
+            "http://[ff02::1]/x.png",
+            "http://0.0.0.0/x.png",
+            "http://[::]/x.png",
+            "http://user:pass@example.com/x.png",
+            "http://@example.com/x.png",
+            "http:///x.png",
+            "ftp://example.com/x.png",
+            "file:///etc/passwd",
+        ]
+        with mock.patch.object(socket, "create_connection") as connect:
+            for url in blocked:
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    server.Vision.download(url)
+        connect.assert_not_called()
+
+    def test_mixed_dns_records_are_refused_before_connect(self):
+        import socket
+        import serve.server as server
+
+        mixed = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80)),
+        ]
+        with mock.patch.object(socket, "getaddrinfo", return_value=mixed), \
+             mock.patch.object(socket, "create_connection") as connect:
+            with self.assertRaises(ValueError):
+                server.Vision.download("http://mixed.example/x.png")
+        connect.assert_not_called()
+
+    def test_dns_rebinding_uses_pinned_ip_and_preserves_host_header(self):
+        import http.server
+        import socket
+        import serve.server as server
+
+        seen_hosts = []
+
+        class HostCapture(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen_hosts.append(self.headers.get("Host"))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HostCapture)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        port = httpd.server_address[1]
+        real_create_connection = socket.create_connection
+        connected_addrs = []
+
+        def fake_create_connection(address, *args, **kwargs):
+            connected_addrs.append(address)
+            return real_create_connection(("127.0.0.1", port), *args, **kwargs)
+
+        real_getaddrinfo = socket.getaddrinfo
+        rebind_lookups = []
+
+        def fake_getaddrinfo(host, p, *args, **kwargs):
+            if host == "rebind.example":
+                rebind_lookups.append((host, p))
+                if len(rebind_lookups) == 1:
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+            return real_getaddrinfo(host, p, *args, **kwargs)
+
+        try:
+            with mock.patch.object(socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+                 mock.patch.object(socket, "create_connection", side_effect=fake_create_connection):
+                data = server.Vision.download(f"http://rebind.example:{port}/img.png")
+            self.assertEqual(data, b"ok")
+            self.assertEqual(len(rebind_lookups), 1)
+            self.assertEqual(connected_addrs, [("93.184.216.34", port)])
+            self.assertEqual(seen_hosts, [f"rebind.example:{port}"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_https_pinned_connection_preserves_sni_and_hostname_verification(self):
+        import socket
+        import ssl
+        import serve.server as server
+
+        fake_sock = mock.MagicMock()
+        wrapped_sock = mock.MagicMock()
+        fake_ctx = mock.MagicMock()
+        fake_ctx.wrap_socket.return_value = wrapped_sock
+        conn = server._PinnedHTTPSConnection("images.example.com", 443, pinned_ips=("93.184.216.34",), context=fake_ctx)
+        with mock.patch.object(socket, "create_connection", return_value=fake_sock) as connect:
+            conn.connect()
+        connect.assert_called_once_with(("93.184.216.34", 443), conn.timeout, conn.source_address)
+        fake_ctx.wrap_socket.assert_called_once_with(fake_sock, server_hostname="images.example.com")
+        self.assertIs(conn.sock, wrapped_sock)
+
+        # Opener's default HTTPS handler enforces certificate and hostname verification
+        opener = server.Vision._build_image_opener()
+        https_handlers = [h for h in opener.handlers if isinstance(h, server._ValidatedHTTPSHandler)]
+        self.assertEqual(len(https_handlers), 1)
+        self.assertTrue(https_handlers[0]._context.check_hostname)
+        self.assertEqual(https_handlers[0]._context.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_redirects_are_revalidated_and_capped(self):
+        import http.server
+        import serve.server as server
+
+        canary_hits = []
+
+        class Canary(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                canary_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"secret")
+
+        canary = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Canary)
+        threading.Thread(target=canary.serve_forever, daemon=True).start()
+        canary_port = canary.server_address[1]
+
+        class Redirector(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                targets = {
+                    "/to-loopback": f"http://127.0.0.1:{canary_port}/ssrf-marker.png",
+                    "/to-file": "file:///etc/passwd",
+                    "/hop0": "/hop1",
+                    "/hop1": "/hop2",
+                    "/hop2": "/hop3",
+                    "/hop3": "/ok",
+                }
+                if self.path in targets:
+                    self.send_response(302)
+                    self.send_header("Location", targets[self.path])
+                    self.end_headers()
+                    return
+                if self.path == "/ok":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"good")
+                    return
+                self.send_error(404)
+
+        redirector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirector)
+        threading.Thread(target=redirector.serve_forever, daemon=True).start()
+        redir_port = redirector.server_address[1]
+
+        real_resolve = server.Vision._resolve_image_host
+
+        def allow_public_example(hostname, port):
+            if hostname == "public.example":
+                return ("127.0.0.1",)
+            return real_resolve(hostname, port)
+
+        try:
+            with mock.patch.object(server.Vision, "_resolve_image_host", side_effect=allow_public_example):
+                with self.assertRaises(ValueError):
+                    server.Vision.download(f"http://public.example:{redir_port}/to-loopback")
+                self.assertEqual(canary_hits, [])
+
+                with self.assertRaises(ValueError):
+                    server.Vision.download(f"http://public.example:{redir_port}/to-file")
+
+                # 3 redirect hops succeed (/hop1 -> /hop2 -> /hop3 -> /ok)
+                self.assertEqual(server.Vision.download(f"http://public.example:{redir_port}/hop1"), b"good")
+
+                # 4 redirect hops exceed IMAGE_URL_MAX_REDIRECTS (3)
+                with self.assertRaisesRegex(ValueError, "too many redirects"):
+                    server.Vision.download(f"http://public.example:{redir_port}/hop0")
+        finally:
+            redirector.shutdown()
+            redirector.server_close()
+            canary.shutdown()
+            canary.server_close()
+
+    def test_endpoint_rejects_loopback_image_url_without_hitting_canary(self):
+        import http.server
+
+        canary_hits = []
+
+        class Canary(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                canary_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"\x89PNG\r\n\x1a\n")
+
+        canary = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Canary)
+        threading.Thread(target=canary.serve_forever, daemon=True).start()
+        canary_port = canary.server_address[1]
+
+        tok = ByteTokenizer()
+        with tempfile.TemporaryDirectory() as d:
+            vision = self.Vision(d)
+            svc = Service(MockEngine(tok, "</think>\n\nok", max_context=CTX), tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
+            httpd = serve(svc, port=0)
+            strata_port = httpd.server_address[1]
+            try:
+                target_url = f"http://127.0.0.1:{canary_port}/ssrf-marker.png"
+                cases = (
+                    ("/v1/chat/completions", {
+                        "model": "test-model",
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image_url", "image_url": {"url": target_url}},
+                        ]}],
+                    }),
+                    ("/v1/messages", {
+                        "model": "test-model",
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image", "source": {"type": "url", "url": target_url}},
+                        ]}],
+                    }),
+                    ("/v1/responses", {
+                        "model": "test-model",
+                        "max_output_tokens": 8,
+                        "input": [{"role": "user", "content": [
+                            {"type": "input_text", "text": "describe"},
+                            {"type": "input_image", "image_url": target_url},
+                        ]}],
+                    }),
+                )
+                for path, payload in cases:
+                    with self.subTest(path=path):
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{strata_port}{path}",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            urllib.request.urlopen(req, timeout=30)
+                        with ctx.exception as err:
+                            self.assertEqual(err.code, 400)
+                            body = json.loads(err.read())
+                            self.assertNotIn("127.0.0.1", body["error"]["message"])
+                            self.assertNotIn("Errno", body["error"]["message"])
+                self.assertEqual(canary_hits, [])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                canary.shutdown()
+                canary.server_close()
 
     def test_a_url_is_downloaded_outside_the_fifo(self):
         import serve.server as server
@@ -6677,12 +6956,16 @@ class ImageSources(unittest.TestCase):
                         with self.subTest(path=path, src=src):
                             status, b = post(path, src, page)
                             self.assertEqual(status, 400, b)
-                            self.assertIn("another origin", b["error"]["message"])
+                            self.assertIn("local image file paths are not allowed", b["error"]["message"])
+                # by default, even direct requests without Origin cannot read local image paths
+                status, b = post("/v1/chat/completions", f, {"Content-Type": "application/json"})
+                self.assertEqual(status, 400, b)
                 self.assertEqual(vision.got, [])                    # nothing was read
                 svc.trusted_origins = ["https://app.example"]
+                svc.allow_local_images = True
                 data = "data:image/png;base64,iVBORw0KGgo="
                 for src, headers in ((data, page),                  # the page's own picture
-                                     (f, {"Content-Type": "application/json"}),           # curl, SDKs, agents
+                                     (f, {"Content-Type": "application/json"}),           # opt-in local loopback
                                      (f, {"Content-Type": "application/json", "Origin": "http://" + host}),
                                      (f, {"Content-Type": "application/json", "Origin": "https://app.example"})):
                     with self.subTest(src=src[:20], headers=headers):

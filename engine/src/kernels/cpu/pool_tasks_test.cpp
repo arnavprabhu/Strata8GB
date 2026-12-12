@@ -4,6 +4,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace cpu = strata::kernels::cpu;
@@ -43,6 +45,21 @@ static void unset_env(const char* k) {
     unsetenv(k);
 #endif
 }
+
+struct ScopedEnv {
+    const char* key;
+    bool had;
+    std::string val;
+    explicit ScopedEnv(const char* k) : key(k) {
+        const char* cur = std::getenv(k);
+        had = cur != nullptr;
+        if (had) val = cur;
+    }
+    ~ScopedEnv() {
+        if (had) put_env(key, val.c_str());
+        else unset_env(key);
+    }
+};
 
 int main(int argc, char** argv) {
     if (argc != 1 && argc != 4) return 2;
@@ -116,6 +133,33 @@ int main(int argc, char** argv) {
                     ++checks;
                 }
             }
+        { // Cross-mode parity: STRATA_POOL_DEP=0 (two-phase) and STRATA_POOL_DEP=1 (single-batch) match ref bit for bit.
+            ScopedEnv saved_dep("STRATA_POOL_DEP");
+            for (const char* dep_val : {"0", "1"}) {
+                put_env("STRATA_POOL_DEP", dep_val);
+                for (bool host : {false, true}) {
+                    cpu::ExpertPool pool(3, false, host, cpu::PoolAffinity::All, 0);
+                    std::fill(out.begin(), out.end(), 0.0f);
+                    for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                        std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                    pool.run_split_multi_native(f, jobs.data(), n);
+                    if (dep_val[0] == '0') {
+                        if (!(pool.ms_multi_down > 0.0)) {
+                            std::fprintf(stderr, "dep=0 did not take two-phase path n=%d host=%d\n", n, host);
+                            return 1;
+                        }
+                    } else if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
+                        std::fprintf(stderr, "dep=1 reverted to two-phase path n=%d host=%d\n", n, host);
+                        return 1;
+                    }
+                    if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "dep=%s mismatch n=%d workers=3 host=%d\n", dep_val, n, host);
+                        return 1;
+                    }
+                    ++checks;
+                }
+            }
+        }
         // STRATA_L3_PF's static row slices, alone and with a prefetch still reading when the batch is published
         // (the batch stops it), give the reference bits
         {
@@ -155,6 +199,66 @@ int main(int argc, char** argv) {
                     }
                     ++checks;
                 }
+            }
+            // Decoupled L3 prefetch (static_slices() == false) under dynamic two-phase (STRATA_POOL_DEP=0)
+            // and single-batch dependency mode (STRATA_POOL_DEP=1) must match the reference bits.
+            if (cpu::cpu_avx2_ok()) {
+                ScopedEnv saved_dep("STRATA_POOL_DEP");
+                for (const char* dep : {"0", "1"}) {
+                    put_env("STRATA_POOL_DEP", dep);
+                    for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
+                        cpu::ExpertPool pool(workers, false, host);
+                        if (pool.static_slices()) {
+                            std::fprintf(stderr, "decoupled prefetch pool unexpectedly had static_slices enabled\n");
+                            return 1;
+                        }
+                        for (int repeat = 0; repeat < 3; ++repeat) {
+                            std::fill(out.begin(), out.end(), 0.0f);
+                            for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                                std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                            cpu::ExpertPool::L3Prefetch q;
+                            q.router = router.data();
+                            q.n_embd = cpu::H;
+                            q.n_expert = ne;
+                            q.nt = 2;
+                            q.k = 10;
+                            q.top = 4;
+                            q.fmt = f;
+                            q.blob = [&](int) { return (const uint8_t*) blob.data(); };
+                            pool.prefetch_next(q, px.data(), res.data());
+                            pool.run_split_multi_native(f, jobs.data(), n);
+                            if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "decoupled-prefetch mismatch n=%d workers=%d host=%d dep=%s repeat=%d\n",
+                                             n, workers, host, dep, repeat);
+                                return 1;
+                            }
+                            ++checks;
+                        }
+                    }
+                }
+            }
+            // Destroying the pool while a prefetch is still active and workers sleep (STRATA_POOL_SPIN_US=0)
+            // must abort the prefetch cleanly instead of deadlocking at pf_arrive_.
+            if (n == 7) {
+                put_env("STRATA_POOL_SPIN_US", "0");
+                for (int workers : {2, 3, 5}) {
+                    for (int repeat = 0; repeat < 8; ++repeat) {
+                        cpu::ExpertPool pool(workers, false, false);
+                        if (repeat % 2 == 1)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        cpu::ExpertPool::L3Prefetch q;
+                        q.router = router.data();
+                        q.n_embd = cpu::H;
+                        q.n_expert = ne;
+                        q.nt = 2;
+                        q.k = 10;
+                        q.top = 4;
+                        q.fmt = f;
+                        q.blob = [&](int) { return (const uint8_t*) blob.data(); };
+                        pool.prefetch_next(q, px.data(), res.data());
+                    }
+                }
+                unset_env("STRATA_POOL_SPIN_US");
             }
         }
         // STRATA_NUMA_SPLIT=test: two slices without a real second node (thread j -> slice j % 2), every worker
@@ -256,6 +360,86 @@ int main(int argc, char** argv) {
         unset_env("STRATA_NUMA_SPLIT");
         unset_env("STRATA_POOL_SPIN_US");
         if (cpu::active_numa_split().on) { std::fprintf(stderr, "numa-split plan outlived its pool\n"); return 1; }
+    }
+    if (argc == 1) {
+        // Q2_0/Q2_0 and mixed Q4_0/Q2_0: STRATA_POOL_DEP=1 must execute single-batch mode_ == 7
+        // (zero two-phase quant/down timers) and match STRATA_POOL_DEP=0 bit for bit.
+        std::vector<float> q2_weights((size_t) cpu::H * cpu::FF);
+        for (size_t i = 0; i < q2_weights.size(); ++i) q2_weights[i] = 0.02f * std::sin((float) i * 0.17f);
+        const std::pair<int, int> q2_pairs[] = {
+            {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0},
+            {GGML_TYPE_Q4_0, GGML_TYPE_Q2_0},
+        };
+        ScopedEnv saved_dep("STRATA_POOL_DEP");
+        put_env("STRATA_NUMA_POOL", "0");
+        for (const auto& [gu_type, d_type] : q2_pairs) {
+            cpu::NativeFmt qf;
+            std::string qerr;
+            if (!cpu::native_fmt(gu_type, d_type, cpu::H, cpu::FF, qf, qerr)) {
+                std::fprintf(stderr, "q2 dep test format %d/%d: %s\n", gu_type, d_type, qerr.c_str());
+                return 1;
+            }
+            std::vector<uint8_t> qblob(qf.bytes);
+            ggml_quantize_chunk((ggml_type) gu_type, q2_weights.data(), qblob.data(), 0, cpu::FF, cpu::H, nullptr);
+            ggml_quantize_chunk((ggml_type) gu_type, q2_weights.data(), qblob.data() + qf.up_off, 0, cpu::FF, cpu::H, nullptr);
+            ggml_quantize_chunk((ggml_type) d_type, q2_weights.data(), qblob.data() + qf.down_off, 0, cpu::H, cpu::FF, nullptr);
+            std::vector<std::vector<uint8_t>> qnact(cpu::MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+            for (int t = 0; t < cpu::MAXT; ++t) {
+                for (int i = 0; i < cpu::H; ++i) x[i] = std::sin((float) (i + 13 * t) * 0.031f);
+                cpu::native_quant_act(qf, x.data(), qnact[t].data());
+            }
+            for (int n : {1, 7, cpu::ExpertPool::kMaxSplitMulti + 1}) {
+                std::vector<cpu::ExpertJobMulti> qjobs(n);
+                std::vector<float> qout((size_t) n * cpu::MAXT * cpu::H, 0.0f);
+                for (int e = 0; e < n; ++e) {
+                    qjobs[e].blob = qblob.data();
+                    qjobs[e].nt = e % 3 == 0 ? 1 : e % 3 == 1 ? 4 : cpu::MAXT;
+                    for (int t = 0; t < qjobs[e].nt; ++t) {
+                        qjobs[e].nact[t] = qnact[t].data();
+                        qjobs[e].act[t] = &qact[t];
+                        qjobs[e].out[t] = qout.data() + ((size_t) e * cpu::MAXT + t) * cpu::H;
+                    }
+                }
+                put_env("STRATA_POOL_DEP", "0");
+                {
+                    cpu::ExpertPool ref_pool(3, false, true);
+                    for (const auto& job : qjobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                    ref_pool.run_split_multi_native(qf, qjobs.data(), n);
+                    if (!(ref_pool.ms_multi_down > 0.0)) {
+                        std::fprintf(stderr, "q2 dep-off reference did not take two-phase path (%d/%d n=%d)\n",
+                                     gu_type, d_type, n);
+                        return 1;
+                    }
+                }
+                const auto qref = qout;
+                for (float v : qref) if (!std::isfinite(v)) {
+                    std::fprintf(stderr, "q2 dep-off reference not finite (%d/%d n=%d)\n", gu_type, d_type, n);
+                    return 1;
+                }
+                put_env("STRATA_POOL_DEP", "1");
+                for (bool host : {false, true}) for (int workers : {2, 3})
+                    for (int tasks : {0, 1, 41, 128}) {
+                        cpu::ExpertPool dep_pool(workers, false, host, cpu::PoolAffinity::All, tasks);
+                        for (int repeat = 0; repeat < 2; ++repeat) {
+                            std::fill(qout.begin(), qout.end(), 0.0f);
+                            for (const auto& job : qjobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                            dep_pool.run_split_multi_native(qf, qjobs.data(), n);
+                            if (dep_pool.ms_multi_q != 0.0 || dep_pool.ms_multi_down != 0.0) {
+                                std::fprintf(stderr, "q2 dep-on reverted to two-phase path (%d/%d n=%d workers=%d host=%d tasks=%d)\n",
+                                             gu_type, d_type, n, workers, host, tasks);
+                                return 1;
+                            }
+                            if (std::memcmp(qref.data(), qout.data(), qout.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "q2 dep mismatch (%d/%d n=%d workers=%d host=%d tasks=%d repeat=%d)\n",
+                                             gu_type, d_type, n, workers, host, tasks, repeat);
+                                return 1;
+                            }
+                            ++checks;
+                        }
+                    }
+            }
+        }
+        unset_env("STRATA_NUMA_POOL");
     }
 #if defined(__linux__)
     {   // the real split refuses STRATA_EXCHANGE_ROTATE=1 (experts move between slots, the slices need fixed ones)

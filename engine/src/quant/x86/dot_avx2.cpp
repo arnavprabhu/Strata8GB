@@ -251,11 +251,190 @@ inline __m256i iq4_xs_lanes(const uint8_t* xb, const uint8_t* aq) {
     return _mm256_add_epi32(s0, s1);
 }
 
+// ============================================================================================================================================
+// Q2_0 x Q8_0 : 18-byte blocks of 64 2-bit values (2 x 32-element Q8_0 activation blocks)
+// ============================================================================================================================================
+inline void unpack_q2_0(const uint8_t* codes, __m256i& lo, __m256i& hi) {
+    const __m128i b = _mm_loadu_si128((const __m128i*)codes);
+    const __m128i m3 = _mm_set1_epi8(3);
+    const __m128i c0 = _mm_and_si128(b, m3);
+    const __m128i c1 = _mm_and_si128(_mm_srli_epi16(b, 2), m3);
+    const __m128i c2 = _mm_and_si128(_mm_srli_epi16(b, 4), m3);
+    const __m128i c3 = _mm_and_si128(_mm_srli_epi16(b, 6), m3);
+    const __m128i a0 = _mm_unpacklo_epi8(c0, c1), a1 = _mm_unpacklo_epi8(c2, c3);   // bytes 0..7
+    const __m128i b0 = _mm_unpackhi_epi8(c0, c1), b1 = _mm_unpackhi_epi8(c2, c3);   // bytes 8..15
+    lo = _mm256_set_m128i(_mm_unpackhi_epi16(a0, a1), _mm_unpacklo_epi16(a0, a1));  // values 0..31
+    hi = _mm256_set_m128i(_mm_unpackhi_epi16(b0, b1), _mm_unpacklo_epi16(b0, b1));  // values 32..63
+}
+
+// Unpack two 16-byte Q2_0 blocks simultaneously in 256-bit lanes to halve port-5 shuffle pressure.
+inline void unpack_q2_0_x2(const uint8_t* codes0, const uint8_t* codes1,
+                           __m256i& lo0, __m256i& hi0, __m256i& lo1, __m256i& hi1) {
+    const __m256i b = _mm256_set_m128i(_mm_loadu_si128((const __m128i*)codes1), _mm_loadu_si128((const __m128i*)codes0));
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i c0 = _mm256_and_si256(b, m3);
+    const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(b, 2), m3);
+    const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(b, 4), m3);
+    const __m256i c3 = _mm256_and_si256(_mm256_srli_epi16(b, 6), m3);
+    const __m256i a0 = _mm256_unpacklo_epi8(c0, c1), a1 = _mm256_unpacklo_epi8(c2, c3);
+    const __m256i b0 = _mm256_unpackhi_epi8(c0, c1), b1 = _mm256_unpackhi_epi8(c2, c3);
+    const __m256i u0 = _mm256_unpacklo_epi16(a0, a1);  // lane0: blk0[0..15],  lane1: blk1[0..15]
+    const __m256i u1 = _mm256_unpackhi_epi16(a0, a1);  // lane0: blk0[16..31], lane1: blk1[16..31]
+    const __m256i u2 = _mm256_unpacklo_epi16(b0, b1);  // lane0: blk0[32..47], lane1: blk1[32..47]
+    const __m256i u3 = _mm256_unpackhi_epi16(b0, b1);  // lane0: blk0[48..63], lane1: blk1[48..63]
+    lo0 = _mm256_permute2x128_si256(u0, u1, 0x20);
+    lo1 = _mm256_permute2x128_si256(u0, u1, 0x31);
+    hi0 = _mm256_permute2x128_si256(u2, u3, 0x20);
+    hi1 = _mm256_permute2x128_si256(u2, u3, 0x31);
+}
+
+// Reduce two 8-lane int32 vectors to a pair of floats (lane 0 = sum(i0), lane 2 = sum(i1)) without GPR crossings.
+inline __m128 hsum_i32_pair_ps(__m256i i0, __m256i i1) {
+    const __m128i a0 = _mm_add_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+    const __m128i a1 = _mm_add_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+    const __m128i b = _mm_add_epi32(_mm_unpacklo_epi64(a0, a1), _mm_unpackhi_epi64(a0, a1));
+    const __m128i c = _mm_add_epi32(b, _mm_shuffle_epi32(b, 0xb1));
+    return _mm_cvtepi32_ps(c);
+}
+
+inline void acc_q2_0_block(float& sumf, float d0, float d1_0, float d1_1, float fs0, float fs1) {
+    float f0 = d1_0 * fs0;
+    STRATA_NOFUSE(f0);
+    float f1 = d1_1 * fs1;
+    STRATA_NOFUSE(f1);
+    float sumi = 0.0f;
+    sumi += f0;
+    sumi += f1;
+    float prod = d0 * sumi;
+    STRATA_NOFUSE(prod);
+    sumf += prod;
+}
+
 }  // namespace d2_
 
 // ============================================================================================================================================
 // the kernels
 // ============================================================================================================================================
+void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK2_0 == 0);
+    const int nb = n / QK2_0;
+    const block_q2_0* STRATA_RESTRICT x = (const block_q2_0*)vx;
+    const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*)vy;
+
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    float sumf = 0.0f;
+
+    int i = 0;
+    for (; i + 1 < nb; i += 2) {
+        __m256i q0a, q1a, q0b, q1b;
+        d2_::unpack_q2_0_x2(x[i + 0].qs, x[i + 1].qs, q0a, q1a, q0b, q1b);
+
+        const __m256i y0a = _mm256_loadu_si256((const __m256i*)y[2 * i + 0].qs);
+        const __m256i y1a = _mm256_loadu_si256((const __m256i*)y[2 * i + 1].qs);
+        const __m256i y0b = _mm256_loadu_si256((const __m256i*)y[2 * i + 2].qs);
+        const __m256i y1b = _mm256_loadu_si256((const __m256i*)y[2 * i + 3].qs);
+
+        // |maddubs(q, y)| <= 768, |maddubs(1, y)| <= 256, difference <= 512: exact in int16 (including y == -128)
+        const __m256i p0a = _mm256_sub_epi16(_mm256_maddubs_epi16(q0a, y0a), _mm256_maddubs_epi16(ones8, y0a));
+        const __m256i p1a = _mm256_sub_epi16(_mm256_maddubs_epi16(q1a, y1a), _mm256_maddubs_epi16(ones8, y1a));
+        const __m256i p0b = _mm256_sub_epi16(_mm256_maddubs_epi16(q0b, y0b), _mm256_maddubs_epi16(ones8, y0b));
+        const __m256i p1b = _mm256_sub_epi16(_mm256_maddubs_epi16(q1b, y1b), _mm256_maddubs_epi16(ones8, y1b));
+
+        const __m128 fsa = d2_::hsum_i32_pair_ps(_mm256_madd_epi16(p0a, ones16), _mm256_madd_epi16(p1a, ones16));
+        const __m128 fsb = d2_::hsum_i32_pair_ps(_mm256_madd_epi16(p0b, ones16), _mm256_madd_epi16(p1b, ones16));
+
+        d2_::acc_q2_0_block(sumf, h2f(x[i + 0].d), h2f(y[2 * i + 0].d), h2f(y[2 * i + 1].d),
+                            _mm_cvtss_f32(fsa), _mm_cvtss_f32(_mm_movehl_ps(fsa, fsa)));
+        d2_::acc_q2_0_block(sumf, h2f(x[i + 1].d), h2f(y[2 * i + 2].d), h2f(y[2 * i + 3].d),
+                            _mm_cvtss_f32(fsb), _mm_cvtss_f32(_mm_movehl_ps(fsb, fsb)));
+    }
+    for (; i < nb; ++i) {
+        __m256i q0, q1;
+        d2_::unpack_q2_0(x[i].qs, q0, q1);
+        const __m256i y0 = _mm256_loadu_si256((const __m256i*)y[2 * i + 0].qs);
+        const __m256i y1 = _mm256_loadu_si256((const __m256i*)y[2 * i + 1].qs);
+        const __m256i p0 = _mm256_sub_epi16(_mm256_maddubs_epi16(q0, y0), _mm256_maddubs_epi16(ones8, y0));
+        const __m256i p1 = _mm256_sub_epi16(_mm256_maddubs_epi16(q1, y1), _mm256_maddubs_epi16(ones8, y1));
+        const __m128 fs = d2_::hsum_i32_pair_ps(_mm256_madd_epi16(p0, ones16), _mm256_madd_epi16(p1, ones16));
+        d2_::acc_q2_0_block(sumf, h2f(x[i].d), h2f(y[2 * i + 0].d), h2f(y[2 * i + 1].d),
+                            _mm_cvtss_f32(fs), _mm_cvtss_f32(_mm_movehl_ps(fs, fs)));
+    }
+
+    *s = sumf;
+}
+
+void dot_q2_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT a) {
+    assert(n % QK2_0 == 0);
+    const int nb = n / QK2_0;
+    const uint8_t* wb = (const uint8_t*)w_base;
+    const block_q2_0* rows[4] = {
+        (const block_q2_0*)(wb + 0 * row_bytes),
+        (const block_q2_0*)(wb + 1 * row_bytes),
+        (const block_q2_0*)(wb + 2 * row_bytes),
+        (const block_q2_0*)(wb + 3 * row_bytes),
+    };
+    const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*)a;
+
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    // Group each 16-byte lane by mod-4 index: [0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15]
+    const __m256i shuf_p = _mm256_setr_epi8(
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int i = 0; i < nb; ++i) {
+        const __m256i y0 = _mm256_loadu_si256((const __m256i*)y[2 * i + 0].qs);
+        const __m256i y1 = _mm256_loadu_si256((const __m256i*)y[2 * i + 1].qs);
+        const float d1_0 = h2f(y[2 * i + 0].d);
+        const float d1_1 = h2f(y[2 * i + 1].d);
+
+        // Deinterleave y0 and y1 into 4 bit-plane vectors once across all 4 rows (eliminates weight interleaves).
+        const __m256i sy0 = _mm256_shuffle_epi8(y0, shuf_p);
+        const __m256i sy1 = _mm256_shuffle_epi8(y1, shuf_p);
+        const __m128i t0 = _mm_unpacklo_epi32(_mm256_castsi256_si128(sy0), _mm256_extracti128_si256(sy0, 1));
+        const __m128i t1 = _mm_unpackhi_epi32(_mm256_castsi256_si128(sy0), _mm256_extracti128_si256(sy0, 1));
+        const __m128i u0 = _mm_unpacklo_epi32(_mm256_castsi256_si128(sy1), _mm256_extracti128_si256(sy1, 1));
+        const __m128i u1 = _mm_unpackhi_epi32(_mm256_castsi256_si128(sy1), _mm256_extracti128_si256(sy1, 1));
+        const __m256i yp0 = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(t0, u0));
+        const __m256i yp1 = _mm256_broadcastsi128_si256(_mm_unpackhi_epi64(t0, u0));
+        const __m256i yp2 = _mm256_broadcastsi128_si256(_mm_unpacklo_epi64(t1, u1));
+        const __m256i yp3 = _mm256_broadcastsi128_si256(_mm_unpackhi_epi64(t1, u1));
+
+        // Activation byte sums per half-block (in lanes 0 and 2 of each 128-bit lane, matching row sums below).
+        const __m256i ys = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_maddubs_epi16(ones8, yp0), _mm256_maddubs_epi16(ones8, yp1)),
+            _mm256_add_epi16(_mm256_maddubs_epi16(ones8, yp2), _mm256_maddubs_epi16(ones8, yp3)));
+        const __m256i yi = _mm256_madd_epi16(ys, ones16);
+
+        // Process 2 rows per 256-bit vector: 4 planes summed in int16 (max 4 * 768 = 3072, exact in int16).
+        for (int g = 0; g < 2; ++g) {
+            const int r0 = 2 * g + 0;
+            const int r1 = 2 * g + 1;
+            const __m256i b = _mm256_set_m128i(_mm_loadu_si128((const __m128i*)rows[r1][i].qs),
+                                               _mm_loadu_si128((const __m128i*)rows[r0][i].qs));
+            const __m256i c0 = _mm256_and_si256(b, m3);
+            const __m256i c1 = _mm256_and_si256(_mm256_srli_epi16(b, 2), m3);
+            const __m256i c2 = _mm256_and_si256(_mm256_srli_epi16(b, 4), m3);
+            const __m256i c3 = _mm256_and_si256(_mm256_srli_epi16(b, 6), m3);
+            const __m256i p = _mm256_add_epi16(
+                _mm256_add_epi16(_mm256_maddubs_epi16(c0, yp0), _mm256_maddubs_epi16(c1, yp1)),
+                _mm256_add_epi16(_mm256_maddubs_epi16(c2, yp2), _mm256_maddubs_epi16(c3, yp3)));
+            const __m256i d = _mm256_sub_epi32(_mm256_madd_epi16(p, ones16), yi);
+            const __m256i h = _mm256_add_epi32(d, _mm256_shuffle_epi32(d, 0xb1));
+            const __m128 fs0 = _mm_cvtepi32_ps(_mm256_castsi256_si128(h));
+            const __m128 fs1 = _mm_cvtepi32_ps(_mm256_extracti128_si256(h, 1));
+            d2_::acc_q2_0_block(sumf[r0], h2f(rows[r0][i].d), d1_0, d1_1,
+                                _mm_cvtss_f32(fs0), _mm_cvtss_f32(_mm_movehl_ps(fs0, fs0)));
+            d2_::acc_q2_0_block(sumf[r1], h2f(rows[r1][i].d), d1_0, d1_1,
+                                _mm_cvtss_f32(fs1), _mm_cvtss_f32(_mm_movehl_ps(fs1, fs1)));
+        }
+    }
+
+    for (int r = 0; r < 4; ++r) out[r] = sumf[r];
+}
 void dot_q8_0_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     const uint8_t* x = (const uint8_t*)vx;
     const uint8_t* y = (const uint8_t*)vy;
@@ -470,10 +649,11 @@ const DotKernel kTable[] = {
     ENTRY_OPT(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
     ENTRY(IQ3_S, Q8_K, iq3_s_q8_K),
     ENTRY_OPT(IQ4_XS, Q8_K, iq4_xs_q8_K),
-    {generic::dot_q2_0_q8_0_generic, Type::Q2_0, Type::Q8_0, Arith::Avx2, Isa::Scalar, "avx2_q2_0_generic"},
+    ENTRY(Q2_0, Q8_0, q2_0_q8_0),
 };
 
 const DotX4Kernel kX4Table[] = {
+    ENTRY_X4(Q2_0, Q8_0, q2_0_q8_0),
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
