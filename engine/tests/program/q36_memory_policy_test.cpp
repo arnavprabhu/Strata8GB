@@ -283,6 +283,16 @@ void test_arena_pin_budget_and_memory_limit() {
     check(parse_arena_pin_gib("auto") == -2, "parse auto == -2");
     check(parse_arena_pin_gib("0") == 0, "parse 0 == 0");
     check(parse_arena_pin_gib("12") == 12, "parse 12 == 12");
+    // the host-RAM cap is opt-in: unset and no memory limit pins what the driver takes (the old single allocation)
+    check(!arena_pin_host_cap_applies(-1, false), "unset STRATA_ARENA_PIN_GIB, no memory limit: no host-RAM cap");
+    check(arena_pin_host_cap_applies(-1, true), "--memory-limit-mib turns the host-RAM cap on");
+    check(arena_pin_host_cap_applies(-2, false) && arena_pin_host_cap_applies(0, false) &&
+              arena_pin_host_cap_applies(12, false) && arena_pin_host_cap_applies(-3, false),
+          "STRATA_ARENA_PIN_GIB=auto / 0 / N / none is an explicit choice");
+    {
+        const auto p = plan_arena_pin_budget(20 * GiB, std::nullopt, 4 * GiB, -1);
+        check(!p.host_capped && p.cap_bytes == 20 * GiB, "default: the whole arena may be pinned");
+    }
 
     // 20 GiB expert arena on a 30 GiB host with 12 GiB available and 4 GiB headroom -> capped at 8 GiB.
     {

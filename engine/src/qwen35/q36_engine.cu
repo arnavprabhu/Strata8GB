@@ -38,14 +38,12 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
+#include "strata/qwen35/host_pin.hpp"
+#include "strata/qwen35/memory_policy.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
-#include "strata/qwen35/memory_policy.hpp"
 #include "q36_kernels.cuh"
-#if defined(_WIN32)
-#include <malloc.h>
-#endif
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -127,26 +125,7 @@ inline void host_alloc_required(void** p, size_t bytes, unsigned flags, const ch
     }
 }
 
-/// Page-aligned host allocation (4096 B) so per-layer pin_register() slices are always page-aligned.
-inline void* alloc_aligned_host(size_t bytes) {
-    if (bytes == 0) return nullptr;
-#if defined(_WIN32)
-    return _aligned_malloc(bytes, 4096);
-#else
-    void* p = nullptr;
-    if (posix_memalign(&p, 4096, bytes) != 0) return nullptr;
-    return p;
-#endif
-}
-
-inline void free_aligned_host(void* p) {
-    if (!p) return;
-#if defined(_WIN32)
-    _aligned_free(p);
-#else
-    std::free(p);
-#endif
-}
+using strata::qwen35::alloc_aligned_host;   // page-aligned, so per-layer pin_register() slices are page aligned
 
 constexpr int kChunkCells = strata::qwen35::kKvChunkCells;   // attention split-K chunk
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
@@ -1833,7 +1812,6 @@ struct Engine {
     cudaStream_t kv_cst = nullptr;
     cudaEvent_t kv_ev_copy[2] = {}, kv_ev_used[2] = {};
     float *tile_m = nullptr, *tile_l = nullptr;   // [tmax * H] online softmax running max / sum for tiled prefill
-    bool kv_needs_stream(int64_t active_pos) const { return kv_stream_on && (active_pos + 1) > (int64_t) kv_vram_cells; }
     std::string dump_profile;   // --dump-expert-profile PATH: the routing counts as an STRP profile
     // --peer-device N: the second card's expert tier.  q36 keeps its own blob layout, so this is a direct loader - one
     // arena on the peer device and a slot table per layer - never strata::core::PeerExperts, whose ExpertSource
@@ -1987,14 +1965,14 @@ struct Engine {
         void alloc(size_t floats) {
             if (floats == 0) return;
             void* ptr = nullptr;
-            const cudaError_t e = strata::core::host_alloc_guarded(&ptr, floats * 4, cudaHostAllocDefault);
+            // optional: a checkpoint never takes the headroom held for the required buffers (host_pin.hpp)
+            const cudaError_t e = strata::qwen35::pin_alloc_optional(&ptr, floats * 4, cudaHostAllocDefault);
             if (e == cudaSuccess) {
                 p = (float*) ptr;
                 n = floats;
                 pinned = true;
                 return;
             }
-            (void) cudaGetLastError();
             static bool warned = false;
             if (!warned) {
                 warned = true;
@@ -2017,7 +1995,7 @@ struct Engine {
         }
         void drop() {
             if (p) {
-                if (pinned) (void) cudaFreeHost(p);
+                if (pinned) strata::qwen35::pin_free_tracked(p);   // uncharges the (test) pin budget
                 else std::free(p);
             }
             p = nullptr;
@@ -2043,7 +2021,8 @@ struct Engine {
         std::vector<float*> conv, S, kc, vc;
         std::vector<float*> ksc, vsc;       // --kv int8 / k8v4 / fp4: the K / V scales, per layer (null otherwise)
         std::vector<void*> hkc, hvc, hksc, hvsc;   // --kv-resident: host KV buffers [HKV][ctx] (null otherwise)
-        int64_t host_synced_pos = 0;        // cells [0, host_synced_pos) are already mirrored in hkc/hvc
+        std::vector<strata::qwen35::KvRingState> ring;   // --kv-resident: per layer, the host mirror's watermark and
+                                                         // the ring's highest written cell (memory_policy.hpp)
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -2194,24 +2173,16 @@ struct Engine {
         if (sb == 0) return nullptr;
         return (float*) dalloc_t<char>(n_head_kv * cells * sb);
     }
-    /// Host KV allocation for --kv-resident: tries guarded pinned allocation if within budget, else pageable RAM.
+    /// Host KV allocation for --kv-resident: pinned when the budget has room without spending the headroom held for the
+    /// required buffers (host_pin.hpp), else page-aligned pageable RAM.
     void* kv_alloc_host(size_t bytes, bool& pinned_out) const {
         pinned_out = false;
         if (bytes == 0) return nullptr;
-        void* p = nullptr;
-        // Try pinned host memory via host_alloc_guarded; fall back cleanly to pageable RAM when budget is tight.
-        if (strata::core::host_alloc_guarded(&p, bytes, cudaHostAllocDefault) == cudaSuccess) {
-            std::memset(p, 0, bytes);
-            pinned_out = true;
-            return p;
-        }
-        (void) cudaGetLastError();
-        p = alloc_aligned_host(bytes);
+        void* p = strata::qwen35::host_alloc_optional_or_pageable(bytes, pinned_out);
         if (!p) {
             std::fprintf(stderr, "strata-q36: host KV allocation (%.2f MiB) failed\n", (double) bytes / 1048576.0);
             std::exit(1);
         }
-        std::memset(p, 0, bytes);
         return p;
     }
     /// Mirror cells [c_start, c_end) of layer `li` from VRAM ring `ss.kc[li]`/`ss.vc[li]` into host `ss.hkc[li]`/`ss.hvc[li]`.
@@ -2242,45 +2213,46 @@ struct Engine {
             cur_c += chunk;
         }
     }
-    /// Flush any unsynced cells [ss.host_synced_pos, upto) across all attention layers of session `ss` to host KV.
-    void kv_flush_session_to_host(Sess& ss, int64_t upto) const {
-        if (!kv_stream_on || upto <= ss.host_synced_pos) return;
-        const int64_t c0 = std::max<int64_t>(ss.host_synced_pos, upto - (int64_t) kv_vram_cells);
-        for (size_t li = 0; li < ss.kc.size(); ++li)
-            if (ss.kc[li]) kv_mirror_layer_range(ss, li, c0, upto, st);
-        CK(cudaStreamSynchronize(st));
-        ss.host_synced_pos = upto;
+    /// --kv-resident: the ring's bookkeeping broke (a live cell was overwritten before it reached the host, or a pass was
+    /// wider than the ring).  The answer would be wrong from here on, so stop instead.
+    [[noreturn]] void kv_ring_fatal(const char* what, size_t li, int64_t lo, int64_t hi) const {
+        std::fprintf(stderr, "strata-q36: --kv-resident %d: %s (layer %zu, cells %lld .. %lld)\n", kv_vram_cells, what, li,
+                     (long long) lo, (long long) hi);
+        std::exit(1);
     }
-    /// Reload the newest min(p, kv_vram_cells) cells from host KV back into the VRAM ring (e.g. after ckpt_resume).
-    void kv_reload_ring_from_host(Sess& ss, int64_t p) const {
-        if (!kv_stream_on || p <= 0) return;
-        const auto& g = m->g;
-        const size_t HKV = (size_t) g.n_head_kv, HD = (size_t) g.head_dim;
-        const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
-        const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
-        const int64_t c_start = std::max<int64_t>(0, p - (int64_t) kv_vram_cells);
+    /// --kv-resident: before a pass writes cells [lo, hi] of session `ss` - the model's attention layers, or the MTP
+    /// block's (index n_layers) - plan each layer's ring (memory_policy.hpp: kv_plan_write) and queue the copies of the
+    /// live cells the pass would evict on `st`, ahead of the pass.  Returns true when the pass must stream: it evicts or
+    /// reads cold cells, so it runs eagerly (not from a graph) and mirrors its own cells.  Idempotent for one pass.
+    bool kv_prepare_write(Sess& ss, bool mtp_layer, int64_t lo, int64_t hi) {
+        if (!kv_stream_on || hi < lo) return false;
+        const size_t nl = m->layers.size();
+        const size_t l0 = mtp_layer ? nl : 0, l1 = std::min(mtp_layer ? nl + 1 : nl, ss.kc.size());
+        bool stream = false;
+        for (size_t li = l0; li < l1; ++li) {
+            if (!ss.kc[li] || !ss.hkc[li]) continue;
+            const strata::qwen35::KvWritePlan w = strata::qwen35::kv_plan_write(ss.ring[li], lo, hi, kv_vram_cells);
+            if (w.collide) kv_ring_fatal("one pass writes more cells than the resident window holds", li, lo, hi);
+            if (w.lost) kv_ring_fatal("a live cell left the resident window before it reached host memory", li, w.flush_lo, w.flush_hi);
+            if (w.flush_hi > w.flush_lo) kv_mirror_layer_range(ss, li, w.flush_lo, w.flush_hi, st);
+            stream = stream || w.stream;
+        }
+        return stream;
+    }
+    /// --kv-resident: does layer `li`'s pass over session `ss` stream (its ring was written past the window)?
+    bool kv_layer_streams(const Sess& ss, size_t li) const {
+        return kv_stream_on && li < ss.ring.size() && ss.ring[li].hw + 1 > (int64_t) kv_vram_cells;
+    }
+    /// --kv-resident: cells [0, upto) of every layer of session `ss` onto the host mirror, and wait for them (a copy of
+    /// the session reads the mirror on the host).
+    void kv_flush_session(Sess& ss, int64_t upto) {
+        if (!kv_stream_on) return;
         for (size_t li = 0; li < ss.kc.size(); ++li) {
             if (!ss.kc[li] || !ss.hkc[li]) continue;
-            int64_t cur_c = c_start;
-            while (cur_c < p) {
-                const int64_t ring_off = cur_c % kv_vram_cells;
-                const int64_t chunk = std::min<int64_t>(p - cur_c, (int64_t) kv_vram_cells - ring_off);
-                CK(cudaMemcpy2DAsync((uint8_t*) ss.kc[li] + (size_t) ring_off * krb, (size_t) kv_vram_cells * krb,
-                                     (const uint8_t*) ss.hkc[li] + (size_t) cur_c * krb, (size_t) ctx * krb,
-                                     (size_t) chunk * krb, HKV, cudaMemcpyHostToDevice, st));
-                CK(cudaMemcpy2DAsync((uint8_t*) ss.vc[li] + (size_t) ring_off * vrb, (size_t) kv_vram_cells * vrb,
-                                     (const uint8_t*) ss.hvc[li] + (size_t) cur_c * vrb, (size_t) ctx * vrb,
-                                     (size_t) chunk * vrb, HKV, cudaMemcpyHostToDevice, st));
-                if (ksb > 0 && ss.ksc[li] && ss.hksc[li])
-                    CK(cudaMemcpy2DAsync((uint8_t*) ss.ksc[li] + (size_t) ring_off * ksb, (size_t) kv_vram_cells * ksb,
-                                         (const uint8_t*) ss.hksc[li] + (size_t) cur_c * ksb, (size_t) ctx * ksb,
-                                         (size_t) chunk * ksb, HKV, cudaMemcpyHostToDevice, st));
-                if (vsb > 0 && ss.vsc[li] && ss.hvsc[li])
-                    CK(cudaMemcpy2DAsync((uint8_t*) ss.vsc[li] + (size_t) ring_off * vsb, (size_t) kv_vram_cells * vsb,
-                                         (const uint8_t*) ss.hvsc[li] + (size_t) cur_c * vsb, (size_t) ctx * vsb,
-                                         (size_t) chunk * vsb, HKV, cudaMemcpyHostToDevice, st));
-                cur_c += chunk;
-            }
+            int64_t lo = 0, hi = 0;
+            if (!strata::qwen35::kv_plan_flush(ss.ring[li], upto, kv_vram_cells, lo, hi))
+                kv_ring_fatal("a live cell left the resident window before it reached host memory", li, lo, hi);
+            if (hi > lo) kv_mirror_layer_range(ss, li, lo, hi, st);
         }
         CK(cudaStreamSynchronize(st));
     }
@@ -2359,7 +2331,7 @@ struct Engine {
         }
         if (m->has_mtp) push_attn();   // the MTP block's own K / V (an attention layer at index n_layers)
         ss.hlast = dalloc((size_t) g.n_embd);
-        ss.host_synced_pos = 0;
+        ss.ring.assign(ss.kc.size(), strata::qwen35::KvRingState{});
     }
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
@@ -2651,6 +2623,9 @@ struct Engine {
             }
         }
         size_t host_kv_pin_b = 0, host_kv_page_b = 0;
+        // --kv-resident: the host KV is optional pinned memory.  Take the headroom for the required buffers (the expert
+        // staging after the arena) first, so the host KV cannot spend it; place_experts' own take is then a no-op.
+        if (kv_stream_on) strata::core::pin_reserve_take();
         for (Sess& ss : sess) alloc_session(ss, &host_kv_pin_b, &host_kv_page_b);
         if (kv_stream_on) {
             std::fprintf(stderr, "strata-q36: KV streaming (--kv-resident %d): %d cells/layer in VRAM ring, %d-cell tiles "
@@ -2776,7 +2751,7 @@ struct Engine {
         sess[(size_t) cur].pos = 0;
         set_delta(0);
         Sess& s0 = sess[(size_t) cur];   // a fresh sequence: the checkpoints of the old one are not its prefixes
-        s0.host_synced_pos = 0;
+        for (strata::qwen35::KvRingState& r : s0.ring) r = strata::qwen35::KvRingState{};
         s0.ckpts.clear();
         s0.ckpt_next = 0;
         s0.ckpt_last_k = -1;
@@ -2847,11 +2822,7 @@ struct Engine {
         }
         CK(cudaMemcpyAsync(ss.hlast, c->buf.p + off / 4, ckpt_h_bytes, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
-        ss.pos = p;
-        if (kv_stream_on && ss.host_synced_pos >= p) {
-            kv_reload_ring_from_host(ss, p);
-            ss.host_synced_pos = p;
-        }
+        ss.pos = p;   // (--kv-resident: the ring needs no reload: its eviction boundary follows the highest cell written)
         rdelta = c->rdelta;
         for (Ckpt& ck : ss.ckpts)
             if (ck.pos > p) ck.pos = -1;
@@ -3318,18 +3289,30 @@ struct Engine {
                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
                                                                       m->n_rot, dpos, kv_stride, m->rope_base, m->eps, d_delta,
                                                                       mtab_now, rs);
-            // When --kv-resident is active and we are not capturing a CUDA graph, mirror the newly written cells
-            // to the session's host KV buffer so cold tiles remain complete once the VRAM ring wraps.
+            // --kv-resident, outside a graph: a pass that streams (its session's ring went past the window) copies the
+            // cells it just wrote to the host mirror before its attention reads cold tiles, which may hold them; a prompt
+            // chunk copies them anyway (later flushes are then short).  The watermark moves over a contiguous prefix only.
+            bool kv_streams = false;   // any of the pass's sessions reads cold cells in this layer
             if (kv_stream_on && !graph_mode) {
                 if (!rows_mode) {
-                    if (T > kGemmT || kv_needs_stream(p0 + T - 1))
-                        kv_mirror_layer_range(sess[(size_t) cur], li, p0, p0 + T, st);
+                    Sess& ss = sess[(size_t) cur];
+                    kv_streams = kv_layer_streams(ss, li);
+                    if (kv_streams || T > kGemmT) {
+                        kv_mirror_layer_range(ss, li, p0, p0 + T, st);
+                        strata::qwen35::kv_note_mirrored(ss.ring[li], p0, p0 + T - 1);
+                    }
                 } else {
-                    for (int r = 0; r < T; ++r) {
-                        const int s_idx = hrow[16 + r];
-                        const int cell_r = hrow[8 + r];
-                        if (kv_needs_stream(cell_r))
-                            kv_mirror_layer_range(sess[(size_t) s_idx], li, cell_r, cell_r + 1, st);
+                    int ord[kVerify];   // the rows by cell, so each session's watermark sees its cells in order
+                    for (int r = 0; r < T; ++r) ord[r] = r;
+                    std::sort(ord, ord + T, [&](int x, int y) { return hrow[8 + x] < hrow[8 + y]; });
+                    for (int k = 0; k < T; ++k) {
+                        const int r = ord[k];
+                        Sess& ss = sess[(size_t) hrow[16 + r]];
+                        if (!kv_layer_streams(ss, li)) continue;
+                        kv_streams = true;
+                        const int64_t cell_r = hrow[8 + r];
+                        kv_mirror_layer_range(ss, li, cell_r, cell_r + 1, st);
+                        strata::qwen35::kv_note_mirrored(ss.ring[li], cell_r, cell_r);
                     }
                 }
             }
@@ -3407,7 +3390,8 @@ struct Engine {
                     // through double-buffered kv_stg_*[0..1] on kv_cst overlapped with compute on st; resident tiles
                     // dequantize directly from the VRAM ring.
                     const Sess& cur_ss = sess[(size_t) cur];
-                    const int cold_end = strata::qwen35::kv_cold_end_cells(P, kv_vram_cells);
+                    // the eviction boundary from the ring's highest written cell (>= P - 1; higher after a rollback)
+                    const int cold_end = (int) strata::qwen35::kv_ring_cold_end(cur_ss.ring[li], kv_vram_cells);
                     const int n_tiles = (P + kv_tile_cells - 1) / kv_tile_cells;
                     auto is_cold_tile = [&](int ti) { return ti * kv_tile_cells < cold_end; };
                     // Ensure the host mirror of this chunk (if needed for cold tiles) is visible to kv_cst
@@ -3508,7 +3492,9 @@ struct Engine {
                             dpos, t0_, H, HKV, stride, sc_inv, n_chunk, pacc, pm, pl, rs_, c_base, cell_base, ring_mod);
                 };
                 const int rows_per = att_rows / H;
-                const bool need_cold_stream = kv_stream_on && kv_needs_stream(rows_mode ? p0 : (p0 + T - 1));
+                // a pass streams when any of its sessions' rings was written past the window (kv_streams, above): then
+                // every row reads the cells below its session's eviction boundary from the host
+                const bool need_cold_stream = kv_streams;
                 if (!need_cold_stream) {
                     const int max_c = kv_stream_on ? (kv_vram_cells / kChunkCells) : n_chunk;
                     for (int t0 = 0; t0 < T; t0 += rows_per) {
@@ -3525,10 +3511,13 @@ struct Engine {
                 } else {
                     // Double-buffered host-streamed split-K decode: stream cold tiles [0, cold_end) on kv_cst
                     // overlapped with compute on st, then evaluate resident ring chunks [cold_end, npos) directly in VRAM.
+                    // npos_r: the rows' highest cell + 1 (the chunks to launch; each row still stops at its own cell).  The
+                    // eviction boundary is the session's, from the highest cell its ring holds - a row at 255 that shares
+                    // the pass with a row at 256 (window 256) reads cell 0 from the host: slot 0 now holds cell 256.
                     auto run_streamed_splitk = [&](const Sess& ss_r, int npos_r, int t0_, int nt_, const RowSel& rs_r) {
                         const int nc_tot = (npos_r + kChunkCells - 1) / kChunkCells;
-                        const int cold_end = strata::qwen35::kv_cold_end_cells(npos_r, kv_vram_cells);
-                        const int cold_chunks = cold_end / kChunkCells;
+                        const int cold_end = (int) strata::qwen35::kv_ring_cold_end(ss_r.ring[li], kv_vram_cells);
+                        const int cold_chunks = std::min(cold_end / kChunkCells, nc_tot);
                         const int tile_chunks = kv_tile_cells / kChunkCells;
                         if (cold_chunks > 0) {
                             const int n_tiles = (cold_chunks + tile_chunks - 1) / tile_chunks;
@@ -3717,6 +3706,9 @@ struct Engine {
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
+        // --kv-resident: an eager pass plans its own ring writes (a no-op when the caller already did; a graph pass and
+        // the batch rows are planned by their callers, before the graph decision)
+        if (kv_stream_on && !graph_mode && !rows_mode) (void) kv_prepare_write(sess[(size_t) cur], false, p0, p0 + T - 1);
         if (main_hybrid && T > hybrid_t && use_pf) {
             std::vector<int> seq;
             for (size_t l = 0; l < m->layers.size(); ++l)
@@ -3773,6 +3765,7 @@ struct Engine {
     void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
+        if (kv_stream_on && !graph_mode && !rows_mode) (void) kv_prepare_write(sess[(size_t) cur], true, p0, p0 + T - 1);
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_pf) stream_begin({(int) m->layers.size()});
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
@@ -4388,10 +4381,9 @@ struct Engine {
         };
         if (n == 1) {
             CK(cudaStreamSynchronize(st));   // the pinned staging is free again
-            // If crossing the resident VRAM window, flush prior resident cells to host before overwriting the ring,
-            // and disable CUDA graph capture only for steps whose active length exceeds kv_vram_cells.
-            const bool stream_now = kv_needs_stream(pos);
-            if (stream_now) kv_flush_session_to_host(sess[(size_t) cur], pos);
+            // --kv-resident: a step whose ring went past the window copies the live cells it evicts to the host first
+            // and runs eagerly (a graph is kept for the steps inside the window)
+            const bool stream_now = kv_prepare_write(sess[(size_t) cur], false, pos, pos);
             hpin[0] = toks[0];
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
@@ -4407,16 +4399,16 @@ struct Engine {
             rows_deferred = false;
             CK(cudaMemcpyAsync(hlast, hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             pos += 1;
-            if (stream_now) sess[(size_t) cur].host_synced_pos = std::max<int64_t>(sess[(size_t) cur].host_synced_pos, pos);
             after_rows(1);
             ckpt_maybe();   // (a decode step crossed a multiple of the checkpoint interval)
             on_chunk(1);
             return 1;
         }
-        for (int64_t i = 0; i < n; i += tmax) {
-            const int T = (int) std::min<int64_t>(tmax, n - i);
+        // --kv-resident: a chunk never writes more cells than the ring has slots (two cells of one chunk in one slot)
+        const int step = strata::qwen35::kv_forward_cap(tmax, kv_stream_on, kv_vram_cells);
+        for (int64_t i = 0; i < n; i += step) {
+            const int T = (int) std::min<int64_t>(step, n - i);
             CK(cudaStreamSynchronize(st));
-            if (kv_stream_on && pos + T > kv_vram_cells) kv_flush_session_to_host(sess[(size_t) cur], pos);
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
@@ -4434,8 +4426,6 @@ struct Engine {
             CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             pos += T;
             CK(cudaStreamSynchronize(st));
-            if (kv_stream_on && (T > kGemmT || kv_needs_stream(pos - 1)))
-                sess[(size_t) cur].host_synced_pos = std::max<int64_t>(sess[(size_t) cur].host_synced_pos, pos);
             ckpt_maybe();   // (a prompt chunk crossed a multiple of the checkpoint interval)
             mtab_now = nullptr;
             map_on = false;
@@ -4471,9 +4461,10 @@ struct Engine {
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
         int T = 0;
+        bool kv_stream = false;   // --kv-resident: a session's ring went past the window: run the window eagerly
         for (int g = 0; g < G; ++g) {
             Sess& ss = sess[(size_t) gr[g].slot];
-            if (kv_needs_stream(ss.pos + gr[g].n - 1)) kv_flush_session_to_host(ss, ss.pos);
+            kv_stream = kv_prepare_write(ss, false, ss.pos, ss.pos + gr[g].n - 1) || kv_stream;
             hrow[40 + g] = gr[g].slot;
             hrow[48 + g] = T;
             hrow[56 + g] = gr[g].n;
@@ -4498,7 +4489,7 @@ struct Engine {
         rows_mode = true;
         rows_G = G;
         rows_deferred = true;
-        if (kv_needs_stream(pmax)) forward(T, pmax, T, false, verify);
+        if (kv_stream) forward(T, pmax, T, false, verify);
         else run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
         rows_deferred = false;
         rows_mode = false;
@@ -4506,11 +4497,7 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < T; ++r) rows_pick[r] = hrow[32 + r];
         if (!verify)
-            for (int g = 0; g < G; ++g) {
-                Sess& ss = sess[(size_t) gr[g].slot];
-                ss.pos += gr[g].n;
-                if (kv_needs_stream(ss.pos - 1)) ss.host_synced_pos = std::max<int64_t>(ss.host_synced_pos, ss.pos);
-            }
+            for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
         pos = sess[(size_t) cur].pos;
         rows_G_last = G;
         if (m->hybrid) {
@@ -4568,6 +4555,18 @@ struct Engine {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));
         int64_t pmax = 0;
+        // --kv-resident: plan each session's MTP cells of this pass as one write (its lowest to its highest cell), so the
+        // eviction boundary every row of the session reads with comes from the highest one
+        bool kv_stream = false;
+        for (int r = 0; r < T; ++r) {
+            bool first = true;
+            for (int q = 0; q < r; ++q) first = first && rows[q].slot != rows[r].slot;
+            if (!first) continue;
+            int64_t lo = rows[r].cell, hi = rows[r].cell;
+            for (int q = r + 1; q < T; ++q)
+                if (rows[q].slot == rows[r].slot) { lo = std::min(lo, rows[q].cell); hi = std::max(hi, rows[q].cell); }
+            kv_stream = kv_prepare_write(sess[(size_t) rows[r].slot], true, lo, hi) || kv_stream;
+        }
         for (int r = 0; r < T; ++r) {
             hrow[r] = rows[r].tok;
             hrow[8 + r] = (int32_t) rows[r].cell;
@@ -4596,7 +4595,7 @@ struct Engine {
             k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
             k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
         };
-        if (kv_needs_stream(pmax)) mtp_rows_body(false);
+        if (kv_stream) mtp_rows_body(false);
         else run_graph_key(3000 + T, [&] { mtp_rows_body(use_graph); });
         rows_deferred = false;
         rows_mode = false;
@@ -4624,8 +4623,10 @@ struct Engine {
         const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
         const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
         const size_t vcells = (size_t) (kv_stream_on ? kv_vram_cells : ctx);
-        if (kv_stream_on && a.pos > 0) kv_flush_session_to_host(a, a.pos);
-        const size_t copy_vcells = kv_stream_on ? std::min<size_t>((size_t) a.pos, vcells) : (size_t) a.pos;
+        // --kv-resident: cells [0, a.pos) of every layer reach a's host mirror (and are waited for) before it is copied;
+        // the ring is copied whole (after a rollback its slots past a.pos hold cells b's boundary still accounts for)
+        if (kv_stream_on && a.pos > 0) kv_flush_session(a, a.pos);
+        const size_t copy_vcells = kv_stream_on ? vcells : (size_t) a.pos;
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
@@ -4662,7 +4663,8 @@ struct Engine {
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
         CK(cudaStreamSynchronize(st));
         b.pos = a.pos;
-        b.host_synced_pos = a.host_synced_pos;
+        b.ring = a.ring;   // b's ring is a's; its host mirror holds a's cells [0, a.pos) only
+        for (strata::qwen35::KvRingState& r : b.ring) r.synced = std::min<int64_t>(r.synced, a.pos);
         b.rdelta = a.rdelta;
         b.live = a.live;
         b.imgs = a.imgs;
@@ -4687,8 +4689,6 @@ struct Engine {
         const int N = (int) m->g.n_embd;
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
-        const bool spec_stream = kv_needs_stream(pos + D);
-        if (spec_stream) kv_flush_session_to_host(sess[(size_t) cur], pos);
         CK(cudaStreamSynchronize(st));
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
         for (int i = 0; i < (int) fix.size(); ++i) hpin[16 + i] = fix[(size_t) i];
@@ -4716,7 +4716,9 @@ struct Engine {
             CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
-            if (mtp_graph && !spec_stream) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
+            // --kv-resident: a draft whose ring went past the window runs eagerly (forward_mtp plans the fix rows itself)
+            const bool draft_stream = kv_prepare_write(sess[(size_t) cur], true, pos + d, pos + d);
+            if (mtp_graph && !draft_stream) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
             else forward_mtp(1, pos + d, seeds, true, false);
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
@@ -4730,7 +4732,9 @@ struct Engine {
         CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         rows_deferred = true;
-        if (spec_stream) forward(T, pos, T, false, true);
+        // --kv-resident: the window's cells [pos, pos + D] are planned as one write; the rejected ones stay in the ring
+        // above the new position, and the eviction boundary keeps following the highest cell written (a rollback)
+        if (kv_prepare_write(sess[(size_t) cur], false, pos, pos + T - 1)) forward(T, pos, T, false, true);
         else graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
         rows_deferred = false;
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
@@ -4742,7 +4746,6 @@ struct Engine {
         commit(a + 1);
         CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         pos += a + 1;
-        if (spec_stream) sess[(size_t) cur].host_synced_pos = std::max<int64_t>(sess[(size_t) cur].host_synced_pos, pos);
         after_rows(a + 1);
         ckpt_maybe();   // (a speculative step crossed a multiple of the checkpoint interval)
         return a;
@@ -5144,7 +5147,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             ++host_layers_total;
         }
     const int arena_pin_env = strata::qwen35::parse_arena_pin_gib(std::getenv("STRATA_ARENA_PIN_GIB"));
-    const auto host_mem = strata::core::sample_host_memory();
+    // the host-RAM cap is opt-in (STRATA_ARENA_PIN_GIB set, or --memory-limit-mib): unset, every slice the driver takes is
+    // pinned, as the single cudaHostAlloc of the arena did
+    const auto host_mem = strata::qwen35::arena_pin_host_cap_applies(arena_pin_env, strata::core::memory_limit_bytes() != 0)
+                              ? strata::core::sample_host_memory()
+                              : std::nullopt;
     const uint64_t ckpt_reserve = (uint64_t) E.ckpt_bytes * (uint64_t) std::max(0, E.ckpt_n) * (uint64_t) std::max(1, E.n_sess);
     const uint64_t pin_headroom = (2048ull << 20) + ckpt_reserve;   // keep 2 GiB + checkpoint headroom unpinned
     const strata::qwen35::ArenaPinPlan pin_plan = strata::qwen35::plan_arena_pin_budget(

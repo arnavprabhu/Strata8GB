@@ -113,6 +113,13 @@ inline int parse_arena_pin_gib(const char* env) {
     return (int) v;
 }
 
+/// Whether the arena's pinning is capped by the host's available RAM.  Opt-in: STRATA_ARENA_PIN_GIB set (auto, 0 or a
+/// GiB count) or a memory limit given (--memory-limit-mib / STRATA_MEMORY_LIMIT_MIB).  Unset, the engine pins every
+/// slice the driver accepts, as the single pinned allocation of the arena did before.
+inline bool arena_pin_host_cap_applies(int env_gib, bool memory_limit_set) {
+    return env_gib != -1 || memory_limit_set;
+}
+
 struct ArenaPinPlan {
     uint64_t cap_bytes = 0;      // max bytes of expert arena to pin via pin_register
     bool explicit_none = false;  // STRATA_ARENA_PIN_GIB=none
@@ -247,6 +254,94 @@ inline int kv_cold_end_cells(int npos, int vram_cells) {
     if (vram_cells <= 0 || npos <= vram_cells) return 0;
     const int min_cold = npos - vram_cells;
     return ((min_cold + kKvChunkCells - 1) / kKvChunkCells) * kKvChunkCells;
+}
+
+/// Most cells one forward may write per session.  The ring has `vram_cells` slots (cell c lives in slot
+/// c % vram_cells): a pass that writes more cells than that writes two of them into one slot, and the second
+/// overwrites the first before the attention reads it.  So with streaming on a pass is capped at the aligned resident
+/// window; off, the cap is the chunk itself.
+inline int kv_forward_cap(int tmax, bool stream_on, int vram_cells) {
+    if (!stream_on || vram_cells <= 0) return tmax;
+    return std::max(1, std::min(tmax, vram_cells));
+}
+
+/// --kv-resident bookkeeping of one session's ring for one attention layer (host side, no GPU).
+///   synced: cells [0, synced) of the host mirror hold the current K / V.  It grows over a contiguous prefix only.
+///   hw:     the highest cell ever written into the ring since the last reset.  The ring holds the newest write of
+///           cell c in slot c % R, so it is current for cells (hw - R, hw] only: after a rollback below hw (a verify
+///           window's rejected cells, a checkpoint resume, a diverged prompt) the slots of the dropped cells still hold
+///           them.  The eviction boundary therefore comes from hw, not from the reading row's own cell.
+///   top:    the highest cell of the layer's last pass: cells above it were dropped by a rollback and not written
+///           since (garbage in every mode), so a flush stops there.
+struct KvRingState {
+    int64_t synced = 0;
+    int64_t hw = -1;
+    int64_t top = -1;
+};
+
+/// What a pass that writes cells [lo, hi] of one layer must do (kv_plan_write).
+struct KvWritePlan {
+    bool stream = false;      // the pass evicts or reads cold cells: run it eagerly and mirror its cells
+    int64_t flush_lo = 0;     // mirror ring cells [flush_lo, flush_hi) to the host before the pass
+    int64_t flush_hi = 0;
+    int64_t cold_end = 0;     // eviction boundary: cells below it are read from the host mirror
+    bool lost = false;        // a live, unmirrored cell was already overwritten (a bookkeeping bug: stop)
+    bool collide = false;     // the pass writes more cells than the ring has slots (kv_forward_cap was skipped)
+};
+
+/// The ring's eviction boundary for every row of a pass: from the highest written cell, never from the row.  A row at
+/// cell 255 that shares a pass with a row at 256 (R = 256) must read cell 0 from the host: the second row's write
+/// went to slot 0.  Each row still stops at its own cell (the kernels' causal limit).
+inline int64_t kv_ring_cold_end(const KvRingState& s, int vram_cells) {
+    if (s.hw < 0) return 0;
+    return (int64_t) kv_cold_end_cells((int) std::min<int64_t>(s.hw + 1, (int64_t) 0x7fffffff), vram_cells);
+}
+
+/// Before a pass writes cells [lo, hi] of one layer.  A pass inside the window (every cell ever written fits the ring)
+/// evicts nothing: a rewrite only lowers the watermark, and the mirror catches up later.  A pass past the window first
+/// copies the live cells below it that the host does not hold yet ([flush_lo, flush_hi), which the caller queues ahead
+/// of the pass), and mirrors its own cells during the pass (q36_engine.cu: layer()), so a rewrite below the watermark
+/// leaves the watermark where it is.  Calling it twice for one pass is a no-op the second time.
+inline KvWritePlan kv_plan_write(KvRingState& s, int64_t lo, int64_t hi, int vram_cells) {
+    KvWritePlan w;
+    if (hi < lo) return w;
+    w.collide = hi - lo + 1 > (int64_t) vram_cells;
+    const int64_t hw_old = s.hw;
+    const int64_t hw_new = std::max(hw_old, hi);
+    w.stream = hw_new + 1 > (int64_t) vram_cells;
+    if (!w.stream) {
+        if (lo < s.synced) s.synced = lo;
+    } else if (s.synced < lo) {
+        const int64_t end = std::min(lo, s.top + 1);                   // the live cells below the pass
+        const int64_t ring_lo = hw_old + 1 - (int64_t) vram_cells;     // the oldest cell the ring still holds
+        if (s.synced < end && s.synced < ring_lo) w.lost = true;
+        w.flush_lo = s.synced;
+        w.flush_hi = std::max(s.synced, end);
+        s.synced = lo;
+    }
+    s.hw = hw_new;
+    s.top = hi;
+    w.cold_end = kv_ring_cold_end(s, vram_cells);
+    return w;
+}
+
+/// After the pass copied cells [lo, hi] of the layer to the host: the watermark moves only over a contiguous prefix.
+inline void kv_note_mirrored(KvRingState& s, int64_t lo, int64_t hi) {
+    if (hi >= lo && s.synced >= lo && s.synced <= hi) s.synced = hi + 1;
+}
+
+/// The cells a whole-session flush (a copy of the session) must copy so that the live cells of [0, upto) are on the
+/// host.  Returns false when a live cell is no longer in the ring.
+inline bool kv_plan_flush(KvRingState& s, int64_t upto, int vram_cells, int64_t& flush_lo, int64_t& flush_hi) {
+    flush_lo = flush_hi = 0;
+    if (upto <= s.synced) return true;
+    const int64_t end = std::min(upto, s.top + 1);
+    const int64_t ring_lo = s.hw + 1 - (int64_t) vram_cells;
+    const bool ok = !(s.synced < end && s.synced < ring_lo);
+    flush_lo = s.synced;
+    flush_hi = std::max(s.synced, end);
+    s.synced = upto;
+    return ok;
 }
 
 }  // namespace strata::qwen35
