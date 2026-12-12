@@ -1,0 +1,75 @@
+{
+ "version": 1,
+ "settings": [
+  {
+   "name": "STRATA_DF2_MAPPED_RING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 866,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5eb6212f7b",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "5eb6212f7b",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in: map the DFlash2 deferred-rows ring and replay it in contiguous batched runs in catch_up(); falls back to the default 8-row replay if mapping fails (engine/src/core/dflash2.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_MAX_DRAFTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/dflash2_draft_limit.hpp",
+     "line": 15,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:56",
+    "docs/QWEN4_8GB.md:124",
+    "README.md:41"
+   ],
+   "first_commit": "abfd740697",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "2f3455705d",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  }
+ ]
+}

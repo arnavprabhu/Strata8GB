@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import settings_register as sr   # noqa: E402
 
 
 def _register():
-    return json.loads(sr.REGISTER.read_text(encoding="utf-8"))["settings"]
+    return sr.load_register_entries()
 
 
 class SettingsRegister(unittest.TestCase):
@@ -70,6 +71,37 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("STRATA_HIPBLASLT_TUNING", self.engine)
         self.assertIn("STRATA_KVA", self.engine)
         self.assertGreater(len(self.engine), 900)
+
+    def test_register_has_no_unexpected_top_level_keys(self):
+        self.assertEqual(sr.register_key_problems(), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_reg = Path(tmp) / "settings-register.json"
+            bad_reg.write_text(json.dumps({"version": 1, "settings": [], "count": 1961}), encoding="utf-8")
+            problems = sr.register_key_problems(register_path=bad_reg, fork_path=Path(tmp) / "missing.json")
+            self.assertEqual(len(problems), 1)
+            self.assertIn("count", problems[0])
+
+    def test_fork_overlay_entries_are_separate_from_upstream_register(self):
+        base = json.loads(sr.REGISTER.read_text(encoding="utf-8"))
+        self.assertNotIn("count", base)
+        base_names = {e["name"] for e in base["settings"]}
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", base_names)
+        self.assertNotIn("STRATA_DF2_MAPPED_RING", base_names)
+        self.assertTrue(sr.FORK_REGISTER.exists())
+        fork_names = {e["name"] for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
+        self.assertIn("STRATA_DF2_MAX_DRAFTS", fork_names)
+        self.assertIn("STRATA_DF2_MAPPED_RING", fork_names)
+        self.assertIn("STRATA_DF2_MAX_DRAFTS", self.registered)
+        self.assertIn("STRATA_DF2_MAPPED_RING", self.registered)
+
+    def test_settings_page_is_up_to_date(self):
+        self.assertEqual(sr.settings_page_problems(self.entries), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            stale = Path(tmp) / "SETTINGS.md"
+            stale.write_text("stale content\n", encoding="utf-8")
+            problems = sr.settings_page_problems(self.entries, page_path=stale)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("out of date", problems[0])
 
 
 class LaunchSettings(unittest.TestCase):
