@@ -127,6 +127,7 @@ using NvmlProcName = int (*)(unsigned int, char*, unsigned int);
 
 struct Nvml {
     void* lib = nullptr;
+    NvmlInit init = nullptr;
     NvmlHandleByPci by_pci = nullptr;
     NvmlProcs compute = nullptr;
     NvmlProcs graphics = nullptr;
@@ -157,33 +158,39 @@ inline void close_lib(void* lib) {
     if (lib) dlclose(lib);
 #endif
 }
+// nvmlInit_v2 can allocate before it reports a failure: a failed init still has to reach nvmlShutdown (and every exit
+// has to close the library).  This runs on early breaks and on an allocation failure too, when the caller is already
+// reporting that memory is short.
+struct NvmlCleanup {
+    void* lib = nullptr;
+    NvmlInit shutdown = nullptr;
+    bool init_called = false;
+    ~NvmlCleanup() {
+        if (init_called && shutdown) shutdown();
+        close_lib(lib);
+    }
+};
 }  // namespace detail
 
-/// The processes that hold memory on the card with this PCI bus id ("0000:65:00.0", what cudaDeviceGetPCIBusId
-/// returns). true: the driver answered (the list may be empty). false: it could not be asked. Best effort.
-inline bool query_other_processes(const char* pci_bus_id, std::vector<Process>& out) {
+namespace detail {
+/// The query with the driver's symbols already resolved. `cleanup` shuts the driver down (even after a failed init)
+/// and closes the library on every exit; the test supplies a driver that fails after it allocates to check that.
+inline bool query_loaded(const Nvml& n, const char* pci_bus_id, std::vector<Process>& out) {
     out.clear();
+    NvmlCleanup cleanup;
+    cleanup.lib = n.lib;
+    cleanup.shutdown = n.shutdown;
     if (pci_bus_id == nullptr || pci_bus_id[0] == '\0') return false;
-    detail::Nvml n;
-    n.lib = detail::open_lib();
-    if (n.lib == nullptr) return false;
     bool ok = false;
     do {
-        auto init = (detail::NvmlInit) detail::sym(n.lib, "nvmlInit_v2");
-        n.shutdown = (detail::NvmlInit) detail::sym(n.lib, "nvmlShutdown");
-        n.by_pci = (detail::NvmlHandleByPci) detail::sym(n.lib, "nvmlDeviceGetHandleByPciBusId_v2");
-        n.name = (detail::NvmlProcName) detail::sym(n.lib, "nvmlSystemGetProcessName");
-        // _v3 and _v2 take the 24-byte record above; the unversioned (v1) call has another record, so it is not used
-        n.compute = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetComputeRunningProcesses_v3");
-        if (!n.compute) n.compute = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetComputeRunningProcesses_v2");
-        n.graphics = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetGraphicsRunningProcesses_v3");
-        if (!n.graphics) n.graphics = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetGraphicsRunningProcesses_v2");
-        if (!init || !n.by_pci || !n.compute || init() != 0) break;
+        if (!n.init || !n.by_pci || !n.compute) break;
+        cleanup.init_called = true;   // nvmlInit_v2 can allocate before it reports a failure: shut down either way
+        if (n.init() != 0) break;
         void* dev = nullptr;
-        if (n.by_pci(pci_bus_id, &dev) != 0 || dev == nullptr) { if (n.shutdown) n.shutdown(); break; }
-        for (detail::NvmlProcs call : {n.compute, n.graphics}) {
+        if (n.by_pci(pci_bus_id, &dev) != 0 || dev == nullptr) break;
+        for (NvmlProcs call : {n.compute, n.graphics}) {
             if (!call) continue;
-            std::vector<detail::NvmlProc> recs(128);
+            std::vector<NvmlProc> recs(128);
             unsigned int count = (unsigned int) recs.size();
             int rc = call(dev, &count, recs.data());
             if (rc == 7 && count > recs.size()) {            // NVML_ERROR_INSUFFICIENT_SIZE: `count` is the number
@@ -200,7 +207,7 @@ inline bool query_other_processes(const char* pci_bus_id, std::vector<Process>& 
                 if (seen) continue;
                 Process p;
                 p.pid = recs[i].pid;
-                p.used_mib = recs[i].usedGpuMemory == detail::kNvmlNotAvailable ? 0 : (uint64_t) (recs[i].usedGpuMemory >> 20);
+                p.used_mib = recs[i].usedGpuMemory == kNvmlNotAvailable ? 0 : (uint64_t) (recs[i].usedGpuMemory >> 20);
                 if (n.name) {
                     char buf[260] = {};
                     if (n.name(p.pid, buf, (unsigned int) sizeof buf) == 0) p.name = buf;
@@ -208,10 +215,29 @@ inline bool query_other_processes(const char* pci_bus_id, std::vector<Process>& 
                 out.push_back(std::move(p));
             }
         }
-        if (n.shutdown) n.shutdown();
     } while (false);
-    detail::close_lib(n.lib);
     return ok;
+}
+}  // namespace detail
+
+/// The processes that hold memory on the card with this PCI bus id ("0000:65:00.0", what cudaDeviceGetPCIBusId
+/// returns). true: the driver answered (the list may be empty). false: it could not be asked. Best effort.
+inline bool query_other_processes(const char* pci_bus_id, std::vector<Process>& out) {
+    out.clear();
+    if (pci_bus_id == nullptr || pci_bus_id[0] == '\0') return false;
+    detail::Nvml n;
+    n.lib = detail::open_lib();
+    if (n.lib == nullptr) return false;
+    n.init = (detail::NvmlInit) detail::sym(n.lib, "nvmlInit_v2");
+    n.shutdown = (detail::NvmlInit) detail::sym(n.lib, "nvmlShutdown");
+    n.by_pci = (detail::NvmlHandleByPci) detail::sym(n.lib, "nvmlDeviceGetHandleByPciBusId_v2");
+    n.name = (detail::NvmlProcName) detail::sym(n.lib, "nvmlSystemGetProcessName");
+    // _v3 and _v2 take the 24-byte record above; the unversioned (v1) call has another record, so it is not used
+    n.compute = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetComputeRunningProcesses_v3");
+    if (!n.compute) n.compute = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetComputeRunningProcesses_v2");
+    n.graphics = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetGraphicsRunningProcesses_v3");
+    if (!n.graphics) n.graphics = (detail::NvmlProcs) detail::sym(n.lib, "nvmlDeviceGetGraphicsRunningProcesses_v2");
+    return detail::query_loaded(n, pci_bus_id, out);
 }
 
 }  // namespace strata::program::gpu_report

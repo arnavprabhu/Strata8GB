@@ -15,6 +15,14 @@ void check(bool ok, const char* what, const std::string& got = {}) {
     ++g_fail;
 }
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+// A driver whose init fails after it may have allocated: the query must still call shutdown (LeakSanitizer caught a
+// 56-byte NVML allocation that a failed init left behind when the failure path skipped nvmlShutdown).
+int g_failed_init_shutdowns = 0;
+int failing_init() { return 1; }
+int counting_shutdown() { ++g_failed_init_shutdowns; return 0; }
+int no_device(const char*, void**) { return 1; }
+int no_processes(void*, unsigned int*, detail::NvmlProc*) { return 1; }
 }  // namespace
 
 int main() {
@@ -90,6 +98,17 @@ int main() {
         std::vector<Process> q{{1, "x", 1}};
         const bool r = query_other_processes("ffff:ff:ff.f", q);   // no such card: false, or true with a list; both are fine
         check(r || q.empty(), "a failed query leaves the list empty");
+    }
+    {   // a failed init can have allocated: it is shut down anyway
+        detail::Nvml driver;
+        driver.init = &failing_init;
+        driver.by_pci = &no_device;
+        driver.compute = &no_processes;
+        driver.shutdown = &counting_shutdown;
+        std::vector<Process> p{{1, "x", 1}};
+        const bool ok = detail::query_loaded(driver, "ffff:ff:ff.f", p);
+        check(!ok && p.empty(), "a failed driver init reports nothing");
+        check(g_failed_init_shutdowns == 1, "a failed driver init is still shut down");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
