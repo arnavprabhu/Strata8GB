@@ -1,0 +1,252 @@
+// strata/qwen35/memory_policy.hpp - KV mode layout (including k8v4), expert arena pin budget, multi-slot GDN
+// checkpoint host RAM admission, and --kv-resident streaming geometry for strata-q36.
+//
+// Pure C++ (no CUDA headers) so the sizing, budgeting, and layout rules can be unit-tested on CPU without a GPU.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+
+namespace strata::qwen35 {
+
+constexpr int kKvChunkCells = 256;          // attention split-K chunk width
+constexpr int kKvDefaultTileCells = 4096;   // max cells per host-streamed KV tile (bounds k16/v16 scratch)
+
+// ---- --kv: the width of the K / V cache.
+//   KV_FP32: 32-bit K and V (default, bit-compatible)
+//   KV_FP16: 16-bit K and V
+//   KV_INT8: 8-bit K and V with one FP32 scale per (KV head, cell)
+//   KV_Q4:   4-bit Hadamard-rotated K and V with one FP16 scale per 32 values
+//   KV_K8V4: hybrid — K in INT8 (FP32 scale per cell), V in Hadamard-rotated Q4_0 (FP16 scale per 32 values)
+enum KvMode { KV_FP32 = 0, KV_FP16 = 1, KV_INT8 = 2, KV_Q4 = 3, KV_K8V4 = 4 };
+
+inline const char* kv_name(int m) {
+    switch (m) {
+        case KV_FP32: return "fp32";
+        case KV_FP16: return "fp16";
+        case KV_INT8: return "fp8 (int8)";
+        case KV_Q4:   return "fp4 (q4_0, rotated)";
+        case KV_K8V4: return "k8v4 (K int8, V rotated q4_0)";
+        default:      return "unknown";
+    }
+}
+
+inline bool kv_requires_hd256(int m) {
+    return m == KV_Q4 || m == KV_K8V4;
+}
+
+/// Bytes of one KV head's K row (one cell).
+inline size_t kv_k_row_bytes(size_t head_dim, int m) {
+    switch (m) {
+        case KV_FP32: return head_dim * 4;
+        case KV_FP16: return head_dim * 2;
+        case KV_INT8: return head_dim;
+        case KV_K8V4: return head_dim;
+        case KV_Q4:   return head_dim / 2;
+        default:      return head_dim * 4;
+    }
+}
+
+/// Bytes of one KV head's V row (one cell).
+inline size_t kv_v_row_bytes(size_t head_dim, int m) {
+    switch (m) {
+        case KV_FP32: return head_dim * 4;
+        case KV_FP16: return head_dim * 2;
+        case KV_INT8: return head_dim;
+        case KV_K8V4: return head_dim / 2;
+        case KV_Q4:   return head_dim / 2;
+        default:      return head_dim * 4;
+    }
+}
+
+/// Extra scale bytes of one KV head's K row (one cell).
+inline size_t kv_k_scale_bytes(size_t head_dim, int m) {
+    switch (m) {
+        case KV_INT8: return 4;
+        case KV_K8V4: return 4;
+        case KV_Q4:   return (head_dim / 32) * 2;
+        default:      return 0;
+    }
+}
+
+/// Extra scale bytes of one KV head's V row (one cell).
+inline size_t kv_v_scale_bytes(size_t head_dim, int m) {
+    switch (m) {
+        case KV_INT8: return 4;
+        case KV_K8V4: return (head_dim / 32) * 2;
+        case KV_Q4:   return (head_dim / 32) * 2;
+        default:      return 0;
+    }
+}
+
+/// K and V of one attention layer, per token.
+inline size_t kv_layer_tok_bytes(size_t n_head_kv, size_t head_dim, int m) {
+    return n_head_kv * (kv_k_row_bytes(head_dim, m) + kv_k_scale_bytes(head_dim, m) +
+                        kv_v_row_bytes(head_dim, m) + kv_v_scale_bytes(head_dim, m));
+}
+
+/// K and V of every attention layer, per token.
+inline size_t kv_tok_bytes(size_t n_head_kv, size_t head_dim, size_t n_attn, int m) {
+    return kv_layer_tok_bytes(n_head_kv, head_dim, m) * n_attn;
+}
+
+// ---- Expert arena pin budget policy (STRATA_ARENA_PIN_GIB + sample_host_memory)
+
+/// Parse STRATA_ARENA_PIN_GIB:
+///   -3: "none" (pin 0 bytes, all pageable)
+///   -2: "auto" (derive cap from host memory)
+///   -1: unset / invalid (derive safe cap from host memory)
+///    0: no explicit GiB cap (still subject to host RAM safety margin & driver/test pin budget)
+///   >0: explicit cap in GiB
+inline int parse_arena_pin_gib(const char* env) {
+    if (env == nullptr || *env == '\0') return -1;
+    if (std::strcmp(env, "none") == 0) return -3;
+    if (std::strcmp(env, "auto") == 0) return -2;
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || v < 0) return -1;
+    return (int) v;
+}
+
+struct ArenaPinPlan {
+    uint64_t cap_bytes = 0;      // max bytes of expert arena to pin via pin_register
+    bool explicit_none = false;  // STRATA_ARENA_PIN_GIB=none
+    bool host_capped = false;    // capped by available host RAM reading
+};
+
+/// Compute the maximum expert-arena bytes to pin via pin_register().
+/// `host_avail` is `sample_host_memory()->available` (nullopt when unknown).
+/// `headroom_bytes` is the RAM kept unpinned for OS, staging buffers, GDN checkpoints, and host KV.
+inline ArenaPinPlan plan_arena_pin_budget(uint64_t total_arena_bytes,
+                                          std::optional<uint64_t> host_avail,
+                                          uint64_t headroom_bytes,
+                                          int env_gib) {
+    ArenaPinPlan p;
+    if (env_gib == -3) {
+        p.explicit_none = true;
+        p.cap_bytes = 0;
+        return p;
+    }
+    uint64_t cap = total_arena_bytes;
+    if (env_gib > 0) {
+        const uint64_t explicit_cap = (uint64_t) env_gib << 30;
+        if (explicit_cap < cap) cap = explicit_cap;
+    }
+    if (host_avail) {
+        const uint64_t safe_host = *host_avail > headroom_bytes ? *host_avail - headroom_bytes : 0;
+        if (safe_host < cap) {
+            cap = safe_host;
+            p.host_capped = true;
+        }
+    }
+    p.cap_bytes = cap;
+    return p;
+}
+
+// ---- Multi-slot GDN checkpoint host RAM admission
+
+struct GdnCkptPlan {
+    int requested_n = 0;
+    int admitted_n = 0;
+    uint64_t total_bytes = 0;     // ckpt_bytes * admitted_n * n_sess
+    uint64_t requested_bytes = 0; // ckpt_bytes * requested_n * n_sess
+    bool shrunk = false;
+};
+
+/// Compute total multi-slot GDN checkpoint bytes (`ckpt_bytes * ckpt_n * n_sess`) and shrink `ckpt_n`
+/// if host RAM (`host_avail` minus `reserved_host_bytes` for experts/KV/staging/OS floor) is insufficient.
+inline GdnCkptPlan plan_gdn_checkpoints(int requested_n,
+                                        uint64_t ckpt_bytes,
+                                        int n_sess,
+                                        std::optional<uint64_t> host_avail,
+                                        uint64_t reserved_host_bytes) {
+    GdnCkptPlan p;
+    p.requested_n = std::max(0, requested_n);
+    const uint64_t ns = (uint64_t) std::max(1, n_sess);
+    p.requested_bytes = ckpt_bytes * (uint64_t) p.requested_n * ns;
+    p.admitted_n = p.requested_n;
+    if (p.requested_n > 0 && ckpt_bytes > 0 && host_avail) {
+        const uint64_t room = *host_avail > reserved_host_bytes ? *host_avail - reserved_host_bytes : 0;
+        const uint64_t per_ring_step = ckpt_bytes * ns;
+        const int fit = per_ring_step > 0 ? (int) std::min<uint64_t>((uint64_t) p.requested_n, room / per_ring_step) : 0;
+        if (fit < p.requested_n) {
+            p.admitted_n = fit;
+            p.shrunk = true;
+        }
+    }
+    p.total_bytes = ckpt_bytes * (uint64_t) p.admitted_n * ns;
+    return p;
+}
+
+// ---- --kv-resident streaming geometry & VRAM/host sizing
+
+struct KvResidentPlan {
+    bool stream_on = false;      // true when kv_resident > 0 && aligned_resident < ctx
+    int vram_cells = 0;          // cells stored per KV head in VRAM (ctx when !stream_on)
+    int tile_cells = 0;          // cells per streamed tile (bounds k16/v16 scratch when stream_on)
+    uint64_t vram_kv_bytes = 0;  // per-session VRAM KV bytes across all attention layers
+    uint64_t host_kv_bytes = 0;  // per-session host KV bytes across all attention layers (0 when !stream_on)
+    uint64_t stage_bytes = 0;    // double-buffered VRAM staging bytes (0 when !stream_on)
+    uint64_t scratch16_bytes = 0;// k16 + v16 FP16 scratch bytes
+};
+
+inline KvResidentPlan plan_kv_resident(int ctx,
+                                       int kv_resident_arg,
+                                       size_t n_head_kv,
+                                       size_t head_dim,
+                                       size_t n_attn,
+                                       int kv_mode) {
+    KvResidentPlan p;
+    const size_t layer_tok = kv_layer_tok_bytes(n_head_kv, head_dim, kv_mode);
+    const size_t all_tok = layer_tok * n_attn;
+    const size_t fp16_pair_tok = n_head_kv * head_dim * 2 * 2; // k16 + v16
+
+    if (kv_resident_arg <= 0 || kv_resident_arg >= ctx) {
+        p.stream_on = false;
+        p.vram_cells = ctx;
+        p.tile_cells = ctx;
+        p.vram_kv_bytes = (uint64_t) all_tok * (uint64_t) ctx;
+        p.host_kv_bytes = 0;
+        p.stage_bytes = 0;
+        p.scratch16_bytes = (uint64_t) fp16_pair_tok * (uint64_t) ctx;
+        return p;
+    }
+
+    // Align resident window down to a multiple of kKvChunkCells (min kKvChunkCells) so split-K chunks never wrap mid-chunk.
+    int res = (kv_resident_arg / kKvChunkCells) * kKvChunkCells;
+    if (res < kKvChunkCells) res = kKvChunkCells;
+    if (res >= ctx) {
+        p.stream_on = false;
+        p.vram_cells = ctx;
+        p.tile_cells = ctx;
+        p.vram_kv_bytes = (uint64_t) all_tok * (uint64_t) ctx;
+        p.scratch16_bytes = (uint64_t) fp16_pair_tok * (uint64_t) ctx;
+        return p;
+    }
+
+    p.stream_on = true;
+    p.vram_cells = res;
+    p.tile_cells = std::min(res, kKvDefaultTileCells);
+    p.vram_kv_bytes = (uint64_t) all_tok * (uint64_t) res;
+    p.host_kv_bytes = (uint64_t) all_tok * (uint64_t) ctx;
+    p.stage_bytes = (uint64_t) layer_tok * (uint64_t) p.tile_cells * 2; // double-buffered, 1 layer at a time
+    p.scratch16_bytes = (uint64_t) fp16_pair_tok * (uint64_t) p.tile_cells;
+    return p;
+}
+
+/// Number of leading cold cells that must be streamed from host when `npos` cells [0, npos) are active
+/// and the newest `vram_cells` cells live in a VRAM ring (`pos % vram_cells`).
+/// Aligned up to `kKvChunkCells` so every cold chunk is a full 256-cell chunk and every resident chunk
+/// has all its active cells intact in the VRAM ring.
+inline int kv_cold_end_cells(int npos, int vram_cells) {
+    if (vram_cells <= 0 || npos <= vram_cells) return 0;
+    const int min_cold = npos - vram_cells;
+    return ((min_cold + kKvChunkCells - 1) / kKvChunkCells) * kKvChunkCells;
+}
+
+}  // namespace strata::qwen35

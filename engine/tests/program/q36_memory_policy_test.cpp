@@ -1,0 +1,393 @@
+// Unit tests for strata-q36 memory policy, KV_K8V4 layout & reference math, online tiled softmax,
+// STRATA_ARENA_PIN_GIB + sample_host_memory pin budgeting, multi-slot GDN checkpoint admission,
+// and --kv-resident streaming geometry. CPU only (no GPU required).
+#include "strata/core/conversation_memory.hpp"
+#include "strata/qwen35/memory_policy.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace {
+
+int fails = 0;
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++fails;
+    }
+}
+
+constexpr uint64_t MiB = 1ull << 20;
+constexpr uint64_t GiB = 1ull << 30;
+
+// In-place 256-point normalized Walsh-Hadamard transform (matching fwht256_row in q36_engine.cu).
+void fwht256(float x[256]) {
+    for (int step = 1; step < 256; step <<= 1) {
+        for (int i = 0; i < 256; i += step * 2) {
+            for (int j = 0; j < step; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + step];
+                x[i + j] = a + b;
+                x[i + j + step] = a - b;
+            }
+        }
+    }
+    const float inv = 1.0f / 16.0f;
+    for (int i = 0; i < 256; ++i) x[i] *= inv;
+}
+
+// Simple deterministic pseudo-random generator in [-1, 1].
+float det_val(uint32_t seed) {
+    uint32_t x = seed * 747796405u + 2891336453u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    return ((float) (x & 0xFFFFu) / 32767.5f) - 1.0f;
+}
+
+// IEEE-754 half round-trip approximation (sufficient for Q4_0 per-block scale parity on CPU).
+float round_fp16(float f) {
+    // Quantize mantissa to 10 bits (FP16 precision) while keeping exponent range.
+    if (f == 0.0f) return 0.0f;
+    int exp = 0;
+    float m = std::frexp(f, &exp);
+    m = std::round(m * 1024.0f) / 1024.0f;
+    return std::ldexp(m, exp);
+}
+
+void test_kv_mode_layout() {
+    using namespace strata::qwen35;
+    // Qwen 3.5/3.6 shape: 11 attention layers, 2 KV heads, head_dim = 256.
+    constexpr size_t HKV = 2, HD = 256, N_ATTN = 11;
+
+    // Existing modes remain bit-compatible.
+    check(kv_k_row_bytes(HD, KV_FP32) == 1024 && kv_v_row_bytes(HD, KV_FP32) == 1024, "fp32 row bytes");
+    check(kv_k_scale_bytes(HD, KV_FP32) == 0 && kv_v_scale_bytes(HD, KV_FP32) == 0, "fp32 scale bytes");
+    check(kv_k_row_bytes(HD, KV_FP16) == 512 && kv_v_row_bytes(HD, KV_FP16) == 512, "fp16 row bytes");
+    check(kv_k_row_bytes(HD, KV_INT8) == 256 && kv_v_row_bytes(HD, KV_INT8) == 256, "int8 row bytes");
+    check(kv_k_scale_bytes(HD, KV_INT8) == 4 && kv_v_scale_bytes(HD, KV_INT8) == 4, "int8 scale bytes");
+    check(kv_layer_tok_bytes(HKV, HD, KV_INT8) == 1040, "int8 layer tok bytes == 1040");
+    check(kv_k_row_bytes(HD, KV_Q4) == 128 && kv_v_row_bytes(HD, KV_Q4) == 128, "q4 row bytes");
+    check(kv_k_scale_bytes(HD, KV_Q4) == 16 && kv_v_scale_bytes(HD, KV_Q4) == 16, "q4 scale bytes");
+    check(kv_layer_tok_bytes(HKV, HD, KV_Q4) == 576, "q4 layer tok bytes == 576");
+
+    // New k8v4 hybrid mode: K int8 (256 + 4 = 260 B/head), V rotated q4_0 (128 + 16 = 144 B/head) => 404 B/head => 808 B/tok/layer.
+    check(kv_k_row_bytes(HD, KV_K8V4) == 256, "k8v4 K row bytes == 256");
+    check(kv_k_scale_bytes(HD, KV_K8V4) == 4, "k8v4 K scale bytes == 4");
+    check(kv_v_row_bytes(HD, KV_K8V4) == 128, "k8v4 V row bytes == 128");
+    check(kv_v_scale_bytes(HD, KV_K8V4) == 16, "k8v4 V scale bytes == 16");
+    check(kv_layer_tok_bytes(HKV, HD, KV_K8V4) == 808, "k8v4 layer tok bytes == 808");
+    check(kv_layer_tok_bytes(HKV, HD, KV_K8V4) < kv_layer_tok_bytes(HKV, HD, KV_INT8), "k8v4 smaller than int8");
+    check(kv_tok_bytes(HKV, HD, N_ATTN, KV_K8V4) == 808 * N_ATTN, "k8v4 total tok bytes");
+
+    check(!kv_requires_hd256(KV_FP32) && !kv_requires_hd256(KV_FP16) && !kv_requires_hd256(KV_INT8),
+          "fp32/fp16/int8 do not require hd==256");
+    check(kv_requires_hd256(KV_Q4) && kv_requires_hd256(KV_K8V4), "q4 and k8v4 require hd==256");
+}
+
+void test_k8v4_reference_parity() {
+    // Verify K in INT8 (per-cell FP32 scale) + V in 256-pt FWHT Q4_0 (per-32 FP16 scale)
+    // reproduces FP32 attention output accurately, and preserves K scores far better than Q4 K.
+    constexpr int HD = 256;
+    constexpr int N = 32;
+    const float inv_sqrt_hd = 1.0f / std::sqrt((float) HD);
+
+    std::vector<float> q(HD);
+    for (int d = 0; d < HD; ++d) q[d] = det_val((uint32_t) (1000 + d));
+
+    std::vector<std::vector<float>> K(N, std::vector<float>(HD));
+    std::vector<std::vector<float>> V(N, std::vector<float>(HD));
+    for (int t = 0; t < N; ++t) {
+        for (int d = 0; d < HD; ++d) {
+            K[t][d] = det_val((uint32_t) (2000 + t * HD + d));
+            V[t][d] = det_val((uint32_t) (90000 + t * HD + d));
+        }
+    }
+
+    // Encode K as INT8 + FP32 scale, and V as FWHT256 + Q4_0 + per-32 FP16 scale.
+    std::vector<std::vector<int8_t>> kc(N, std::vector<int8_t>(HD));
+    std::vector<float> ksc(N);
+    std::vector<std::vector<uint8_t>> vc(N, std::vector<uint8_t>(HD / 2));
+    std::vector<std::vector<float>> vsc(N, std::vector<float>(HD / 32));
+
+    for (int t = 0; t < N; ++t) {
+        float amk = 0.0f;
+        for (int d = 0; d < HD; ++d) amk = std::max(amk, std::fabs(K[t][d]));
+        const float sk = amk > 0.0f ? amk / 127.0f : 1.0f;
+        ksc[t] = sk;
+        for (int d = 0; d < HD; ++d) {
+            kc[t][d] = (int8_t) std::clamp((int) std::lrintf(K[t][d] / sk), -127, 127);
+        }
+
+        float vb[HD];
+        for (int d = 0; d < HD; ++d) vb[d] = V[t][d];
+        fwht256(vb);
+        for (int blk = 0; blk < HD / 32; ++blk) {
+            float amv = 0.0f;
+            for (int j = 0; j < 32; ++j) amv = std::max(amv, std::fabs(vb[blk * 32 + j]));
+            const float sv = round_fp16(amv > 0.0f ? amv / 7.0f : 1.0f);
+            vsc[t][blk] = sv;
+            for (int j = 0; j < 32; j += 2) {
+                const int q0 = std::clamp((int) std::lrintf(vb[blk * 32 + j] / sv), -8, 7);
+                const int q1 = std::clamp((int) std::lrintf(vb[blk * 32 + j + 1] / sv), -8, 7);
+                vc[t][(blk * 32 + j) >> 1] = (uint8_t) ((q0 & 0xF) | ((q1 & 0xF) << 4));
+            }
+        }
+    }
+
+    // Reference FP32 attention vs k8v4 split-K attention (linear accumulation in Hadamard basis + inverse FWHT).
+    std::vector<float> s_ref(N), s_k8(N);
+    float m_ref = -INFINITY, m_k8 = -INFINITY;
+    float max_score_err = 0.0f;
+    for (int t = 0; t < N; ++t) {
+        float a_ref = 0.0f, a_k8 = 0.0f;
+        for (int d = 0; d < HD; ++d) {
+            a_ref += q[d] * K[t][d];
+            a_k8 += q[d] * (float) kc[t][d];
+        }
+        s_ref[t] = a_ref * inv_sqrt_hd;
+        s_k8[t] = a_k8 * ksc[t] * inv_sqrt_hd;
+        max_score_err = std::max(max_score_err, std::fabs(s_ref[t] - s_k8[t]));
+        m_ref = std::max(m_ref, s_ref[t]);
+        m_k8 = std::max(m_k8, s_k8[t]);
+    }
+    check(max_score_err < 0.01f, "k8v4 INT8 K attention score error < 0.01");
+
+    float l_ref = 0.0f, l_k8 = 0.0f;
+    std::vector<float> w_ref(N), w_k8(N);
+    for (int t = 0; t < N; ++t) {
+        w_ref[t] = std::exp(s_ref[t] - m_ref);
+        w_k8[t] = std::exp(s_k8[t] - m_k8);
+        l_ref += w_ref[t];
+        l_k8 += w_k8[t];
+    }
+
+    std::vector<float> o_ref(HD, 0.0f);
+    float o_k8[HD] = {};
+    for (int t = 0; t < N; ++t) {
+        const float pr = w_ref[t] / l_ref;
+        const float pk = w_k8[t] / l_k8;
+        for (int d = 0; d < HD; ++d) {
+            o_ref[d] += pr * V[t][d];
+            const int by = vc[t][d >> 1];
+            int nib = (by >> ((d & 1) * 4)) & 0xF;
+            if (nib > 7) nib -= 16;
+            o_k8[d] += pk * vsc[t][d >> 5] * (float) nib;
+        }
+    }
+    fwht256(o_k8);
+
+    double dot = 0.0, nr = 0.0, nk = 0.0;
+    for (int d = 0; d < HD; ++d) {
+        dot += (double) o_ref[d] * (double) o_k8[d];
+        nr += (double) o_ref[d] * (double) o_ref[d];
+        nk += (double) o_k8[d] * (double) o_k8[d];
+    }
+    const double cos_sim = dot / (std::sqrt(nr) * std::sqrt(nk));
+    check(cos_sim > 0.995, "k8v4 attention output cosine similarity > 0.995 vs fp32");
+}
+
+void test_online_tiled_softmax_parity() {
+    // Verify the tiled online log-sum-exp algorithm used by k_attn_tile_softmax16 + k_attn_tile_norm_gate
+    // matches full-context causal softmax across multiple tiles, including tiles beyond qpos (n_valid == 0).
+    constexpr int HD = 16;
+    constexpr int P = 100;
+    constexpr int T = 12;
+    constexpr int p0 = 88; // queries at positions 88..99
+    constexpr int tile_cells = 32;
+    const float scale = 1.0f / std::sqrt((float) HD);
+
+    std::vector<float> Q(T * HD), K(P * HD), V(P * HD), G(T * HD);
+    for (size_t i = 0; i < Q.size(); ++i) Q[i] = det_val((uint32_t) (500 + i));
+    for (size_t i = 0; i < K.size(); ++i) K[i] = det_val((uint32_t) (5000 + i));
+    for (size_t i = 0; i < V.size(); ++i) V[i] = det_val((uint32_t) (15000 + i));
+    for (size_t i = 0; i < G.size(); ++i) G[i] = det_val((uint32_t) (25000 + i));
+
+    auto sigm = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+
+    // Reference full-context causal attention + gate
+    std::vector<float> ref(T * HD, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        const int qpos = p0 + t;
+        std::vector<float> sc(qpos + 1);
+        float mx = -INFINITY;
+        for (int p = 0; p <= qpos; ++p) {
+            float a = 0.0f;
+            for (int d = 0; d < HD; ++d) a += Q[t * HD + d] * K[p * HD + d];
+            sc[p] = a * scale;
+            mx = std::max(mx, sc[p]);
+        }
+        float sum = 0.0f;
+        for (int p = 0; p <= qpos; ++p) {
+            sc[p] = std::exp(sc[p] - mx);
+            sum += sc[p];
+        }
+        for (int d = 0; d < HD; ++d) {
+            float acc = 0.0f;
+            for (int p = 0; p <= qpos; ++p) acc += (sc[p] / sum) * V[p * HD + d];
+            ref[t * HD + d] = acc * sigm(G[t * HD + d]);
+        }
+    }
+
+    // Tiled online softmax (exact algorithm of k_attn_tile_softmax16 + k_attn_tile_norm_gate)
+    std::vector<float> out(T * HD, 0.0f);
+    std::vector<float> tile_m(T, -INFINITY), tile_l(T, 0.0f);
+    for (int tile_start = 0; tile_start < P; tile_start += tile_cells) {
+        const int tile_len = std::min(tile_cells, P - tile_start);
+        for (int t = 0; t < T; ++t) {
+            const int qpos = p0 + t;
+            const int n_valid = std::min(tile_len, std::max(0, qpos - tile_start + 1));
+            if (n_valid <= 0) continue;
+            std::vector<float> sc(tile_len, 0.0f);
+            float mx = -INFINITY;
+            for (int p = 0; p < n_valid; ++p) {
+                float a = 0.0f;
+                for (int d = 0; d < HD; ++d) a += Q[t * HD + d] * K[(tile_start + p) * HD + d];
+                sc[p] = a * scale;
+                mx = std::max(mx, sc[p]);
+            }
+            float m_new = mx;
+            float alpha_prev = 0.0f;
+            if (tile_start > 0) {
+                const float m_old = tile_m[t];
+                m_new = std::max(m_old, mx);
+                alpha_prev = std::exp(m_old - m_new);
+                for (int d = 0; d < HD; ++d) out[t * HD + d] *= alpha_prev;
+            }
+            float sum = 0.0f;
+            for (int p = 0; p < n_valid; ++p) {
+                const float e = std::exp(sc[p] - m_new);
+                sum += e;
+                for (int d = 0; d < HD; ++d) out[t * HD + d] += e * V[(tile_start + p) * HD + d];
+            }
+            tile_m[t] = m_new;
+            tile_l[t] = (tile_start > 0 ? tile_l[t] * alpha_prev : 0.0f) + sum;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < HD; ++d) out[t * HD + d] = (out[t * HD + d] / tile_l[t]) * sigm(G[t * HD + d]);
+    }
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) max_err = std::max(max_err, std::fabs(ref[i] - out[i]));
+    check(max_err < 1e-5f, "online tiled softmax matches full-context softmax within 1e-5");
+}
+
+void test_arena_pin_budget_and_memory_limit() {
+    using namespace strata::qwen35;
+    check(parse_arena_pin_gib(nullptr) == -1, "parse unset == -1");
+    check(parse_arena_pin_gib("") == -1, "parse empty == -1");
+    check(parse_arena_pin_gib("none") == -3, "parse none == -3");
+    check(parse_arena_pin_gib("auto") == -2, "parse auto == -2");
+    check(parse_arena_pin_gib("0") == 0, "parse 0 == 0");
+    check(parse_arena_pin_gib("12") == 12, "parse 12 == 12");
+
+    // 20 GiB expert arena on a 30 GiB host with 12 GiB available and 4 GiB headroom -> capped at 8 GiB.
+    {
+        const auto p = plan_arena_pin_budget(20 * GiB, 12 * GiB, 4 * GiB, -1);
+        check(!p.explicit_none && p.host_capped && p.cap_bytes == 8 * GiB,
+              "arena pin budget capped by host_avail - headroom");
+    }
+    // STRATA_ARENA_PIN_GIB=none -> 0 bytes pinned.
+    {
+        const auto p = plan_arena_pin_budget(20 * GiB, 28 * GiB, 4 * GiB, -3);
+        check(p.explicit_none && p.cap_bytes == 0, "STRATA_ARENA_PIN_GIB=none pins 0 bytes");
+    }
+    // Explicit GiB cap lower than host available.
+    {
+        const auto p = plan_arena_pin_budget(20 * GiB, 28 * GiB, 4 * GiB, 6);
+        check(!p.explicit_none && !p.host_capped && p.cap_bytes == 6 * GiB,
+              "explicit STRATA_ARENA_PIN_GIB=6 caps arena pinning at 6 GiB");
+    }
+    // Verify set_memory_limit_bytes + sample_host_memory integration.
+    strata::core::set_memory_limit_bytes(0);
+    const auto base = strata::core::sample_host_memory();
+    if (base) {
+        const uint64_t tiny_limit = 512 * MiB;
+        strata::core::set_memory_limit_bytes(tiny_limit);
+        const auto capped = strata::core::sample_host_memory();
+        check(capped.has_value() && capped->limit <= tiny_limit,
+              "set_memory_limit_bytes caps sample_host_memory().limit");
+        strata::core::set_memory_limit_bytes(0);
+    }
+}
+
+void test_gdn_checkpoint_admission() {
+    using namespace strata::qwen35;
+    // 60 MiB per checkpoint, 32 ring entries, 4 sessions => 7680 MiB requested (~7.5 GiB).
+    constexpr uint64_t ckpt_bytes = 60 * MiB;
+    {
+        const auto p = plan_gdn_checkpoints(32, ckpt_bytes, 4, 24 * GiB, 4 * GiB);
+        check(!p.shrunk && p.admitted_n == 32 && p.total_bytes == ckpt_bytes * 32 * 4,
+              "multi-slot GDN checkpoints account for ckpt_bytes * ckpt_n * n_sess when room is ample");
+    }
+    // Tight host RAM: only 3 GiB available after 2 GiB reserved => 1 GiB room => 1024 / (60 * 4) = 4 entries.
+    {
+        const auto p = plan_gdn_checkpoints(32, ckpt_bytes, 4, 3 * GiB, 2 * GiB);
+        check(p.shrunk && p.admitted_n == 4 && p.total_bytes == ckpt_bytes * 4 * 4,
+              "multi-slot GDN checkpoints shrink ckpt_n when host RAM is tight");
+    }
+    // Zero room => 0 checkpoints admitted rather than OOM.
+    {
+        const auto p = plan_gdn_checkpoints(16, ckpt_bytes, 4, 1 * GiB, 2 * GiB);
+        check(p.shrunk && p.admitted_n == 0 && p.total_bytes == 0,
+              "multi-slot GDN checkpoints shrink to 0 when host RAM is exhausted");
+    }
+}
+
+void test_kv_resident_streaming_plan() {
+    using namespace strata::qwen35;
+    constexpr size_t HKV = 2, HD = 256, N_ATTN = 11;
+    constexpr int CTX_262K = 262144;
+
+    // Default (--kv-resident unset): stream_on == false, vram_cells == ctx.
+    {
+        const auto p = plan_kv_resident(65536, 0, HKV, HD, N_ATTN, KV_K8V4);
+        check(!p.stream_on && p.vram_cells == 65536 && p.host_kv_bytes == 0 && p.stage_bytes == 0,
+              "default --kv-resident=0 disables streaming");
+    }
+    // 262K context with --kv k8v4 --kv-resident 16384:
+    // VRAM KV = 11 * 808 * 16384 = ~139 MiB, staging = 2 * 808 * 4096 = ~6.3 MiB, k16/v16 = 2*256*4*4096 = 8 MiB.
+    // Host KV = 11 * 808 * 262144 = ~2.17 GiB.
+    {
+        const auto p = plan_kv_resident(CTX_262K, 16384, HKV, HD, N_ATTN, KV_K8V4);
+        check(p.stream_on, "262K with --kv-resident 16384 enables streaming");
+        check(p.vram_cells == 16384, "resident window == 16384");
+        check(p.tile_cells == kKvDefaultTileCells, "tile_cells bounded to 4096");
+        check(p.vram_kv_bytes < 160 * MiB, "16K resident k8v4 VRAM KV < 160 MiB");
+        check(p.stage_bytes < 16 * MiB, "double-buffered VRAM staging < 16 MiB");
+        check(p.scratch16_bytes == 8 * MiB, "k16/v16 scratch bounded to 8 MiB (4096 cells)");
+        check(p.host_kv_bytes < 2500 * MiB, "262K k8v4 host KV < 2.5 GiB (fits easily in 30 GB host RAM)");
+    }
+    // Unaligned resident window aligns down to 256-cell chunks.
+    {
+        const auto p = plan_kv_resident(65536, 1000, HKV, HD, N_ATTN, KV_K8V4);
+        check(p.stream_on && p.vram_cells == 768 && p.tile_cells == 768,
+              "unaligned --kv-resident aligns down to kKvChunkCells");
+    }
+    // kv_cold_end_cells invariants.
+    check(kv_cold_end_cells(16384, 16384) == 0, "npos <= vram_cells has 0 cold cells");
+    check(kv_cold_end_cells(16385, 16384) == 256, "npos == vram_cells + 1 rounds cold_end up to 256");
+    check(kv_cold_end_cells(16640, 16384) == 256, "npos == vram_cells + 256 has cold_end == 256");
+    check(kv_cold_end_cells(16641, 16384) == 512, "npos == vram_cells + 257 rounds cold_end up to 512");
+    check(kv_cold_end_cells(262144, 16384) == 262144 - 16384, "exact multiple cold_end");
+}
+
+}  // namespace
+
+int main() {
+    test_kv_mode_layout();
+    test_k8v4_reference_parity();
+    test_online_tiled_softmax_parity();
+    test_arena_pin_budget_and_memory_limit();
+    test_gdn_checkpoint_admission();
+    test_kv_resident_streaming_plan();
+    if (fails) {
+        std::fprintf(stderr, "q36_memory_policy_test: %d failed\n", fails);
+        return 1;
+    }
+    std::printf("q36_memory_policy_test: ok\n");
+    return 0;
+}
