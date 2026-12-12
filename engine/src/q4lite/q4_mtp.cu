@@ -1725,10 +1725,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
                 next_tok = rep[keep];   // the target's token of window row keep - 1
                 if (st && src == kSrcMtp) {
-                    const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
-                    for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
-                    const int lim_a = std::min<int>(std::min<int>(keep - 1, mtp_used), 8);
-                    for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
+                    spec_stats_record_greedy(st->tried, st->accepted, keep, mtp_used);
                 }
             } else {
                 if (!eng_.spec_launch(win, N, err, true)) return false;
@@ -1738,10 +1735,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 for (int j = 0; j < nd; ++j) {
                     make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
                     const int d = win[1 + j];
-                    if (st && src == kSrcMtp) st->tried[j]++;
+                    if (st && src == kSrcMtp) spec_stats_record_sampled_try(st->tried, j, mtp_used);
                     const double u = std::uniform_real_distribution<double>(0, 1)(rng);
                     if (u < dist.prob_of(d)) {
-                        if (st && src == kSrcMtp) st->accepted[j]++;
+                        if (st && src == kSrcMtp) spec_stats_record_sampled_accept(st->accepted, j, mtp_used);
                         ++keep;
                         hist.push_back(d);
                         continue;
@@ -1769,8 +1766,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 keep = a + 1;
                 next_tok = am[a];
                 if (st && src == kSrcMtp) {
-                    for (int j = 0; j <= std::min(keep - 1, nd - 1); ++j) st->tried[j]++;
-                    for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
+                    spec_stats_record_greedy(st->tried, st->accepted, keep, mtp_used);
                 }
             } else {
                 if (!eng_.forward_spec_logits(win, N, &win_lg, am, err)) return false;
@@ -1778,10 +1774,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 for (int j = 0; j < nd; ++j) {
                     make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
                     const int d = win[1 + j];
-                    if (st && src == kSrcMtp) st->tried[j]++;
+                    if (st && src == kSrcMtp) spec_stats_record_sampled_try(st->tried, j, mtp_used);
                     const double u = std::uniform_real_distribution<double>(0, 1)(rng);
                     if (u < dist.prob_of(d)) {
-                        if (st && src == kSrcMtp) st->accepted[j]++;
+                        if (st && src == kSrcMtp) spec_stats_record_sampled_accept(st->accepted, j, mtp_used);
                         ++keep;
                         hist.push_back(d);
                         continue;
@@ -1945,8 +1941,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
         const auto t2 = clk::now();
         int a = 0;
         while (a < K && am[a] == d[a]) ++a;
-        for (int j = 0; j <= std::min(a, K - 1); ++j) st.tried[j]++;
-        for (int j = 0; j < a; ++j) st.accepted[j]++;
+        spec_stats_record_greedy(st.tried, st.accepted, a + 1, K);
         const int n_keep = a + 1;
         if (!eng.spec_commit(n_keep, err)) return false;
         for (int j = 0; j < a && static_cast<int>(out.size()) < gen; ++j) out.push_back(d[j]);

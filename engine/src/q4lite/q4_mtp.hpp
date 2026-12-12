@@ -15,6 +15,7 @@
 
 #include "q4_draft.hpp"
 #include "q4_engine.hpp"
+#include "q4_mtp_stats.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstdint>
@@ -29,11 +30,12 @@ namespace strata::spec { class SuffixDrafter; }
 namespace strata::q4lite {
 
 struct SpecStats {
+    static constexpr int kMaxMtpSteps = kSpecStatsMaxSteps;
     int K = 0;
     long rounds = 0;
     long emitted = 0;                 // tokens produced (including the first one)
-    long accepted[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
-    long tried[8] = {0, 0, 0, 0, 0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
+    long accepted[kMaxMtpSteps] = {0, 0, 0, 0, 0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
+    long tried[kMaxMtpSteps] = {0, 0, 0, 0, 0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
     double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
     // host draft sources (--lookup, LookupCfg): windows whose drafts did not come from the MTP chain
     long tokens = 0;                  // tokens kept over all rounds (accepted drafts + the target's own token of each round)
