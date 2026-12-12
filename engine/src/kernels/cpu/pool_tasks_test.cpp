@@ -4,6 +4,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace cpu = strata::kernels::cpu;
@@ -197,6 +199,66 @@ int main(int argc, char** argv) {
                     }
                     ++checks;
                 }
+            }
+            // Decoupled L3 prefetch (static_slices() == false) under dynamic two-phase (STRATA_POOL_DEP=0)
+            // and single-batch dependency mode (STRATA_POOL_DEP=1) must match the reference bits.
+            if (cpu::cpu_avx2_ok()) {
+                ScopedEnv saved_dep("STRATA_POOL_DEP");
+                for (const char* dep : {"0", "1"}) {
+                    put_env("STRATA_POOL_DEP", dep);
+                    for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
+                        cpu::ExpertPool pool(workers, false, host);
+                        if (pool.static_slices()) {
+                            std::fprintf(stderr, "decoupled prefetch pool unexpectedly had static_slices enabled\n");
+                            return 1;
+                        }
+                        for (int repeat = 0; repeat < 3; ++repeat) {
+                            std::fill(out.begin(), out.end(), 0.0f);
+                            for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                                std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                            cpu::ExpertPool::L3Prefetch q;
+                            q.router = router.data();
+                            q.n_embd = cpu::H;
+                            q.n_expert = ne;
+                            q.nt = 2;
+                            q.k = 10;
+                            q.top = 4;
+                            q.fmt = f;
+                            q.blob = [&](int) { return (const uint8_t*) blob.data(); };
+                            pool.prefetch_next(q, px.data(), res.data());
+                            pool.run_split_multi_native(f, jobs.data(), n);
+                            if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "decoupled-prefetch mismatch n=%d workers=%d host=%d dep=%s repeat=%d\n",
+                                             n, workers, host, dep, repeat);
+                                return 1;
+                            }
+                            ++checks;
+                        }
+                    }
+                }
+            }
+            // Destroying the pool while a prefetch is still active and workers sleep (STRATA_POOL_SPIN_US=0)
+            // must abort the prefetch cleanly instead of deadlocking at pf_arrive_.
+            if (n == 7) {
+                put_env("STRATA_POOL_SPIN_US", "0");
+                for (int workers : {2, 3, 5}) {
+                    for (int repeat = 0; repeat < 8; ++repeat) {
+                        cpu::ExpertPool pool(workers, false, false);
+                        if (repeat % 2 == 1)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        cpu::ExpertPool::L3Prefetch q;
+                        q.router = router.data();
+                        q.n_embd = cpu::H;
+                        q.n_expert = ne;
+                        q.nt = 2;
+                        q.k = 10;
+                        q.top = 4;
+                        q.fmt = f;
+                        q.blob = [&](int) { return (const uint8_t*) blob.data(); };
+                        pool.prefetch_next(q, px.data(), res.data());
+                    }
+                }
+                unset_env("STRATA_POOL_SPIN_US");
             }
         }
         // STRATA_NUMA_SPLIT=test: two slices without a real second node (thread j -> slice j % 2), every worker
