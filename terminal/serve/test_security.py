@@ -532,6 +532,40 @@ class LocalImagePaths(unittest.TestCase):
                                      self.payload("/v1/chat/completions", str(self.canary_png)), hdr)
                 self.assertEqual(st, 400, body)
 
+    def test_opt_in_refuses_every_proxy_header_and_the_gateway_forwarded_shape(self):
+        """Every header in _PROXY_FORWARD_HEADERS (the list the app's native-gateway.mjs mirrors) makes a loopback
+        request proxied, and so does the exact shape the app's gateway forwards for one (its own Origin, another
+        port than the engine, plus X-Strata-Remote: 1).  Strata's own page (Origin equals Host) and a trusted_origins
+        entry are not another site."""
+        from serve.server import _PROXY_FORWARD_HEADERS, LOCAL_IMAGE_REFUSED
+        self.svc.allow_local_images = True
+        src = str(self.canary_png)
+        for name in _PROXY_FORWARD_HEADERS:
+            for value in ("1", ""):
+                for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                    with self.subTest(header=name, value=value, path=path):
+                        st, body = self.post(path, self.payload(path, src), {name: value})
+                        self.assertEqual(st, 400, body)
+                        self.assertIn(LOCAL_IMAGE_REFUSED, json.dumps(body))
+        gateway = {"Origin": "http://127.0.0.1:5173", "X-Strata-Remote": "1"}
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", src), gateway)
+        self.assertEqual(st, 400, body)
+        # A browser page of the app on another loopback port is another origin to the engine, even without the header.
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", src),
+                             {"Origin": "http://localhost:5173"})
+        self.assertEqual(st, 400, body)
+        # The server's own page (Origin host:port equals Host) is not another site.
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", src),
+                             {"Origin": f"http://127.0.0.1:{self.port}"})
+        self.assertEqual(st, 200, body)
+        self.svc.trusted_origins = ["https://strata.example"]
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", src),
+                             {"Origin": "https://strata.example"})
+        self.assertEqual(st, 200, body)
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", src),
+                             {"Origin": "https://strata.example", "X-Forwarded-For": "203.0.113.5"})
+        self.assertEqual(st, 400, body)
+
 
 class CombinedImageGuards(unittest.TestCase):
     """The two image guards together, through the real loader (Vision.load / Vision.download): the local-path guard
@@ -691,7 +725,7 @@ class AllowLocalImagesConfig(unittest.TestCase):
         self.assertIs(self.run_main({}, ["--allow-local-images"])[0], True)
 
     def test_a_value_that_is_not_true_or_false_stops(self):
-        for value in ("true", 1, "yes"):
+        for value in ("true", 1, "yes", None, 0, [], {}):
             with self.subTest(value=value), self.assertRaises(SystemExit) as cm:
                 self.run_main({"allow_local_images": value})
             self.assertIn("allow_local_images", str(cm.exception.code))

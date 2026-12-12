@@ -87,7 +87,8 @@ That is the full list found in the code. Some details:
   encrypted. (`app/host/server/model-providers.mjs`)
 - **A request cannot make the server read your files.** An image named by a file path or a `file://` URL is refused by
   default. `--allow-local-images` (or `"allow_local_images": true`) allows it only for requests that come straight from
-  this computer, never through a shared address, a tunnel, a proxy or a web page
+  this computer, never through a shared address, a tunnel, a proxy (any forwarding header) or a web page of another
+  address or port
   ([DETAILS.md](DETAILS.md#sending-a-picture); `terminal/serve/server.py`, `_no_local_images`).
 - **The server listens on `127.0.0.1`**, this PC only. The app fixes that address (`STRATA_BIND=127.0.0.1`), and the engine
   server's default is the same (`terminal/serve/server.py`, the `--host` option).

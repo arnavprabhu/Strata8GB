@@ -190,4 +190,11 @@ test('allow_local_images (opt-in: a direct loopback request may name an image fi
   assert.equal(ok.issues.filter(i => i.key === 'allow_local_images').length, 0, JSON.stringify(ok.issues));
   const bad = checkRunConfig(JSON.stringify({ exe: 'x', args: [], allow_local_images: 'true' }));
   assert.ok(bad.issues.some(i => i.key === 'allow_local_images' && i.level === 'error'), 'a string is reported');
+  // The engine stops on null too (terminal/serve/server.py: only true or false), so null is reported, not skipped.
+  for (const value of [null, 1, 0, 'yes', [], {}]) {
+    const r = checkRunConfig(JSON.stringify({ exe: 'x', args: [], allow_local_images: value }));
+    assert.ok(r.issues.some(i => i.key === 'allow_local_images' && i.level === 'error'), `${JSON.stringify(value)} is reported`);
+  }
+  const off = checkRunConfig(JSON.stringify({ exe: 'x', args: [], allow_local_images: false }));
+  assert.equal(off.issues.filter(i => i.key === 'allow_local_images').length, 0, JSON.stringify(off.issues));
 });

@@ -10668,7 +10668,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
     cfg_local_images = cfg.get("allow_local_images")
-    if cfg_local_images is not None and not isinstance(cfg_local_images, bool):   # "true" in quotes would stay off without a word
+    if "allow_local_images" in cfg and not isinstance(cfg_local_images, bool):   # "true" in quotes, or null, would stay off without a word
         raise SystemExit(f'[strata] config "allow_local_images" must be true or false, not {cfg_local_images!r}')
     svc.allow_local_images = bool(a.allow_local_images or cfg_local_images is True)
     if svc.allow_local_images:

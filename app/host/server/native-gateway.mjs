@@ -14,8 +14,13 @@ function isForeignOrigin(origin){
  if(origin===undefined)return false;
  try{return !['localhost','127.0.0.1','[::1]'].includes(new URL(String(origin)).hostname);}catch{return true;}
 }
+/* The headers a proxy or tunnel adds: the same list as terminal/serve/server.py _PROXY_FORWARD_HEADERS. A loopback connection that carries one
+   came through a reverse proxy or tunnel on this computer, not straight from a program here, so it counts as remote, and the engine is told so. */
+export const PROXY_FORWARD_HEADERS=['x-strata-remote','forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto','cf-connecting-ip','cf-ray','true-client-ip','x-real-ip'];
+function hasProxyHeader(req){const h=req?.headers;return !!h&&PROXY_FORWARD_HEADERS.some(name=>h[name]!==undefined);}
 function isRemoteRequest(req,via){
  if(via==='share'||via==='tunnel')return true;
+ if(hasProxyHeader(req))return true;
  if(isForeignOrigin(req?.headers?.origin))return true;
  const addr=req?.socket?.remoteAddress;
  if(typeof addr==='string'&&addr&&!LOOPBACK_ADDR.test(addr))return true;

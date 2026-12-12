@@ -566,7 +566,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `api_keys`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
-| `allow_local_images` | `false` | `true` (or `--allow-local-images`) lets a request that comes straight from this computer name an image file by its path. Remote, proxied and cross-site requests are still refused. Send a `data:` URL instead where you can. See [What the server will not read](#sending-a-picture). |
+| `allow_local_images` | `false` | Only `true` or `false` (anything else, `null` too, stops the start). `true` (or `--allow-local-images`) lets a request that comes straight from this computer name an image file by its path. Remote, proxied and cross-site requests are still refused. Send a `data:` URL instead where you can. See [What the server will not read](#sending-a-picture). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
 
@@ -1231,17 +1231,24 @@ image upload work the same way.
 2. **Put the picture on a web server on the internet** and send its `http(s)://` link. A link to `localhost` or to your own
    network is refused (above).
 3. **Opt in to file paths** with `--allow-local-images`, or `"allow_local_images": true` in the config (off by default; a
-   value other than `true` or `false` stops the start). Only for a program on this computer that cannot send `data:` URLs.
+   value other than `true` or `false`, `null` included, stops the start). Only for a program on this computer that cannot send `data:` URLs.
    Even then a path is read only when the request comes straight from this computer (the client's address is
-   `127.0.0.1` or `::1`), carries no `Origin` of another site (Strata's own page and `trusted_origins` are not another
-   site), and carries no proxy header (`X-Strata-Remote`, `Forwarded`, `X-Forwarded-*`, `CF-Connecting-IP`, `CF-Ray`,
-   `True-Client-IP`, `X-Real-IP`). So a request through the app's shared address, a Cloudflare tunnel, a reverse proxy,
-   another device or a page of another site is still refused. Network paths
+   `127.0.0.1` or `::1`), carries no `Origin` of another web page, and carries no proxy header (`X-Strata-Remote`,
+   `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `CF-Connecting-IP`, `CF-Ray`,
+   `True-Client-IP`, `X-Real-IP`; an empty one counts too). A browser sends an `Origin` with these requests. It is
+   another page unless its address and port are the ones the request was sent to (the server's own page) or it is
+   listed in `trusted_origins`. A page on another port of this computer, `http://localhost:5173` for example, is another
+   page. A program that is not a browser sends no `Origin`. So a request through the app's shared address, a
+   Cloudflare tunnel, a reverse proxy, another device or a page of another site is still refused. Network paths
    (`\\host\share`, `//host/share`, `file://host/...`) are never read. The opt-in does not change the image-link check.
 
-The desktop app refuses a non-`data:`, non-`http(s)://` image source itself before the engine sees it when a request comes
-through its shared address, a tunnel, a page of another site or another device, and tells the engine the request came from
-outside (`X-Strata-Remote: 1`).
+The desktop app checks too, before the engine sees a request. It counts a request as from outside when it comes through
+its shared address or a tunnel, carries one of the proxy headers above (a reverse proxy or tunnel on this computer that
+connects to the app's own port), carries the `Origin` of a page whose address is not `localhost`, `127.0.0.1` or `[::1]`,
+or comes from another device. It refuses a non-`data:`, non-`http(s)://` image source in such a request itself. When it
+passes such a request on, it adds `X-Strata-Remote: 1`, so the engine treats it as from outside too. The app passes a
+browser's `Origin` on to the engine. The engine listens on a port of its own, so a page of the app is another page to it
+(unless the engine's `trusted_origins` lists it), and a path sent from a browser is not read through the app.
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers

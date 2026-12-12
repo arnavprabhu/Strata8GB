@@ -94,7 +94,7 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       add('warning', near ? 'unknown-key-near' : 'unknown-key', key, { key, near: near ?? '' }, `"${key}" is not a setting Strata reads, so it is ignored.${near ? ` Did you mean "${near}"?` : ''}`);
       continue;
     }
-    if (value === null) continue;
+    if (value === null && key !== 'allow_local_images') continue;   // the engine stops on "allow_local_images": null (only true or false), so it is reported here too
     if (key === 'args') {
       if (!Array.isArray(value) || value.some(v => typeof v !== 'string')) add('error', 'args-type', key, {}, '"args" must be a list of quoted text entries, for example ["--ple-io", "mmap"]. Numbers need quotes too.');
       else if (value.some(v => ['--host', '--port', '--api-key'].includes(v))) add('warning', 'args-managed', key, {}, 'Strata manages the network address, port and API key itself, so --host, --port and --api-key in "args" are not honoured.');
