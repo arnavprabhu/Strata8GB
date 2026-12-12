@@ -1719,6 +1719,7 @@ void ExpertPool::prefetch_task(int j) {
     auto stop = [&] {
         return pf_abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire);
     };
+    if (stop()) return;
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
     if (ne > 0) {
