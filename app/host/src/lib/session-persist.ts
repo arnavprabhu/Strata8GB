@@ -266,7 +266,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
   let lastSessions: Session[] = [];
   // The chats that were stubs when each list was scheduled. A list is a snapshot: a stub in it keeps its empty messages even after the
   // chat is loaded (or arrives from another window) while the list waits, so the snapshot's stubs are never written, whatever the stub
-  // set says by the time it is sent.
+  // set says by the time it is sent. Only takeRemote takes a chat out of them: it puts the whole chat in place of the stub in those lists.
   let pendingStubs = new Set<string>();
   let lastStubs = new Set<string>();
   let running: Promise<SaveResult> | null = null;
@@ -462,6 +462,14 @@ export function createSessionWriter(options: SessionWriterOptions) {
       if (pending !== null) pending = patch(pending);
       lastSessions = patch(lastSessions);
       scheduled = patch(scheduled);
+      // Those lists now hold the whole chat, not the empty stub they were scheduled with, so their frozen stub sets no longer cover it:
+      // a removal of this window's that lands after it is then written back whole, not skipped as a stub. Still a stub here (not
+      // adopted): it stays covered. New sets, never changed in place: a pass under way keeps its own, which matches the list it sends.
+      if (session !== null && !stubs.has(id)) {
+        const without = (set: Set<string>) => { if (!set.has(id)) return set; const next = new Set(set); next.delete(id); return next; };
+        pendingStubs = without(pendingStubs);
+        lastStubs = without(lastStubs);
+      }
       if (running !== null) remoteDuringPass.add(id);
     },
     rev: (id: string) => revs.get(id) ?? 0,

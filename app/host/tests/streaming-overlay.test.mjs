@@ -549,7 +549,7 @@ async function streamingPage(t, { failSaveOnce = null } = {}) {
     async remove(id) { await chatStore.remove(id); await store.applyChatChange(id, null, true); },
   };
   return {
-    store, chatStore, fake, a, b, assistantId, other, readHost, settle, until,
+    store, chatStore, fake, a, b, assistantId, other, readHost, settle, until, dir,
     holdSave: (id) => hold('save', id), holdRemove: (id) => hold('remove', id),
     /** Like until, for a write that starts only after another one lands on the slow disk: waits for the disk between looks. */
     async untilWritten(cond, what) {
@@ -748,3 +748,60 @@ test('a chat removed here while another window saves a newer copy of it: the new
     assert.equal(p.store.getState().sessions.find((x) => x.id === p.b.id)?.title, changed.title);
   } finally { await p.cleanup(); }
 });
+
+for (const variant of ['opened', 'changed there again']) {
+  test(`a chat removed here, saved newer in another window and brought back as a stub by a reconnect, then ${variant}: a streaming checkpoint that waited writes it back whole`, async (t) => {
+    const p = await streamingPage(t);
+    try {
+      await p.store.flushSessions();
+      await p.settle();
+      const gate = p.holdRemove(p.b.id);
+      const writesB = p.writesOf(p.b.id).length;
+      p.store.deleteSession(p.b.id);
+      await p.until(() => p.writesOf(p.b.id).length > writesB, 'the removal on its way');
+      // Another window saves a newer b before the removal lands; this page hears of it only at the reconnect: a stub.
+      const prev = JSON.parse(await p.chatStore.read(p.b.id));
+      const newer = { ...prev.session, title: 'kept in a different window', messages: [{ id: 'm_there', role: 'user', content: 'written there', at: new Date().toISOString() }] };
+      let { rev } = await p.chatStore.save(p.b.id, JSON.stringify(newer), { baseRev: prev.rev });
+      await p.store.loadChatsFromHost();
+      assert.equal(p.store.isSessionHydrated(p.b.id), false, 'the reconnect brings it back as a stub');
+      // The streaming reply arms a checkpoint: its list holds the empty stub of b.
+      p.emit({ type: 'delta', text: 'streaming' });
+      t.mock.timers.tick(100);
+      let shown = newer;
+      if (variant === 'opened') {
+        assert.ok(await p.store.ensureSessionHydrated(p.b.id), 'the person opens it');
+      } else {
+        shown = { ...newer, title: 'changed there again', messages: [...newer.messages, { id: 'm_there2', role: 'assistant', content: 'and again', at: new Date().toISOString() }] };
+        ({ rev } = await p.chatStore.save(p.b.id, JSON.stringify(shown), { baseRev: rev }));
+        await p.store.applyChatChange(p.b.id, rev, false);
+        assert.equal(p.store.isSessionHydrated(p.b.id), true, 'the change loads it');
+      }
+      const mark = p.writesOf(p.b.id).length;
+      gate.open();
+      await p.untilWritten(() => p.writesOf(p.b.id).slice(mark).some((c) => c.method === 'PUT'), 'b written back');
+      await p.settle();
+      const back = p.writesOf(p.b.id).slice(mark);
+      assert.deepEqual(back.map((c) => c.method), ['PUT'], 'written back once');
+      assert.equal(back[0].headers['x-strata-save-mode'], undefined, 'durably, not as a checkpoint');
+      const onHost = await p.readHost(p.b.id);
+      assert.equal(onHost?.title, shown.title, 'the host has the chat the page shows');
+      assert.deepEqual(onHost.messages.map((m) => m.content), shown.messages.map((m) => m.content), 'with its whole history');
+      assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'streaming', 'the checkpoint holds the visible reply');
+      await p.finish();
+      assert.equal(p.writesOf(p.b.id).length, mark + 1, 'nothing more is written for b');
+      const inPage = p.store.getState().sessions.filter((x) => x.id === p.b.id);
+      assert.equal(inPage.length, 1, 'the page shows b once');
+      assert.deepEqual(inPage[0].messages.map((m) => m.content), shown.messages.map((m) => m.content));
+      // A host started again from its files has b once, whole.
+      await p.chatStore.idle();
+      const { createChatStore } = await import('../server/chat-store.mjs');
+      const reopened = createChatStore({ dir: p.dir });
+      const ids = reopened.list().chats.map((c) => c.id);
+      assert.equal(ids.filter((id) => id === p.b.id).length, 1, 'listed once after a restart');
+      assert.equal(new Set(ids).size, ids.length, 'no chat listed twice');
+      assert.deepEqual(JSON.parse(await reopened.read(p.b.id)).session.messages.map((m) => m.content), shown.messages.map((m) => m.content));
+      await reopened.idle();
+    } finally { await p.cleanup(); }
+  });
+}

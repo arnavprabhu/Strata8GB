@@ -435,6 +435,8 @@ async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new 
   const failing = new Map();   // id -> status answered to GET /api/chats/:id
   const held = new Map();      // id -> promise the GET waits for
   const refusePut = new Map(); // id -> status answered once to the next PUT /api/chats/:id
+  const heldRemove = new Map(); // id -> promise the next DELETE /api/chats/:id waits for before it reaches the host
+  const removing = new Set();   // ids whose held DELETE has been sent by the page
   globalThis.fetch = async (url, init = {}) => {
     const path = String(url).replace(/^https?:\/\/[^/]+/, '');
     const m = /^\/api\/chats\/([^/?]+)$/.exec(path);
@@ -444,6 +446,12 @@ async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new 
       refusePut.delete(id);
       fake.calls.push({ method: 'PUT', path, headers: {}, failed: status });
       return { ok: false, status, json: async () => ({ error: 'The disk is full.', code: 'disk-full' }), text: async () => '{}' };
+    }
+    if (id && init.method === 'DELETE' && heldRemove.has(id)) {
+      const gate = heldRemove.get(id);
+      heldRemove.delete(id);
+      removing.add(id);
+      await gate;
     }
     if (id && (init.method ?? 'GET') === 'GET') {
       if (held.has(id)) await held.get(id);
@@ -500,7 +508,7 @@ async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new 
   const writesTo = (id) => fake.calls.filter(c => (c.method === 'PUT' || c.method === 'DELETE') && c.path === `/api/chats/${id}`).length;
   const settle = async () => { await new Promise(r => setTimeout(r, 20)); await store.flushSessions(); };
   return {
-    store, chatStore, fake, failing, held, refusePut, onDisk, writesTo, settle,
+    store, chatStore, fake, failing, held, refusePut, heldRemove, removing, onDisk, writesTo, settle, dir,
     done() { globalThis.fetch = hostFetch; fake.restore(); rmSync(dir, { recursive: true, force: true }); },
   };
 }
@@ -1031,3 +1039,66 @@ test('a save waiting when a reconnect finds a loaded chat removed in another win
     h.done();
   }
 });
+
+for (const variant of ['opened', 'changed there again']) {
+  test(`a chat deleted here while another window saves it, brought back as a stub by a reconnect and then ${variant}, stays on the host whole after a preference save that waited`, async () => {
+    const h = await lazyStoreHarness();
+    const { store } = h;
+    try {
+      const open = 's_002', gone = 's_006';
+      assert.ok(await store.ensureSessionHydrated(open));
+      assert.ok(await store.ensureSessionHydrated(gone));
+      store.selectSession(open);
+      await h.settle();
+      // This window deletes the chat; the removal is held on its way to the host.
+      let release;
+      h.heldRemove.set(gone, new Promise(r => { release = r; }));
+      store.deleteSession(gone);
+      for (let i = 0; i < 100 && !h.removing.has(gone); i++) await new Promise(r => setTimeout(r, 5));
+      assert.ok(h.removing.has(gone), 'the removal is on its way');
+      // Another window saves a newer copy first; this page hears of it at the reconnect, which brings it back as a stub.
+      const before = JSON.parse(await h.chatStore.read(gone));
+      const newer = { ...before.session, title: 'kept in another window', messages: [...before.session.messages, { id: 'm_there', role: 'user', content: 'written there', at: '2026-11-20T10:00:00.000Z' }] };
+      let { rev } = await h.chatStore.save(gone, JSON.stringify(newer), { baseRev: before.rev });
+      await store.loadChatsFromHost();
+      assert.equal(store.isSessionHydrated(gone), false, 'the reconnect brings it back as a stub');
+      // A preference change of the open chat waits (saved "soon"): its list holds the empty stub.
+      store.selectRemoteModel(null);
+      let shown = newer;
+      if (variant === 'opened') {
+        assert.ok(await store.ensureSessionHydrated(gone), 'the person opens it');
+      } else {
+        shown = { ...newer, title: 'changed there again', messages: [...newer.messages, { id: 'm_there2', role: 'assistant', content: 'and again', at: '2026-11-20T10:01:00.000Z' }] };
+        ({ rev } = await h.chatStore.save(gone, JSON.stringify(shown), { baseRev: rev }));
+        await store.applyChatChange(gone, rev, false);
+        assert.equal(store.isSessionHydrated(gone), true, 'the change loads it');
+      }
+      // The held removal lands after the other window's copy.
+      release();
+      for (let i = 0; i < 100 && !(await h.onDisk(gone)); i++) await new Promise(r => setTimeout(r, 10));
+      await h.settle();
+      const inPage = store.getState().sessions.filter(s => s.id === gone);
+      assert.equal(inPage.length, 1, 'the page shows the chat once');
+      assert.deepEqual(inPage[0].messages.map(m => m.content), shown.messages.map(m => m.content));
+      const disk = await h.onDisk(gone);
+      assert.ok(disk, 'the host has the chat again');
+      assert.equal(disk.title, shown.title);
+      assert.deepEqual(disk.messages.map(m => m.content), shown.messages.map(m => m.content), 'with the whole history the page shows');
+      assert.ok(await h.onDisk(open), 'the open chat is saved');
+      // Nothing more is written for it, and a host started again from its files has it once, whole.
+      const writes = h.writesTo(gone);
+      await store.flushSessions();
+      await h.settle();
+      assert.equal(h.writesTo(gone), writes, 'written back once');
+      await h.chatStore.idle();
+      const reopened = createChatStore({ dir: h.dir });
+      const ids = reopened.list().chats.map(c => c.id);
+      assert.equal(ids.filter(id => id === gone).length, 1, 'listed once after a restart');
+      assert.equal(new Set(ids).size, ids.length, 'no chat listed twice');
+      assert.deepEqual(JSON.parse(await reopened.read(gone)).session.messages.map(m => m.content), shown.messages.map(m => m.content));
+      await reopened.idle();
+    } finally {
+      h.done();
+    }
+  });
+}
