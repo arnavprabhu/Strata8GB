@@ -5,7 +5,7 @@
  * and hybrid RRF retrieval so main-thread event-loop latency stays unaffected.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
@@ -47,14 +47,56 @@ function normalizePathCheck(p) {
   return String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
+function tryRealpath(p) {
+  if (typeof p !== 'string' || !p.trim()) return null;
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function resolveCanonicalOrLexical(p) {
+  const lexical = resolve(p);
+  return tryRealpath(lexical) ?? lexical;
+}
+
 function isBlockedPath(absPath, blockedFolders = []) {
   if (!Array.isArray(blockedFolders) || !blockedFolders.length) return false;
-  const norm = normalizePathCheck(absPath);
+  const targetNorms = new Set();
+  const lexicalNorm = normalizePathCheck(absPath);
+  if (lexicalNorm) targetNorms.add(lexicalNorm);
+  const realTarget = tryRealpath(resolve(String(absPath ?? '')));
+  if (realTarget) {
+    const realNorm = normalizePathCheck(realTarget);
+    if (realNorm) targetNorms.add(realNorm);
+  }
+  if (!targetNorms.size) return false;
+
   for (const entry of blockedFolders) {
-    const forms = Array.isArray(entry?.forms) ? entry.forms : typeof entry === 'string' ? [entry] : entry?.path ? [entry.path] : [];
+    const forms = Array.isArray(entry?.forms)
+      ? entry.forms
+      : typeof entry === 'string'
+        ? [entry]
+        : entry?.path
+          ? [entry.path]
+          : entry?.shown
+            ? [entry.shown]
+            : [];
     for (const f of forms) {
+      const blockedCandidates = new Set();
       const b = normalizePathCheck(f);
-      if (b && (norm === b || norm.startsWith(b + '/'))) return true;
+      if (b) blockedCandidates.add(b);
+      const realBlocked = tryRealpath(f);
+      if (realBlocked) {
+        const rb = normalizePathCheck(realBlocked);
+        if (rb) blockedCandidates.add(rb);
+      }
+      for (const candidate of blockedCandidates) {
+        for (const norm of targetNorms) {
+          if (norm === candidate || norm.startsWith(candidate + '/')) return true;
+        }
+      }
     }
   }
   return false;
@@ -239,7 +281,11 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
   function syncWorkspace(workspacePath, { blockedFolders = [], force = false } = {}) {
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) throw new Error('A valid workspace folder is required for workspace_search.');
-    const rootPath = resolve(workspacePath);
+    const lexicalRoot = resolve(workspacePath);
+    const rootPath = resolveCanonicalOrLexical(lexicalRoot);
+    if (isBlockedPath(lexicalRoot, blockedFolders) || isBlockedPath(rootPath, blockedFolders)) {
+      throw new Error('This folder is blocked in Settings → Tools.');
+    }
     if (!existsSync(rootPath)) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
     const handle = openWorkspaceDb(rootPath);
     const now = Date.now();
@@ -327,9 +373,13 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     if (!trimmed) throw new Error('Enter a search query for workspace_search.');
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) throw new Error('A valid workspace folder is required for workspace_search.');
-    const rootPath = resolve(workspacePath);
-    if (isBlockedPath(rootPath, blockedFolders)) {
+    const lexicalRoot = resolve(workspacePath);
+    const rootPath = resolveCanonicalOrLexical(lexicalRoot);
+    if (isBlockedPath(lexicalRoot, blockedFolders) || isBlockedPath(rootPath, blockedFolders)) {
       throw new Error('This folder is blocked in Settings → Tools.');
+    }
+    if (!existsSync(rootPath)) {
+      return { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] };
     }
     const stats = syncWorkspace(rootPath, { blockedFolders });
     const { db } = openWorkspaceDb(rootPath);
@@ -440,19 +490,27 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
   }
 
   function removeWorkspace(workspacePath) {
-    const wsKey = normalizeWorkspaceKey(workspacePath);
-    if (!wsKey) return false;
-    const cached = openDbs.get(wsKey);
-    if (cached) {
-      openDbs.delete(wsKey);
-      try { cached.db.close(); } catch { /* ignore */ }
+    const keys = new Set();
+    const lexicalKey = normalizeWorkspaceKey(workspacePath);
+    if (lexicalKey) keys.add(lexicalKey);
+    if (typeof workspacePath === 'string' && workspacePath.trim()) {
+      const canonicalKey = normalizeWorkspaceKey(resolveCanonicalOrLexical(workspacePath));
+      if (canonicalKey) keys.add(canonicalKey);
     }
-    const dbPath = cached?.dbPath ?? dbPathForKey(wsKey);
+    if (!keys.size) return false;
     let removed = false;
-    for (const suffix of ['', '-wal', '-shm']) {
-      const target = `${dbPath}${suffix}`;
-      if (existsSync(target)) {
-        try { rmSync(target, { force: true }); removed = true; } catch { /* ignore */ }
+    for (const wsKey of keys) {
+      const cached = openDbs.get(wsKey);
+      if (cached) {
+        openDbs.delete(wsKey);
+        try { cached.db.close(); } catch { /* ignore */ }
+      }
+      const dbPath = cached?.dbPath ?? dbPathForKey(wsKey);
+      for (const suffix of ['', '-wal', '-shm']) {
+        const target = `${dbPath}${suffix}`;
+        if (existsSync(target)) {
+          try { rmSync(target, { force: true }); removed = true; } catch { /* ignore */ }
+        }
       }
     }
     return removed;
