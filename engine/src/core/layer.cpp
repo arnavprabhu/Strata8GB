@@ -592,12 +592,18 @@ std::atomic<uint64_t> g_kv_host_bytes{0};
 // under_wddm() does (/dev/dxg, the device its GPU goes through to the Windows driver), the copy is anonymous memory
 // registered Portable|Mapped before any page is touched, which also leaves WSL's small cudaHostAlloc budget to the
 // staging buffers. Elsewhere cudaHostAlloc stays first. Either way the other method is the fallback when the first
-// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first.
-uint8_t* kv_host_alloc(uint64_t bytes, strata::core::QsaState::KvHostAllocKind& kind) {
+// is refused. STRATA_KV_HOST_REGISTER=1/0 forces registering first or cudaHostAlloc first.  The cudaHostAlloc
+// method follows the state's PinPolicy: the engine's own session may take the held headroom back (as it always
+// did), a --batch slot may not.  Registering never touches the headroom.
+uint8_t* kv_host_alloc(uint64_t bytes, strata::core::QsaState::KvHostAllocKind& kind, strata::core::PinPolicy pin) {
     kind = strata::core::QsaState::KvHostAllocKind::None;
     auto host_alloc = [&](uint64_t n) -> uint8_t* {
         uint8_t* h = nullptr;
-        if (strata::core::pin_host_alloc((void**) &h, (size_t) n, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+        const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
+        const cudaError_t e = pin == strata::core::PinPolicy::Optional
+                                  ? strata::core::host_alloc_optional((void**) &h, (size_t) n, flags)
+                                  : strata::core::host_alloc_guarded((void**) &h, (size_t) n, flags);
+        if (e == cudaSuccess) {
             kind = strata::core::QsaState::KvHostAllocKind::CudaHostAlloc;
             return h;
         }
@@ -640,7 +646,7 @@ uint8_t* kv_host_alloc(uint64_t bytes, strata::core::QsaState::KvHostAllocKind& 
 void kv_host_free(void* ptr, size_t bytes, strata::core::QsaState::KvHostAllocKind kind) {
     if (ptr == nullptr) return;
     if (kind == strata::core::QsaState::KvHostAllocKind::CudaHostAlloc) {
-        strata::core::pin_host_free(ptr);
+        strata::core::host_free_tracked(ptr);
     } else if (kind == strata::core::QsaState::KvHostAllocKind::MmapRegistered) {
 #ifndef _WIN32
         (void) strata::core::pin_unregister(ptr);
@@ -853,7 +859,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, PinPolicy pin) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -957,20 +963,26 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.step = c.take<int32_t>((uint64_t) strata::kernels::kStepCount);
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
-    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
+    // the pinned staging the uploads copy FROM - see the note on `host_step` in the header.  A --batch slot's
+    // (PinPolicy::Optional) never hands the held headroom back: the slot is refused instead (pin_budget.hpp).
     qsa_state_release(st);
-    if (strata::core::host_alloc_guarded((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t),
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    auto pin_staging = [pin](void** p, size_t bytes) {
+        const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
+        return pin == PinPolicy::Optional ? strata::core::host_alloc_optional(p, bytes, flags)
+                                          : strata::core::host_alloc_guarded(p, bytes, flags);
+    };
+    if (pin_staging((void**) &st.host_step, strata::kernels::qsa_step_bytes() + sizeof(int32_t)) != cudaSuccess) {
+        st.host_step = nullptr;
         qsa_state_release(st);
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
-    st.host_step_owner = std::shared_ptr<void>(st.host_step, [](void* ptr) { strata::core::host_free_guarded(ptr); });
-    if (strata::core::host_alloc_guarded((void**) &st.host_pos, (size_t) s.n_head * 4,
-                      cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    st.host_step_owner = std::shared_ptr<void>(st.host_step, [](void* ptr) { strata::core::host_free_tracked(ptr); });
+    if (pin_staging((void**) &st.host_pos, (size_t) s.n_head * 4) != cudaSuccess) {
+        st.host_pos = nullptr;
         qsa_state_release(st);
         return 0;
     }
-    st.host_pos_owner = std::shared_ptr<void>(st.host_pos, [](void* ptr) { strata::core::host_free_guarded(ptr); });
+    st.host_pos_owner = std::shared_ptr<void>(st.host_pos, [](void* ptr) { strata::core::host_free_tracked(ptr); });
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
@@ -984,7 +996,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         QsaState::KvHostAllocKind kind = QsaState::KvHostAllocKind::None;
-        if ((h = kv_host_alloc(bytes, kind)) == nullptr ||
+        if ((h = kv_host_alloc(bytes, kind, pin)) == nullptr ||
             cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
             if (h != nullptr) {
                 (void) cudaGetLastError();

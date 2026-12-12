@@ -1,5 +1,5 @@
 // Unit tests for:
-//   1. Batch slot host RAM reservation and default ram_fit enforcement (batch_ram_budget.hpp)
+//   1. Batch slot host RAM reservation; ram_fit advisory by default, enforced only on opt-in (batch_ram_budget.hpp)
 //   2. Pinned memory reserve ordering under STRATA_TEST_PIN_BUDGET_MIB (pin_budget.hpp)
 //   3. Deterministic RAII pinned KV ownership, non-owning copy safety, and rollback accounting
 #include "strata/core/batch_ram_budget.hpp"
@@ -51,7 +51,10 @@ void test_batch_ram_budget() {
         check(p.mandatory_later_bytes == 4 * GiB, "30 GB host preserves --conversation-cache-mib");
         check(p.total_reserve_bytes == 12 * GiB, "total reserve is 8 GiB base + 4 GiB conversation cache (not collapsed to 8 GiB)");
         check(p.ram_fit == 3, "14 GiB remaining fits 3 slots of 4 GiB each");
-        check(p.final_fit == 3 && p.clamped, "ram_fit is enforced by default");
+        check(p.final_fit == 3 && p.clamped, "ram_fit is enforced when opted in");
+        in.enforce_ram_fit = BatchSlotRamInput{}.enforce_ram_fit;
+        const BatchSlotRamPlan d = plan_batch_slot_ram(in);
+        check(d.ram_fit == 3 && d.final_fit == 6 && !d.clamped, "the default is advisory: all requested slots are carved");
     }
 
     // 2. Planned resident headroom > 8 GiB is preserved on a small host
@@ -90,24 +93,31 @@ void test_batch_ram_budget() {
         check(p.ram_fit == 2 && p.final_fit == 2 && p.clamped, "30 GiB remaining fits 2 slots of 12 GiB");
     }
 
-    // 4. STRATA_SLOT_RAM_RESERVE_GIB parsing: unset enforces 8 GiB, positive enforces custom, 0 is advisory escape hatch
+    // 4. STRATA_SLOT_RAM_RESERVE_GIB parsing (as before this change): unset is an 8 GiB advisory check, a positive
+    //    value opts in to enforcing that reserve, 0 turns the check off
     {
         const auto def = parse_slot_ram_reserve_env(nullptr);
-        check(def.enforce_ram_fit && !def.explicit_env && def.reserve_gib == 8.0, "unset env enforces 8 GiB default");
+        check(def.check && !def.enforce_ram_fit && !def.explicit_env && def.reserve_gib == 8.0, "unset env: 8 GiB, advisory");
+        const auto empty = parse_slot_ram_reserve_env("");
+        check(empty.check && !empty.enforce_ram_fit && !empty.explicit_env, "empty env: advisory, like unset");
         const auto custom = parse_slot_ram_reserve_env("4");
-        check(custom.enforce_ram_fit && custom.explicit_env && custom.reserve_gib == 4.0, "positive env enforces custom GiB");
-        const auto advisory = parse_slot_ram_reserve_env("0");
-        check(!advisory.enforce_ram_fit && advisory.explicit_env && advisory.reserve_gib == 8.0, "0 env is advisory escape hatch");
+        check(custom.check && custom.enforce_ram_fit && custom.explicit_env && custom.reserve_gib == 4.0, "positive env opts in to enforcing");
+        const auto off = parse_slot_ram_reserve_env("0");
+        check(!off.check && !off.enforce_ram_fit && off.explicit_env, "0 env turns the check off");
 
         BatchSlotRamInput in;
         in.available_bytes = 20 * GiB;
         in.slot_host_bytes = 4 * GiB;
         in.conversation_cache_bytes = 4 * GiB;
-        in.base_reserve_bytes = 8 * GiB;
+        in.base_reserve_bytes = (uint64_t) (def.reserve_gib * (double) GiB);
         in.requested_slots = 4;
-        in.enforce_ram_fit = advisory.enforce_ram_fit;
+        in.enforce_ram_fit = def.enforce_ram_fit;
         const BatchSlotRamPlan p = plan_batch_slot_ram(in);
-        check(p.ram_fit == 2 && p.final_fit == 4 && !p.clamped, "STRATA_SLOT_RAM_RESERVE_GIB=0 keeps all requested slots as advisory");
+        check(p.ram_fit == 2 && p.final_fit == 4 && !p.clamped, "unset env keeps all requested slots (advisory)");
+        in.base_reserve_bytes = (uint64_t) (custom.reserve_gib * (double) GiB);
+        in.enforce_ram_fit = custom.enforce_ram_fit;
+        const BatchSlotRamPlan q = plan_batch_slot_ram(in);
+        check(q.ram_fit == 3 && q.final_fit == 3 && q.clamped, "STRATA_SLOT_RAM_RESERVE_GIB=4 carves only the slots that leave 4 GiB");
     }
 
     // 5. Layer split stage alignment
@@ -153,13 +163,13 @@ void test_pin_reserve_before_batch_kv_and_raii_cleanup() {
     auto alloc_kv = [&](MockQsa& q, size_t n, bool use_mmap) -> bool {
         if (!use_mmap) {
             void* p = nullptr;
-            if (pin_host_alloc(&p, n, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
+            if (host_alloc_optional(&p, n, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
             kv_bytes.fetch_add(n, std::memory_order_relaxed);
             q.host_cpu_base = static_cast<uint8_t*>(p);
             q.bytes = n;
             q.kind = Kind::CudaHostAlloc;
             q.owner = std::shared_ptr<void>(p, [&kv_bytes, n](void* ptr) {
-                pin_host_free(ptr);
+                host_free_tracked(ptr);
                 kv_bytes.fetch_sub(n, std::memory_order_relaxed);
             });
             return true;
@@ -237,8 +247,8 @@ void test_pin_reserve_before_batch_kv_and_raii_cleanup() {
 
     // Clear remaining slot 0 and staging -> all pinned memory released
     slots.clear();
-    host_free_guarded(verify_staging);
-    host_free_guarded(session_staging);
+    host_free_tracked(verify_staging);
+    host_free_tracked(session_staging);
     check(kv_bytes.load() == 0, "clearing all slots restored kv_bytes to 0");
     check(pin_detail::st().sim_used == 0, "all simulated pinned bytes uncharged to 0");
     check(strata_mock_cuda::counters().live_host_allocs.empty(), "zero leaked cudaHostAlloc buffers");

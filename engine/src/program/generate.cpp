@@ -8666,28 +8666,32 @@ int main(int argc, char** argv) {
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
-    // Claim pinned-memory headroom before multi-slot batch sessions pin host KV (and before the expert arena pins),
-    // so verify and session staging allocations succeed under constrained pinned-memory ceilings (e.g. Windows WDDM).
-    strata::core::pin_reserve_take();
+    // --batch: claim the pinned-memory headroom before the slot sessions pin host KV (and so before the expert arena
+    // pins), so the verify and session staging allocated later still find room under a pinned-memory ceiling (Windows
+    // WDDM).  The slots allocate with PinPolicy::Optional and never spend it.  Without --batch the headroom is taken
+    // just before the arena, as before.
     if (o.batch > 0) {
+        strata::core::pin_reserve_take();
         bslot_ss.resize(1 + stages.size());
         std::vector<std::vector<void*>> bslot_bufs(bslot_ss.size());
         int fit = o.batch;   // the slots every stage could carve
         // The slots' host side.  With KV streaming every session keeps its whole K/V in pinned RAM.  Separates the
         // optional full-arena budget (dropped when the host will fall back to file-backed / resident experts) from
         // mandatory budgets (--conversation-cache-mib, planned resident headroom) so small hosts never collapse all
-        // later budgets to 8 GiB.  `ram_fit` is enforced by default; STRATA_SLOT_RAM_RESERVE_GIB=0 is the explicit
-        // advisory escape hatch.
+        // later budgets to 8 GiB.  Recommend, never force (as since #5864): by default a slot whose copy would leave
+        // less than 8 GiB free beside all that is said in a warning and the slots are carved as asked;
+        // STRATA_SLOT_RAM_RESERVE_GIB=<GiB> opts in to carving only the slots that leave that much free, and 0 turns
+        // the check off.
         {
             const strata::core::SlotRamReserveSetting res_setting =
                 strata::core::parse_slot_ram_reserve_env(std::getenv("STRATA_SLOT_RAM_RESERVE_GIB"));
             const uint64_t slot_host = (uint64_t) strata::core::qsa_kv_host_bytes();
             strata::core::detail::HostMemory hm;
-            if (slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
+            if (res_setting.check && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
                 strata::core::BatchSlotRamInput in;
                 in.available_bytes = (uint64_t) hm.available;
                 in.slot_host_bytes = slot_host;
-                if (!o.mmap_experts && !o.shared_expert_arena) {
+                if (!o.mmap_experts && o.shared_expert_arena.empty()) {
                     const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
                     for (int64_t l = 0; l < g.n_layers; ++l)
                         in.full_arena_bytes += (uint64_t) g.n_expert *
@@ -8711,7 +8715,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: a slot's K/V takes %.2f GiB of pinned RAM, %.1f "
                                          "GiB are available and the engine still reserves %.1f GiB (mandatory budgets / arena): "
                                          "%d slot%s keep%s %.1f GiB free (a smaller --max-context makes a slot smaller; "
-                                         "STRATA_SLOT_RAM_RESERVE_GIB sets the reserve, 0 disables clamping)\n",
+                                         "STRATA_SLOT_RAM_RESERVE_GIB sets what stays free)\n",
                                  o.batch, (double) slot_host / 1073741824.0, (double) in.available_bytes / 1073741824.0,
                                  later_gib, plan.final_fit, plan.final_fit == 1 ? "" : "s",
                                  plan.final_fit == 1 ? "s" : "", base_gib);
@@ -8720,7 +8724,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: a slot's K/V takes %.2f GiB of pinned RAM, %.1f "
                                          "GiB are available and the engine still reserves %.1f GiB (mandatory budgets / arena): "
                                          "only %d slot%s would keep %.1f GiB free, and the system may end the engine when memory "
-                                         "runs out.  All %d are carved as asked because STRATA_SLOT_RAM_RESERVE_GIB=0 is set\n",
+                                         "runs out.  All %d are carved as asked; a smaller --max-context makes a slot smaller, "
+                                         "and STRATA_SLOT_RAM_RESERVE_GIB=<GiB> carves only the slots that leave that much free\n",
                                  o.batch, (double) slot_host / 1073741824.0, (double) in.available_bytes / 1073741824.0,
                                  later_gib, plan.ram_fit, plan.ram_fit == 1 ? "" : "s", base_gib, o.batch);
                 } else {
@@ -8758,15 +8763,24 @@ int main(int argc, char** argv) {
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                // a slot is optional: its pinned host buffers never take the headroom held for the engine's own
+                // (pin_budget.hpp); a refusal ends the carving here, as a full card does
+                const bool dev_ok = cudaMalloc(&buf, bytes) == cudaSuccess;
+                if (!dev_ok || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi,
+                                                          strata::core::PinPolicy::Optional) == 0) {
                     cudaGetLastError();
                     strata::core::session_release(*u);
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
-                    std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
-                                         "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
-                                 (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                    if (dev_ok)
+                        std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's pinned host memory was refused "
+                                             "(the pinned-memory headroom stays with the engine's own buffers); %d slot%s\n",
+                                     o.batch, b, b, b == 1 ? "" : "s");
+                    else
+                        std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
+                                             "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
+                                     (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
                     fit = b;
                     break;
                 }
@@ -9642,7 +9656,7 @@ int main(int argc, char** argv) {
                 ple_lock_by_policy = false;   // (given back: the conversation cache's give-back has nothing left to do)
                 return held;
             };
-        // pin_reserve_take() was already called before multi-slot batch KV pinning.
+        strata::core::pin_reserve_take();   // (already held when --batch took it before its slots: idempotent)
         arena_src.fall_back_when_ram_short = ram_fallback_ok && !ram_fallback_failed;
         arena_src.notices_on_stdout = o.serve;   // #5327: the RAM notices also on stdout in --serve mode only
         arena_src.ram_keep_bytes = o.ram_keep;
@@ -9758,6 +9772,10 @@ int main(int argc, char** argv) {
         srcp = &arena_src;
     }
     }   // the arena / file pass loop (#4846)
+    // The pinned-memory headroom is taken before the --batch slots (above).  The arena path hands the soft part back
+    // after the arena, the resident RAM copy after its placement; plain --mmap-experts pins nothing large after the
+    // slots, so its soft part goes back here instead of staying held for the whole run.  (Idempotent.)
+    if (o.mmap_experts && !o.resident_cpu_experts) strata::core::pin_reserve_release_soft();
     // The picture reader's room in the resident RAM mode (strata/core/reader_room.hpp): there the cache refuses the server's VRAM
     // command, so an on-demand reader keeps its room in the reserve, as before the reader went on demand.  Decided here, once, before
     // the cache is sized; the mode is not entered later.

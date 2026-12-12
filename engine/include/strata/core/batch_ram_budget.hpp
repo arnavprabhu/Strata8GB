@@ -21,7 +21,7 @@ struct BatchSlotRamInput {
     uint64_t base_reserve_bytes = uint64_t(8) << 30; ///< base OS/runtime reserve (default 8 GiB)
     int requested_slots = 0;               ///< requested --batch slot count
     int stage_count = 1;                   ///< number of pipeline stages (1 + stages.size())
-    bool enforce_ram_fit = true;           ///< true by default; false only when STRATA_SLOT_RAM_RESERVE_GIB=0
+    bool enforce_ram_fit = false;          ///< cut the slots to ram_fit: only when STRATA_SLOT_RAM_RESERVE_GIB is given
 };
 
 struct BatchSlotRamPlan {
@@ -38,14 +38,15 @@ inline uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
     return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
 }
 
-/// Parses STRATA_SLOT_RAM_RESERVE_GIB:
-///   - unset or empty: default 8.0 GiB reserve, enforce ram_fit (true)
-///   - positive value: that many GiB reserve, enforce ram_fit (true)
-///   - 0 (or non-positive): advisory escape hatch, 8.0 GiB advisory reference, enforce ram_fit (false)
+/// Parses STRATA_SLOT_RAM_RESERVE_GIB (recommend, never force, unless asked: the rule since #5864):
+///   - unset or empty: 8.0 GiB reserve, advisory - a warning says how many slots would fit, all are carved as asked
+///   - positive value: that many GiB reserve, enforced - only the slots that leave it free are carved (opt-in)
+///   - 0 (or non-positive): no check at all, as before
 struct SlotRamReserveSetting {
     double reserve_gib = 8.0;
     bool explicit_env = false;
-    bool enforce_ram_fit = true;
+    bool check = true;              ///< run the RAM check at all (false only for STRATA_SLOT_RAM_RESERVE_GIB<=0)
+    bool enforce_ram_fit = false;   ///< cut the slots to what fits (only when the variable gives a positive reserve)
 };
 
 inline SlotRamReserveSetting parse_slot_ram_reserve_env(const char* env) {
@@ -54,7 +55,8 @@ inline SlotRamReserveSetting parse_slot_ram_reserve_env(const char* env) {
     s.explicit_env = true;
     const double v = std::atof(env);
     if (v <= 0.0) {
-        s.reserve_gib = 8.0;
+        s.reserve_gib = 0.0;
+        s.check = false;
         s.enforce_ram_fit = false;
     } else {
         s.reserve_gib = v;

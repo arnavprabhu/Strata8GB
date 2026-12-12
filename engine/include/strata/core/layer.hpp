@@ -251,7 +251,9 @@ struct QsaState {
     uint8_t* host_device_base = nullptr;
     size_t host_allocation_bytes = 0;
     KvHostAllocKind host_alloc_kind = KvHostAllocKind::None;
-    std::shared_ptr<void> host_kv_owner;   ///< RAII owner for pinned host KV (null on non-owning copies)
+    /// Owns the pinned host KV (frees it and lowers qsa_kv_host_bytes() when the last holder lets go).  A copy of
+    /// the state SHARES it: the copy keeps the buffer alive, it never frees it under another holder.
+    std::shared_ptr<void> host_kv_owner;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
 
@@ -285,12 +287,23 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
-    std::shared_ptr<void> host_step_owner; ///< RAII owner for `host_step` (null on non-owning copies)
-    std::shared_ptr<void> host_pos_owner;  ///< RAII owner for `host_pos` (null on non-owning copies)
+    std::shared_ptr<void> host_step_owner; ///< owns `host_step` (shared by copies, like `host_kv_owner`)
+    std::shared_ptr<void> host_pos_owner;  ///< owns `host_pos` (shared by copies, like `host_kv_owner`)
 };
 
-/// Releases any pinned host KV, staging buffers, and registered RoPE table owned by `st`.
-/// Safe on partially-initialized states and non-owning copies (does not free unowned raw pointers).
+/// How a state's pinned host buffers (the staging above and KV streaming's host copy) are allocated against the
+/// pinned-memory headroom of pin_budget.hpp.
+///   Mandatory: the engine's own session and the drafter, which the engine cannot run without.  A refusal hands the
+///              held headroom back and retries once (host_alloc_guarded), as before.
+///   Optional:  a `--batch` slot session.  The engine runs without it, so a refusal fails the state and the held
+///              headroom stays where it is (host_alloc_optional): a slot never spends the reserve that the verify
+///              window and the session staging allocated after it are counting on.
+enum class PinPolicy : uint8_t { Mandatory = 0, Optional = 1 };
+
+/// Drops `st`'s hold on its pinned host KV and staging (freed when no copy holds them any more), unregisters the
+/// RoPE table `st` built, and clears the pointers.  Safe on a partly built or never built state.  Call it on the
+/// state that was initialized (the session's own array element), not on a by-value copy of one: a copy that
+/// `owns_rope` would unregister the original's table.
 void qsa_state_release(QsaState& st);
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
@@ -344,7 +357,8 @@ inline int qsa_kv_format(const QsaState& st) {
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        PinPolicy pin = PinPolicy::Mandatory);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

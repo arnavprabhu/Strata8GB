@@ -49,7 +49,9 @@ struct SessionState {
     bool reset_gdn_deferred(void* stream) const;
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
-    std::shared_ptr<QsaState[]> qsa_states_owner; ///< RAII owner for `qsa_states` and each layer's pinned host buffers
+    /// Owns `qsa_states` (session_init's array).  Copies of the session SHARE it; the last holder to let go releases
+    /// every layer's pinned host buffers and its RoPE table registration.  Null when `qsa_states` is a borrowed view.
+    std::shared_ptr<QsaState[]> qsa_states_owner;
     void* qsa_state_arena = nullptr;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
@@ -113,10 +115,14 @@ struct SessionState {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// `pin` decides how the layers' pinned host buffers meet the pinned-memory headroom (layer.hpp's PinPolicy):
+/// Mandatory for the engine's own session, Optional for a `--batch` slot (refused rather than spend the headroom).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
-/// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
-/// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, PinPolicy pin = PinPolicy::Mandatory);
+/// Drops this SessionState's hold on its layer states.  When it is the last holder (no copy of it is still alive),
+/// the pinned host KV and staging are freed and the rope kernels' registered angle table (#280) is forgotten.  A
+/// copy released first leaves the original's layer state untouched.  Free the memory `session_init` carved only
+/// after every copy of the session has been released or destroyed, so a later session never rotates by freed memory.
 void session_release(SessionState& s);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
