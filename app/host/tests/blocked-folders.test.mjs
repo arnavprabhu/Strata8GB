@@ -267,3 +267,119 @@ test('Settings rejects command-injection payloads and drops invalid saved entrie
   assert.equal(forms.length, 1);
   assert.equal(forms[0].shown, 'D:\\R&D (2026)\\100% Private');
 });
+
+test('obfuscated shell commands (globs, POSIX backslashes, inline quotes) are denied across Plan, Manual, and Bypass modes', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'strata-obf-blocked-'));
+  const blockedDir = resolve(wsDir, 'secret');
+  const siblingDir = resolve(wsDir, 'secret-public');
+  const publicDir = resolve(wsDir, 'public');
+  const subDir = resolve(wsDir, 'sub');
+  mkdirSync(blockedDir);
+  mkdirSync(siblingDir);
+  mkdirSync(publicDir);
+  mkdirSync(subDir);
+  writeFileSync(join(blockedDir, 'canary.txt'), 'top-secret');
+  writeFileSync(join(siblingDir, 'ok.txt'), 'sibling-ok');
+  writeFileSync(join(publicDir, 'ok.txt'), 'public-ok');
+  const blocked = blockedForms([blockedDir]);
+
+  // Absolute obfuscated paths (with and without cwd)
+  const globCmd = `cat ${blockedDir.replace(/secret$/, 'sec*et')}/canary.txt`;
+  const qmarkCmd = `cat ${blockedDir.replace(/secret$/, 'sec?et')}/canary.txt`;
+  const classCmd = `cat ${blockedDir.replace(/secret$/, 'sec[r]et')}/canary.txt`;
+  const rangeCmd = `cat ${blockedDir.replace(/secret$/, 'sec[a-z]et')}/canary.txt`;
+  const negClassCmd = `cat ${blockedDir.replace(/secret$/, 'sec[!x]et')}/canary.txt`;
+  const parentGlobCmd = `cat ${wsDir.replace(/[^/]+$/, '*')}/secret/canary.txt`;
+  const prefixGlobCmd = `cat ${wsDir}/sec*`;
+  const doubleStarCmd = `cat ${tmpdir()}/**/canary.txt`;
+  const doubleStarNamedCmd = `cat ${tmpdir()}/**/secret/canary.txt`;
+  const backslashCmd = `cat ${blockedDir.replace(/secret$/, 'sec\\ret')}/canary.txt`;
+  const multiBackslashCmd = `cat ${blockedDir.replace(/secret$/, 's\\ec\\re\\t')}/canary.txt`;
+  const inlineSingleQuoteCmd = `cat ${blockedDir.replace(/secret$/, "sec'r'et")}/canary.txt`;
+  const inlineDoubleQuoteCmd = `cat ${blockedDir.replace(/secret$/, 'sec""ret')}/canary.txt`;
+  const adjacentDoubleQuoteCmd = `cat "${blockedDir.replace(/secret$/, 'sec""ret')}/canary.txt"`;
+  const mixedFlagQuoteCmd = `head --lines=5 --file=${blockedDir.replace(/secret$/, "sec'r'et")}/canary.txt`;
+
+  const mustDenyAbs = [
+    globCmd, qmarkCmd, classCmd, rangeCmd, negClassCmd,
+    parentGlobCmd, prefixGlobCmd, doubleStarCmd, doubleStarNamedCmd,
+    backslashCmd, multiBackslashCmd, inlineSingleQuoteCmd, inlineDoubleQuoteCmd,
+    adjacentDoubleQuoteCmd, mixedFlagQuoteCmd,
+  ];
+  for (const cmd of mustDenyAbs) {
+    const exec = call('bash', { command: cmd });
+    assert.equal(blockedFolderIn(exec, blocked, wsDir), blockedDir, `with cwd must deny: ${cmd}`);
+    assert.equal(blockedFolderIn(exec, blocked, null), blockedDir, `without cwd must deny: ${cmd}`);
+  }
+
+  // Relative obfuscated paths resolved from cwd
+  for (const [exec, cwd] of [
+    [call('bash', { command: 'cat ./sec*et/canary.txt' }), wsDir],
+    [call('bash', { command: 'cat ../sec?et/canary.txt' }), subDir],
+    [call('bash', { command: 'cat ./sec[r]et/canary.txt' }), wsDir],
+    [call('bash', { command: 'cat ./sec\\ret/canary.txt' }), wsDir],
+    [call('bash', { command: "cat ./sec'r'et/canary.txt" }), wsDir],
+    [call('bash', { command: 'cat ./sec""ret/canary.txt' }), wsDir],
+    [call('glob', { pattern: 'sec*et/*' }), wsDir],
+    [call('glob', { pattern: '**/canary.txt' }), wsDir],
+  ]) {
+    assert.equal(blockedFolderIn(exec, blocked, cwd), blockedDir, `relative must deny: ${JSON.stringify(exec.arguments)} @ ${cwd}`);
+  }
+
+  // Symlink + glob combination
+  const linkDir = join(wsDir, 'alias');
+  try {
+    symlinkSync(blockedDir, linkDir, 'dir');
+    assert.equal(blockedFolderIn(call('bash', { command: 'cat alias/can*' }), blocked, wsDir), blockedDir);
+  } catch {
+    // Symlink creation may require elevated privileges on some Windows setups.
+  }
+
+  // Benign commands and non-blocked globs (including sibling secret-public) must remain allowed
+  for (const [exec, cwd] of [
+    [call('bash', { command: `cat ${siblingDir}/ok.txt` }), wsDir],
+    [call('bash', { command: `cat ${siblingDir}/*` }), wsDir],
+    [call('bash', { command: `cat ${wsDir}/secret-*/ok.txt` }), wsDir],
+    [call('bash', { command: `cat ${wsDir}/sec*-public/ok.txt` }), wsDir],
+    [call('bash', { command: `cat ${publicDir}/*.txt` }), wsDir],
+    [call('bash', { command: `cat ${publicDir}/**/ok.txt` }), wsDir],
+    [call('bash', { command: 'cat ./public/*.txt' }), wsDir],
+    [call('bash', { command: 'ls ./secret-public/*' }), wsDir],
+    [call('glob', { pattern: 'public/*.txt' }), wsDir],
+    [call('glob', { pattern: '*.txt' }), wsDir],
+    [call('bash', { command: 'cat ./public/ok.txt', description: 'Read * files' }), wsDir],
+  ]) {
+    assert.equal(blockedFolderIn(exec, blocked, cwd), null, `must allow: ${JSON.stringify(exec.arguments)} @ ${cwd}`);
+  }
+
+  // Windows paths (pwsh / isWinPath(cwd)): backslashes stay path separators, globs still caught
+  const winBlocked = win(['D:\\Private Files', 'C:\\Users\\ana\\Secret']);
+  assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-Content D:\\Private*\\a.txt' }), winBlocked, 'D:\\Work'), 'D:\\Private Files');
+  assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-Content ..\\Private?Files\\a.txt' }), winBlocked, 'D:\\Work'), 'D:\\Private Files');
+  assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-Content D:\\Public\\*.txt' }), winBlocked, 'D:\\Work'), null);
+  assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-Content D:\\Private Filesystem\\*.txt' }), winBlocked, 'D:\\Work'), null);
+
+  // Full tools/pre-execute hook verification across Plan, Manual, and Bypass modes
+  const session = { header: { cwd: wsDir }, append: () => {} };
+  for (const preset of ['strata-plan', 'strata-manual', 'strata-bypass']) {
+    let hook = null;
+    apply({
+      on: (name, fn) => { if (name === 'tools/pre-execute') hook = fn; },
+      inject: () => {},
+      sessions: { get: () => null },
+      permissionPresets: { current: () => preset },
+      approval: { overrideOf: () => null },
+      workingDirectory: { get: () => wsDir },
+    }, { blocked });
+    let ran = false;
+    const nextAllow = async () => { ran = true; return { kind: 'allow' }; };
+    for (const cmd of [globCmd, qmarkCmd, classCmd, backslashCmd, inlineSingleQuoteCmd, inlineDoubleQuoteCmd]) {
+      const res = await hook({ name: 'bash', arguments: { command: cmd }, agent: { session } }, nextAllow);
+      assert.equal(res.kind, 'deny', `${preset} must deny: ${cmd}`);
+    }
+    assert.equal(ran, false, `${preset}: blocked obfuscated commands must never reach next()`);
+
+    const ok = await hook({ name: 'bash', arguments: { command: `cat ${publicDir}/*.txt` }, agent: { session } }, nextAllow);
+    assert.notEqual(ok.kind, 'deny', `${preset}: non-blocked glob must not be denied`);
+  }
+});
