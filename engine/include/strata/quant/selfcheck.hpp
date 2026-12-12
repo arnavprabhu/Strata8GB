@@ -16,12 +16,15 @@ namespace strata::quant {
 
 /// True when the kernel gives the reference's result on the synthetic rows (several row counts, odd block counts).  `why` gets one line on failure.
 bool selfcheck(const DotKernel& k, std::string* why = nullptr);
+/// Same for a 4-row shared-activation dot kernel (contiguous and padded strides).
+bool selfcheck(const DotX4Kernel& k, std::string* why = nullptr);
 /// Same for an activation quantizer: against the reference quantizer of the Generic contract on tie-free inputs (the tie behaviour is
 /// the oracle test's job).
 bool selfcheck(const ActKernel& k, std::string* why = nullptr);
 
 /// dot_kernel() with the check built in: the best kernel that passes (each (type, contract, isa) is checked once per process); nullptr if none.
 const DotKernel* checked_dot_kernel(Type w, Arith a) noexcept;
+const DotX4Kernel* checked_dot_x4_kernel(Type w, Arith a) noexcept;
 const ActKernel* checked_act_kernel(Type act, Arith a) noexcept;
 
 }  // namespace strata::quant

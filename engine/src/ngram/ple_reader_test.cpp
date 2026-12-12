@@ -278,6 +278,7 @@ void bad_sizes_are_refused(const std::string& dir) {
 
 // #2622 (reported by @hotschmoe): gather_batch matched the prefetched tokens by position, so a prefetch of A..F
 // gathered as D,E,F,A,B,C (or A gathered as A,A,A) issued a second ticket for rows that were already in flight.
+// Partial hits also reuse matched prefetch slots and fetch only the missed tokens.
 // Every case: the bytes equal the mapped reader's, and the requested-row counter says how many rows were re-read.
 void prefetched_keys_are_reused(const std::string& dir) {
     const k::PleFormatInfo* fmt = nullptr;

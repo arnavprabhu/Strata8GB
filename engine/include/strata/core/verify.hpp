@@ -23,9 +23,11 @@
 
 #include <array>
 #include <cstdio>
+#include <unordered_map>
 
 #include "strata/core/expert_source.hpp"
 #include "strata/core/flag_order.hpp"
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #ifdef STRATA_WITH_LOOP
@@ -947,6 +949,83 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+
+    // Move-only RAII owners declared in reverse teardown order:
+    // graphs -> events -> buffers -> streams (destroyed last).
+    struct Owned {
+        GpuStream cs;
+        GpuStream sh_cs;
+        GpuStream copy;
+        GpuStream side;
+        GpuStream side2;
+        GpuStream df_side[2];
+        GpuStream tap_cs;
+
+        DeviceBuffer<void> arena_b;
+        DeviceBuffer<void> dc_arena;
+        DeviceBuffer<unsigned> qcnt;
+        DeviceBuffer<uint32_t> skip;
+        DeviceBuffer<unsigned long long> slot_off_d;
+        DeviceBuffer<int32_t> d_spec;
+        DeviceBuffer<float> tap_dev;
+        DeviceBuffer<float> tap_scratch;
+        DeviceBuffer<float> logit_bias_device;
+        std::vector<DeviceBuffer<float>> slot_bias_dev;
+        DeviceBuffer<int32_t> slot_hist_d;
+        DeviceBuffer<void> arena;
+        DeviceBuffer<unsigned> mk_counters;
+        DeviceBuffer<uint32_t> hcount_d;
+        DeviceBuffer<unsigned long long> prof;
+        DeviceBuffer<unsigned long long> rs_dev;
+
+        HostBuffer<int32_t> h_commitb;
+        HostBuffer<int32_t> h_commitd;
+        HostBuffer<float> h_tap;
+        HostBuffer<unsigned long long> prof_pin;
+        HostBuffer<int32_t> h_tok;
+        HostBuffer<int32_t> h_step;
+        HostBuffer<int32_t> h_pos;
+        HostBuffer<int32_t> h_commit;
+        HostBuffer<int32_t> h_tree_parent;
+        HostBuffer<uint32_t> h_tree_anc;
+        HostBuffer<int32_t> h_tree_commit;
+        HostBuffer<float> h_ple;
+        HostBuffer<int32_t> h_out;
+        HostBuffer<float> h_x;
+        HostBuffer<int32_t> h_ids;
+        HostBuffer<float> h_w;
+        HostBuffer<uint32_t> h_seq;
+        HostBuffer<uint32_t> h_flag;
+        HostBuffer<float> h_ymiss;
+        HostBuffer<uint32_t> h_flagA;
+        HostBuffer<int32_t> h_plan;
+        HostBuffer<uint32_t> h_flagB;
+        HostBuffer<uint32_t> h_plan_err;
+        HostBuffer<uint32_t> h_nf;
+        HostBuffer<uint32_t> herr_h;
+        HostBuffer<uint32_t> hdrop_h;
+        HostBuffer<unsigned long long> h_bal;
+        HostBuffer<unsigned> h_mk_stall;
+        HostBuffer<unsigned long long> trace_h;
+#ifdef STRATA_WITH_LOOP
+        HostBuffer<float> h_cd_omega;
+#endif
+
+        GpuEvent mfork;
+        GpuEvent mjoin;
+        GpuEvent pfork;
+        GpuEvent pjoin;
+        GpuEvent commit_done;
+        GpuEvent ev_done;
+        GpuEvent ev_commit;
+        GpuEvent ev_fork;
+        GpuEvent ev_join;
+        GpuEvent df_fork;
+        GpuEvent df_join[2];
+        GpuEvent tap_ev;
+
+        std::unordered_map<cudaGraphExec_t, GpuGraphExec> graphs;
+    } owned_;
 };
 
 }  // namespace strata::core

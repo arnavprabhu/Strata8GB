@@ -1,0 +1,208 @@
+{
+ "version": 1,
+ "settings": [
+  {
+   "name": "STRATA_AVX2_REG_SCALES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/quant/dispatch.cpp",
+     "line": 30,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6ed44c744f",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "6ed44c744f",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in (requires STRATA_FORK_OPTS=ON): select register-scale AVX2 dot and dot_x4 kernels (engine/src/quant/dispatch.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_MAPPED_RING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 901,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5eb6212f7b",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "5eb6212f7b",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in: map the DFlash2 deferred-rows ring and replay it in contiguous batched runs in catch_up(); falls back to the default 8-row replay if mapping fails (engine/src/core/dflash2.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_MAX_DRAFTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/dflash2_draft_limit.hpp",
+     "line": 15,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:56",
+    "docs/QWEN4_8GB.md:143",
+    "docs/DETAILS.md:1339",
+    "README.md:41"
+   ],
+   "first_commit": "abfd740697",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "27e443e3c5",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_OVERLAP_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/fork/ple_overlap_pf.hpp",
+     "line": 16,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6ed44c744f",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "6ed44c744f",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in (requires STRATA_FORK_OPTS=ON): overlap anchor-token PLE prefetch with the DFlash2 GPU draft pass (engine/include/strata/fork/ple_overlap_pf.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_PARTIAL_HIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/fork/ple_partial_hit.cpp",
+     "line": 12,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6ed44c744f",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "6ed44c744f",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in (requires STRATA_FORK_OPTS=ON): reuse matching prefetched PLE slots on partial-hit PleTable::gather_batch (engine/src/fork/ple_partial_hit.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_TOKEN_MADVISE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/ngram.cpp",
+     "line": 334,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c376c45c04",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "c376c45c04",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "",
+   "note": "opt-in: MADV_WILLNEED for a single token's 16 PLE rows (prefetch_rows/issue/gather, mmap/ram table) on POSIX; unmeasured, off by default (engine/src/kernels/ngram.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  }
+ ]
+}
