@@ -32,6 +32,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import concurrent.futures
 import contextlib
 import collections
 import base64
@@ -7317,40 +7318,78 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                               "chars": 0, "truncated": False, "ms": 0}
             break
         rounds += 1
-        results = []
+        routes = hub.routes()
         for c in calls:
-            s, tool = hub.routes().get(c.name, (None, c.name))
+            s, tool = routes.get(c.name, (None, c.name))
             yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
                           "tool": tool, "arguments": c.arguments, "round": rounds}
-            # The call runs on a thread while this generator keeps yielding heartbeats: they reach the client as
-            # keep-alives, which is how a client that went away (the web app's Stop) is noticed during a slow tool.
-            box = {}
+        results = [None] * len(calls)
+        completed = 0
+        cancelled = cancel.is_set()
+        if not cancelled:
+            # Calls run concurrently on a bounded pool while this generator keeps yielding heartbeats: they reach the
+            # client as keep-alives, which is how a client that went away (the web app's Stop) is noticed during slow
+            # tools.  Results stream out as each finishes, while `results[idx]` preserves the original `calls` order.
+            max_concurrency = max(1, int(hub.settings.get("max_concurrency") or 8))
+            done_queue = queue.Queue()
 
-            def work(c=c, box=box):
+            def work(index, call):
+                box = {}
+                if cancel.is_set():
+                    box["cancelled"] = True
+                    done_queue.put((index, box))
+                    return
                 try:
-                    box["r"] = hub.call(c.name, c.arguments, cancel)
+                    box["r"] = hub.call(call.name, call.arguments, cancel)
                 except McpCancelled:
                     box["cancelled"] = True
-            worker = threading.Thread(target=work, daemon=True)
-            worker.start()
+                finally:
+                    done_queue.put((index, box))
+
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(calls), max_concurrency),
+                thread_name_prefix="mcp-tool",
+            )
             try:
-                while worker.is_alive():
-                    worker.join(1.0)
-                    if worker.is_alive():
+                for idx, c in enumerate(calls):
+                    executor.submit(work, idx, c)
+                remaining = len(calls)
+                while remaining > 0:
+                    if cancel.is_set():
+                        cancelled = True
+                        break
+                    try:
+                        idx, box = done_queue.get(timeout=1.0)
+                    except queue.Empty:
+                        if cancel.is_set():
+                            cancelled = True
+                            break
                         yield "ping", None
+                        continue
+                    remaining -= 1
+                    if "r" not in box:
+                        cancelled = True
+                        break
+                    c = calls[idx]
+                    r = box["r"]
+                    print(f"[strata] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
+                          f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
+                    results[idx] = r.get("model_content", r["text"]) if svc.has_vision() else r["text"]
+                    completed += 1
+                    yield "mcp", {"event": "result", "id": c.id,
+                                  **({"images": r["images"], "vision": svc.has_vision()} if r.get("images") else {}),
+                                  **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
             except GeneratorExit:
-                cancel.set()                             # the client is gone: stop the tool too
+                cancel.set()                             # the client is gone: stop the tools too
+                cancelled = True
                 raise
-            if "r" not in box:
-                break
-            r = box["r"]
-            print(f"[strata] tool {c.name}: {'ok' if r['ok'] else 'error'}, {r['chars']:,} characters in "
-                  f"{r['ms'] / 1000:.1f} s{' (truncated for the model)' if r['truncated'] else ''}", flush=True)
-            results.append(r.get("model_content", r["text"]) if svc.has_vision() else r["text"])
-            yield "mcp", {"event": "result", "id": c.id,
-                          **({"images": r["images"], "vision": svc.has_vision()} if r.get("images") else {}),
-                          **{k: r[k] for k in ("ok", "text", "chars", "truncated", "ms")}}
-        if cancel.is_set() or len(results) < len(calls):
+            finally:
+                if cancelled or cancel.is_set():
+                    cancel.set()
+                    executor.shutdown(wait=False, cancel_futures=True)
+                else:
+                    executor.shutdown(wait=True)
+        if cancelled or cancel.is_set() or completed < len(calls):
             done = {**done, "finish": "cancel"}
             break
         messages.append({"role": "assistant", "content": "".join(text).strip(),
