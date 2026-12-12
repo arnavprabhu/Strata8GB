@@ -1,7 +1,8 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createVisualBrowserManager, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
@@ -131,6 +132,93 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
     });
     assert.match(clicked.text, /Clicked!/, 'DOM updated after CDP mouse click on @e1');
     assert.ok(events.some(e => e.cursor?.visible === true && e.cursor?.label?.includes('@e1')));
+  } finally {
+    await manager.close();
+    await new Promise(r => server.close(r));
+  }
+});
+
+test('spawnCdpSession does not pass --remote-allow-origins=* to headless browser', () => {
+  const src = readFileSync(new URL('../server/visual-browser.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /--remote-allow-origins=\*/, 'wildcard remote-allow-origins flag must not be passed to CDP');
+});
+
+test('headless CDP rejects cross-origin WebSocket upgrades with HTTP 403', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const http = await import('node:http');
+  let manager;
+  const server = http.createServer((req, res) => {
+    const m = /^\/api\/visual-browser\/stage\/([a-f0-9]+)$/.exec(req.url.split('?')[0]);
+    if (m && manager) {
+      const page = manager.getStagePage(m[1]);
+      if (page) {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(page.html);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  manager = createVisualBrowserManager({
+    hostPort: () => port,
+    animationDelayMs: 10,
+    sweepOnInit: false,
+  });
+
+  const beforeDirs = new Set(readdirSync(tmpdir()).filter(n => n.startsWith('strata-vbrowser-')));
+
+  try {
+    await executeVisualBrowserTool(manager, {
+      sessionId: 's_test_vb_origin',
+      name: 'browser_open',
+      args: { html: '<!doctype html><html><body><h1>Origin Test</h1></body></html>', title: 'Origin Test' },
+    });
+
+    const newDirs = readdirSync(tmpdir()).filter(n => n.startsWith('strata-vbrowser-') && !beforeDirs.has(n));
+    let wsUrl = null;
+    for (const dir of newDirs) {
+      wsUrl = readDevToolsPortFile(join(tmpdir(), dir));
+      if (wsUrl) break;
+    }
+    assert.ok(wsUrl, 'expected DevToolsActivePort to expose the CDP WebSocket URL');
+
+    const parsed = new URL(wsUrl);
+    const statusCode = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        path: parsed.pathname,
+        method: 'GET',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+          Origin: 'https://untrusted.example',
+        },
+      });
+      req.on('upgrade', (_res, socket) => {
+        socket.destroy();
+        reject(new Error('Expected cross-origin CDP WebSocket upgrade to be rejected, but received HTTP 101'));
+      });
+      req.on('response', res => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    assert.equal(statusCode, 403, 'foreign Origin header must be rejected with HTTP 403 Forbidden');
   } finally {
     await manager.close();
     await new Promise(r => server.close(r));

@@ -1928,12 +1928,13 @@ class OutputParser:
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._reset_scan()
+        self._reset_rcall()
 
     @property
     def clean(self) -> bool:
         """Nothing is held back: a clean point to stop the thinking at (a parser that rewrites the model's text also counts
         what it holds; #4686: so does a call body moved out of the buffer while it streams)."""
-        return not self.buf and not self._held and not self._scan_parts
+        return not self.buf and not self._held and not self._scan_parts and not self._rcall_parts
 
     def _ok_at(self, p: int) -> bool:
         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
@@ -2232,9 +2233,68 @@ class OutputParser:
         self.pending = []
         return out
 
+    def _reset_rcall(self):
+        self._rcall_call_end_checked = 0
+        self._rcall_func_end_checked = 0
+        self._rcall_think_checked = 0
+        self._rcall_func_end = -1
+        self._rcall_parts: list[str] = []
+        self._rcall_prefix_len = 0
+
+    def _restore_rcall_body(self) -> None:
+        """Put compacted reasoning-call text back before a structural walk, overflow, or finish."""
+        if not self._rcall_parts:
+            return
+        prefix = "".join(self._rcall_parts)
+        shift = len(prefix)
+        self.buf = prefix + self.buf
+        if self._rcall_call_end_checked >= 0:
+            self._rcall_call_end_checked += shift
+        if self._rcall_func_end_checked >= 0:
+            self._rcall_func_end_checked += shift
+        if self._rcall_think_checked >= 0:
+            self._rcall_think_checked += shift
+        self._rcall_parts.clear()
+        self._rcall_prefix_len = 0
+
+    def _compact_rcall_body(self) -> None:
+        """Move scanned reasoning-call prefix out of self.buf while keeping tag overlap and lookback."""
+        keep = max(_PREFIX_LOOKBACK, len(CALL_END), len(FUNC_END), len(THINK_END))
+        cut = len(self.buf) - keep
+        if self._rcall_func_end >= 0:
+            lead = 0 if self.rbare else len(CALL_START)
+            cut = min(cut, lead + self._rcall_func_end - self._rcall_prefix_len)
+        if cut < 4096:
+            return
+        self._rcall_parts.append(self.buf[:cut])
+        self._rcall_prefix_len += cut
+        self.buf = self.buf[cut:]
+        if self._rcall_call_end_checked >= 0:
+            self._rcall_call_end_checked = max(0, self._rcall_call_end_checked - cut)
+        if self._rcall_func_end_checked >= 0:
+            self._rcall_func_end_checked = max(0, self._rcall_func_end_checked - cut)
+        if self._rcall_think_checked >= 0:
+            self._rcall_think_checked = max(0, self._rcall_think_checked - cut)
+
+    def _clamp_cursors(self, pos: int) -> None:
+        """Keep incremental scan cursors at or before a buffer rewrite/hold point."""
+        if self._call_end_checked > pos:
+            self._call_end_checked = pos
+        if self._function_end_checked > pos:
+            self._function_end_checked = pos
+        if self._raw_checked > pos:
+            self._raw_checked = pos
+        if self._rcall_call_end_checked > pos:
+            self._rcall_call_end_checked = pos
+        if self._rcall_func_end_checked > pos:
+            self._rcall_func_end_checked = pos
+        if self._rcall_think_checked > pos:
+            self._rcall_think_checked = pos
+
     def _reset_scan(self):
         self._call_end_checked = 0   # closing-tag search progress for the current wrapped call
         self._function_end_checked = 0
+        self._raw_checked = 0        # closer search progress for the current raw parameter
         self._scan_parts = []        # consumed call body, kept in chunks until the final call needs the whole text
         self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
         self.ss = "name"             # name -> between -> str|raw -> ... -> function_done -> done
@@ -2264,16 +2324,22 @@ class OutputParser:
             self._call_end_checked += shift
         if self._function_end_checked >= 0:
             self._function_end_checked += shift
+        if self._raw_checked >= 0:
+            self._raw_checked += shift
         self._scan_parts.clear()
 
     def _compact_scan_body(self) -> None:
         """Move streamed, consumed call text out of the string that grows on every token."""
-        cut = self.sp
-        if self.ss == "str" and self.sval_started:
-            # the open string value is walked from its start (param_end over buf[svstart:]) each time a closer may have arrived: its text stays in
-            # self.buf, so only what lies before it can move out (cutting at sp left svstart negative: buf[svstart:] then read the end of the
-            # buffer, and the value's </parameter> was not seen once the scan position passed 4096)
-            cut = min(cut, self.svstart)
+        if self._call_end_checked < 0 or self._function_end_checked < 0:
+            return
+        keep = max(_PREFIX_LOOKBACK, len(CALL_END), len(FUNC_END), len(PARAM_END), len(self.scloser or ""))
+        if self.ss == "raw":
+            if self._raw_checked < 0:
+                cut = min(self.sp, len(self.buf) - keep)
+            else:
+                cut = min(self._raw_checked, len(self.buf)) - keep
+        else:
+            cut = min(self.sp, len(self.buf) - keep)
         if cut < 4096:
             return
         self._scan_parts.append(self.buf[:cut])
@@ -2285,6 +2351,8 @@ class OutputParser:
             self._call_end_checked = max(0, self._call_end_checked - cut)
         if self._function_end_checked >= 0:
             self._function_end_checked = max(0, self._function_end_checked - cut)
+        if self._raw_checked >= 0:
+            self._raw_checked = max(0, self._raw_checked - cut)
 
     def _function_end(self) -> int:
         """Run the full function walk only when newly appended text contains a possible closer."""
@@ -2336,6 +2404,37 @@ class OutputParser:
             if s:
                 out.append(Event("tool_args", s, call=self.scall))
         while True:
+            if self.ss == "raw":
+                closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
+                if self._raw_checked >= 0 and not self._final:
+                    if not any(self.buf.find(c, max(0, self.sp, self._raw_checked - len(c) + 1)) >= 0 for c in closers):
+                        self._raw_checked = len(self.buf)
+                        return out
+                if self.sp < 0:
+                    self._restore_scan_body()
+                rest = self.buf[self.sp:]
+                declared = self.sdeclared.get(self.sraw_pname)
+                end = param_end(rest, self._final, name=self.spname,         # the rule of parse_tool_call (#5493)
+                                allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
+                                closer=self.scloser)
+                if end < 0:
+                    self._raw_checked = -1 if end == -2 else len(self.buf)
+                    return out
+                value = rest[:end]
+                if value.startswith("\n"):
+                    value = value[1:]
+                if value.endswith("\n"):
+                    value = value[:-1]
+                v = coerce_value(value, declared) if self.sraw_pname is not None else _SKIP   # the note comes with the final call
+                if v is not _SKIP:
+                    # #5493: held until the call closes, so a parameter the model writes again (anywhere later in the
+                    # call) streams once, with the value the final call has (the later write), not as two JSON keys
+                    self.sheld.pop(self.sraw_pname, None)
+                    self.sheld[self.sraw_pname] = v
+                    self.sset.add(self.sraw_pname)
+                self.sp += end + close_len(rest, end, self.scloser)
+                self.ss = "between"
+                continue
             rest = self.buf[self.sp:]
             if self.ss == "name":
                 a = rest.find("<function=")
@@ -2430,6 +2529,7 @@ class OutputParser:
                         self.ss, self.sval_started = "str", False
                     else:
                         self.ss = "raw"
+                        self._raw_checked = self.sp
                 elif stripped.startswith("</function>"):
                     self.sp += len("</function>")
                     self.ss = "function_done"
@@ -2446,8 +2546,14 @@ class OutputParser:
                     self.svstart = self.sp
                 # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
                 closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
-                end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
-                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
+                if any(c in rest for c in closers):
+                    if self.svstart < 0:
+                        self._restore_scan_body()
+                        rest = self.buf[self.sp:]
+                    end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
+                                    names=self.snames, closer=self.scloser)
+                else:
+                    end = -1
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
                     value = rest[:end]
@@ -2466,27 +2572,6 @@ class OutputParser:
                     args(json.dumps(rest[:safe], ensure_ascii=False)[1:-1])
                     self.sp += safe
                 return out
-            elif self.ss == "raw":
-                declared = self.sdeclared.get(self.sraw_pname)
-                end = param_end(rest, self._final, name=self.spname,         # the rule of parse_tool_call (#5493)
-                                allow_reopen=(declared is None or _declares(declared, "string")), names=self.snames,
-                                closer=self.scloser)
-                if end < 0:
-                    return out
-                value = rest[:end]
-                if value.startswith("\n"):
-                    value = value[1:]
-                if value.endswith("\n"):
-                    value = value[:-1]
-                v = coerce_value(value, declared) if self.sraw_pname is not None else _SKIP   # the note comes with the final call
-                if v is not _SKIP:
-                    # #5493: held until the call closes, so a parameter the model writes again (anywhere later in the
-                    # call) streams once, with the value the final call has (the later write), not as two JSON keys
-                    self.sheld.pop(self.sraw_pname, None)
-                    self.sheld[self.sraw_pname] = v
-                    self.sset.add(self.sraw_pname)
-                self.sp += end + close_len(rest, end, self.scloser)
-                self.ss = "between"
             else:
                 return out
 
@@ -2499,6 +2584,8 @@ class OutputParser:
         if self.ss == "str":
             tail += '"'
         elif self.ss == "raw" and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
+            if self.sp < 0:
+                self._restore_scan_body()
             self.sheld.pop(self.sraw_pname, None)
             self.sheld[self.sraw_pname] = self.buf[self.sp:].strip("\n")
         held = self.sheld
@@ -2561,6 +2648,7 @@ class OutputParser:
                     held, buf = buf[m.start():], buf[:m.start()]
             if buf != self.buf[start:]:
                 self.buf = self.buf[:start] + buf
+                self._clamp_cursors(start)
         return held
 
     def _opener(self, fresh: int) -> str:
@@ -2590,7 +2678,9 @@ class OutputParser:
                     break
         if tail:
             held, buf = tail, buf[:len(buf) - len(tail)]
-        self.buf = buf
+        if out or tail:
+            self.buf = buf
+            self._clamp_cursors(start)
         return held
 
     def _tool_by_params(self, names: list[str]) -> str | None:
@@ -2618,15 +2708,46 @@ class OutputParser:
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rbare else len(CALL_START)   # #5804: a bare `<function=` call in the reasoning has no wrapper
-                body = self.buf[lead:]
-                end, think = call_end(body, hold=False), body.find(THINK_END)
+                body_start = 0 if self._rcall_parts else lead
+                think = -1
+                t_start = max(body_start, self._rcall_think_checked - len(THINK_END) + 1)
+                t_idx = self.buf.find(THINK_END, t_start)
+                if t_idx >= 0:
+                    think = self._rcall_prefix_len + t_idx - lead
+                else:
+                    self._rcall_think_checked = len(self.buf)
+                end = -1
                 drop = len(CALL_END)
-                f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
-                if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
-                    end, drop = f, 0
+                if not self.rbare:
+                    c_start = max(body_start, self._rcall_call_end_checked - len(CALL_END) + 1)
+                    if self.buf.find(CALL_END, c_start) >= 0:
+                        self._restore_rcall_body()
+                        end = call_end(self.buf[lead:], hold=False)
+                        self._rcall_call_end_checked = -1 if end >= 0 else len(self.buf)
+                    else:
+                        self._rcall_call_end_checked = len(self.buf)
+                f = self._rcall_func_end
+                if f < 0:
+                    f_start = max(0 if self._rcall_parts else lead, self._rcall_func_end_checked - len(FUNC_END) + 1)
+                    if self.buf.find(FUNC_END, f_start) >= 0:
+                        self._restore_rcall_body()
+                        f = function_end(self.buf[lead:])
+                        if f >= 0:
+                            self._rcall_func_end = f
+                            self._rcall_func_end_checked = -1
+                        else:
+                            self._rcall_func_end_checked = len(self.buf)
+                    else:
+                        self._rcall_func_end_checked = len(self.buf)
+                if f >= 0 and not self.rbare and (end < 0 or f < end):
+                    tail = self.buf[lead + f - self._rcall_prefix_len:].lstrip()
+                    if re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", tail):
+                        end, drop = f, 0
                 if self.rbare:
                     end, drop = f, 0                 # ... it ends at its own `</function>`
                 if end >= 0 and (think < 0 or think >= end):
+                    self._restore_rcall_body()
+                    body = self.buf[lead:]
                     call = None
                     try:
                         name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
@@ -2643,17 +2764,24 @@ class OutputParser:
                         out.append(Event("reasoning", self._track(raw)))
                     self.buf = body[end + drop:]
                     self.state, self.rbare = "reasoning", False
+                    self._reset_rcall()
                 elif think >= 0:                     # the thinking ended inside it: it never was a call
+                    self._restore_rcall_body()
+                    body = self.buf[lead:]
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:lead + think])))
                     self.buf = body[think:]
                     self.state, self.rbare = "reasoning", False
-                elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                    self._reset_rcall()
+                elif self._rcall_prefix_len + len(self.buf) - lead > RCALL_MAX:  # a tag in the prose that never closes: stop holding the thinking back
+                    self._restore_rcall_body()
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
                     self.state, self.rbare = "reasoning", False
+                    self._reset_rcall()
                 else:
+                    self._compact_rcall_body()
                     return out
             elif self.state == "reasoning":
                 if self.pending:
@@ -2668,10 +2796,12 @@ class OutputParser:
                     bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                     if self.buf.startswith(CALL_START):
                         self.state = "rcall"
+                        self._reset_rcall()
                     elif bare is not None and bare[0] == 0:          # #5804: a bare `<function=` call after a call
                         if not bare[1]:
                             return out
                         self.state, self.rbare = "rcall", True
+                        self._reset_rcall()
                     elif self.buf.startswith(THINK_END):
                         out += self._release(True)
                     elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
@@ -2691,6 +2821,7 @@ class OutputParser:
                     if not bare[1]:                  # the name has not arrived: held
                         return out
                     self.state, self.rbare = "rcall", True
+                    self._reset_rcall()
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
@@ -2698,6 +2829,7 @@ class OutputParser:
                     if self._opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
+                        self._reset_rcall()
                     else:                            # mid-sentence, in a fence or in inline code: a quote
                         out.append(Event("reasoning", self._track(CALL_START)))
                         self.buf = self.buf[tool + len(CALL_START):]
@@ -3022,6 +3154,7 @@ class OutputParser:
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
         self._restore_scan_body()               # #4686: the call body moved out while it streamed comes back first
+        self._restore_rcall_body()
         if self._held:
             self.buf, self._held = self.buf + self._held, ""
         if self.buf and self.state in ("call", "rcall", "invoke"):
@@ -3029,6 +3162,7 @@ class OutputParser:
             out += self.feed("")
         # The final feed may compact a still-incomplete streamed call again.
         self._restore_scan_body()
+        self._restore_rcall_body()
         if self.state == "rcall" and reason in (None, "stop"):
             # #4427: a call in the reasoning whose `</function>` is the end of the output (the `</tool_call>` left out)
             # is as whole as one in the answer: it waits for the turn's end like the others
@@ -3042,6 +3176,7 @@ class OutputParser:
                     call.name = name
                     self.pending.append([self.buf, call])
                     self.buf, self.state, self.rbare = "", "reasoning", False
+                    self._reset_rcall()
                 except ValueError:
                     pass
         if self.pending:
@@ -3081,6 +3216,8 @@ class OutputParser:
             text = CALL_START + self.buf if self.state in ("call", "json", "invoke") and not self.bare else self.buf
             out.append(Event(kind, text))
             self.buf = ""
+            if self.state == "rcall":
+                self._reset_rcall()
         return out
 
     def _finish_call(self, body: str) -> list[Event]:
