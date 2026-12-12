@@ -21,6 +21,7 @@
 
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -241,8 +242,7 @@ private:
     dpct::experimental::command_graph_exec_ptr prefill_dev_exec_[9] = {};
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
-    dpct::queue_ptr side_ =
-        &dpct::get_in_order_queue(); // the shared expert's branch of the draft
+    dpct::queue_ptr side_ = nullptr; // the shared expert's branch of the draft
                                      // graphs (CUDA)
     dpct::event_ptr sh_fork_ = nullptr, sh_join_ = nullptr;
     dpct::experimental::command_graph_exec_ptr round_exec_[9] = {};
@@ -297,6 +297,49 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+
+    // Move-only RAII owners declared in reverse teardown order:
+    // graphs -> events -> buffers -> queues (destroyed last so USM frees have a live queue).
+    struct Owned {
+        GpuStream cs;
+        GpuStream side;
+
+        DeviceBuffer<int32_t> pf_dev;
+        DeviceBuffer<uint8_t> dense4;
+        DeviceBuffer<strata::kernels::SamplerParams> cparams;
+        DeviceBuffer<int32_t> cring;
+        DeviceBuffer<int32_t> dinv;
+        DeviceBuffer<void> cscratch;
+        DeviceBuffer<uint8_t> dense;
+        DeviceBuffer<uint8_t> experts;
+        DeviceBuffer<void> state_arena;
+        DeviceBuffer<void> arena;
+        DeviceBuffer<float> head_logits;
+        DeviceBuffer<uint8_t> dhead;
+        DeviceBuffer<int32_t> dvocab;
+
+        PolledHostBuffer<strata::kernels::SamplerParams> h_cparams;
+        PolledHostBuffer<int32_t> h_chist;
+        PolledHostBuffer<int32_t> h_tok;
+        PolledHostBuffer<int32_t> h_step;
+        PolledHostBuffer<int32_t> h_pos;
+        PolledHostBuffer<int32_t> h_row;
+        PolledHostBuffer<int32_t> h_out;
+        PolledHostBuffer<float> h_prob;
+        PolledHostBuffer<int32_t> h_force;
+
+        GpuEvent sh_fork;
+        GpuEvent sh_join;
+        GpuEvent ev_chain;
+        GpuEvent ev_step[8];
+
+        GpuGraphExec prefill_exec[9];
+        GpuGraphExec prefill_dev_exec[9];
+        GpuGraphExec round_exec[9];
+        GpuGraphExec step_exec[9];
+        GpuGraphExec round_exec_c[9];
+        GpuGraphExec step_exec_c[9];
+    } owned_;
 };
 
 }  // namespace strata::core
