@@ -138,3 +138,34 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
 - Re-benchmarking the freshly rebased `0.1.76` binary from `main` (which also includes upstream `0.1.76` changes such as `STRATA_UBTREE` and `sm_86`/`sm_89` kernels) against the measured `0.1.75.0` binary is still pending.
+
+---
+
+## Fork GitHub Actions Policy
+
+All 13 upstream workflow files under `.github/workflows/` are kept unmodified from upstream `Niko1221/Strata` so upstream merges and rebases apply cleanly with zero workflow conflicts and local validation (`python3 tools/check --only docs` and workflow unit tests) passes.
+
+Workflow execution on this fork is controlled in **GitHub Actions repository settings** rather than by editing or deleting `.github/workflows/*.yml`:
+
+- **Enabled (core CI gates on `main` and pull requests):**
+  - `check.yml` — fast CPU, Python, and host checks (`tools/check`)
+  - `docs.yml` — documentation link, manifest, capability table, and settings checks
+  - `backends.yml` — CUDA, HIP, SYCL, and Metal compile checks
+  - `snapshot.yml` — config snapshot verification (`terminal/tests/snapshot`)
+- **Disabled in GitHub Actions settings (upstream triage and self-hosted hardware):**
+  - `intake.yml` — upstream issue/PR intake bot and scheduled triage sweep
+  - `reopen.yml` — upstream `/reopen` bot workflow
+  - `title-area.yml` — upstream issue/PR title-area gate
+  - `intel-runner.yml` — self-hosted Intel hardware runner (`[self-hosted, Linux, X64, Intel]`)
+- **Manual-only / path-scoped upstream workflows (kept unmodified):**
+  - `docker-images.yml` — manual `workflow_dispatch` only (`push` defaults to `false`)
+  - `metal-build.yml`, `scripts-test.yml`, `terminal-minimal-server.yml`, `terminal-portable-monitor.yml` — path-scoped upstream checks
+
+To apply the disabled list in GitHub repository settings (**Actions → Select workflow → `...` → Disable workflow**) or via GitHub CLI:
+
+```bash
+gh workflow disable intake.yml
+gh workflow disable reopen.yml
+gh workflow disable title-area.yml
+gh workflow disable intel-runner.yml
+```
