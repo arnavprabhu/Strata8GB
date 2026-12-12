@@ -12,6 +12,7 @@ from strata_control import own_path_fit as F
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT.parent / "engine" / "src" / "qwen35" / "q36_engine.cu"
+POLICY = ROOT.parent / "engine" / "include" / "strata" / "qwen35" / "memory_policy.hpp"
 Q4 = F.inputs("qwen3.6-35b-a3b", "UD-Q4_K_XL")
 Q6 = F.inputs("qwen3.6-35b-a3b", "UD-Q6_K_XL")
 
@@ -26,11 +27,29 @@ class PerToken(unittest.TestCase):
 
     def test_the_figure_follows_the_engines_allocations(self):
         src = ENGINE.read_text(encoding="utf-8")
-        # the session's K and V per attention layer and for the MTP block (4 calls at kvn = n_head_kv x ctx x head_dim elements)
-        self.assertIn("const size_t kvn = (size_t) g.n_head_kv * ctx * g.head_dim;", src)
-        self.assertEqual(len(re.findall(r"ss\.[kv]c\.push_back\(kv_alloc\(kvn, \(size_t\) g\.head_dim\)\)", src)), 4)
-        # one fp16 copy of K and V at the full context
-        self.assertEqual(len(re.findall(r"[kv]16 = dalloc_t<__half>\(\(size_t\) g\.n_head_kv \* ctx \* g\.head_dim\)", src)), 2)
+        pol = POLICY.read_text(encoding="utf-8")
+        # the session's K and V: one push_attn per attention layer and one for the MTP block, each a K and a V of vcells cells
+        # per KV head.  vcells is the full context on the default path; only --kv-resident (opt-in) keeps fewer cells on the card,
+        # so the figure is the most that path can take.
+        self.assertIn("const size_t vcells = (size_t) (kv_stream_on ? kv_vram_cells : ctx);", src)
+        self.assertEqual(len(re.findall(r"ss\.([kv])c\.push_back\(kv_alloc_vram\(HKV, vcells, HD, (?:false|true)\)\)", src)), 2)
+        self.assertRegex(src, r"if \(L\.attn\) \{\s*push_attn\(\);")
+        self.assertIn("if (m->has_mtp) push_attn();", src)
+        self.assertEqual(src.count("push_attn();"), 2)
+        # the default --kv is fp32 and goes through dalloc (n_head_kv x cells x head_dim floats) with no scale buffers
+        self.assertIn("int kv_mode = KV_FP32;", src)
+        self.assertIn("if (kv_mode == KV_FP32) return dalloc(n_head_kv * cells * head_dim);", src)
+        for fn in ("kv_k_row_bytes", "kv_v_row_bytes"):
+            body = pol[pol.index("inline size_t " + fn + "("):]
+            self.assertIn("case KV_FP32: return head_dim * 4;", body[:body.index("}\n}")])
+        for fn in ("kv_k_scale_bytes", "kv_v_scale_bytes"):
+            body = pol[pol.index("inline size_t " + fn + "("):]
+            body = body[:body.index("}\n}")]
+            self.assertNotIn("KV_FP32", body)
+            self.assertIn("default:      return 0;", body)
+        # one fp16 copy of K and V at the full context (the streamed tile only under --kv-resident)
+        self.assertIn("const size_t k16_cells = (size_t) (kv_stream_on ? kv_tile_cells : ctx);", src)
+        self.assertEqual(len(re.findall(r"[kv]16 = dalloc_t<__half>\(\(size_t\) g\.n_head_kv \* k16_cells \* g\.head_dim\)", src)), 2)
 
     def test_inputs_for_the_sizes_and_nothing_for_other_models(self):
         self.assertEqual(Q4, {"bytes_per_token": 47104, "fixed_gb": round(8.55 + 1256 / 1024 + 0.07e9 / 2 ** 30, 4)})

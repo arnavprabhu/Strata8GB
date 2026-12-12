@@ -18,7 +18,9 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/pin_budget.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -36,6 +38,8 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/context_fit.hpp"
 #include "strata/qwen35/engine.hpp"
+#include "strata/qwen35/host_pin.hpp"
+#include "strata/qwen35/memory_policy.hpp"
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
@@ -92,32 +96,38 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 constexpr int kThreads = 256;
-// ---- --kv: the width of the K / V cache.  fp32 is the engine's own (the default, byte-identical); fp16 halves it;
-// fp8 (int8) quarters it with one float scale per (KV head, cell); fp4 (q4_0) gives 4-bit values in 32-value blocks
-// with one fp16 scale each.  The width is fixed at the first allocation, so it is a start-time decision.
-//
-// fp4 is 4-bit codes AFTER a 256-point Hadamard rotation, always - there is no unrotated fp4 to select.  Unrotated,
-// one outlier K channel sets its 32-value block's scale and the other 31 values round to zero, which this model's
-// K channels make a correctness problem rather than a rounding one.  The rotation spreads a head's outliers over
-// all 256 dimensions before the codes are rounded.  It is orthonormal, so norms and dot products are unchanged:
-// <Hq, Hk> = <q, k>, and the output, a mix of rotated V, is rotated back with the same transform.
-enum KvMode { KV_FP32 = 0, KV_FP16 = 1, KV_INT8 = 2, KV_Q4 = 3 };
-inline const char* kv_name(int m) {
-    return m == KV_FP32 ? "fp32" : m == KV_FP16 ? "fp16" : m == KV_INT8 ? "fp8 (int8)" : "fp4 (q4_0, rotated)";
+// ---- --kv: the width of the K / V cache (strata/qwen35/memory_policy.hpp).  fp32 is the engine's own (default,
+// byte-identical); fp16 halves it; fp8 (int8) quarters it with one float scale per (KV head, cell); k8v4 keeps K in
+// int8 (per-cell fp32 scale) and V in 256-point Hadamard-rotated q4_0 (per-32 fp16 scale); fp4 rotates both K and V.
+using strata::qwen35::KvMode;
+using strata::qwen35::KV_FP32;
+using strata::qwen35::KV_FP16;
+using strata::qwen35::KV_INT8;
+using strata::qwen35::KV_Q4;
+using strata::qwen35::KV_K8V4;
+using strata::qwen35::kv_name;
+using strata::qwen35::kv_k_row_bytes;
+using strata::qwen35::kv_v_row_bytes;
+using strata::qwen35::kv_k_scale_bytes;
+using strata::qwen35::kv_v_scale_bytes;
+using strata::qwen35::kv_layer_tok_bytes;
+using strata::qwen35::kv_tok_bytes;
+using strata::qwen35::kv_requires_hd256;
+
+/// Guarded pinned allocation for buffers the engine cannot run without; logs pin_exhausted_hint() on failure.
+inline void host_alloc_required(void** p, size_t bytes, unsigned flags, const char* what) {
+    const cudaError_t e = strata::core::host_alloc_guarded(p, bytes, flags);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "strata-q36: %s pinned allocation (%.2f MiB) failed: %s; %s\n",
+                     what, (double) bytes / 1048576.0, cudaGetErrorString(e),
+                     strata::core::pin_exhausted_hint().c_str());
+        std::exit(1);
+    }
 }
-/// Bytes of one KV head's row (one cell) of K or V: 32 / 16 / 8 bits, or 4 bits packed two to a byte.
-inline size_t kv_row_bytes(size_t head_dim, int m) {
-    return m == KV_FP32 ? head_dim * 4 : m == KV_FP16 ? head_dim * 2 : m == KV_INT8 ? head_dim : head_dim / 2;
-}
-/// The extra scale bytes of that row: int8 one float per cell, q4 one fp16 per 32 values, else none.
-inline size_t kv_scale_bytes(size_t head_dim, int m) {
-    return m == KV_INT8 ? 4 : m == KV_Q4 ? (head_dim / 32) * 2 : 0;
-}
-/// K and V of every attention layer, per token: the number the sizing and the start line both use.
-inline size_t kv_tok_bytes(size_t n_head_kv, size_t head_dim, size_t n_attn, int m) {
-    return n_head_kv * (kv_row_bytes(head_dim, m) + kv_scale_bytes(head_dim, m)) * 2 * n_attn;
-}
-constexpr int kChunkCells = 256;   // attention split-K chunk
+
+using strata::qwen35::alloc_aligned_host;   // page-aligned, so per-layer pin_register() slices are page aligned
+
+constexpr int kChunkCells = strata::qwen35::kKvChunkCells;   // attention split-K chunk
 constexpr int kConvTile = 16;     // tokens per block of the prompt conv (k_conv_seq tile mode)
 
 // ------------------------------------------------------------------------------------------------ small kernels
@@ -352,8 +362,9 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H;
-        kc[((size_t) kh * ctx + pos) * HD + i] = v;
-        vc[((size_t) kh * ctx + pos) * HD + i] = vx[((size_t) t * HKV + kh) * HD + i];
+        const int wpos = pos >= ctx ? pos % ctx : pos;
+        kc[((size_t) kh * ctx + wpos) * HD + i] = v;
+        vc[((size_t) kh * ctx + wpos) * HD + i] = vx[((size_t) t * HKV + kh) * HD + i];
     }
 }
 
@@ -396,7 +407,8 @@ __global__ void k_attn_prep_h(const float* qg, const float* kx, const float* vx,
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H;
-        const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
+        const int wpos = pos >= ctx ? pos % ctx : pos;
+        const size_t idx = ((size_t) kh * ctx + wpos) * HD + i;
         kc[idx] = __float2half(v);
         vc[idx] = __float2half(vx[((size_t) t * HKV + kh) * HD + i]);
     }
@@ -443,8 +455,9 @@ __global__ void k_attn_prep_q8(const float* qg, const float* kx, const float* vx
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H;
-        const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
-        const size_t sl = (size_t) kh * ctx + pos;
+        const int wpos = pos >= ctx ? pos % ctx : pos;
+        const size_t idx = ((size_t) kh * ctx + wpos) * HD + i;
+        const size_t sl = (size_t) kh * ctx + wpos;
         const float vv = vx[((size_t) t * HKV + kh) * HD + i];
         float sk = block_max(fabsf(v), sh);
         sk = sk > 0.f ? sk / 127.f : 1.f;
@@ -500,6 +513,7 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
         gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
     } else {
         const int kh = head - H, lane = i & 31;
+        const int wpos = pos >= ctx ? pos % ctx : pos;
         kb[i] = v;
         vb[i] = vx[((size_t) t * HKV + kh) * HD + i];
         // always, for both: unrotated 4-bit codes are not offered.  K and V are rotated here, the query the same
@@ -508,7 +522,7 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
         fwht256_row(vb);
         v = kb[i];
         const float vv = vb[i];
-        const size_t base = (size_t) kh * ctx + pos;
+        const size_t base = (size_t) kh * ctx + wpos;
         float amk = fabsf(v);
         for (int off = 16; off > 0; off >>= 1) amk = fmaxf(amk, __shfl_xor_sync(0xffffffffu, amk, off));
         const float sk = amk > 0.f ? amk / 7.f : 1.f;
@@ -526,14 +540,78 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
     }
 }
 
+/// k_attn_prep with hybrid K8V4 (--kv k8v4): K stored in INT8 with one FP32 scale per (KV head, cell),
+/// V stored in 256-point Hadamard-rotated Q4_0 with one FP16 scale per 32 values.  grid (H + HKV, T), block 256.
+__global__ void k_attn_prep_k8v4(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+                                 float* q, float* gate, int8_t* kc, int8_t* vc, float* ksc, __half* vsc, int H, int HKV,
+                                 int HD, int n_rot, const int32_t* pos0, int ctx, float base, float eps,
+                                 const int32_t* rdelta, const int32_t* mtab, RowSel rs) {
+    __shared__ float sh[kThreads];
+    __shared__ float buf[256], vb[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
+    const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
+    if (rs.kc) {
+        kc = (int8_t*) rs.kc[rs.slot[t]];
+        vc = (int8_t*) rs.vc[rs.slot[t]];
+        ksc = rs.ksc[rs.slot[t]];
+        vsc = (__half*) rs.vsc[rs.slot[t]];
+    }
+    const bool isq = head < H;
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const int rp = mtab ? __ldg(mtab + (size_t) pos * 3 + p % 3) : pos + dl;
+        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else {
+        const int kh = head - H, lane = i & 31;
+        const int wpos = pos >= ctx ? pos % ctx : pos;
+        const size_t cell_idx = (size_t) kh * ctx + wpos;
+        // K: unrotated INT8 with per-cell FP32 scale
+        float sk = block_max(fabsf(v), sh);
+        sk = sk > 0.f ? sk / 127.f : 1.f;
+        kc[cell_idx * (size_t) HD + i] = (int8_t) __float2int_rn(v / sk);
+        if (i == 0) ksc[cell_idx] = sk;
+        // V: 256-point Hadamard-rotated Q4_0 with per-32-value FP16 scale
+        vb[i] = vx[((size_t) t * HKV + kh) * HD + i];
+        fwht256_row(vb);
+        const float vv = vb[i];
+        float amv = fabsf(vv);
+        for (int off = 16; off > 0; off >>= 1) amv = fmaxf(amv, __shfl_xor_sync(0xffffffffu, amv, off));
+        const float sv = amv > 0.f ? amv / 7.f : 1.f;
+        const int qv = max(-8, min(7, __float2int_rn(vv / sv)));
+        const int qvp = __shfl_down_sync(0xffffffffu, qv, 1);
+        if ((lane & 1) == 0) vc[cell_idx * (size_t) (HD / 2) + (size_t) (i >> 1)] = (int8_t) ((qv & 0xF) | ((qvp & 0xF) << 4));
+        if (lane == 0) vsc[cell_idx * (size_t) (HD / 32) + (size_t) (i >> 5)] = __float2half(sv);
+    }
+}
+
 /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
 /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
-/// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
+/// nothing (the merge stops before them).  Optional (c_base, cell_base, ring_mod) support host-streamed cold tiles
+/// and VRAM ring indexing (--kv-resident); all 0 is the original resident path.  grid (n_chunk, n_rows), block 256, HD == 256.
 __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
-                            int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+                            int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs,
+                            int c_base = 0, int cell_base = 0, int ring_mod = 0) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
-    const int c = blockIdx.x, row = blockIdx.y;
+    const int c = c_base + (int) blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
@@ -542,13 +620,14 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     }
     const int p0 = c * kChunkCells;
     if (p0 >= npos) return;
+    const int bp0 = ring_mod > 0 ? (p0 % ring_mod) : (p0 - cell_base);
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
-        const float* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        const float* kp = kc + ((size_t) kvh * ctx + bp0 + j) * HD;
         float a = 0.f;
         for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
         s = a * scale;
@@ -559,7 +638,7 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+    const float* vp = vc + ((size_t) kvh * ctx + bp0) * HD + j;
     for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
@@ -571,10 +650,11 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
 /// k_attn_part with the cache in FP16 (--kv fp16): the reader has to match the store, so the half cells are used where
 /// they lie (no copy back to fp32).
 __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc, const int32_t* pos0, int t0, int H,
-                              int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+                              int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs,
+                              int c_base = 0, int cell_base = 0, int ring_mod = 0) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
-    const int c = blockIdx.x, row = blockIdx.y;
+    const int c = c_base + (int) blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
@@ -583,13 +663,14 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
     }
     const int p0 = c * kChunkCells;
     if (p0 >= npos) return;
+    const int bp0 = ring_mod > 0 ? (p0 % ring_mod) : (p0 - cell_base);
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
-        const __half* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        const __half* kp = kc + ((size_t) kvh * ctx + bp0 + j) * HD;
         float a = 0.f;
         for (int i = 0; i < HD; ++i) a += qs[i] * __half2float(kp[i]);
         s = a * scale;
@@ -600,7 +681,7 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const __half* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+    const __half* vp = vc + ((size_t) kvh * ctx + bp0) * HD + j;
     for (int k = 0; k < n; ++k) acc += sc[k] * __half2float(vp[(size_t) k * HD]);
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
@@ -614,10 +695,11 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
 /// weight (V), so the arithmetic stays float where it matters.
 __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc, const float* ksc, const float* vsc,
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
-                             float* pacc, float* pm, float* pl, RowSel rs) {
+                             float* pacc, float* pm, float* pl, RowSel rs,
+                             int c_base = 0, int cell_base = 0, int ring_mod = 0) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
-    const int c = blockIdx.x, row = blockIdx.y;
+    const int c = c_base + (int) blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
@@ -628,16 +710,17 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
     }
     const int p0 = c * kChunkCells;
     if (p0 >= npos) return;
+    const int bp0 = ring_mod > 0 ? (p0 % ring_mod) : (p0 - cell_base);
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
-        const int8_t* kp = kc + ((size_t) kvh * ctx + p) * HD;
+        const int8_t* kp = kc + ((size_t) kvh * ctx + bp0 + j) * HD;
         float a = 0.f;
         for (int i = 0; i < HD; ++i) a += qs[i] * (float) kp[i];
-        s = a * ksc[(size_t) kvh * ctx + p] * scale;
+        s = a * ksc[(size_t) kvh * ctx + bp0 + j] * scale;
     }
     const float m = block_max(s, sh);
     const float e = p < npos ? expf(s - m) : 0.f;
@@ -645,8 +728,8 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const int8_t* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
-    const float* vs = vsc + (size_t) kvh * ctx + p0;
+    const int8_t* vp = vc + ((size_t) kvh * ctx + bp0) * HD + j;
+    const float* vs = vsc + (size_t) kvh * ctx + bp0;
     for (int k = 0; k < n; ++k) acc += sc[k] * vs[k] * (float) vp[(size_t) k * HD];
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
@@ -659,10 +742,11 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
 /// k_attn_part with the cache in 4 bits (--kv fp4, q4_0 style): one fp16 scale per 32-value block.
 __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
-                             float* pacc, float* pm, float* pl, RowSel rs) {
+                             float* pacc, float* pm, float* pl, RowSel rs,
+                             int c_base = 0, int cell_base = 0, int ring_mod = 0) {
     constexpr int HD = 256;
     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
-    const int c = blockIdx.x, row = blockIdx.y;
+    const int c = c_base + (int) blockIdx.x, row = blockIdx.y;
     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
     if (rs.kc) {
@@ -673,6 +757,7 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
     }
     const int p0 = c * kChunkCells;
     if (p0 >= npos) return;
+    const int bp0 = ring_mod > 0 ? (p0 % ring_mod) : (p0 - cell_base);
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     __syncthreads();
@@ -680,8 +765,8 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
     const int p = p0 + j;
     float s = -INFINITY;
     if (p < npos) {
-        const int8_t* kp = kc + ((size_t) kvh * ctx + p) * (HD / 2);
-        const __half* ksp = ksc + ((size_t) kvh * ctx + p) * (HD / 32);
+        const int8_t* kp = kc + ((size_t) kvh * ctx + bp0 + j) * (HD / 2);
+        const __half* ksp = ksc + ((size_t) kvh * ctx + bp0 + j) * (HD / 32);
         float a = 0.f;
         for (int b = 0; b < HD / 32; ++b) {
             const float bs = __half2float(ksp[b]);
@@ -703,8 +788,8 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
     float acc = 0.f;
-    const int8_t* vp = vc + ((size_t) kvh * ctx + p0) * (HD / 2);
-    const __half* vs = vsc + ((size_t) kvh * ctx + p0) * (HD / 32);
+    const int8_t* vp = vc + ((size_t) kvh * ctx + bp0) * (HD / 2);
+    const __half* vs = vsc + ((size_t) kvh * ctx + bp0) * (HD / 32);
     for (int k = 0; k < n; ++k) {
         const int by = (int) (unsigned char) vp[(size_t) k * (HD / 2) + (j >> 1)];
         int nib = (by >> ((j & 1) * 4)) & 0xF;
@@ -713,6 +798,61 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
     }
     ob[j] = acc;
     fwht256_row(ob);   // back out of the Hadamard basis: the output is a mix of rotated V and H is its own inverse
+    const size_t o = (size_t) row * n_chunk + c;
+    pacc[o * HD + j] = ob[j];
+    if (j == 0) {
+        pm[o] = m;
+        pl[o] = l;
+    }
+}
+
+/// k_attn_part with hybrid K8V4 (--kv k8v4): K in unrotated INT8 (FP32 per-cell scale),
+/// V in Hadamard-rotated Q4_0 (FP16 per-32 scale); output rotated back with fwht256_row.
+__global__ void k_attn_part_k8v4(const float* q, const int8_t* kc, const int8_t* vc, const float* ksc, const __half* vsc,
+                                 const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                                 float* pacc, float* pm, float* pl, RowSel rs,
+                                 int c_base = 0, int cell_base = 0, int ring_mod = 0) {
+    constexpr int HD = 256;
+    __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
+    const int c = c_base + (int) blockIdx.x, row = blockIdx.y;
+    const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+    const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    if (rs.kc) {
+        kc = (const int8_t*) rs.kc[rs.slot[t]];
+        vc = (const int8_t*) rs.vc[rs.slot[t]];
+        ksc = rs.ksc[rs.slot[t]];
+        vsc = (const __half*) rs.vsc[rs.slot[t]];
+    }
+    const int p0 = c * kChunkCells;
+    if (p0 >= npos) return;
+    const int bp0 = ring_mod > 0 ? (p0 % ring_mod) : (p0 - cell_base);
+    const int j = threadIdx.x;
+    qs[j] = q[((size_t) t * H + h) * HD + j];
+    __syncthreads();
+    const int p = p0 + j;
+    float s = -INFINITY;
+    if (p < npos) {
+        const int8_t* kp = kc + ((size_t) kvh * ctx + bp0 + j) * HD;
+        float a = 0.f;
+        for (int i = 0; i < HD; ++i) a += qs[i] * (float) kp[i];
+        s = a * ksc[(size_t) kvh * ctx + bp0 + j] * scale;
+    }
+    const float m = block_max(s, sh);
+    const float e = p < npos ? expf(s - m) : 0.f;
+    sc[j] = e;
+    const float l = block_sum(e, sh);
+    const int n = min(kChunkCells, npos - p0);
+    float acc = 0.f;
+    const int8_t* vp = vc + ((size_t) kvh * ctx + bp0) * (HD / 2);
+    const __half* vs = vsc + ((size_t) kvh * ctx + bp0) * (HD / 32);
+    for (int k = 0; k < n; ++k) {
+        const int by = (int) (unsigned char) vp[(size_t) k * (HD / 2) + (j >> 1)];
+        int nib = (by >> ((j & 1) * 4)) & 0xF;
+        if (nib > 7) nib -= 16;
+        acc += sc[k] * __half2float(vs[(size_t) k * (HD / 32) + (j >> 5)]) * (float) nib;
+    }
+    ob[j] = acc;
+    fwht256_row(ob);   // back out of the Hadamard basis for V
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = ob[j];
     if (j == 0) {
@@ -807,46 +947,65 @@ __global__ void k_merge_cpu(float* parts, const float* cpu, const int32_t* miss,
     if (!miss[e]) return;
     for (int i = threadIdx.x; i < n; i += blockDim.x) parts[(size_t) e * n + i] = cpu[(size_t) e * n + i];
 }
-/// The prompt attention's FP16 operands: cells [0, P) of each KV head's K / V (cache rows ctx apart) into compact
-/// [kvh][P][HD] halves.  grid1(HKV * P * HD).
-__global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV) {
+/// The prompt attention's FP16 operands: cells [cell0, cell0 + P) of each KV head's K / V (cache rows ctx apart)
+/// into compact [kvh][P][HD] halves.  Optional (cell0, ring_mod) support tiled/ring streaming; 0, 0 is the original path.
+__global__ void k_kv_f16(const float* kc, const float* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV,
+                         int cell0 = 0, int ring_mod = 0) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
-    const size_t src = (size_t) kvh * ctx * HD + rest;
+    const int cell = (int) (rest / HD), d = (int) (rest % HD);
+    const int sc = ring_mod > 0 ? ((cell0 + cell) % ring_mod) : (cell0 + cell);
+    const size_t src = ((size_t) kvh * ctx + (size_t) sc) * (size_t) HD + (size_t) d;
     k16[i] = __float2half(kc[src]);
     v16[i] = __float2half(vc[src]);
+}
+/// FP16 cache copy into compact [kvh][P][HD] halves with optional ring wrap (for tiled --kv-resident prefill).
+__global__ void k_kv_h_f16(const __half* kc, const __half* vc, __half* k16, __half* v16, int ctx, int P, int HD, int HKV,
+                           int cell0 = 0, int ring_mod = 0) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) HKV * P * HD) return;
+    const int64_t per = (int64_t) P * HD;
+    const int64_t kvh = i / per, rest = i % per;
+    const int cell = (int) (rest / HD), d = (int) (rest % HD);
+    const int sc = ring_mod > 0 ? ((cell0 + cell) % ring_mod) : (cell0 + cell);
+    const size_t src = ((size_t) kvh * ctx + (size_t) sc) * (size_t) HD + (size_t) d;
+    k16[i] = kc[src];
+    v16[i] = vc[src];
 }
 /// k_kv_f16's source with the cache in INT8 (--kv int8): compact [kvh][P][HD] halves, dequantised on the way (the
 /// prompt attention keeps its FP16 operands, so only this copy knows the width).
 __global__ void k_kv_i8_f16(const int8_t* kc, const int8_t* vc, const float* ksc, const float* vsc, __half* k16,
-                            __half* v16, int ctx, int P, int HD, int HKV) {
+                            __half* v16, int ctx, int P, int HD, int HKV, int cell0 = 0, int ring_mod = 0) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
     const int64_t kvh = i / per, rest = i % per;
-    const size_t src = (size_t) kvh * ctx * HD + rest;
-    const size_t sl = (size_t) kvh * ctx + (size_t) (rest / HD);
+    const int cell = (int) (rest / HD), d = (int) (rest % HD);
+    const int sc = ring_mod > 0 ? ((cell0 + cell) % ring_mod) : (cell0 + cell);
+    const size_t src = ((size_t) kvh * ctx + (size_t) sc) * (size_t) HD + (size_t) d;
+    const size_t sl = (size_t) kvh * ctx + (size_t) sc;
     k16[i] = __float2half((float) kc[src] * ksc[sl]);
     v16[i] = __float2half((float) vc[src] * vsc[sl]);
 }
 /// k_kv_f16's source with the cache in 4 bits (--kv fp4): compact [kvh][P][HD] halves, dequantised on the way.
 __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc, __half* k16,
-                            __half* v16, int ctx, int P, int HD, int HKV) {
+                            __half* v16, int ctx, int P, int HD, int HKV, int cell0 = 0, int ring_mod = 0) {
     // one block per (KV head, cell): the codes are dequantised into shared, rotated back out of the Hadamard basis
     // the store put them in, and written out.  The prompt path's GEMMs then see plain unrotated operands.
     __shared__ float kb[256], vb[256];
     if (HD != 256) return;                       // the rotation is 256 points (the q36 geometry's head_dim)
     const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
     const int d = (int) threadIdx.x;
-    const size_t src = ((size_t) kvh * ctx + (size_t) cell) * (size_t) HD;
+    const int sc = ring_mod > 0 ? ((cell0 + cell) % ring_mod) : (cell0 + cell);
+    const size_t src = ((size_t) kvh * ctx + (size_t) sc) * (size_t) HD;
     const int kby = (int) (unsigned char) kc[src / 2 + (size_t) (d >> 1)];
     const int vby = (int) (unsigned char) vc[src / 2 + (size_t) (d >> 1)];
     int kn = (kby >> ((d & 1) * 4)) & 0xF, vn = (vby >> ((d & 1) * 4)) & 0xF;
     if (kn > 7) kn -= 16;
     if (vn > 7) vn -= 16;
-    const size_t sl = ((size_t) kvh * ctx + (size_t) cell) * (size_t) (HD / 32) + (size_t) (d >> 5);
+    const size_t sl = ((size_t) kvh * ctx + (size_t) sc) * (size_t) (HD / 32) + (size_t) (d >> 5);
     kb[d] = (float) kn * __half2float(ksc[sl]);
     vb[d] = (float) vn * __half2float(vsc[sl]);
     fwht256_row(kb);
@@ -854,6 +1013,76 @@ __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ks
     const int64_t o = ((int64_t) kvh * P + cell) * HD + d;
     k16[o] = __float2half(kb[d]);
     v16[o] = __float2half(vb[d]);
+}
+/// k_kv_f16's source with hybrid K8V4 (--kv k8v4): K dequantised from INT8 (unrotated), V dequantised from rotated Q4_0
+/// and inverse-Hadamard-rotated back into [kvh][P][HD] halves.  grid (HKV * P), block 256.
+__global__ void k_kv_k8v4_f16(const int8_t* kc, const int8_t* vc, const float* ksc, const __half* vsc, __half* k16,
+                              __half* v16, int ctx, int P, int HD, int HKV, int cell0 = 0, int ring_mod = 0) {
+    __shared__ float vb[256];
+    if (HD != 256) return;
+    const int cell = (int) (blockIdx.x % P), kvh = (int) (blockIdx.x / P);
+    const int d = (int) threadIdx.x;
+    const int sc = ring_mod > 0 ? ((cell0 + cell) % ring_mod) : (cell0 + cell);
+    const size_t cell_idx = (size_t) kvh * ctx + (size_t) sc;
+    const float kv = (float) kc[cell_idx * (size_t) HD + (size_t) d] * ksc[cell_idx];
+    const int vby = (int) (unsigned char) vc[cell_idx * (size_t) (HD / 2) + (size_t) (d >> 1)];
+    int vn = (vby >> ((d & 1) * 4)) & 0xF;
+    if (vn > 7) vn -= 16;
+    const size_t vsl = cell_idx * (size_t) (HD / 32) + (size_t) (d >> 5);
+    vb[d] = (float) vn * __half2float(vsc[vsl]);
+    fwht256_row(vb);
+    const int64_t o = ((int64_t) kvh * P + cell) * HD + d;
+    k16[o] = __float2half(kv);
+    v16[o] = __float2half(vb[d]);
+}
+/// Tiled prompt causal softmax with online log-sum-exp update (--kv-resident):
+/// processes key tile [tile_start, tile_start + tile_len), updates running tile_m / tile_l for each query row
+/// (t0 + t, h), rescales prior unnormalized accumulator `att` by exp(m_old - m_new) when tile_start > 0, and writes
+/// unnormalized FP16 weights exp(s * scale - m_new) into S16 so the following V GEMM accumulates with beta = 1.
+/// grid (nt, H), block 256 (HD == 256).
+__global__ void k_attn_tile_softmax16(const float* S, __half* S16, float* att, float* tile_m, float* tile_l,
+                                      int ld, int nt, int t0, int H, int HD, int tile_start, int tile_len,
+                                      int pos0_t0, float scale) {
+    __shared__ float sh[kThreads];
+    const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    const float* row = S + ((size_t) h * nt + t) * ld;
+    __half* out = S16 + ((size_t) h * nt + t) * ld;
+    const int qpos = pos0_t0 + t;
+    const int n_valid = min(tile_len, max(0, qpos - tile_start + 1));
+    const size_t ml_idx = (size_t) (t0 + t) * H + h;
+    if (n_valid <= 0) {
+        for (int p = tid; p < tile_len; p += blockDim.x) out[p] = __float2half(0.f);
+        return;
+    }
+    float mx = -INFINITY;
+    for (int p = tid; p < n_valid; p += blockDim.x) mx = fmaxf(mx, row[p] * scale);
+    mx = block_max(mx, sh);
+    float m_new = mx;
+    float alpha_prev = 0.f;
+    if (tile_start > 0) {
+        const float m_old = tile_m[ml_idx];
+        m_new = fmaxf(m_old, mx);
+        alpha_prev = expf(m_old - m_new);
+        for (int d = tid; d < HD; d += blockDim.x) att[ml_idx * (size_t) HD + d] *= alpha_prev;
+    }
+    float sum = 0.f;
+    for (int p = tid; p < tile_len; p += blockDim.x) {
+        const float e = p < n_valid ? expf(row[p] * scale - m_new) : 0.f;
+        out[p] = __float2half(e);
+        sum += e;
+    }
+    sum = block_sum(sum, sh);
+    if (tid == 0) {
+        tile_m[ml_idx] = m_new;
+        tile_l[ml_idx] = (tile_start > 0 ? tile_l[ml_idx] * alpha_prev : 0.f) + sum;
+    }
+}
+/// Final normalization + output gate after tiled prompt attention: att[row][d] = (att[row][d] / tile_l[row]) * sigm(gate[row][d]).
+__global__ void k_attn_tile_norm_gate(float* att, const float* tile_l, const float* gate, int n_rows, int HD) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_rows * HD) return;
+    const int row = (int) (i / HD);
+    att[i] = (att[i] / tile_l[row]) * sigm(gate[i]);
 }
 /// The prompt's causal softmax: row (h, t) of S (ld floats, P cells) -> softmax(S * scale) over the cells
 /// [0, pos0 + t], 0 past them, as FP16 probabilities (S16, the same row offsets, ld halves).  grid (T, H), block 256.
@@ -1574,7 +1803,15 @@ struct Engine {
     const Model* m = nullptr;
     cudaStream_t st = nullptr;
     int ctx = 32768, tmax = 512;
-    int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / fp4 buy context)
+    int kv_mode = KV_FP32;   // --kv: the K / V caches' width (fp32 default; fp16 / int8 / k8v4 / fp4 buy context)
+    int kv_resident = 0;     // --kv-resident N: newest N cells in VRAM, cold tiles streamed from host RAM (0: off)
+    bool kv_stream_on = false;
+    int kv_vram_cells = 0;   // cells per KV head in VRAM (ctx when !kv_stream_on)
+    int kv_tile_cells = 0;   // cells per streamed tile (bounds k16/v16 scratch when kv_stream_on)
+    void *kv_stg_k[2] = {}, *kv_stg_v[2] = {}, *kv_stg_ks[2] = {}, *kv_stg_vs[2] = {};
+    cudaStream_t kv_cst = nullptr;
+    cudaEvent_t kv_ev_copy[2] = {}, kv_ev_used[2] = {};
+    float *tile_m = nullptr, *tile_l = nullptr;   // [tmax * H] online softmax running max / sum for tiled prefill
     std::string dump_profile;   // --dump-expert-profile PATH: the routing counts as an STRP profile
     // --peer-device N: the second card's expert tier.  q36 keeps its own blob layout, so this is a direct loader - one
     // arena on the peer device and a slot table per layer - never strata::core::PeerExperts, whose ExpertSource
@@ -1635,7 +1872,8 @@ struct Engine {
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // attention partials: att_rows query rows x n_chunk chunks
     std::vector<float*> conv, S, kc, vc;   // per layer; the MTP block's K / V at index n_layers: the CURRENT session's (select)
-    std::vector<float*> ksc, vsc;          // --kv int8 / fp4 only: K / V scales per layer (else null)
+    std::vector<float*> ksc, vsc;          // --kv int8 / k8v4 / fp4 only: K / V scales per layer (else null)
+    std::vector<void*> hkc, hvc, hksc, hvsc;   // --kv-resident: current session's host KV buffers (else empty)
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
@@ -1690,30 +1928,32 @@ struct Engine {
     // run crossed lets a request whose prompt diverges inside the held run resume at the newest checkpoint at or below
     // the divergence (Serve::resume_len), so a rewritten tail costs the tail instead of the whole conversation.
     // STRATA_Q36_CKPT_N=0 disables the feature: nothing is allocated or copied and the old all-or-nothing path stands.
-    /// A pinned host buffer (cudaHostAlloc).  A copy owns its bytes: Sess is copied by value (resize, copy_session).
+    /// A host buffer for GDN checkpoints: tries guarded pinned memory first, falls back to pageable RAM if pinned
+    /// budget is exhausted.  A copy owns its bytes: Sess is copied by value (resize, copy_session).
     struct Pin {
         float* p = nullptr;
         size_t n = 0;   // floats
+        bool pinned = false;
         Pin() = default;
         Pin(const Pin& o) {
             if (o.p) {
                 alloc(o.n);
-                std::memcpy(p, o.p, n * 4);
+                if (p) std::memcpy(p, o.p, n * 4);
             }
         }
         Pin& operator=(const Pin& o) {
             if (this == &o) return *this;
             if (!o.p) { drop(); return *this; }
             if (n != o.n) { drop(); alloc(o.n); }
-            std::memcpy(p, o.p, n * 4);
+            if (p) std::memcpy(p, o.p, n * 4);
             return *this;
         }
-        Pin(Pin&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+        Pin(Pin&& o) noexcept : p(o.p), n(o.n), pinned(o.pinned) { o.p = nullptr; o.n = 0; o.pinned = false; }
         Pin& operator=(Pin&& o) noexcept {
             if (this == &o) return *this;
             drop();
-            p = o.p; n = o.n;
-            o.p = nullptr; o.n = 0;
+            p = o.p; n = o.n; pinned = o.pinned;
+            o.p = nullptr; o.n = 0; o.pinned = false;
             return *this;
         }
         ~Pin() { drop(); }
@@ -1725,14 +1965,42 @@ struct Engine {
         void alloc(size_t floats) {
             if (floats == 0) return;
             void* ptr = nullptr;
-            CK(cudaHostAlloc(&ptr, floats * 4, cudaHostAllocDefault));
+            // optional: a checkpoint never takes the headroom held for the required buffers (host_pin.hpp)
+            const cudaError_t e = strata::qwen35::pin_alloc_optional(&ptr, floats * 4, cudaHostAllocDefault);
+            if (e == cudaSuccess) {
+                p = (float*) ptr;
+                n = floats;
+                pinned = true;
+                return;
+            }
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "strata-q36: GDN checkpoint pinned allocation (%.2f MiB) failed (%s); falling back to "
+                             "pageable host RAM (%s)\n", (double) (floats * 4) / 1048576.0, cudaGetErrorString(e),
+                             strata::core::pin_exhausted_hint().c_str());
+            }
+            ptr = std::malloc(floats * 4);
+            if (!ptr) {
+                std::fprintf(stderr, "strata-q36: WARNING: GDN checkpoint host allocation (%.2f MiB) failed; skipping save\n",
+                             (double) (floats * 4) / 1048576.0);
+                p = nullptr;
+                n = 0;
+                pinned = false;
+                return;
+            }
             p = (float*) ptr;
             n = floats;
+            pinned = false;
         }
         void drop() {
-            if (p) cudaFreeHost(p);
+            if (p) {
+                if (pinned) strata::qwen35::pin_free_tracked(p);   // uncharges the (test) pin budget
+                else std::free(p);
+            }
             p = nullptr;
             n = 0;
+            pinned = false;
         }
     };
     /// One checkpoint: the tokens its state covers, the session's rotary offset there, and every GDN layer's conv bytes
@@ -1751,7 +2019,10 @@ struct Engine {
     size_t ckpt_bytes = 0;             // one checkpoint (0: nothing to save: the feature stays off)
     struct Sess {
         std::vector<float*> conv, S, kc, vc;
-        std::vector<float*> ksc, vsc;       // --kv int8 / fp4: the K / V scales, per layer (null otherwise)
+        std::vector<float*> ksc, vsc;       // --kv int8 / k8v4 / fp4: the K / V scales, per layer (null otherwise)
+        std::vector<void*> hkc, hvc, hksc, hvsc;   // --kv-resident: host KV buffers [HKV][ctx] (null otherwise)
+        std::vector<strata::qwen35::KvRingState> ring;   // --kv-resident: per layer, the host mirror's watermark and
+                                                         // the ring's highest written cell (memory_policy.hpp)
         float* hlast = nullptr;
         int64_t pos = 0;
         int32_t rdelta = 0;                 // rotary offset of the text after the last picture (see k_attn_prep)
@@ -1885,35 +2156,166 @@ struct Engine {
         }
     }
 
-    /// A K / V cache of `n` cells-worth of elements at the chosen width (--kv).  fp32 goes through dalloc, so the
+    /// A K or V cache of `cells` cells per KV head at the chosen width (--kv).  fp32 goes through dalloc, so the
     /// default path allocates exactly what it always did.
-    float* kv_alloc(size_t elems, size_t head_dim) const {
-        if (kv_mode == KV_FP32) return dalloc(elems);
+    float* kv_alloc_vram(size_t n_head_kv, size_t cells, size_t head_dim, bool is_v) const {
+        if (kv_mode == KV_FP32) return dalloc(n_head_kv * cells * head_dim);
         void* p = nullptr;
-        const size_t b = elems / head_dim * kv_row_bytes(head_dim, kv_mode);   // elems = n_head_kv * ctx * head_dim
+        const size_t rb = is_v ? kv_v_row_bytes(head_dim, kv_mode) : kv_k_row_bytes(head_dim, kv_mode);
+        const size_t b = n_head_kv * cells * rb;
         CK(cudaMalloc(&p, b));
         CK(cudaMemset(p, 0, b));
         return (float*) p;
     }
-    /// --kv's scales: one float per (KV head, cell) for int8, one fp16 per 32 values for q4 (null otherwise).
-    float* kv_alloc_scale(size_t n_head_kv, size_t head_dim) const {
-        const size_t b = kv_scale_bytes(head_dim, kv_mode);
-        if (b == 0) return nullptr;
-        return (float*) dalloc_t<char>((size_t) n_head_kv * ctx * b);
+    /// --kv's scales: per-cell float for int8/k8v4-K, per-32 fp16 for q4/k8v4-V (null otherwise).
+    float* kv_alloc_scale(size_t n_head_kv, size_t cells, size_t head_dim, bool is_v) const {
+        const size_t sb = is_v ? kv_v_scale_bytes(head_dim, kv_mode) : kv_k_scale_bytes(head_dim, kv_mode);
+        if (sb == 0) return nullptr;
+        return (float*) dalloc_t<char>(n_head_kv * cells * sb);
+    }
+    /// Host KV allocation for --kv-resident: pinned when the budget has room without spending the headroom held for the
+    /// required buffers (host_pin.hpp), else page-aligned pageable RAM.
+    void* kv_alloc_host(size_t bytes, bool& pinned_out) const {
+        pinned_out = false;
+        if (bytes == 0) return nullptr;
+        void* p = strata::qwen35::host_alloc_optional_or_pageable(bytes, pinned_out);
+        if (!p) {
+            std::fprintf(stderr, "strata-q36: host KV allocation (%.2f MiB) failed\n", (double) bytes / 1048576.0);
+            std::exit(1);
+        }
+        return p;
+    }
+    /// Mirror cells [c_start, c_end) of layer `li` from VRAM ring `ss.kc[li]`/`ss.vc[li]` into host `ss.hkc[li]`/`ss.hvc[li]`.
+    void kv_mirror_layer_range(const Sess& ss, size_t li, int64_t c_start, int64_t c_end, cudaStream_t stream) const {
+        if (!kv_stream_on || !ss.kc[li] || !ss.hkc[li] || c_end <= c_start) return;
+        const auto& g = m->g;
+        const size_t HKV = (size_t) g.n_head_kv, HD = (size_t) g.head_dim;
+        const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
+        const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
+        int64_t cur_c = c_start;
+        while (cur_c < c_end) {
+            const int64_t ring_off = cur_c % kv_vram_cells;
+            const int64_t chunk = std::min<int64_t>(c_end - cur_c, (int64_t) kv_vram_cells - ring_off);
+            CK(cudaMemcpy2DAsync((uint8_t*) ss.hkc[li] + (size_t) cur_c * krb, (size_t) ctx * krb,
+                                 (const uint8_t*) ss.kc[li] + (size_t) ring_off * krb, (size_t) kv_vram_cells * krb,
+                                 (size_t) chunk * krb, HKV, cudaMemcpyDeviceToHost, stream));
+            CK(cudaMemcpy2DAsync((uint8_t*) ss.hvc[li] + (size_t) cur_c * vrb, (size_t) ctx * vrb,
+                                 (const uint8_t*) ss.vc[li] + (size_t) ring_off * vrb, (size_t) kv_vram_cells * vrb,
+                                 (size_t) chunk * vrb, HKV, cudaMemcpyDeviceToHost, stream));
+            if (ksb > 0 && ss.ksc[li] && ss.hksc[li])
+                CK(cudaMemcpy2DAsync((uint8_t*) ss.hksc[li] + (size_t) cur_c * ksb, (size_t) ctx * ksb,
+                                     (const uint8_t*) ss.ksc[li] + (size_t) ring_off * ksb, (size_t) kv_vram_cells * ksb,
+                                     (size_t) chunk * ksb, HKV, cudaMemcpyDeviceToHost, stream));
+            if (vsb > 0 && ss.vsc[li] && ss.hvsc[li])
+                CK(cudaMemcpy2DAsync((uint8_t*) ss.hvsc[li] + (size_t) cur_c * vsb, (size_t) ctx * vsb,
+                                     (const uint8_t*) ss.vsc[li] + (size_t) ring_off * vsb, (size_t) kv_vram_cells * vsb,
+                                     (size_t) chunk * vsb, HKV, cudaMemcpyDeviceToHost, stream));
+            cur_c += chunk;
+        }
+    }
+    /// --kv-resident: the ring's bookkeeping broke (a live cell was overwritten before it reached the host, or a pass was
+    /// wider than the ring).  The answer would be wrong from here on, so stop instead.
+    [[noreturn]] void kv_ring_fatal(const char* what, size_t li, int64_t lo, int64_t hi) const {
+        std::fprintf(stderr, "strata-q36: --kv-resident %d: %s (layer %zu, cells %lld .. %lld)\n", kv_vram_cells, what, li,
+                     (long long) lo, (long long) hi);
+        std::exit(1);
+    }
+    /// --kv-resident: before a pass writes cells [lo, hi] of session `ss` - the model's attention layers, or the MTP
+    /// block's (index n_layers) - plan each layer's ring (memory_policy.hpp: kv_plan_write) and queue the copies of the
+    /// live cells the pass would evict on `st`, ahead of the pass.  Returns true when the pass must stream: it evicts or
+    /// reads cold cells, so it runs eagerly (not from a graph) and mirrors its own cells.  Idempotent for one pass.
+    bool kv_prepare_write(Sess& ss, bool mtp_layer, int64_t lo, int64_t hi) {
+        if (!kv_stream_on || hi < lo) return false;
+        const size_t nl = m->layers.size();
+        const size_t l0 = mtp_layer ? nl : 0, l1 = std::min(mtp_layer ? nl + 1 : nl, ss.kc.size());
+        bool stream = false;
+        for (size_t li = l0; li < l1; ++li) {
+            if (!ss.kc[li] || !ss.hkc[li]) continue;
+            const strata::qwen35::KvWritePlan w = strata::qwen35::kv_plan_write(ss.ring[li], lo, hi, kv_vram_cells);
+            if (w.collide) kv_ring_fatal("one pass writes more cells than the resident window holds", li, lo, hi);
+            if (w.lost) kv_ring_fatal("a live cell left the resident window before it reached host memory", li, w.flush_lo, w.flush_hi);
+            if (w.flush_hi > w.flush_lo) kv_mirror_layer_range(ss, li, w.flush_lo, w.flush_hi, st);
+            stream = stream || w.stream;
+        }
+        return stream;
+    }
+    /// --kv-resident: does layer `li`'s pass over session `ss` stream (its ring was written past the window)?
+    bool kv_layer_streams(const Sess& ss, size_t li) const {
+        return kv_stream_on && li < ss.ring.size() && ss.ring[li].hw + 1 > (int64_t) kv_vram_cells;
+    }
+    /// --kv-resident: cells [0, upto) of every layer of session `ss` onto the host mirror, and wait for them (a copy of
+    /// the session reads the mirror on the host).
+    void kv_flush_session(Sess& ss, int64_t upto) {
+        if (!kv_stream_on) return;
+        for (size_t li = 0; li < ss.kc.size(); ++li) {
+            if (!ss.kc[li] || !ss.hkc[li]) continue;
+            int64_t lo = 0, hi = 0;
+            if (!strata::qwen35::kv_plan_flush(ss.ring[li], upto, kv_vram_cells, lo, hi))
+                kv_ring_fatal("a live cell left the resident window before it reached host memory", li, lo, hi);
+            if (hi > lo) kv_mirror_layer_range(ss, li, lo, hi, st);
+        }
+        CK(cudaStreamSynchronize(st));
+    }
+    /// Copy a cold KV tile [tile_start, tile_start + tile_len) of layer `li` from host into VRAM staging slot `buf` on `kv_cst`.
+    void kv_copy_tile_h2d(const Sess& ss, size_t li, int tile_start, int tile_len, int buf) const {
+        const auto& g = m->g;
+        const size_t HKV = (size_t) g.n_head_kv, HD = (size_t) g.head_dim;
+        const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
+        const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
+        CK(cudaMemcpy2DAsync(kv_stg_k[buf], (size_t) kv_tile_cells * krb,
+                             (const uint8_t*) ss.hkc[li] + (size_t) tile_start * krb, (size_t) ctx * krb,
+                             (size_t) tile_len * krb, HKV, cudaMemcpyHostToDevice, kv_cst));
+        CK(cudaMemcpy2DAsync(kv_stg_v[buf], (size_t) kv_tile_cells * vrb,
+                             (const uint8_t*) ss.hvc[li] + (size_t) tile_start * vrb, (size_t) ctx * vrb,
+                             (size_t) tile_len * vrb, HKV, cudaMemcpyHostToDevice, kv_cst));
+        if (ksb > 0 && kv_stg_ks[buf] && ss.hksc[li])
+            CK(cudaMemcpy2DAsync(kv_stg_ks[buf], (size_t) kv_tile_cells * ksb,
+                                 (const uint8_t*) ss.hksc[li] + (size_t) tile_start * ksb, (size_t) ctx * ksb,
+                                 (size_t) tile_len * ksb, HKV, cudaMemcpyHostToDevice, kv_cst));
+        if (vsb > 0 && kv_stg_vs[buf] && ss.hvsc[li])
+            CK(cudaMemcpy2DAsync(kv_stg_vs[buf], (size_t) kv_tile_cells * vsb,
+                                 (const uint8_t*) ss.hvsc[li] + (size_t) tile_start * vsb, (size_t) ctx * vsb,
+                                 (size_t) tile_len * vsb, HKV, cudaMemcpyHostToDevice, kv_cst));
     }
 
-    void alloc_session(Sess& ss) const {
+    void alloc_session(Sess& ss, size_t* host_pin_bytes = nullptr, size_t* host_page_bytes = nullptr) const {
         const auto& g = m->g;
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t kvn = (size_t) g.n_head_kv * ctx * g.head_dim;
+        const size_t HKV = (size_t) g.n_head_kv, HD = (size_t) g.head_dim;
+        const size_t vcells = (size_t) (kv_stream_on ? kv_vram_cells : ctx);
+        const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
+        const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
+        auto push_attn = [&]() {
+            ss.conv.push_back(nullptr);
+            ss.S.push_back(nullptr);
+            ss.kc.push_back(kv_alloc_vram(HKV, vcells, HD, false));
+            ss.vc.push_back(kv_alloc_vram(HKV, vcells, HD, true));
+            ss.ksc.push_back(kv_alloc_scale(HKV, vcells, HD, false));
+            ss.vsc.push_back(kv_alloc_scale(HKV, vcells, HD, true));
+            if (kv_stream_on) {
+                bool pk = false, pv = false, pks = false, pvs = false;
+                const size_t kb = HKV * (size_t) ctx * krb, vb = HKV * (size_t) ctx * vrb;
+                const size_t ksb_tot = HKV * (size_t) ctx * ksb, vsb_tot = HKV * (size_t) ctx * vsb;
+                ss.hkc.push_back(kv_alloc_host(kb, pk));
+                ss.hvc.push_back(kv_alloc_host(vb, pv));
+                ss.hksc.push_back(ksb_tot ? kv_alloc_host(ksb_tot, pks) : nullptr);
+                ss.hvsc.push_back(vsb_tot ? kv_alloc_host(vsb_tot, pvs) : nullptr);
+                if (host_pin_bytes && host_page_bytes) {
+                    (pk ? *host_pin_bytes : *host_page_bytes) += kb;
+                    (pv ? *host_pin_bytes : *host_page_bytes) += vb;
+                    (pks ? *host_pin_bytes : *host_page_bytes) += ksb_tot;
+                    (pvs ? *host_pin_bytes : *host_page_bytes) += vsb_tot;
+                }
+            } else {
+                ss.hkc.push_back(nullptr);
+                ss.hvc.push_back(nullptr);
+                ss.hksc.push_back(nullptr);
+                ss.hvsc.push_back(nullptr);
+            }
+        };
         for (const Layer& L : m->layers) {
             if (L.attn) {
-                ss.conv.push_back(nullptr);
-                ss.S.push_back(nullptr);
-                ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-                ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-                ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-                ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
+                push_attn();
             } else {
                 ss.conv.push_back(dalloc(C * (g.ssm_d_conv - 1)));
                 ss.S.push_back(dalloc((size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size));
@@ -1921,17 +2323,15 @@ struct Engine {
                 ss.vc.push_back(nullptr);
                 ss.ksc.push_back(nullptr);
                 ss.vsc.push_back(nullptr);
+                ss.hkc.push_back(nullptr);
+                ss.hvc.push_back(nullptr);
+                ss.hksc.push_back(nullptr);
+                ss.hvsc.push_back(nullptr);
             }
         }
-        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
-            ss.conv.push_back(nullptr);
-            ss.S.push_back(nullptr);
-            ss.kc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-            ss.vc.push_back(kv_alloc(kvn, (size_t) g.head_dim));
-            ss.ksc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-            ss.vsc.push_back(kv_alloc_scale((size_t) g.n_head_kv, (size_t) g.head_dim));
-        }
+        if (m->has_mtp) push_attn();   // the MTP block's own K / V (an attention layer at index n_layers)
         ss.hlast = dalloc((size_t) g.n_embd);
+        ss.ring.assign(ss.kc.size(), strata::qwen35::KvRingState{});
     }
 
     /// The current session: `i`'s state, cache and position become the engine's (conv / S / kc / vc / pos / hlast).
@@ -1945,6 +2345,7 @@ struct Engine {
         Sess& ss = sess[(size_t) cur];
         conv = ss.conv; S = ss.S; kc = ss.kc; vc = ss.vc;
         ksc = ss.ksc; vsc = ss.vsc;
+        hkc = ss.hkc; hvc = ss.hvc; hksc = ss.hksc; hvsc = ss.hvsc;
         hlast = ss.hlast;
         pos = ss.pos;
         ss.used = ++use_clock;
@@ -1990,9 +2391,36 @@ struct Engine {
         att_s = dalloc(kAttScoreFloats);
         sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
-        k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
-        v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
+        size_t n_attn_init = m->has_mtp ? 1 : 0;
+        for (const Layer& L : m->layers) if (L.attn) ++n_attn_init;
+        const strata::qwen35::KvResidentPlan kvp = strata::qwen35::plan_kv_resident(
+            ctx, kv_resident, (size_t) g.n_head_kv, (size_t) g.head_dim, n_attn_init, kv_mode);
+        kv_stream_on = kvp.stream_on;
+        kv_vram_cells = kvp.vram_cells;
+        kv_tile_cells = kvp.tile_cells;
+        // When --kv-resident is active, bound prompt attention scratch k16/v16 to the streamed tile width
+        // so they do not negate the VRAM savings of host-streamed KV.
+        const size_t k16_cells = (size_t) (kv_stream_on ? kv_tile_cells : ctx);
+        k16 = dalloc_t<__half>((size_t) g.n_head_kv * k16_cells * g.head_dim);
+        v16 = dalloc_t<__half>((size_t) g.n_head_kv * k16_cells * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
+        if (kv_stream_on) {
+            tile_m = dalloc(T * (size_t) g.n_head);
+            tile_l = dalloc(T * (size_t) g.n_head);
+            const size_t HKV = (size_t) g.n_head_kv, HD = (size_t) g.head_dim;
+            const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
+            const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
+            CK(cudaStreamCreateWithFlags(&kv_cst, cudaStreamNonBlocking));
+            for (int b = 0; b < 2; ++b) {
+                CK(cudaMalloc(&kv_stg_k[b], HKV * (size_t) kv_tile_cells * krb));
+                CK(cudaMalloc(&kv_stg_v[b], HKV * (size_t) kv_tile_cells * vrb));
+                if (ksb > 0) CK(cudaMalloc(&kv_stg_ks[b], HKV * (size_t) kv_tile_cells * ksb));
+                if (vsb > 0) CK(cudaMalloc(&kv_stg_vs[b], HKV * (size_t) kv_tile_cells * vsb));
+                CK(cudaEventCreateWithFlags(&kv_ev_copy[b], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&kv_ev_used[b], cudaEventDisableTiming));
+                CK(cudaEventRecord(kv_ev_used[b], st));
+            }
+        }
         const bool mmq_avail = MMQ::built() && std::getenv("STRATA_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
@@ -2113,7 +2541,7 @@ struct Engine {
         pick = dalloc_t<int32_t>(kVerify);
         amv = dalloc((size_t) kArgBlocks * kVerify);
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
-        CK(cudaHostAlloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
+        host_alloc_required((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault, "hpin");
         n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
         att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
         pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
@@ -2144,13 +2572,15 @@ struct Engine {
             size_t n_attn = m->has_mtp ? 1 : 0, n_gdn = 0;
             for (const Layer& L : m->layers) (L.attn ? n_attn : n_gdn) += 1;
             const size_t kv_tok_1 = kv_tok_bytes((size_t) g.n_head_kv, (size_t) g.head_dim, n_attn, kv_mode);
-            const size_t per = kv_tok_1 * (size_t) ctx +
+            const size_t vram_kv_cells = (size_t) (kv_stream_on ? kv_vram_cells : ctx);
+            const size_t per = kv_tok_1 * vram_kv_cells +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
             if (n_sess > 1)
-                std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
+                std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d%s (%.2f GiB in "
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
+                             kv_stream_on ? (" (" + std::to_string(kv_vram_cells) + " resident)").c_str() : "",
                              (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
             if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
                 std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
@@ -2158,7 +2588,7 @@ struct Engine {
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
                 std::exit(1);
             }
-            if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
+            if (n_sess == 1 && !kv_stream_on) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
                 const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
                 const size_t kv_tok = kv_tok_1;
                 const size_t ne = (size_t) g.n_expert;
@@ -2180,8 +2610,32 @@ struct Engine {
                     std::exit(1);
                 }
             }
+            if (kv_stream_on) {
+                const uint64_t host_kv_total = (uint64_t) kv_tok_1 * (uint64_t) ctx * (uint64_t) n_sess;
+                const auto hm = strata::core::sample_host_memory();
+                if (hm && host_kv_total + (512ull << 20) > hm->available) {
+                    std::fprintf(stderr, "strata-q36: WARNING: host KV cache for %d session(s) at ctx %d needs %.2f GiB, "
+                                 "but only %.2f GiB of host RAM is available (%s)\n",
+                                 n_sess, ctx, (double) host_kv_total / (double) (1ull << 30),
+                                 (double) hm->available / (double) (1ull << 30),
+                                 strata::core::memory_source_name(hm->source));
+                }
+            }
         }
-        for (Sess& ss : sess) alloc_session(ss);
+        size_t host_kv_pin_b = 0, host_kv_page_b = 0;
+        // --kv-resident: the host KV is optional pinned memory.  Take the headroom for the required buffers (the expert
+        // staging after the arena) first, so the host KV cannot spend it; place_experts' own take is then a no-op.
+        if (kv_stream_on) strata::core::pin_reserve_take();
+        for (Sess& ss : sess) alloc_session(ss, &host_kv_pin_b, &host_kv_page_b);
+        if (kv_stream_on) {
+            std::fprintf(stderr, "strata-q36: KV streaming (--kv-resident %d): %d cells/layer in VRAM ring, %d-cell tiles "
+                         "(k16/v16 %.1f MiB), host KV %.2f GiB (%.2f GiB pinned, %.2f GiB pageable) for %d session(s)\n",
+                         kv_vram_cells, kv_vram_cells, kv_tile_cells,
+                         (double) ((size_t) g.n_head_kv * (size_t) kv_tile_cells * (size_t) g.head_dim * 4) / 1048576.0,
+                         (double) (host_kv_pin_b + host_kv_page_b) / (double) (1ull << 30),
+                         (double) host_kv_pin_b / (double) (1ull << 30),
+                         (double) host_kv_page_b / (double) (1ull << 30), n_sess);
+        }
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
             std::vector<float*> hc(ns * (size_t) n_sess), hs(hc), hk(hc), hv(hc), hks(hc), hvs(hc);
@@ -2208,12 +2662,12 @@ struct Engine {
             d_gslot = dalloc_t<int32_t>(kVerify);
             d_grow0 = dalloc_t<int32_t>(kVerify);
             d_gcnt = dalloc_t<int32_t>(kVerify);
-            CK(cudaHostAlloc((void**) &hrow, 128 * sizeof(int32_t), cudaHostAllocDefault));
+            host_alloc_required((void**) &hrow, 128 * sizeof(int32_t), cudaHostAllocDefault, "hrow");
         }
         if (vision) {
             d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
             d_map = dalloc_t<int32_t>(T);
-            CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+            host_alloc_required((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault, "h_map");
         }
         d_delta = dalloc_t<int32_t>(1);
         cur = 0;
@@ -2239,23 +2693,48 @@ struct Engine {
                 for (const Layer& L : m->layers)
                     if (!L.attn) ++ckpt_layers;
                 ckpt_bytes = ckpt_layers > 0 ? (size_t) ckpt_layers * (ckpt_conv_bytes + ckpt_S_bytes) + ckpt_h_bytes : 0;
-                if (ckpt_bytes > 0)
-                    std::fprintf(stderr, "strata-q36: GDN checkpoints: %d per session x %.2f MiB pinned host (%.2f MiB in all "
-                                 "for %d) every %lld tokens; %d GDN layers, conv %zu B + S %zu B + hlast %zu B each\n",
-                                 ckpt_n, (double) ckpt_bytes / (1 << 20), (double) ckpt_bytes * ckpt_n / (1 << 20), n_sess,
-                                 (long long) ckpt_every, ckpt_layers, ckpt_conv_bytes, ckpt_S_bytes, ckpt_h_bytes);
+                if (ckpt_bytes > 0) {
+                    // Check available host RAM (including --memory-limit-mib / cgroup caps) against expected
+                    // hybrid expert arena + staging headroom + n_sess * ckpt_n * ckpt_bytes.
+                    uint64_t est_arena = 0;
+                    const size_t ne_all = (size_t) g.n_expert;
+                    size_t total_exp = 0;
+                    for (const Layer& L : m->layers) total_exp += L.stride * ne_all + kMmqTail;
+                    if (m->has_mtp) total_exp += m->mtp.stride * ne_all + kMmqTail;
+                    if (total_exp > fr) est_arena = (uint64_t) total_exp;
+                    const uint64_t host_floor = (1024ull << 20);   // 1 GiB OS + staging headroom
+                    const auto hm = strata::core::sample_host_memory();
+                    const strata::qwen35::GdnCkptPlan cp = strata::qwen35::plan_gdn_checkpoints(
+                        ckpt_n, (uint64_t) ckpt_bytes, n_sess,
+                        hm ? std::optional<uint64_t>(hm->available) : std::nullopt,
+                        est_arena + host_floor);
+                    if (cp.shrunk) {
+                        std::fprintf(stderr, "strata-q36: GDN checkpoints shrunk from %d to %d per session (%.2f MiB -> %.2f MiB "
+                                     "across %d session(s)) to fit available host RAM (%.2f GiB, %s)\n",
+                                     cp.requested_n, cp.admitted_n,
+                                     (double) cp.requested_bytes / (1 << 20), (double) cp.total_bytes / (1 << 20), n_sess,
+                                     hm ? (double) hm->available / (double) (1ull << 30) : 0.0,
+                                     hm ? strata::core::memory_source_name(hm->source) : "unknown");
+                        ckpt_n = cp.admitted_n;
+                    }
+                    if (ckpt_n > 0)
+                        std::fprintf(stderr, "strata-q36: GDN checkpoints: %d per session x %.2f MiB host (%.2f MiB in all "
+                                     "for %d session(s)) every %lld tokens; %d GDN layers, conv %zu B + S %zu B + hlast %zu B each\n",
+                                     ckpt_n, (double) ckpt_bytes / (1 << 20),
+                                     (double) ((uint64_t) ckpt_bytes * (uint64_t) ckpt_n * (uint64_t) n_sess) / (1 << 20), n_sess,
+                                     (long long) ckpt_every, ckpt_layers, ckpt_conv_bytes, ckpt_S_bytes, ckpt_h_bytes);
+                }
             }
         }
-        if (kv_mode == KV_Q4 && m->g.head_dim != 256) {   // the Hadamard rotation is 256 points
-            std::fprintf(stderr, "strata-q36: --kv fp4 rotates 256-value rows, this model's head_dim is %d\n",
-                         (int) m->g.head_dim);
+        if (kv_requires_hd256(kv_mode) && m->g.head_dim != 256) {   // the Hadamard rotation is 256 points
+            std::fprintf(stderr, "strata-q36: --kv %s rotates 256-value rows, this model's head_dim is %d\n",
+                         kv_name(kv_mode), (int) m->g.head_dim);
             std::exit(2);
         }
         std::fprintf(stderr, "strata-q36: context %d cells, prompt chunk %d%s, K / V cache --kv %s (%.2f KiB per token, per "
                              "attention layer), %.2f GiB of VRAM free\n", ctx, tmax, m->has_mtp ? ", MTP block loaded" : "",
                      kv_name(kv_mode),
-                     (double) (m->g.n_head_kv * (kv_row_bytes((size_t) m->g.head_dim, kv_mode) +
-                                                 kv_scale_bytes((size_t) m->g.head_dim, kv_mode)) * 2) / 1024.0,
+                     (double) kv_layer_tok_bytes((size_t) m->g.n_head_kv, (size_t) m->g.head_dim, kv_mode) / 1024.0,
                      (double) fr / (1 << 30));
     }
 
@@ -2272,6 +2751,7 @@ struct Engine {
         sess[(size_t) cur].pos = 0;
         set_delta(0);
         Sess& s0 = sess[(size_t) cur];   // a fresh sequence: the checkpoints of the old one are not its prefixes
+        for (strata::qwen35::KvRingState& r : s0.ring) r = strata::qwen35::KvRingState{};
         s0.ckpts.clear();
         s0.ckpt_next = 0;
         s0.ckpt_last_k = -1;
@@ -2299,6 +2779,7 @@ struct Engine {
         Ckpt& c = ss.ckpts[(size_t) (ss.ckpt_next % ckpt_n)];
         c.buf.ensure(ckpt_bytes / 4);
         float* d = c.buf.p;
+        if (d == nullptr) return;   // host allocation failed gracefully; skip this checkpoint
         size_t off = 0;
         for (size_t l = 0; l < ss.conv.size(); ++l) {
             if (ss.conv[l] == nullptr) continue;
@@ -2341,7 +2822,7 @@ struct Engine {
         }
         CK(cudaMemcpyAsync(ss.hlast, c->buf.p + off / 4, ckpt_h_bytes, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
-        ss.pos = p;
+        ss.pos = p;   // (--kv-resident: the ring needs no reload: its eviction boundary follows the highest cell written)
         rdelta = c->rdelta;
         for (Ckpt& ck : ss.ckpts)
             if (ck.pos > p) ck.pos = -1;
@@ -2771,17 +3252,19 @@ struct Engine {
                 rs.ksc = d_ksc_tab ? d_ksc_tab + li * n_sess : nullptr;
                 rs.vsc = d_vsc_tab ? d_vsc_tab + li * n_sess : nullptr;
             }
-            // --kv picks the store's width; fp32 is the kernel that was always here
+            // --kv picks the store's width; fp32 is the kernel that was always here.
+            // With --kv-resident, kv_stride == kv_vram_cells so writes wrap in the VRAM ring.
+            const int kv_stride = kv_stream_on ? kv_vram_cells : ctx;
             if (kv_mode == KV_FP32)
                 k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
                                                                    rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li],
-                                                                   H, HKV, HD, m->n_rot, dpos, ctx, m->rope_base, m->eps,
+                                                                   H, HKV, HD, m->n_rot, dpos, kv_stride, m->rope_base, m->eps,
                                                                    d_delta, mtab_now, rs);
             else if (kv_mode == KV_FP16)
                 k_attn_prep_h<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
                                                                      rows_mode ? nullptr : (__half*) kc[li],
                                                                      rows_mode ? nullptr : (__half*) vc[li], H, HKV, HD,
-                                                                     m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                     m->n_rot, dpos, kv_stride, m->rope_base, m->eps, d_delta,
                                                                      mtab_now, rs);
             else if (kv_mode == KV_INT8)
                 k_attn_prep_q8<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
@@ -2789,104 +3272,300 @@ struct Engine {
                                                                       rows_mode ? nullptr : (int8_t*) vc[li],
                                                                       rows_mode ? nullptr : ksc[li],
                                                                       rows_mode ? nullptr : vsc[li], H, HKV, HD, m->n_rot,
-                                                                      dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
+                                                                      dpos, kv_stride, m->rope_base, m->eps, d_delta, mtab_now, rs);
+            else if (kv_mode == KV_K8V4)
+                k_attn_prep_k8v4<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
+                                                                        rows_mode ? nullptr : (int8_t*) kc[li],
+                                                                        rows_mode ? nullptr : (int8_t*) vc[li],
+                                                                        rows_mode ? nullptr : ksc[li],
+                                                                        rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
+                                                                        m->n_rot, dpos, kv_stride, m->rope_base, m->eps, d_delta,
+                                                                        mtab_now, rs);
             else
                 k_attn_prep_q4<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
                                                                       rows_mode ? nullptr : (int8_t*) kc[li],
                                                                       rows_mode ? nullptr : (int8_t*) vc[li],
                                                                       rows_mode ? nullptr : (__half*) ksc[li],
                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
-                                                                      m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                      m->n_rot, dpos, kv_stride, m->rope_base, m->eps, d_delta,
                                                                       mtab_now, rs);
+            // --kv-resident, outside a graph: a pass that streams (its session's ring went past the window) copies the
+            // cells it just wrote to the host mirror before its attention reads cold tiles, which may hold them; a prompt
+            // chunk copies them anyway (later flushes are then short).  The watermark moves over a contiguous prefix only.
+            bool kv_streams = false;   // any of the pass's sessions reads cold cells in this layer
+            if (kv_stream_on && !graph_mode) {
+                if (!rows_mode) {
+                    Sess& ss = sess[(size_t) cur];
+                    kv_streams = kv_layer_streams(ss, li);
+                    if (kv_streams || T > kGemmT) {
+                        kv_mirror_layer_range(ss, li, p0, p0 + T, st);
+                        strata::qwen35::kv_note_mirrored(ss.ring[li], p0, p0 + T - 1);
+                    }
+                } else {
+                    int ord[kVerify];   // the rows by cell, so each session's watermark sees its cells in order
+                    for (int r = 0; r < T; ++r) ord[r] = r;
+                    std::sort(ord, ord + T, [&](int x, int y) { return hrow[8 + x] < hrow[8 + y]; });
+                    for (int k = 0; k < T; ++k) {
+                        const int r = ord[k];
+                        Sess& ss = sess[(size_t) hrow[16 + r]];
+                        if (!kv_layer_streams(ss, li)) continue;
+                        kv_streams = true;
+                        const int64_t cell_r = hrow[8 + r];
+                        kv_mirror_layer_range(ss, li, cell_r, cell_r + 1, st);
+                        strata::qwen35::kv_note_mirrored(ss.ring[li], cell_r, cell_r);
+                    }
+                }
+            }
+            auto dequant_kv_to_f16 = [&](const void* k_src, const void* v_src, const void* ks_src, const void* vs_src,
+                                         int src_stride, int n_cells, int cell0, int ring_mod) {
+                if (kv_mode == KV_FP32) {
+                    k_kv_f16<<<grid1((int64_t) HKV * n_cells * HD), kThreads, 0, st>>>(
+                        (const float*) k_src, (const float*) v_src, k16, v16, src_stride, n_cells, HD, HKV, cell0, ring_mod);
+                } else if (kv_mode == KV_FP16) {
+                    if (cell0 == 0 && ring_mod == 0) {
+                        CK(cudaMemcpy2DAsync(k16, (size_t) n_cells * HD * 2, k_src, (size_t) src_stride * HD * 2,
+                                             (size_t) n_cells * HD * 2, HKV, cudaMemcpyDeviceToDevice, st));
+                        CK(cudaMemcpy2DAsync(v16, (size_t) n_cells * HD * 2, v_src, (size_t) src_stride * HD * 2,
+                                             (size_t) n_cells * HD * 2, HKV, cudaMemcpyDeviceToDevice, st));
+                    } else {
+                        k_kv_h_f16<<<grid1((int64_t) HKV * n_cells * HD), kThreads, 0, st>>>(
+                            (const __half*) k_src, (const __half*) v_src, k16, v16, src_stride, n_cells, HD, HKV, cell0, ring_mod);
+                    }
+                } else if (kv_mode == KV_INT8) {
+                    k_kv_i8_f16<<<grid1((int64_t) HKV * n_cells * HD), kThreads, 0, st>>>(
+                        (const int8_t*) k_src, (const int8_t*) v_src, (const float*) ks_src, (const float*) vs_src,
+                        k16, v16, src_stride, n_cells, HD, HKV, cell0, ring_mod);
+                } else if (kv_mode == KV_K8V4) {
+                    k_kv_k8v4_f16<<<dim3((unsigned) (HKV * n_cells)), 256, 0, st>>>(
+                        (const int8_t*) k_src, (const int8_t*) v_src, (const float*) ks_src, (const __half*) vs_src,
+                        k16, v16, src_stride, n_cells, HD, HKV, cell0, ring_mod);
+                } else {
+                    k_kv_q4_f16<<<dim3((unsigned) (HKV * n_cells)), 256, 0, st>>>(
+                        (const int8_t*) k_src, (const int8_t*) v_src, (const __half*) ks_src, (const __half*) vs_src,
+                        k16, v16, src_stride, n_cells, HD, HKV, cell0, ring_mod);
+                }
+            };
             if (T > kGemmT) {
-                // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
-                // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
-                // FP16 probabilities; the queries in slices whose scores fit
                 const int P = (int) p0 + T;
-                const int ldp = (P + 7) / 8 * 8;
-                const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
                 const int G = H / HKV;
                 const float one = 1.0f, zero = 0.0f;
-                // the prompt attention's operands stay FP16: fp32 converts, fp16 copies the rows (the stride differs), int8
-                // and fp4 dequantise into the same compact [kvh][P][HD] halves
-                if (kv_mode == KV_FP32) {
-                    k_kv_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>(kc[li], vc[li], k16, v16, ctx, P, HD, HKV);
-                } else if (kv_mode == KV_FP16) {
-                    CK(cudaMemcpy2DAsync(k16, (size_t) P * HD * 2, kc[li], (size_t) ctx * HD * 2, (size_t) P * HD * 2, HKV,
-                                         cudaMemcpyDeviceToDevice, st));
-                    CK(cudaMemcpy2DAsync(v16, (size_t) P * HD * 2, vc[li], (size_t) ctx * HD * 2, (size_t) P * HD * 2, HKV,
-                                         cudaMemcpyDeviceToDevice, st));
-                } else if (kv_mode == KV_INT8) {
-                    k_kv_i8_f16<<<grid1((int64_t) HKV * P * HD), kThreads, 0, st>>>((int8_t*) kc[li], (int8_t*) vc[li],
-                                                                                    ksc[li], vsc[li], k16, v16, ctx, P, HD, HKV);
-                } else {
-                    k_kv_q4_f16<<<dim3((unsigned) (HKV * P)), 256, 0, st>>>((int8_t*) kc[li], (int8_t*) vc[li],
-                                                                            (__half*) ksc[li], (__half*) vsc[li],
-                                                                            k16, v16, ctx, P, HD, HKV);
-                }
                 k_to_f16<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(q, q16, (int64_t) T * H * HD);
-                for (int t0 = 0; t0 < T; t0 += tq) {
-                    const int nt = std::min(tq, T - t0);
-                    for (int kvh = 0; kvh < HKV; ++kvh) {
-                        const __half* Kh = k16 + (size_t) kvh * P * HD;
-                        const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
-                        float* Sh = att_s + (size_t) kvh * G * nt * ldp;
-                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, P, nt, HD, &one, Kh, CUDA_R_16F, HD,
-                                                       0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp,
-                                                       (long long) nt * ldp, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
-                            CUBLAS_STATUS_SUCCESS) {
-                            std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
-                            std::exit(1);
+                if (!kv_stream_on) {
+                    // Original resident prompt attention path (bit-identical when --kv-resident is unset).
+                    const int ldp = (P + 7) / 8 * 8;
+                    const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
+                    dequant_kv_to_f16(kc[li], vc[li], ksc[li], vsc[li], ctx, P, 0, 0);
+                    for (int t0 = 0; t0 < T; t0 += tq) {
+                        const int nt = std::min(tq, T - t0);
+                        for (int kvh = 0; kvh < HKV; ++kvh) {
+                            const __half* Kh = k16 + (size_t) kvh * P * HD;
+                            const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
+                            float* Sh = att_s + (size_t) kvh * G * nt * ldp;
+                            if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, P, nt, HD, &one, Kh, CUDA_R_16F, HD,
+                                                           0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp,
+                                                           (long long) nt * ldp, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                                CUBLAS_STATUS_SUCCESS) {
+                                std::fprintf(stderr, "strata-q36: attention scores GEMM failed\n");
+                                std::exit(1);
+                            }
+                        }
+                        k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
+                                                                           1.0f / sqrtf((float) HD));
+                        for (int kvh = 0; kvh < HKV; ++kvh) {
+                            const __half* Vh = v16 + (size_t) kvh * P * HD;
+                            const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
+                            float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
+                            if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, P, &one, Vh, CUDA_R_16F, HD,
+                                                           0, Sh, CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F,
+                                                           H * HD, HD, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                                CUBLAS_STATUS_SUCCESS) {
+                                std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
+                                std::exit(1);
+                            }
                         }
                     }
-                    k_attn_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(att_s, att_p16, ldp, nt, P, (int) p0 + t0,
-                                                                       1.0f / sqrtf((float) HD));
-                    for (int kvh = 0; kvh < HKV; ++kvh) {
-                        const __half* Vh = v16 + (size_t) kvh * P * HD;
-                        const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
-                        float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
-                        if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, P, &one, Vh, CUDA_R_16F, HD,
-                                                       0, Sh, CUDA_R_16F, ldp, (long long) nt * ldp, &zero, Oh, CUDA_R_32F,
-                                                       H * HD, HD, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
-                            CUBLAS_STATUS_SUCCESS) {
-                            std::fprintf(stderr, "strata-q36: attention values GEMM failed\n");
-                            std::exit(1);
+                    k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
+                } else {
+                    // --kv-resident tiled prefill: k16/v16 are bounded to kv_tile_cells; cold tiles stream from host
+                    // through double-buffered kv_stg_*[0..1] on kv_cst overlapped with compute on st; resident tiles
+                    // dequantize directly from the VRAM ring.
+                    const Sess& cur_ss = sess[(size_t) cur];
+                    // the eviction boundary from the ring's highest written cell (>= P - 1; higher after a rollback)
+                    const int cold_end = (int) strata::qwen35::kv_ring_cold_end(cur_ss.ring[li], kv_vram_cells);
+                    const int n_tiles = (P + kv_tile_cells - 1) / kv_tile_cells;
+                    auto is_cold_tile = [&](int ti) { return ti * kv_tile_cells < cold_end; };
+                    // Ensure the host mirror of this chunk (if needed for cold tiles) is visible to kv_cst
+                    if (cold_end > 0) {
+                        CK(cudaEventRecord(kv_ev_used[0], st));
+                        CK(cudaStreamWaitEvent(kv_cst, kv_ev_used[0], 0));
+                        // Prefetch first cold tile (tile 0) into staging slot 0
+                        const int len0 = std::min(kv_tile_cells, P);
+                        kv_copy_tile_h2d(cur_ss, li, 0, len0, 0);
+                        CK(cudaEventRecord(kv_ev_copy[0], kv_cst));
+                    }
+                    for (int ti = 0; ti < n_tiles; ++ti) {
+                        const int tile_start = ti * kv_tile_cells;
+                        const int tile_len = std::min(kv_tile_cells, P - tile_start);
+                        const int buf = ti & 1;
+                        const bool cold = is_cold_tile(ti);
+                        // Overlap next cold tile's H2D transfer on kv_cst with this tile's compute on st
+                        if (ti + 1 < n_tiles && is_cold_tile(ti + 1)) {
+                            const int next_start = (ti + 1) * kv_tile_cells;
+                            const int next_len = std::min(kv_tile_cells, P - next_start);
+                            const int next_buf = (ti + 1) & 1;
+                            CK(cudaStreamWaitEvent(kv_cst, kv_ev_used[next_buf], 0));
+                            kv_copy_tile_h2d(cur_ss, li, next_start, next_len, next_buf);
+                            CK(cudaEventRecord(kv_ev_copy[next_buf], kv_cst));
+                        }
+                        if (cold) {
+                            CK(cudaStreamWaitEvent(st, kv_ev_copy[buf], 0));
+                            dequant_kv_to_f16(kv_stg_k[buf], kv_stg_v[buf], kv_stg_ks[buf], kv_stg_vs[buf],
+                                              kv_tile_cells, tile_len, 0, 0);
+                            CK(cudaEventRecord(kv_ev_used[buf], st));
+                        } else {
+                            dequant_kv_to_f16(kc[li], vc[li], ksc[li], vsc[li],
+                                              kv_vram_cells, tile_len, tile_start, kv_vram_cells);
+                        }
+                        const int ldp = (tile_len + 7) / 8 * 8;
+                        const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
+                        const float beta_v = ti == 0 ? 0.0f : 1.0f;
+                        for (int t0 = 0; t0 < T; t0 += tq) {
+                            const int nt = std::min(tq, T - t0);
+                            for (int kvh = 0; kvh < HKV; ++kvh) {
+                                const __half* Kh = k16 + (size_t) kvh * tile_len * HD;
+                                const __half* Qh = q16 + ((size_t) t0 * H + kvh * G) * HD;
+                                float* Sh = att_s + (size_t) kvh * G * nt * ldp;
+                                if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, tile_len, nt, HD, &one, Kh, CUDA_R_16F, HD,
+                                                               0, Qh, CUDA_R_16F, H * HD, HD, &zero, Sh, CUDA_R_32F, ldp,
+                                                               (long long) nt * ldp, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                                    CUBLAS_STATUS_SUCCESS) {
+                                    std::fprintf(stderr, "strata-q36: tiled attention scores GEMM failed\n");
+                                    std::exit(1);
+                                }
+                            }
+                            k_attn_tile_softmax16<<<dim3(nt, H), kThreads, 0, st>>>(
+                                att_s, att_p16, att, tile_m, tile_l, ldp, nt, t0, H, HD,
+                                tile_start, tile_len, (int) p0 + t0, 1.0f / sqrtf((float) HD));
+                            for (int kvh = 0; kvh < HKV; ++kvh) {
+                                const __half* Vh = v16 + (size_t) kvh * tile_len * HD;
+                                const __half* Sh = att_p16 + (size_t) kvh * G * nt * ldp;
+                                float* Oh = att + ((size_t) t0 * H + kvh * G) * HD;
+                                if (cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, nt, tile_len, &one, Vh, CUDA_R_16F, HD,
+                                                               0, Sh, CUDA_R_16F, ldp, (long long) nt * ldp, &beta_v, Oh, CUDA_R_32F,
+                                                               H * HD, HD, G, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) !=
+                                    CUBLAS_STATUS_SUCCESS) {
+                                    std::fprintf(stderr, "strata-q36: tiled attention values GEMM failed\n");
+                                    std::exit(1);
+                                }
+                            }
                         }
                     }
+                    k_attn_tile_norm_gate<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, tile_l, gate, T * H, HD);
                 }
-                k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
             } else {
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
-                // context, past-the-end chunks return at once)
-                const int rows_per = att_rows / H;
-                for (int t0 = 0; t0 < T; t0 += rows_per) {
-                    const int nt = std::min(rows_per, T - t0);
-                    const int nc = graph_mode ? n_chunk
-                                              : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
-                    // --kv picks the reader that matches the store (fp32 is the original kernel)
+                // context or resident window, past-the-end chunks return at once)
+                auto launch_part = [&](const void* k_p, const void* v_p, const void* ks_p, const void* vs_p,
+                                       int stride, int nc_launch, int t0_, int nt_, const RowSel& rs_,
+                                       int c_base, int cell_base, int ring_mod) {
+                    if (nc_launch <= 0) return;
+                    const float sc_inv = 1.0f / sqrtf((float) HD);
                     if (kv_mode == KV_FP32)
-                        k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
-                                                                             rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
-                                                                             ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                        k_attn_part<<<dim3(nc_launch, nt_ * H), kChunkCells, 0, st>>>(
+                            q, (const float*) k_p, (const float*) v_p, dpos, t0_, H, HKV, stride, sc_inv, n_chunk,
+                            pacc, pm, pl, rs_, c_base, cell_base, ring_mod);
                     else if (kv_mode == KV_FP16)
-                        k_attn_part16<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const __half*) kc[li],
-                                                                                rows_mode ? nullptr : (const __half*) vc[li],
-                                                                                dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
-                                                                                n_chunk, pacc, pm, pl, rs);
+                        k_attn_part16<<<dim3(nc_launch, nt_ * H), kChunkCells, 0, st>>>(
+                            q, (const __half*) k_p, (const __half*) v_p, dpos, t0_, H, HKV, stride, sc_inv, n_chunk,
+                            pacc, pm, pl, rs_, c_base, cell_base, ring_mod);
                     else if (kv_mode == KV_INT8)
-                        k_attn_part8<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
-                                                                               rows_mode ? nullptr : (const int8_t*) vc[li],
-                                                                               rows_mode ? nullptr : ksc[li],
-                                                                               rows_mode ? nullptr : vsc[li], dpos, t0, H, HKV,
-                                                                               ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                        k_attn_part8<<<dim3(nc_launch, nt_ * H), kChunkCells, 0, st>>>(
+                            q, (const int8_t*) k_p, (const int8_t*) v_p, (const float*) ks_p, (const float*) vs_p,
+                            dpos, t0_, H, HKV, stride, sc_inv, n_chunk, pacc, pm, pl, rs_, c_base, cell_base, ring_mod);
+                    else if (kv_mode == KV_K8V4)
+                        k_attn_part_k8v4<<<dim3(nc_launch, nt_ * H), kChunkCells, 0, st>>>(
+                            q, (const int8_t*) k_p, (const int8_t*) v_p, (const float*) ks_p, (const __half*) vs_p,
+                            dpos, t0_, H, HKV, stride, sc_inv, n_chunk, pacc, pm, pl, rs_, c_base, cell_base, ring_mod);
                     else
-                        k_attn_part4<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
-                                                                               rows_mode ? nullptr : (const int8_t*) vc[li],
-                                                                               rows_mode ? nullptr : (const __half*) ksc[li],
-                                                                               rows_mode ? nullptr : (const __half*) vsc[li],
-                                                                               dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
-                                                                               n_chunk, pacc, pm, pl, rs);
-                    k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
+                        k_attn_part4<<<dim3(nc_launch, nt_ * H), kChunkCells, 0, st>>>(
+                            q, (const int8_t*) k_p, (const int8_t*) v_p, (const __half*) ks_p, (const __half*) vs_p,
+                            dpos, t0_, H, HKV, stride, sc_inv, n_chunk, pacc, pm, pl, rs_, c_base, cell_base, ring_mod);
+                };
+                const int rows_per = att_rows / H;
+                // a pass streams when any of its sessions' rings was written past the window (kv_streams, above): then
+                // every row reads the cells below its session's eviction boundary from the host
+                const bool need_cold_stream = kv_streams;
+                if (!need_cold_stream) {
+                    const int max_c = kv_stream_on ? (kv_vram_cells / kChunkCells) : n_chunk;
+                    for (int t0 = 0; t0 < T; t0 += rows_per) {
+                        const int nt = std::min(rows_per, T - t0);
+                        const int nc = graph_mode ? max_c
+                                                  : (int) std::min<int64_t>(max_c, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+                        launch_part(rows_mode ? nullptr : (const void*) kc[li],
+                                    rows_mode ? nullptr : (const void*) vc[li],
+                                    rows_mode ? nullptr : (const void*) ksc[li],
+                                    rows_mode ? nullptr : (const void*) vsc[li],
+                                    kv_stride, nc, t0, nt, rs, 0, 0, 0);
+                        k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
+                    }
+                } else {
+                    // Double-buffered host-streamed split-K decode: stream cold tiles [0, cold_end) on kv_cst
+                    // overlapped with compute on st, then evaluate resident ring chunks [cold_end, npos) directly in VRAM.
+                    // npos_r: the rows' highest cell + 1 (the chunks to launch; each row still stops at its own cell).  The
+                    // eviction boundary is the session's, from the highest cell its ring holds - a row at 255 that shares
+                    // the pass with a row at 256 (window 256) reads cell 0 from the host: slot 0 now holds cell 256.
+                    auto run_streamed_splitk = [&](const Sess& ss_r, int npos_r, int t0_, int nt_, const RowSel& rs_r) {
+                        const int nc_tot = (npos_r + kChunkCells - 1) / kChunkCells;
+                        const int cold_end = (int) strata::qwen35::kv_ring_cold_end(ss_r.ring[li], kv_vram_cells);
+                        const int cold_chunks = std::min(cold_end / kChunkCells, nc_tot);
+                        const int tile_chunks = kv_tile_cells / kChunkCells;
+                        if (cold_chunks > 0) {
+                            const int n_tiles = (cold_chunks + tile_chunks - 1) / tile_chunks;
+                            CK(cudaEventRecord(kv_ev_used[0], st));
+                            CK(cudaStreamWaitEvent(kv_cst, kv_ev_used[0], 0));
+                            const int c0 = std::min(tile_chunks, cold_chunks);
+                            kv_copy_tile_h2d(ss_r, li, 0, c0 * kChunkCells, 0);
+                            CK(cudaEventRecord(kv_ev_copy[0], kv_cst));
+                            for (int ti = 0; ti < n_tiles; ++ti) {
+                                const int cb = ti * tile_chunks;
+                                const int cn = std::min(tile_chunks, cold_chunks - cb);
+                                const int buf = ti & 1;
+                                if (ti + 1 < n_tiles) {
+                                    const int nb = (ti + 1) * tile_chunks;
+                                    const int nn = std::min(tile_chunks, cold_chunks - nb);
+                                    const int nbuf = (ti + 1) & 1;
+                                    CK(cudaStreamWaitEvent(kv_cst, kv_ev_used[nbuf], 0));
+                                    kv_copy_tile_h2d(ss_r, li, nb * kChunkCells, nn * kChunkCells, nbuf);
+                                    CK(cudaEventRecord(kv_ev_copy[nbuf], kv_cst));
+                                }
+                                CK(cudaStreamWaitEvent(st, kv_ev_copy[buf], 0));
+                                launch_part(kv_stg_k[buf], kv_stg_v[buf], kv_stg_ks[buf], kv_stg_vs[buf],
+                                            kv_tile_cells, cn, t0_, nt_, rs_r, cb, cb * kChunkCells, 0);
+                                CK(cudaEventRecord(kv_ev_used[buf], st));
+                            }
+                        }
+                        const int res_chunks = nc_tot - cold_chunks;
+                        if (res_chunks > 0) {
+                            launch_part(ss_r.kc[li], ss_r.vc[li], ss_r.ksc[li], ss_r.vsc[li],
+                                        kv_vram_cells, res_chunks, t0_, nt_, rs_r, cold_chunks, 0, kv_vram_cells);
+                        }
+                        k_attn_merge<<<nt_ * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0_, H, n_chunk, att, rs_r);
+                    };
+                    if (!rows_mode) {
+                        for (int t0 = 0; t0 < T; t0 += rows_per) {
+                            const int nt = std::min(rows_per, T - t0);
+                            run_streamed_splitk(sess[(size_t) cur], (int) (p0 + t0 + nt), t0, nt, rs);
+                        }
+                    } else {
+                        // Multi-slot decode where at least one slot exceeds kv_vram_cells: run per row against its session.
+                        for (int r = 0; r < T; ++r) {
+                            const int s_idx = hrow[16 + r];
+                            const int npos_r = hrow[8 + r] + 1;
+                            RowSel rs_one = rs;
+                            rs_one.kc = nullptr; rs_one.vc = nullptr; rs_one.ksc = nullptr; rs_one.vsc = nullptr;
+                            run_streamed_splitk(sess[(size_t) s_idx], npos_r, r, 1, rs_one);
+                        }
+                    }
                 }
             }
             mm(L.wo, att, y, T);
@@ -3027,6 +3706,9 @@ struct Engine {
     void forward(int T, int64_t p0, int heads, bool graph_mode, bool verify) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
+        // --kv-resident: an eager pass plans its own ring writes (a no-op when the caller already did; a graph pass and
+        // the batch rows are planned by their callers, before the graph decision)
+        if (kv_stream_on && !graph_mode && !rows_mode) (void) kv_prepare_write(sess[(size_t) cur], false, p0, p0 + T - 1);
         if (main_hybrid && T > hybrid_t && use_pf) {
             std::vector<int> seq;
             for (size_t l = 0; l < m->layers.size(); ++l)
@@ -3083,6 +3765,7 @@ struct Engine {
     void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
+        if (kv_stream_on && !graph_mode && !rows_mode) (void) kv_prepare_write(sess[(size_t) cur], true, p0, p0 + T - 1);
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_pf) stream_begin({(int) m->layers.size()});
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
@@ -3698,14 +4381,18 @@ struct Engine {
         };
         if (n == 1) {
             CK(cudaStreamSynchronize(st));   // the pinned staging is free again
+            // --kv-resident: a step whose ring went past the window copies the live cells it evicts to the host first
+            // and runs eagerly (a graph is kept for the steps inside the window)
+            const bool stream_now = kv_prepare_write(sess[(size_t) cur], false, pos, pos);
             hpin[0] = toks[0];
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, hpin, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             chunk_pictures(pos, 1);
             rows_deferred = true;
-            // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) runs eagerly
-            if (mtab_now || map_on) forward(1, pos, 1, false, false);
+            // a prompt cell of a picture request (its rotary position is in the table, its row a picture's) or a
+            // host-streamed KV step past the resident window runs eagerly
+            if (mtab_now || map_on || stream_now) forward(1, pos, 1, false, false);
             else graph_run(gs().g1, [&] { forward(1, pos, 1, use_graph, false); });
             mtab_now = nullptr;
             map_on = false;
@@ -3717,8 +4404,10 @@ struct Engine {
             on_chunk(1);
             return 1;
         }
-        for (int64_t i = 0; i < n; i += tmax) {
-            const int T = (int) std::min<int64_t>(tmax, n - i);
+        // --kv-resident: a chunk never writes more cells than the ring has slots (two cells of one chunk in one slot)
+        const int step = strata::qwen35::kv_forward_cap(tmax, kv_stream_on, kv_vram_cells);
+        for (int64_t i = 0; i < n; i += step) {
+            const int T = (int) std::min<int64_t>(step, n - i);
             CK(cudaStreamSynchronize(st));
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
@@ -3772,8 +4461,10 @@ struct Engine {
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
         int T = 0;
+        bool kv_stream = false;   // --kv-resident: a session's ring went past the window: run the window eagerly
         for (int g = 0; g < G; ++g) {
-            const Sess& ss = sess[(size_t) gr[g].slot];
+            Sess& ss = sess[(size_t) gr[g].slot];
+            kv_stream = kv_prepare_write(ss, false, ss.pos, ss.pos + gr[g].n - 1) || kv_stream;
             hrow[40 + g] = gr[g].slot;
             hrow[48 + g] = T;
             hrow[56 + g] = gr[g].n;
@@ -3798,7 +4489,8 @@ struct Engine {
         rows_mode = true;
         rows_G = G;
         rows_deferred = true;
-        run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
+        if (kv_stream) forward(T, pmax, T, false, verify);
+        else run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
         rows_deferred = false;
         rows_mode = false;
         CK(cudaMemcpyAsync(hrow + 32, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
@@ -3863,6 +4555,18 @@ struct Engine {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));
         int64_t pmax = 0;
+        // --kv-resident: plan each session's MTP cells of this pass as one write (its lowest to its highest cell), so the
+        // eviction boundary every row of the session reads with comes from the highest one
+        bool kv_stream = false;
+        for (int r = 0; r < T; ++r) {
+            bool first = true;
+            for (int q = 0; q < r; ++q) first = first && rows[q].slot != rows[r].slot;
+            if (!first) continue;
+            int64_t lo = rows[r].cell, hi = rows[r].cell;
+            for (int q = r + 1; q < T; ++q)
+                if (rows[q].slot == rows[r].slot) { lo = std::min(lo, rows[q].cell); hi = std::max(hi, rows[q].cell); }
+            kv_stream = kv_prepare_write(sess[(size_t) rows[r].slot], true, lo, hi) || kv_stream;
+        }
         for (int r = 0; r < T; ++r) {
             hrow[r] = rows[r].tok;
             hrow[8 + r] = (int32_t) rows[r].cell;
@@ -3880,17 +4584,19 @@ struct Engine {
         rows_mode = true;
         rows_G = T;
         rows_deferred = true;
-        run_graph_key(3000 + T, [&] {
+        auto mtp_rows_body = [&](bool gm) {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
             k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
             mm(m->eh_proj, mtp_cat, x, T);
             k_rms<<<T, kThreads, 0, st>>>(x, m->mtp.attn_norm, h, N, m->eps);
-            layer(m->mtp, m->layers.size(), T, pmax, pos0_m, use_graph, false, m->mtp_shnorm, hmtp);
+            layer(m->mtp, m->layers.size(), T, pmax, pos0_m, gm, false, m->mtp_shnorm, hmtp);
             mm(m->head, hmtp, logits_mr, T);
             k_argmax<<<dim3(kArgBlocks, T), kThreads, 0, st>>>(logits_mr, (int) g.n_vocab, pick_mr, amv, ami, false);
             k_argmax<<<dim3(1, T), kThreads, 0, st>>>(logits_mr, kArgBlocks, pick_mr, amv, ami, true);
-        });
+        };
+        if (kv_stream) mtp_rows_body(false);
+        else run_graph_key(3000 + T, [&] { mtp_rows_body(use_graph); });
         rows_deferred = false;
         rows_mode = false;
         CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
@@ -3910,12 +4616,17 @@ struct Engine {
         if (src == dst) return;
         sess[(size_t) cur].pos = pos;
         const auto& g = m->g;
-        const Sess& a = sess[(size_t) src];
+        Sess& a = sess[(size_t) src];
         Sess& b = sess[(size_t) dst];
         const size_t C = (size_t) g.ssm_conv_channels;
-        const size_t rb = kv_row_bytes((size_t) g.head_dim, kv_mode);     // one K row: a cell of one KV head (--kv)
-        const size_t sb = kv_scale_bytes((size_t) g.head_dim, kv_mode);   // its scales, when the width has them
-        const size_t row = (size_t) ctx * rb;
+        const size_t HD = (size_t) g.head_dim, HKV = (size_t) g.n_head_kv;
+        const size_t krb = kv_k_row_bytes(HD, kv_mode), vrb = kv_v_row_bytes(HD, kv_mode);
+        const size_t ksb = kv_k_scale_bytes(HD, kv_mode), vsb = kv_v_scale_bytes(HD, kv_mode);
+        const size_t vcells = (size_t) (kv_stream_on ? kv_vram_cells : ctx);
+        // --kv-resident: cells [0, a.pos) of every layer reach a's host mirror (and are waited for) before it is copied;
+        // the ring is copied whole (after a rollback its slots past a.pos hold cells b's boundary still accounts for)
+        if (kv_stream_on && a.pos > 0) kv_flush_session(a, a.pos);
+        const size_t copy_vcells = kv_stream_on ? vcells : (size_t) a.pos;
         for (size_t l = 0; l < a.conv.size(); ++l) {
             if (a.conv[l]) {
                 CK(cudaMemcpyAsync(b.conv[l], a.conv[l], C * (g.ssm_d_conv - 1) * 4, cudaMemcpyDeviceToDevice, st));
@@ -3923,21 +4634,37 @@ struct Engine {
                                    cudaMemcpyDeviceToDevice, st));
             }
             if (a.kc[l] && a.pos > 0) {
-                CK(cudaMemcpy2DAsync(b.kc[l], row, a.kc[l], row, (size_t) a.pos * rb, (size_t) g.n_head_kv,
+                CK(cudaMemcpy2DAsync(b.kc[l], vcells * krb, a.kc[l], vcells * krb, copy_vcells * krb, HKV,
                                      cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpy2DAsync(b.vc[l], row, a.vc[l], row, (size_t) a.pos * rb, (size_t) g.n_head_kv,
+                CK(cudaMemcpy2DAsync(b.vc[l], vcells * vrb, a.vc[l], vcells * vrb, copy_vcells * vrb, HKV,
                                      cudaMemcpyDeviceToDevice, st));
-                if (sb > 0 && b.ksc[l]) {   // the scales are [KV head][cell][sb bytes]: the same 2D copy
-                    CK(cudaMemcpy2DAsync(b.ksc[l], (size_t) ctx * sb, a.ksc[l], (size_t) ctx * sb, (size_t) a.pos * sb,
-                                         (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
-                    CK(cudaMemcpy2DAsync(b.vsc[l], (size_t) ctx * sb, a.vsc[l], (size_t) ctx * sb, (size_t) a.pos * sb,
-                                         (size_t) g.n_head_kv, cudaMemcpyDeviceToDevice, st));
+                if (ksb > 0 && b.ksc[l])
+                    CK(cudaMemcpy2DAsync(b.ksc[l], vcells * ksb, a.ksc[l], vcells * ksb, copy_vcells * ksb, HKV,
+                                         cudaMemcpyDeviceToDevice, st));
+                if (vsb > 0 && b.vsc[l])
+                    CK(cudaMemcpy2DAsync(b.vsc[l], vcells * vsb, a.vsc[l], vcells * vsb, copy_vcells * vsb, HKV,
+                                         cudaMemcpyDeviceToDevice, st));
+                if (kv_stream_on && a.hkc[l] && b.hkc[l]) {
+                    for (size_t h_i = 0; h_i < HKV; ++h_i) {
+                        std::memcpy((uint8_t*) b.hkc[l] + h_i * (size_t) ctx * krb,
+                                    (const uint8_t*) a.hkc[l] + h_i * (size_t) ctx * krb, (size_t) a.pos * krb);
+                        std::memcpy((uint8_t*) b.hvc[l] + h_i * (size_t) ctx * vrb,
+                                    (const uint8_t*) a.hvc[l] + h_i * (size_t) ctx * vrb, (size_t) a.pos * vrb);
+                        if (ksb > 0 && a.hksc[l] && b.hksc[l])
+                            std::memcpy((uint8_t*) b.hksc[l] + h_i * (size_t) ctx * ksb,
+                                        (const uint8_t*) a.hksc[l] + h_i * (size_t) ctx * ksb, (size_t) a.pos * ksb);
+                        if (vsb > 0 && a.hvsc[l] && b.hvsc[l])
+                            std::memcpy((uint8_t*) b.hvsc[l] + h_i * (size_t) ctx * vsb,
+                                        (const uint8_t*) a.hvsc[l] + h_i * (size_t) ctx * vsb, (size_t) a.pos * vsb);
+                    }
                 }
             }
         }
         CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
         CK(cudaStreamSynchronize(st));
         b.pos = a.pos;
+        b.ring = a.ring;   // b's ring is a's; its host mirror holds a's cells [0, a.pos) only
+        for (strata::qwen35::KvRingState& r : b.ring) r.synced = std::min<int64_t>(r.synced, a.pos);
         b.rdelta = a.rdelta;
         b.live = a.live;
         b.imgs = a.imgs;
@@ -3989,7 +4716,9 @@ struct Engine {
             CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
-            if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
+            // --kv-resident: a draft whose ring went past the window runs eagerly (forward_mtp plans the fix rows itself)
+            const bool draft_stream = kv_prepare_write(sess[(size_t) cur], true, pos + d, pos + d);
+            if (mtp_graph && !draft_stream) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
             else forward_mtp(1, pos + d, seeds, true, false);
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
@@ -4003,7 +4732,10 @@ struct Engine {
         CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         rows_deferred = true;
-        graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
+        // --kv-resident: the window's cells [pos, pos + D] are planned as one write; the rejected ones stay in the ring
+        // above the new position, and the eviction boundary keeps following the highest cell written (a rollback)
+        if (kv_prepare_write(sess[(size_t) cur], false, pos, pos + T - 1)) forward(T, pos, T, false, true);
+        else graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
         rows_deferred = false;
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
@@ -4220,9 +4952,16 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
         bool ok = cudaMalloc(&E.peer.xq, E.peer.xq_bytes * (size_t) std::max(1, E.tmax)) == cudaSuccess;
         ok = ok && cudaMalloc(&E.peer.escr, E.peer.escr_bytes) == cudaSuccess;
         ok = ok && cudaMalloc(&E.peer.tab, E.peer.tab_bytes) == cudaSuccess;
-        ok = ok && cudaHostAlloc(&E.peer.tab_h, E.peer.tab_bytes, cudaHostAllocDefault) == cudaSuccess;
-        ok = ok && cudaHostAlloc(&E.peer.xq_stage, E.peer.xq_bytes * (size_t) std::max(1, E.tmax),
-                                 cudaHostAllocPortable) == cudaSuccess;
+        bool pin_fail = false;
+        if (ok && strata::core::host_alloc_guarded(&E.peer.tab_h, E.peer.tab_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            ok = false;
+            pin_fail = true;
+        }
+        if (ok && strata::core::host_alloc_guarded(&E.peer.xq_stage, E.peer.xq_bytes * (size_t) std::max(1, E.tmax),
+                                                   cudaHostAllocPortable) != cudaSuccess) {
+            ok = false;
+            pin_fail = true;
+        }
         ok = ok && cudaStreamCreateWithFlags(&E.peer.comp, cudaStreamNonBlocking) == cudaSuccess;
         ok = ok && cudaEventCreateWithFlags(&E.peer.ev_done, cudaEventDisableTiming) == cudaSuccess;
         if (ok) ok = cudaMemset(E.peer.tab, 0, E.peer.tab_bytes) == cudaSuccess;
@@ -4230,8 +4969,9 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
             (void) cudaGetLastError();
             E.peer.comp = nullptr;
             std::fprintf(stderr, "strata-q36: CUDA%d: no room for the peer's expert buffers (%.2f MiB): the CPU pool "
-                         "keeps every entry of a batch\n", E.peer_device,
-                         (double) (E.peer.tab_bytes + E.peer.escr_bytes) / (1 << 20));
+                         "keeps every entry of a batch%s%s\n", E.peer_device,
+                         (double) (E.peer.tab_bytes + E.peer.escr_bytes) / (1 << 20),
+                         pin_fail ? "; " : "", pin_fail ? strata::core::pin_exhausted_hint().c_str() : "");
         }
     }
     CK(cudaDeviceSynchronize());
@@ -4394,21 +5134,33 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     // (an event belongs to the device that created it, and these two cards may have no peer access to wait across)
     if (E.peer.comp != nullptr)
         CK(cudaEventCreateWithFlags(&E.peer.ev_xq, cudaEventDisableTiming));
-    // host memory: every expert, pinned where the driver allows it (the prompt's stream and the slot copies)
+    // Reserve pinned memory headroom before the expert arena pins any pages so required staging buffers
+    // allocated after the arena cannot be starved under WDDM or STRATA_TEST_PIN_BUDGET_MIB.
+    strata::core::pin_reserve_take();
+    // host memory: every expert, pinned per-layer slice up to the safe host RAM / STRATA_ARENA_PIN_GIB budget;
+    // remaining expert blobs stay in pageable host RAM.
     size_t host = 0;
+    size_t host_layers_total = 0;
     for (Layer* L : all)
-        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
-    uint8_t* arena = nullptr;
-    bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
-    if (!pinned) {
-        (void) cudaGetLastError();
-        arena = (uint8_t*) std::malloc(host);
-        if (!arena) {
-            err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
-            return false;
+        if (!mtp_only || L == &m.mtp) {
+            host += L->stride * (size_t) ne + kMmqTail;
+            ++host_layers_total;
         }
-    }
-    size_t off = 0;
+    const int arena_pin_env = strata::qwen35::parse_arena_pin_gib(std::getenv("STRATA_ARENA_PIN_GIB"));
+    // the host-RAM cap is opt-in (STRATA_ARENA_PIN_GIB set, or --memory-limit-mib): unset, every slice the driver takes is
+    // pinned, as the single cudaHostAlloc of the arena did
+    const auto host_mem = strata::qwen35::arena_pin_host_cap_applies(arena_pin_env, strata::core::memory_limit_bytes() != 0)
+                              ? strata::core::sample_host_memory()
+                              : std::nullopt;
+    const uint64_t ckpt_reserve = (uint64_t) E.ckpt_bytes * (uint64_t) std::max(0, E.ckpt_n) * (uint64_t) std::max(1, E.n_sess);
+    const uint64_t pin_headroom = (2048ull << 20) + ckpt_reserve;   // keep 2 GiB + checkpoint headroom unpinned
+    const strata::qwen35::ArenaPinPlan pin_plan = strata::qwen35::plan_arena_pin_budget(
+        (uint64_t) host,
+        host_mem ? std::optional<uint64_t>(host_mem->available) : std::nullopt,
+        pin_headroom, arena_pin_env);
+    size_t pinned_bytes = 0;
+    size_t pinned_layers = 0;
+    bool pin_stopped = pin_plan.explicit_none || pin_plan.cap_bytes == 0;
     const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
     auto alloc_vram = [&](void** p, size_t bytes, const char* what) -> bool {
         const cudaError_t e = cudaMalloc(p, bytes);
@@ -4439,10 +5191,25 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             L.n_slots = (int) ne;
             continue;
         }
-        L.hblobs = arena + off;
-        off += L.stride * (size_t) ne + kMmqTail;
-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
+        const size_t lbytes = L.stride * (size_t) ne + kMmqTail;
+        L.hblobs = (uint8_t*) alloc_aligned_host(lbytes);
+        if (!L.hblobs) {
+            strata::core::pin_reserve_release_soft();
+            strata::core::pin_reserve_release_hard();
+            err = "no host memory for the experts (" + std::to_string(host >> 20) + " MiB)";
+            return false;
+        }
+        std::memset(L.hblobs, 0, lbytes);
         for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
+        if (!pin_stopped && (uint64_t) pinned_bytes + (uint64_t) lbytes <= pin_plan.cap_bytes) {
+            if (strata::core::pin_register(L.hblobs, lbytes, cudaHostRegisterDefault) == cudaSuccess) {
+                pinned_bytes += lbytes;
+                ++pinned_layers;
+            } else {
+                (void) cudaGetLastError();
+                pin_stopped = true;
+            }
+        }
         L.n_slots = S;
         if (S > 0) {
             const std::string what = "expert slots (L.blobs), layer " + std::to_string(li) + ", slots " +
@@ -4467,14 +5234,17 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             return false;
         }
     }
-    CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4,
-                     E.peer.comp != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault));
-    CK(cudaHostAlloc((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault));
+    strata::core::pin_note_arena((uint64_t) pinned_bytes);
+    strata::core::pin_reserve_release_soft();
+    strata::core::pin_sim_report("after expert arena");
+    host_alloc_required((void**) &E.h_h, T * N * 4, cudaHostAllocDefault, "h_h");
+    host_alloc_required((void**) &E.cpu_out, T * Kp * N * 4,
+                        E.peer.comp != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault, "cpu_out");
+    host_alloc_required((void**) &E.h_ids, T * Kp * 4, cudaHostAllocDefault, "h_ids");
+    host_alloc_required((void**) &E.h_miss, T * Kp * 4, cudaHostAllocDefault, "h_miss");
+    host_alloc_required((void**) &E.h_cnt, all.size() * (size_t) ne * 4, cudaHostAllocDefault, "h_cnt");
     if (std::getenv("STRATA_Q36_PEER_VERIFY") != nullptr || std::getenv("STRATA_Q36_PEER_VS_C0") != nullptr)
-        CK(cudaHostAlloc((void**) &E.cpu_chk, T * Kp * N * 4, cudaHostAllocDefault));   // rows to compare bit for bit
+        host_alloc_required((void**) &E.cpu_chk, T * Kp * N * 4, cudaHostAllocDefault, "cpu_chk");   // rows to compare bit for bit
     if (!alloc_vram((void**) &E.ecpu, T * Kp * N * 4, "expert scratch (E.ecpu)")) return false;
     if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
@@ -4532,10 +5302,11 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                      "%lld in VRAM, the rest on the CPU pool (its drafts only)\n", (double) total_main / (1 << 30), S,
                      (long long) ne);
     else
-    std::fprintf(stderr, "strata-q36: hybrid experts: %d of %lld per layer in VRAM (%.2f GiB), all %.2f GiB in %s host "
-                 "memory, the rest of a batch of <= %d rows on %d CPU threads, bigger prompt chunks streamed (%.2f GiB "
-                 "staging); %.1f s\n", S, (long long) ne, (double) S * per_slot / (1 << 30), (double) host / (1 << 30),
-                 pinned ? "pinned" : "pageable", E.hybrid_t, E.pool->workers() + (E.pool->host_works() ? 1 : 0),
+    std::fprintf(stderr, "strata-q36: hybrid experts: %d of %lld per layer in VRAM (%.2f GiB), %.2f GiB host "
+                 "(%.2f GiB pinned across %zu/%zu layers, %.2f GiB pageable), the rest of a batch of <= %d rows on %d CPU threads, "
+                 "bigger prompt chunks streamed (%.2f GiB staging); %.1f s\n", S, (long long) ne, (double) S * per_slot / (1 << 30),
+                 (double) host / (1 << 30), (double) pinned_bytes / (1 << 30), pinned_layers, host_layers_total,
+                 (double) (host - pinned_bytes) / (1 << 30), E.hybrid_t, E.pool->workers() + (E.pool->host_works() ? 1 : 0),
                  (double) staging / (1 << 30), ms_since(t0) / 1000.0);
     if (E.peer_device >= 1 && E.peer.device >= 0) {   // the split the flags chose: card 0, then the second card, then host
         const int64_t c0 = mtp_only ? ne : (int64_t) S;
@@ -5344,7 +6115,9 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
-    int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
+    int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8), k8v4 or fp4 (q4_0, rotated)
+    int kv_resident = 0;     // --kv-resident N: keep newest N KV cells in VRAM, stream cold tiles from host RAM
+    int64_t memory_limit_mib = 0;   // --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB (0: unset)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -5391,16 +6164,35 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--expert-profile") expert_profile = next();                    // STRP v1 ranked pairs
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
         else if (a == "--kv" || a.rfind("--kv=", 0) == 0) {
-            // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter) or fp4 (rotated q4_0).
+            // the K / V cache's width: fp32 (default, the engine's own), fp16 (half), fp8/int8 (quarter), k8v4 or fp4 (rotated q4_0).
             const std::string v = a == "--kv" ? next() : a.substr(5);
             if (v == "fp32" || v == "f32") kv_mode = KV_FP32;
             else if (v == "fp16" || v == "f16" || v == "half") kv_mode = KV_FP16;
             else if (v == "fp8" || v == "int8" || v == "q8" || v == "q8_0") kv_mode = KV_INT8;
+            else if (v == "k8v4" || v == "k8_v4") kv_mode = KV_K8V4;
             else if (v == "fp4" || v == "q4" || v == "q4_0") kv_mode = KV_Q4;
             else {
-                std::fprintf(stderr, "strata-q36: --kv takes fp32, fp16, fp8 or fp4 (not %s)\n", v.c_str());
+                std::fprintf(stderr, "strata-q36: --kv takes fp32, fp16, fp8, k8v4 or fp4 (not %s)\n", v.c_str());
                 return 2;
             }
+        }
+        else if (a == "--kv-resident" || a.rfind("--kv-resident=", 0) == 0) {
+            const std::string v = a == "--kv-resident" ? next() : a.substr(14);
+            kv_resident = std::atoi(v.c_str());
+            if (kv_resident < 0) {
+                std::fprintf(stderr, "strata-q36: --kv-resident needs a non-negative integer (not %s)\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--memory-limit-mib" || a.rfind("--memory-limit-mib=", 0) == 0) {
+            const std::string v = a == "--memory-limit-mib" ? next() : a.substr(19);
+            char* end = nullptr;
+            const long long parsed = std::strtoll(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || parsed < 0) {
+                std::fprintf(stderr, "strata-q36: --memory-limit-mib needs a non-negative integer (not %s)\n", v.c_str());
+                return 2;
+            }
+            memory_limit_mib = (int64_t) parsed;
         }
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
@@ -5418,6 +6210,21 @@ int strata::qwen35::run(int argc, char** argv) {
         }
     }
     if (model.empty()) { std::fprintf(stderr, "strata-q36: --model is required\n"); return 2; }
+    if (memory_limit_mib == 0) {
+        if (const char* env = std::getenv("STRATA_MEMORY_LIMIT_MIB"); env != nullptr && *env != '\0') {
+            char* end = nullptr;
+            const long long parsed = std::strtoll(env, &end, 10);
+            if (end != env && *end == '\0' && parsed > 0) memory_limit_mib = (int64_t) parsed;
+        }
+    }
+    if (memory_limit_mib > 0) {
+        strata::core::set_memory_limit_bytes((uint64_t) memory_limit_mib << 20);
+        if (const auto hm = strata::core::sample_host_memory()) {
+            std::fprintf(stderr, "strata-q36: host memory limit %lld MiB: %.2f GiB available (%s)\n",
+                         (long long) memory_limit_mib, (double) hm->available / (double) (1ull << 30),
+                         strata::core::memory_source_name(hm->source));
+        }
+    }
     if (strata::core::apply_default_cuda_module_loading()) {
         std::fprintf(stderr, "strata-q36: volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
@@ -5465,6 +6272,7 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     Engine E;
     E.kv_mode = kv_mode;
+    E.kv_resident = kv_resident;
     E.dump_profile = dump_profile;
     E.native_path = model;
     E.peer_device = peer_device;
@@ -5501,7 +6309,11 @@ int strata::qwen35::run(int argc, char** argv) {
             for (const Layer& L : m.layers) if (L.attn) ++n_attn;
             const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
             const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
-            const double sess_extra = std::max(0.0, (double) ctx * (kv_one * ns + kv_shared) - 8192.0 * (kv_one + kv_shared));
+            const auto kvp_chunk = strata::qwen35::plan_kv_resident(
+                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
+            const double kv_vram_now = (double) kvp_chunk.vram_kv_bytes * ns + (double) kvp_chunk.scratch16_bytes +
+                                       (double) kvp_chunk.stage_bytes;
+            const double sess_extra = std::max(0.0, kv_vram_now - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})
                 if (c <= cap && (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * 1048576.0 + sess_extra <= (double) fr_raw) {   // (no give-back of the packed decode copies for a bigger chunk)
@@ -5521,9 +6333,12 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     E.init(m, ctx, chunk, batch, vision);
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
+        strata::core::pin_reserve_release_hard();
         std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
         return 1;
     }
+    strata::core::pin_reserve_release_hard();   // startup complete: release any remaining hard pin reserve
+    strata::core::pin_sim_report("startup complete");
     E.expert_info = strata::qwen35::expert_info(m.layers, m.g.n_expert);   // #5012: what the placement left in VRAM
     struct Report {
         Engine& E;
