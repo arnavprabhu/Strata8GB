@@ -39,6 +39,7 @@
 #include "strata/qwen35/sampling.hpp"
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
+#include "strata/qwen35/mtp_bounds.hpp"
 #include "q36_kernels.cuh"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -3950,6 +3951,27 @@ struct Engine {
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
+    /// Refresh the MTP block's KV cells for any pending `fix` rows (accepted drafts from the previous verify window,
+    /// seeded by hmain rows 0 .. fix.size() - 1) and the current token `x_tok` (seeded by hlast) before a single-token
+    /// fallback `process` overwrites `hmain` and `hlast`.
+    void flush_mtp(int x_tok, const std::vector<int32_t>& fix) {
+        if (!m->has_mtp || mtp_d <= 0 || pos >= ctx) return;
+        const int N = (int) m->g.n_embd;
+        const int64_t n_fix = strata::qwen35::mtp_flush_fix_count(fix.size(), pos);
+        const int T0 = (int) n_fix + 1;   // the redo rows (if any) and the row of x_tok
+        CK(cudaStreamSynchronize(st));
+        for (int i = 0; i < (int) n_fix; ++i) hpin[16 + i] = fix[(size_t) i];
+        hpin[16 + n_fix] = x_tok;
+        hpin[1] = (int32_t) (pos - n_fix);
+        CK(cudaMemcpyAsync(tok_m, hpin + 16, (size_t) T0 * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        float* seeds = mtp_seed();
+        if (n_fix > 0)
+            CK(cudaMemcpyAsync(seeds, hmain, (size_t) n_fix * (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(seeds + (size_t) n_fix * (size_t) N, hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        forward_mtp(T0, pos - n_fix, seeds, false, false);
+    }
+
     /// One speculative step with D MTP drafts (greedy): `x` is the next token (decided, not processed); `fix` the
     /// tokens of the rows the block must redo first (the drafts the last window accepted, seeded by hmain rows
     /// 0 .. fix.size() - 1 of that window).  Drafts d1 .. dD, then the window [x, d1 .. dD] through the main model;
@@ -3959,8 +3981,14 @@ struct Engine {
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr, const std::function<int32_t(int)>* repick = nullptr) {
+        if (pos >= ctx) {
+            drafts.clear();
+            return 0;
+        }
         const int N = (int) m->g.n_embd;
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        D = strata::qwen35::clamp_mtp_drafts(D, pos, ctx, kVerify);
+        if (main_hybrid) D = strata::qwen35::clamp_mtp_drafts_hybrid(D, pos, kRebalanceEvery);
+        if (D < 0) D = 0;
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at pos
@@ -3980,6 +4008,10 @@ struct Engine {
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             drafts[0] = hpin[2];
+        } else if (strata::qwen35::mtp_verify_staging_needs_drain(D)) {
+            // no draft read-back drained the stream: the copies above still read hpin[1] and hpin[16..], which the
+            // verify window restages below (a zero-draft step near ctx or before a hybrid rebalance position)
+            CK(cudaStreamSynchronize(st));
         }
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
@@ -4043,10 +4075,12 @@ struct Engine {
         reset();
         if (tmax > kGemmT + 1 && ctx > kGemmT + 1) process(toks.data(), kGemmT + 1, [](int64_t) {});   // the smallest GEMM chunk too
         process(&filler, 1, [](int64_t) {});
-        if (mtp_d > 0) {
+        bool warmed_spec = false;
+        if (strata::qwen35::mtp_has_room(pos, mtp_d, ctx)) {
             std::vector<int32_t> fix, drafts;
             int32_t picks[16];
             spec_step(filler, fix, mtp_d, drafts, picks);
+            warmed_spec = true;
         }
         CK(cudaStreamSynchronize(st));
         warming = false;
@@ -4058,7 +4092,7 @@ struct Engine {
         tier_wait_ms = tier_launch_ms = 0;
         reset();
         std::fprintf(stderr, "strata-q36: warmed up in %.1f s (one prompt chunk, a decode step%s)\n",
-                     ms_since(t0) / 1000.0, mtp_d > 0 ? ", a speculative step" : "");
+                     ms_since(t0) / 1000.0, warmed_spec ? ", a speculative step" : "");
     }
 
     int greedy() {
@@ -5267,6 +5301,7 @@ struct Serve {
                 continue;
             }
             if (E.pos + 1 > E.ctx) break;
+            if (E.m->has_mtp && E.mtp_d > 0) E.flush_mtp(nx, fix);
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
             ss.live.push_back(nx);
@@ -5631,14 +5666,23 @@ int strata::qwen35::run(int argc, char** argv) {
         while ((int) gen.size() < n_gen) {
             gen.push_back(nx);
             if ((int) gen.size() >= n_gen) break;
-            const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-            offered += E.mtp_d;
-            accepted += a;
-            fix.assign(drafts.begin(), drafts.begin() + a);
-            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
-            nx = picks[a];
+            if (strata::qwen35::mtp_has_room(E.pos, E.mtp_d, E.ctx)) {
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
+                offered += E.mtp_d;
+                accepted += a;
+                fix.assign(drafts.begin(), drafts.begin() + a);
+                for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
+                nx = picks[a];
+            } else {
+                if (E.pos + 1 > E.ctx) break;
+                if (E.m->has_mtp && E.mtp_d > 0) E.flush_mtp(nx, fix);
+                const int32_t one = nx;
+                E.process(&one, 1, [](int64_t) {});
+                fix.clear();
+                nx = E.greedy();
+            }
         }
-        gen.resize((size_t) n_gen);
+        if ((int) gen.size() > n_gen) gen.resize((size_t) n_gen);
         std::printf("gen:");
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
