@@ -445,8 +445,12 @@ const listeners = new Set<() => void>();
 /** Chats with a turn in flight: the abort handle, and whether the host is running it as an agent turn. */
 const liveTurns = new Map<string, { abort: AbortController; agent: boolean }>();
 
-/** The chat the person picked a model for since it was opened (a stub that loads later keeps that pick, see restoreModelAfterLoad). */
-let remoteModelPickedFor: string | null = null;
+/**
+ * Model picks made for chats that were still stubs (their messages and preferences not loaded), by chat id; null is the local model.
+ * A stub is never written, so the pick waits here and is saved to the chat once it loads (see restoreModelAfterLoad), even when the first
+ * load failed and a later one (a retry, a send, another window's change) succeeds. Until then the chat shows the pick when opened.
+ */
+const pendingModelPicks = new Map<string, RemoteModelSelection | null>();
 const sameRemoteModel = (a: RemoteModelSelection | null | undefined, b: RemoteModelSelection | null | undefined) =>
   (a ?? null) === (b ?? null) || (!!a && !!b && a.connectionId === b.connectionId && a.modelId === b.modelId);
 
@@ -456,8 +460,10 @@ function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
   state = { ...state, ...next };
   // Opening another chat shows that chat's model choice and whether that chat is mid-turn.
   if (state.activeSession !== before) {
-    remoteModelPickedFor = null;
-    const chosen = state.sessions.find(s => s.id === state.activeSession)?.preferences?.remoteModel ?? null;
+    const id = state.activeSession;
+    const chosen = id && pendingModelPicks.has(id)
+      ? pendingModelPicks.get(id) ?? null
+      : state.sessions.find(s => s.id === id)?.preferences?.remoteModel ?? null;
     state = { ...state, remoteModel: 'remoteModel' in next ? state.remoteModel : chosen, streaming: !!state.activeSession && liveTurns.has(state.activeSession) };
   }
   for (const l of listeners) l();
@@ -489,8 +495,14 @@ export function selectRemoteModel(remoteModel: RemoteModelSelection | null) {
   if (remoteModel && !state.providers?.connections.some(c => c.id === remoteModel.connectionId && c.models.some(m => m.id === remoteModel.modelId))) return;
   set({ remoteModel });
   const id = state.activeSession;
-  remoteModelPickedFor = id;
-  if (id) patchSession(id, s => ({ ...s, preferences: { ...s.preferences, remoteModel } }));
+  if (id && isStubbed(id)) {
+    // Saved to the chat once it loads, never over the stub; a load that fails keeps the pick for the next try.
+    pendingModelPicks.set(id, remoteModel);
+    void ensureSessionHydrated(id).then(loaded => { if (!loaded && state.sessions.some(s => s.id === id)) noticeChatNotLoaded(id); });
+  } else if (id) {
+    pendingModelPicks.delete(id);
+    patchSession(id, s => ({ ...s, preferences: { ...s.preferences, remoteModel } }));
+  }
   try { localStorage.removeItem('strata.remote-model.v1'); } catch { /* The old global choice is retired. */ }
 }
 function applyProviders(providers: ModelProviders) {
@@ -1683,11 +1695,19 @@ export async function ensureSessionHydrated(id: string): Promise<Session | null>
 
 /**
  * A stub has no preferences, so opening one shows the local model. Once its messages (and preferences) are here, the open chat shows
- * its own model choice again, unless the person picked a model for it meanwhile (that pick is saved to the chat when it loads) or moved
- * to another chat (that chat's choice stays).
+ * its own model choice again, unless the person picked a model for it while it was a stub: that pick is then saved to the loaded chat
+ * (its other preferences kept) and stays shown. A chat the person moved away from leaves the open chat's choice as it is.
  */
 function restoreModelAfterLoad(id: string, session: Session) {
-  if (state.activeSession !== id || remoteModelPickedFor === id) return;
+  if (pendingModelPicks.has(id)) {
+    const pick = pendingModelPicks.get(id) ?? null;
+    pendingModelPicks.delete(id);
+    if (!sameRemoteModel(session.preferences?.remoteModel, pick)) {
+      patchSession(id, s => ({ ...s, preferences: { ...s.preferences, remoteModel: pick } }));
+    }
+    return;
+  }
+  if (state.activeSession !== id) return;
   const chosen = session.preferences?.remoteModel ?? null;
   if (sameRemoteModel(state.remoteModel, chosen)) return;
   set({ remoteModel: chosen });
@@ -1775,6 +1795,7 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
     if (here && !liveTurns.has(id) && !sessionWriter.dirty(here)) {
       sessionWriter.forget(id);
       hydratedIds.delete(id);
+      pendingModelPicks.delete(id);
       set({ sessions: state.sessions.filter(s => s.id !== id), ...(state.activeSession === id ? { activeSession: null } : {}), ...(damaged ? { damagedChats: damaged } : {}) });
     } else if (damaged) set({ damagedChats: damaged });
     return;
@@ -1819,6 +1840,7 @@ async function syncChatsFromHost() {
     if (!onHost.has(s.id) && sessionWriter.rev(s.id) > 0 && !liveTurns.has(s.id) && !sessionWriter.dirty(s)) {
       sessionWriter.forget(s.id);
       hydratedIds.delete(s.id);
+      pendingModelPicks.delete(s.id);
       nextById.delete(s.id);
     }
   }
@@ -1980,6 +2002,7 @@ export function deleteSession(id: string) {
   const removed = state.sessions.find((s) => s.id === id);
   const wasStub = isStubbed(id);
   hydratedIds.delete(id);
+  pendingModelPicks.delete(id);
   // A stub is removed on the host by the writer like any other chat that left the list, so a refused delete is tried again
   // (a stub is otherwise never deleted by the writer, and a delete lost to a busy host would bring the chat back at the next start).
   if (wasStub) sessionWriter.releaseStub(id);

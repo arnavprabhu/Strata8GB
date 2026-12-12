@@ -458,7 +458,8 @@ async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new 
           export class ApiError extends Error { constructor(m, status) { super(m); this.status = status; } }
           export const api = {
             get: async (path) => path === '/api/chat/active' ? { turns: [], woken: [] } : ({}),
-            post: async (path, body) => path === '/api/workspaces' ? { id: body.path.split('/').pop(), name: body.path.split('/').pop(), path: body.path } : ({}),
+            post: async (path, body) => path === '/api/workspaces' ? { id: body.path.split('/').pop(), name: body.path.split('/').pop(), path: body.path }
+              : path === '/api/model-providers' ? { connections: [{ id: 'c1', models: [{ id: 'm1' }, { id: 'm2' }] }] } : ({}),
             put: async () => ({}), patch: async () => ({}), del: async () => ({}), delete: async () => ({}),
           };
           export function onEvent() { return () => {}; }
@@ -811,6 +812,151 @@ test('a lazily loaded chat shows and sends its saved API model, and a pick or a 
     assert.equal(store.getState().remoteModel, null, 'the chat now open keeps its own (local) model');
     store.selectSession('s_016');
     assert.deepEqual(store.getState().remoteModel, saved, 'the loaded chat shows its model when opened again');
+  } finally {
+    h.done();
+  }
+});
+
+// A model picked for a chat whose load failed (still a stub) is kept and saved once a later load succeeds: shown, sent, saved and shown
+// again when the chat is reopened, with the chat's other preferences kept and nothing ever written over the stub.
+const API_A = { connectionId: 'c1', modelId: 'm1' };
+const API_B = { connectionId: 'c1', modelId: 'm2' };
+const withPrefs = (remoteModel) => (id) => ({ preferences: { thinking: 'high', useTools: false, ...(remoteModel === undefined ? {} : { remoteModel }) } });
+
+async function failedPickHarness(remoteModel) {
+  const h = await lazyStoreHarness(30, { extra: withPrefs(remoteModel) });
+  await h.store.saveModelConnection({});   // the host answers with connection c1 and its models m1, m2
+  return h;
+}
+
+/** Open the stub while its load fails with 503, pick `pick`, and check that nothing reached the chat's file. */
+async function pickWhileFailing(h, id, pick) {
+  const { store } = h;
+  h.failing.set(id, 503);
+  store.selectSession(id);
+  store.selectRemoteModel(pick);
+  await h.settle();
+  assert.equal(store.isSessionHydrated(id), false, 'the chat did not load');
+  assert.deepEqual(store.getState().remoteModel, pick, 'the pick is shown');
+  assert.equal(h.writesTo(id), 0, 'nothing is written over the chat while it has not loaded');
+}
+
+test('a local pick made while a chat with a saved API model fails to load is sent, saved and kept after the retry and on reopening', async () => {
+  const h = await failedPickHarness(API_A);
+  const { store } = h;
+  const id = 's_012';
+  try {
+    await pickWhileFailing(h, id, null);
+    assert.deepEqual((await h.onDisk(id)).preferences.remoteModel, API_A, 'the file still has the old choice');
+
+    h.failing.delete(id);
+    await store.sendMessage('retry');
+    await h.settle();
+    assert.equal(globalThis.__streamPosts.length, 1);
+    assert.equal(globalThis.__streamPosts[0].body.remoteModel ?? null, null, 'the send uses the local model');
+    assert.equal(globalThis.__streamPosts[0].body.history.length, 2, 'and the whole chat');
+    assert.equal(store.getState().remoteModel, null);
+    const prefs = (await h.onDisk(id)).preferences;
+    assert.equal(prefs.remoteModel, null, 'the local pick is saved to the chat');
+    assert.equal(prefs.thinking, 'high', 'other preferences are kept');
+    assert.equal(prefs.useTools, false, 'other preferences are kept');
+
+    store.selectSession('s_003');
+    store.selectSession(id);
+    await h.settle();
+    assert.equal(store.getState().remoteModel, null, 'reopening the chat shows the local pick');
+  } finally {
+    h.done();
+  }
+});
+
+test('an API model picked while a local chat fails to load is saved when the chat is opened again, and shown on reopening', async () => {
+  const h = await failedPickHarness(undefined);
+  const { store } = h;
+  const id = 's_014';
+  try {
+    await pickWhileFailing(h, id, API_B);
+    assert.equal((await h.onDisk(id)).preferences.remoteModel, undefined);
+
+    // The retry is opening the chat again: it loads this time.
+    h.failing.delete(id);
+    store.selectSession('s_003');
+    store.selectSession(id);
+    await store.ensureSessionHydrated(id);
+    await h.settle();
+    assert.equal(store.isSessionHydrated(id), true);
+    assert.deepEqual(store.getState().remoteModel, API_B, 'the pick stays shown');
+    const prefs = (await h.onDisk(id)).preferences;
+    assert.deepEqual(prefs.remoteModel, API_B, 'and is saved to the chat');
+    assert.equal(prefs.thinking, 'high');
+
+    store.selectSession('s_003');
+    assert.equal(store.getState().remoteModel, null, 'the other chat keeps its own (local) model');
+    store.selectSession(id);
+    assert.deepEqual(store.getState().remoteModel, API_B, 'reopening shows the saved pick');
+    await store.sendMessage('with the API model');
+    assert.deepEqual(globalThis.__streamPosts.at(-1).body.remoteModel, API_B);
+  } finally {
+    h.done();
+  }
+});
+
+test('a pick on a chat that failed to load survives switching chats and further failures, and the last pick is the one saved', async () => {
+  const h = await failedPickHarness(API_A);
+  const { store } = h;
+  const id = 's_016';
+  try {
+    await pickWhileFailing(h, id, API_B);
+
+    // Another chat opened meanwhile shows its own model; coming back shows the pick, not the file's old choice.
+    await store.ensureSessionHydrated('s_003');
+    store.selectSession('s_003');
+    assert.deepEqual(store.getState().remoteModel, API_A);
+    store.selectSession(id);
+    await h.settle();
+    assert.equal(store.isSessionHydrated(id), false, 'still failing');
+    assert.deepEqual(store.getState().remoteModel, API_B, 'the pick is shown again');
+
+    // A second pick while it still fails replaces the first.
+    store.selectRemoteModel(null);
+    await h.settle();
+    assert.equal(h.writesTo(id), 0);
+
+    // The chat loads while another chat is open (it is loaded in the background): the pick is saved, the open chat is untouched.
+    store.selectSession('s_003');
+    h.failing.delete(id);
+    await store.ensureSessionHydrated(id);
+    await h.settle();
+    assert.deepEqual(store.getState().remoteModel, API_A, 'the open chat keeps its own model');
+    assert.equal((await h.onDisk(id)).preferences.remoteModel, null, 'the last pick is saved');
+    assert.deepEqual((await h.onDisk('s_003')).preferences.remoteModel, API_A, 'the other chat keeps its own choice');
+    store.selectSession(id);
+    assert.equal(store.getState().remoteModel, null, 'reopening shows the saved pick');
+
+    // A pick on a loaded chat is saved directly.
+    store.selectRemoteModel(API_A);
+    await h.settle();
+    assert.deepEqual((await h.onDisk(id)).preferences.remoteModel, API_A);
+  } finally {
+    h.done();
+  }
+});
+
+test('a chat deleted after a pick that could not be saved stays deleted and the pick is forgotten', async () => {
+  const h = await failedPickHarness(API_A);
+  const { store } = h;
+  const id = 's_018';
+  try {
+    await pickWhileFailing(h, id, null);
+    store.deleteSession(id);
+    h.failing.delete(id);
+    await h.settle();
+    assert.equal(store.getState().sessions.some(s => s.id === id), false);
+    assert.equal(await h.onDisk(id), null, 'the chat is deleted on the host');
+    assert.equal(await store.ensureSessionHydrated(id), null);
+    await h.settle();
+    assert.equal(await h.onDisk(id), null, 'and is not written back by the forgotten pick');
+    assert.equal(h.fake.calls.filter(c => c.method === 'PUT' && c.path === `/api/chats/${id}`).length, 0, 'never written');
   } finally {
     h.done();
   }
