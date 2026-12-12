@@ -561,6 +561,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(adapt_coverage_rules_test PRIVATE include)
   add_test(NAME adapt_coverage_rules_test COMMAND adapt_coverage_rules_test)
 
+  # Unified adaptive cache policy resolver (mid-coverage + tiny-cache precedence + profile pinning): header-only, no GPU
+  add_executable(adapt_cache_policy_test src/core/adapt_cache_policy_test.cpp)
+  target_include_directories(adapt_cache_policy_test PRIVATE include)
+  add_test(NAME adapt_cache_policy_test COMMAND adapt_cache_policy_test)
+
   # the chunk a prompt piece below the walk floor lends its buffers for (the staged layout, not the rounded chunk's streamed one): header-only rule, no GPU
   add_executable(loan_rules_test tests/prefill/loan_rules_test.cpp)
   target_include_directories(loan_rules_test PRIVATE include)
