@@ -11346,6 +11346,8 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
             }
+        } else if (want_pf && static_explicit_off && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
+            std::fprintf(stderr, "strata generate: L3 prefetch off (the NUMA split, or one thread)\n");
         }
     }
 
