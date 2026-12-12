@@ -49,7 +49,7 @@ jobs:
       - name: Run ${{ matrix.step }}
         run: |
           ccache -z
-          python3 tools/check --only "${{ matrix.step }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+          python3 tools/check --strict --only "${{ matrix.step }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
           ccache -s
       - name: Upload logs and JUnit artifacts on failure
         if: ${{ failure() }}
