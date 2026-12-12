@@ -124,6 +124,7 @@ using NvmlInit = int (*)();
 using NvmlHandleByPci = int (*)(const char*, void**);
 using NvmlProcs = int (*)(void*, unsigned int*, NvmlProc*);
 using NvmlProcName = int (*)(unsigned int, char*, unsigned int);
+using NvmlClose = void (*)(void*);
 
 struct Nvml {
     void* lib = nullptr;
@@ -133,6 +134,7 @@ struct Nvml {
     NvmlProcs graphics = nullptr;
     NvmlProcName name = nullptr;
     NvmlInit shutdown = nullptr;
+    NvmlClose close = nullptr;   // closes `lib`; the test supplies a counter (and no library)
 };
 
 inline void* open_lib() {
@@ -158,34 +160,40 @@ inline void close_lib(void* lib) {
     if (lib) dlclose(lib);
 #endif
 }
-// nvmlInit_v2 can allocate before it reports a failure: a failed init still has to reach nvmlShutdown (and every exit
-// has to close the library).  This runs on early breaks and on an allocation failure too, when the caller is already
-// reporting that memory is short.
+// Runs on every exit of the query, early breaks included.  nvmlShutdown is called only after an nvmlInit_v2 that
+// succeeded: NVML counts its inits per process, so a shutdown without a matching init would undo another client's
+// init in the same process.  A failed nvmlInit_v2 leaves a driver allocation behind (56 bytes on driver 595.112.07
+// with /dev/nvidia* hidden) that nvmlShutdown does not free.  The driver keeps the pointer in its own data, so the
+// library stays loaded after a failed init rather than being unmapped under it.  This is not a suppression: each
+// further failed init leaks another such block, and LeakSanitizer still reports those.
 struct NvmlCleanup {
     void* lib = nullptr;
     NvmlInit shutdown = nullptr;
-    bool init_called = false;
+    NvmlClose close = nullptr;
+    bool initialized = false;    // nvmlInit_v2 returned success
+    bool keep_loaded = false;    // nvmlInit_v2 was called and failed
     ~NvmlCleanup() {
-        if (init_called && shutdown) shutdown();
-        close_lib(lib);
+        if (initialized && shutdown) shutdown();
+        if (!keep_loaded && close) close(lib);
     }
 };
 }  // namespace detail
 
 namespace detail {
-/// The query with the driver's symbols already resolved. `cleanup` shuts the driver down (even after a failed init)
-/// and closes the library on every exit; the test supplies a driver that fails after it allocates to check that.
+/// The query with the driver's symbols already resolved. `cleanup` shuts the driver down after a successful init
+/// and closes the library on every exit but a failed init; the test supplies fake drivers to check both paths.
 inline bool query_loaded(const Nvml& n, const char* pci_bus_id, std::vector<Process>& out) {
     out.clear();
     NvmlCleanup cleanup;
     cleanup.lib = n.lib;
     cleanup.shutdown = n.shutdown;
+    cleanup.close = n.close;
     if (pci_bus_id == nullptr || pci_bus_id[0] == '\0') return false;
     bool ok = false;
     do {
         if (!n.init || !n.by_pci || !n.compute) break;
-        cleanup.init_called = true;   // nvmlInit_v2 can allocate before it reports a failure: shut down either way
-        if (n.init() != 0) break;
+        if (n.init() != 0) { cleanup.keep_loaded = true; break; }   // no matching shutdown for a failed init
+        cleanup.initialized = true;
         void* dev = nullptr;
         if (n.by_pci(pci_bus_id, &dev) != 0 || dev == nullptr) break;
         for (NvmlProcs call : {n.compute, n.graphics}) {
@@ -228,6 +236,7 @@ inline bool query_other_processes(const char* pci_bus_id, std::vector<Process>& 
     detail::Nvml n;
     n.lib = detail::open_lib();
     if (n.lib == nullptr) return false;
+    n.close = &detail::close_lib;
     n.init = (detail::NvmlInit) detail::sym(n.lib, "nvmlInit_v2");
     n.shutdown = (detail::NvmlInit) detail::sym(n.lib, "nvmlShutdown");
     n.by_pci = (detail::NvmlHandleByPci) detail::sym(n.lib, "nvmlDeviceGetHandleByPciBusId_v2");

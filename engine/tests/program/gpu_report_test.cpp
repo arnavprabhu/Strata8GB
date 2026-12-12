@@ -16,13 +16,37 @@ void check(bool ok, const char* what, const std::string& got = {}) {
 }
 bool has(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
 
-// A driver whose init fails after it may have allocated: the query must still call shutdown (LeakSanitizer caught a
-// 56-byte NVML allocation that a failed init left behind when the failure path skipped nvmlShutdown).
-int g_failed_init_shutdowns = 0;
-int failing_init() { return 1; }
-int counting_shutdown() { ++g_failed_init_shutdowns; return 0; }
+// Fake drivers for the cleanup paths: nvmlShutdown follows only a successful nvmlInit_v2 (NVML counts inits per
+// process, so an unmatched shutdown would undo another client's init), and the library is closed on every exit but a
+// failed init (the driver keeps a failed init's allocation in its own data; unloading it would orphan that block).
+int g_inits = 0, g_shutdowns = 0, g_closes = 0;
+void reset_counts() { g_inits = g_shutdowns = g_closes = 0; }
+int failing_init() { ++g_inits; return 9; }            // NVML_ERROR_DRIVER_NOT_LOADED
+int good_init() { ++g_inits; return 0; }
+int counting_shutdown() { ++g_shutdowns; return 0; }
+void counting_close(void*) { ++g_closes; }
 int no_device(const char*, void**) { return 1; }
+int g_dev = 0;
+int one_device(const char*, void** dev) { *dev = &g_dev; return 0; }
 int no_processes(void*, unsigned int*, detail::NvmlProc*) { return 1; }
+int two_processes(void*, unsigned int* count, detail::NvmlProc* recs) {   // pid 7 twice: listed once
+    recs[0] = {7, 64ull << 20, 0, 0};
+    recs[1] = {7, 64ull << 20, 0, 0};
+    recs[2] = {9, detail::kNvmlNotAvailable, 0, 0};
+    *count = 3;
+    return 0;
+}
+int proc_name(unsigned int pid, char* buf, unsigned int n) { std::snprintf(buf, n, "proc%u", pid); return 0; }
+detail::Nvml fake_driver(detail::NvmlInit init, detail::NvmlHandleByPci by_pci, detail::NvmlProcs compute) {
+    detail::Nvml d;
+    d.lib = &g_dev;          // never dereferenced: `close` is the counter
+    d.init = init;
+    d.by_pci = by_pci;
+    d.compute = compute;
+    d.shutdown = &counting_shutdown;
+    d.close = &counting_close;
+    return d;
+}
 }  // namespace
 
 int main() {
@@ -99,16 +123,41 @@ int main() {
         const bool r = query_other_processes("ffff:ff:ff.f", q);   // no such card: false, or true with a list; both are fine
         check(r || q.empty(), "a failed query leaves the list empty");
     }
-    {   // a failed init can have allocated: it is shut down anyway
-        detail::Nvml driver;
-        driver.init = &failing_init;
-        driver.by_pci = &no_device;
-        driver.compute = &no_processes;
-        driver.shutdown = &counting_shutdown;
+    {   // a failed init: no shutdown (there is no init to match), and the library stays loaded
+        reset_counts();
         std::vector<Process> p{{1, "x", 1}};
-        const bool ok = detail::query_loaded(driver, "ffff:ff:ff.f", p);
+        const bool ok = detail::query_loaded(fake_driver(&failing_init, &no_device, &no_processes), "0000:01:00.0", p);
         check(!ok && p.empty(), "a failed driver init reports nothing");
-        check(g_failed_init_shutdowns == 1, "a failed driver init is still shut down");
+        check(g_inits == 1, "a failed init is tried once");
+        check(g_shutdowns == 0, "a failed init is not followed by nvmlShutdown");
+        check(g_closes == 0, "a failed init keeps the library loaded");
+    }
+    {   // a successful init and no such card: shut down once, then closed
+        reset_counts();
+        std::vector<Process> p{{1, "x", 1}};
+        const bool ok = detail::query_loaded(fake_driver(&good_init, &no_device, &no_processes), "ffff:ff:ff.f", p);
+        check(!ok && p.empty(), "no such card reports nothing");
+        check(g_inits == 1 && g_shutdowns == 1, "a successful init is shut down once after a failed lookup");
+        check(g_closes == 1, "the library is closed after a successful init");
+    }
+    {   // a successful init with processes: the list is filled, then shut down once and closed
+        reset_counts();
+        detail::Nvml d = fake_driver(&good_init, &one_device, &two_processes);
+        d.graphics = &no_processes;
+        d.name = &proc_name;
+        std::vector<Process> p;
+        const bool ok = detail::query_loaded(d, "0000:01:00.0", p);
+        check(ok && p.size() == 2, "the driver's processes are listed, each pid once");
+        check(p.size() == 2 && p[0].pid == 7 && p[0].used_mib == 64 && p[0].name == "proc7", "pid, MiB and name");
+        check(p.size() == 2 && p[1].pid == 9 && p[1].used_mib == 0, "memory the driver does not report reads 0");
+        check(g_inits == 1 && g_shutdowns == 1 && g_closes == 1, "a successful query is shut down and closed once");
+    }
+    {   // a driver library without the needed symbols: init is never called, nothing to shut down, still closed
+        reset_counts();
+        std::vector<Process> p{{1, "x", 1}};
+        const bool ok = detail::query_loaded(fake_driver(&good_init, nullptr, &no_processes), "0000:01:00.0", p);
+        check(!ok && p.empty(), "missing symbols report nothing");
+        check(g_inits == 0 && g_shutdowns == 0 && g_closes == 1, "missing symbols: no init, no shutdown, closed");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
