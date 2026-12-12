@@ -89,6 +89,7 @@ public:
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
+    /// The row cache's bound and fill. Safe while reads are outstanding: with the worker they take the reader's lock.
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
 
