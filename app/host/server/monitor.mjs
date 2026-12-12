@@ -8,7 +8,7 @@ import { sensorPace, WATCH_MS } from './sensor-pace.mjs';
 import { readTemperatures, stopTemperatures } from './temperature-telemetry.mjs';
 import { addEnergy, energyWh, meteredPowerW, reportedPowerW } from './energy-meter.mjs';
 import { state as servingState } from './serving.mjs';
-import { originalDashboard } from './monitor-dashboard.mjs';
+import { originalDashboard, requestsVersionOf } from './monitor-dashboard.mjs';
 import { get as getStore } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
 import { clamp, round } from './util.mjs';
@@ -149,7 +149,6 @@ function tick() {
      (on some PCs the storage queries stall the whole system); it ends a couple of minutes after the Monitor was last seen. */
   if(Date.now()>drivesUntil+120000)stopTemperatures();
   if(!allowWindowsPoll&&Date.now()>Math.max(watchedUntil,windowsActiveUntil)+120000){stopSystemTelemetry();stopWindowsGpu();}
-  addEnergy(meteredPowerW(reportedPowerW(hardwareSnapshot().gpus)),Date.now());   /* the engine's own reading counts where the host has none (#3727) */
   const hw = state.hardware;
   const busy = state.phase === 'generating' || state.phase === 'reading' || state.phase === 'thinking';
 
@@ -204,6 +203,8 @@ function tick() {
   const outNow = state.phase === 'generating' ? state.target.outputTps : 0;
   const promptNow = state.phase === 'reading' ? state.target.promptTps : 0;
   const measuredHardware=hardwareSnapshot();
+  addEnergy(meteredPowerW(reportedPowerW(measuredHardware.gpus)),Date.now());   /* the engine's own reading counts where the host has none (#3727) */
+  measuredHardware.energyWh=round(energyWh(),3);
 
   state.history = [
     ...state.history.slice(-(HISTORY - 1)),
@@ -217,11 +218,11 @@ function tick() {
 
   if (!engine.running) state.queue.running = busy ? 1 : 0;
   state.context.pct = clamp((state.context.usedTokens / Math.max(state.context.maxTokens, 1)) * 100, 0, 100);
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot(measuredHardware));
 }
 
-export function snapshot() {
-  const last = state.history.at(-1);
+function buildSnapshot({ includeHistory = true, includeRequests = true, hw = null } = {}) {
+  const last = state.history.at(-1) ?? null;
   const engine = supervisor.status();
   const engineMetrics = engine.metrics;
   if(state.hardware.ramUsedGb > state.hardware.ramTotalGb && !memoryWarningShown){
@@ -229,6 +230,7 @@ export function snapshot() {
     memoryWarningShown = true;
   }
   if(state.hardware.ramUsedGb <= state.hardware.ramTotalGb) memoryWarningShown = false;
+  const servingRequests = servingState().requests;
   const result = {
     phase: state.phase,
     phaseLabel: state.phaseLabel,
@@ -240,10 +242,10 @@ export function snapshot() {
     queue: { ...state.queue },
     context: { ...state.context, parts: { ...state.contextParts } },
     expertCache: { ...state.expertCache },
-    hardware: hardwareSnapshot(),
-    requests: servingState().requests,
+    hardware: hw ?? hardwareSnapshot(),
     conversationCache: { source: 'unavailable' },
-    history: state.history,
+    latestSample: last,
+    requestsVersion: requestsVersionOf(servingRequests),
     totals: { ...state.totals },
     telemetry: { ...state.telemetry, system:systemReading?'sensor':'none' },
     engine: {
@@ -259,7 +261,17 @@ export function snapshot() {
       logCount: engine.logCount,
     },
   };
-  return engine.running&&engineMetrics.source==='engine'&&engineMetrics.dashboard?originalDashboard(engineMetrics.dashboard,cachedHardware()??hwCache,result):result;
+  if (includeHistory) result.history = state.history;
+  if (includeRequests) result.requests = servingRequests;
+  return engine.running&&engineMetrics.source==='engine'&&engineMetrics.dashboard?originalDashboard(engineMetrics.dashboard,cachedHardware()??hwCache,result,{ includeHistory, includeRequests }):result;
+}
+
+export function snapshot(hw = null) {
+  return buildSnapshot({ includeHistory: true, includeRequests: true, hw });
+}
+
+export function liveSnapshot(hw = null) {
+  return buildSnapshot({ includeHistory: false, includeRequests: false, hw });
 }
 
 export function setContextMax(max) {
@@ -331,7 +343,7 @@ export async function beginLoading(id) {
   state.phaseLabel = 'Loading model into memory';
   state.prompt = { done: 0, total: 0, pct: 0 };
   state.queue.waiting = 0;
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot());
 }
 
 export function beginReading(tokens, id) {
@@ -341,7 +353,7 @@ export function beginReading(tokens, id) {
   state.prompt = { done: 0, total: tokens, pct: 0 };
   state.generation={done:null,total:Number(getStore().expert?.['sample.maxTokens'])||null};
   state.target.promptTps = process.env.STRATA_REAL_ENGINE !== '1' ? 1400 + Math.random() * 500 : 0;
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot());
 }
 
 export function progressReading(done) {
@@ -351,14 +363,14 @@ export function progressReading(done) {
     state.phase = 'thinking';
     state.phaseLabel = 'Thinking';
   }
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot());
 }
 
 export function beginGenerating() {
   state.phase = 'generating';
   state.phaseLabel = 'Generating response';
   state.target.outputTps = process.env.STRATA_REAL_ENGINE !== '1' ? 34 + Math.random() * 14 : 0;
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot());
 }
 
 export function progressOutput(tokens) {
@@ -368,7 +380,7 @@ export function progressOutput(tokens) {
 export function beginThinking() {
   state.phase = 'thinking';
   state.phaseLabel = 'Thinking';
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot());
 }
 
 export function idle(label = 'Waiting for a request') {
@@ -378,7 +390,7 @@ export function idle(label = 'Waiting for a request') {
   state.target.outputTps = 0;
   state.target.promptTps = 0;
   state.queue = { running: 0, waiting: state.queue.waiting };
-  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', liveSnapshot());
 }
 
 export function record({ tokensIn, tokensOut, durationMs = 0, ttftMs = null, cachedTokens = null, tps: answerTps = null }) {
