@@ -161,6 +161,29 @@ constexpr int64_t share_staged_tokens(int64_t share_limit, int64_t chunk_bound) 
     return chunk_bound > 0 && chunk_bound < share_limit ? chunk_bound : share_limit;
 }
 
+/// The staging rules the share's runtime buffers follow (prefill.cpp ring_slots / run_impl), kept here so a test can drive
+/// them without a GPU.  `staged_ring_slots`: the ring of a layout for chunks of `T` tokens on the generic (CUDA) rule.
+/// `env_set`: STRATA_PREFILL_RING is set, and `r` is its value (else the override, budget or measured slot count);
+/// STRATA_PREFILL_RING=`stage` keeps every chunk on the staged walk, whatever its size.  `stream_floor`: stream_all_min().
+constexpr int staged_ring_slots(bool env_set, int r, int cap, int64_t T, int64_t stream_floor, int stage) {
+    if (env_set && r == stage) return stage;
+    const int big = r < 16 ? 16 : r > cap ? cap : r;
+    return T >= stream_floor ? big : stage;
+}
+/// Does a chunk of `T` tokens stream every non-resident expert (run_impl's `stream_all`)?  `ring`: the layout's ring.
+constexpr bool chunk_streams_all(int ring, int stage, int64_t T, int64_t stream_floor, bool has_src) {
+    return ring > stage && T >= stream_floor && has_src;
+}
+/// May a chunk of `T` tokens take the CPU pool for the share (run_impl's pool hold)?  Only a staged chunk, and only up to
+/// the share's limit (cpu_share_max()): Prefill::init and the start-up host-memory gate size the share's pinned buffers
+/// for at most that many tokens, and the activation buffer is regrown to the chunk's T x n_embd floats when it is short.
+/// Without the limit here, a staging override (STRATA_PREFILL_RING=8, or STRATA_PREFILL_STREAM_MIN above the limit)
+/// staged larger chunks and pinned their full size at run time, past what the gate admitted.  On the default rules the
+/// stream floor is the limit itself, so every staged chunk is already below it and nothing changes there.
+constexpr bool chunk_takes_share_pool(int64_t T, bool stream_all, int64_t share_limit) {
+    return !stream_all && T <= (share_limit > 0 ? share_limit : 1);
+}
+
 /// Host bytes every prompt path of the run allocates for the share: each path that gets the CPU pool (one card: 1;
 /// a layer split: CUDA0's plus one per stage) pins its own `cpu_x` / `cpu_rows` / `cpu_ones`, so the pinned part is
 /// counted once per path; the scratch reserve is the process's, counted once.

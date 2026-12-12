@@ -695,7 +695,7 @@ inline void own_only_line_flush() {
     if (g_own_line.due()) std::fprintf(stderr, "%s\n", g_own_line.take(floor_tokens).c_str());
 }
 #endif
-// STRATA_PREFILL_CPU_SHARE (opt-in; set_cpu_pool): a chunk below stream_all_min() hands the decode CPU pool - idle
+// STRATA_PREFILL_CPU_SHARE (opt-in; set_cpu_pool): a chunk below stream_all_min() (and of at most cpu_share_max() tokens) hands the decode CPU pool - idle
 // while a prompt is read - the non-resident experts few of its tokens route to, instead of streaming them over PCIe.
 // `auto`: the share measured, each layer's CPU time per expert and the GPU's per streamed expert (CUDA events around
 // its expert work, read after the next layer's routing sync - the host reaches the combine long before the GPU does)
@@ -912,9 +912,10 @@ inline int ring_slots(size_t T) {
     const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
     const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
-    if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
-    const int big = r < 16 ? 16 : r > ring_cap() ? ring_cap() : r;
-    return (int64_t) T >= stream_all_min() ? big : STAGE;
+    // (share_rules::staged_ring_slots: STRATA_PREFILL_RING=STAGE is the explicit opt-in to routed-only staging, including
+    // large chunks; the CPU share still takes only chunks up to its limit, share_rules::chunk_takes_share_pool)
+    if (v && r == STAGE) return STAGE;   // (before stream_all_min(), which is not asked on this path, as before)
+    return strata::prefill::share_rules::staged_ring_slots(v != nullptr, r, ring_cap(), (int64_t) T, stream_all_min(), STAGE);
 }
 // The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
@@ -4969,14 +4970,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
-        const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        const bool stream_all = strata::prefill::share_rules::chunk_streams_all(m.ring, STAGE, T, stream_all_min(), m.src != nullptr);
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
-        // of the chunk, after the last layer's CPU thread is joined)
+        // of the chunk, after the last layer's CPU thread is joined).  Only a staged chunk of at most cpu_share_max()
+        // tokens takes it: the share's pinned buffers (Prefill::init) and the start-up host-memory gate are sized for
+        // that many, and a staging override (STRATA_PREFILL_RING=8, STRATA_PREFILL_STREAM_MIN above the limit) stages
+        // larger chunks, which read with the GPU alone (share_rules::chunk_takes_share_pool).
         struct PoolHold {
             bool held = false;
             ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_hold;
-        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked &&
+        if (cpu_pool_ != nullptr && cpu_share_on() &&
+            strata::prefill::share_rules::chunk_takes_share_pool(T, stream_all, cpu_share_max()) && !pipe_chunked &&
             !g_share_blocked.load(std::memory_order_acquire)) {
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
