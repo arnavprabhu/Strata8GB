@@ -18,8 +18,10 @@ SCRIPTS = ["tools/packaging/build_cuda_linux.sh", "tools/packaging/build_cuda_li
            "tools/packaging/build_sycl_linux.sh", "tools/packaging/build_split_cuda.sh", "tools/packaging/build_split_hip.sh",
            "tools/packaging/build_vision_windows.bat", "tools/packaging/build_vision_mac.sh",
            "tools/packaging/mac/build_engine.sh", "engine/spark/build_engine.sh",
-           "terminal/tools/hip/build_windows.bat", "tools/docker/Dockerfile.src", "tools/docker/Dockerfile", "tools/docker/entrypoint.sh", ".github/workflows/backends.yml",
-           ".github/workflows/metal-build.yml", "engine/metal/setup_mac.py", "engine/sycl/setup_intel.py"]
+           "terminal/tools/hip/build_windows.bat", "tools/docker/Dockerfile.src", "tools/docker/Dockerfile", "tools/docker/entrypoint.sh",
+           "engine/metal/setup_mac.py", "engine/sycl/setup_intel.py"]
+# every CI workflow the checkout carries (Strata8GB keeps only its Linux checks; upstream's backends.yml and metal-build.yml are not in the fork)
+WORKFLOWS = sorted(p.relative_to(ROOT.parent).as_posix() for p in (ROOT.parent / ".github" / "workflows").glob("*.y*ml"))
 # a download of llama.cpp: its git remote or archive URL, setup's fetch function, the downloaded folder as a requirement
 FETCH = [r"ggml-org/llama\.cpp(\.git|/archive)", r"get_llama_cpp\s*\(", r"LLAMA_CPP_ZIP", r"FETCHCONTENT_SOURCE_DIR_STRATA_LLAMACPP"]
 REQUIRED = [r"third_party[/\\]llama\.cpp", r":\?[^}]*llama\.cpp", r"set STRATA_GGML_DIR to"]
@@ -27,7 +29,8 @@ REQUIRED = [r"third_party[/\\]llama\.cpp", r":\?[^}]*llama\.cpp", r"set STRATA_G
 
 class NoLlamaDownload(unittest.TestCase):
     def test_no_script_dockerfile_or_workflow_fetches_or_requires_a_llama_cpp_tree(self):
-        for rel in SCRIPTS:
+        self.assertTrue(WORKFLOWS, "no CI workflow found under .github/workflows")
+        for rel in SCRIPTS + WORKFLOWS:
             text = (ROOT.parent / rel).read_text(encoding="utf-8", errors="replace")
             for pat in FETCH + REQUIRED:
                 self.assertIsNone(re.search(pat, text), f"{rel} still matches /{pat}/")

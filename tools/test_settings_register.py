@@ -87,12 +87,15 @@ class SettingsRegister(unittest.TestCase):
         base_names = {e["name"] for e in base["settings"]}
         self.assertNotIn("STRATA_DF2_MAX_DRAFTS", base_names)
         self.assertNotIn("STRATA_DF2_MAPPED_RING", base_names)
+        self.assertNotIn("STRATA_PLE_TOKEN_MADVISE", base_names)
         self.assertTrue(sr.FORK_REGISTER.exists())
         fork_names = {e["name"] for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
         self.assertIn("STRATA_DF2_MAX_DRAFTS", fork_names)
         self.assertIn("STRATA_DF2_MAPPED_RING", fork_names)
+        self.assertIn("STRATA_PLE_TOKEN_MADVISE", fork_names)
         self.assertIn("STRATA_DF2_MAX_DRAFTS", self.registered)
         self.assertIn("STRATA_DF2_MAPPED_RING", self.registered)
+        self.assertIn("STRATA_PLE_TOKEN_MADVISE", self.registered)
 
     def test_settings_page_is_up_to_date(self):
         self.assertEqual(sr.settings_page_problems(self.entries), [])
