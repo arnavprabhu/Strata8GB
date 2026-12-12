@@ -59,7 +59,7 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
 
 ## Dec 7 Official Qwen4 MTP Head Update vs. DFlash2 (A/B Study)
 
-On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP/graft_mtp.py` + standalone `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q4_K}.gguf`) with sharply higher acceptance on draft tokens 2–3. We tested it head-to-head against our `iq4-256k` DFlash2 default on the same laptop (`exp_runner.py --mode screen`):
+On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP/graft_mtp.py` + standalone `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q4_K}.gguf`) with sharply higher acceptance on draft tokens 2–3. We tested it head-to-head against our `iq4-256k` DFlash2 default on the same laptop (`python tools/exp_runner.py --mode screen`):
 
 | Run | Drafter & Knobs | 2K Decode Med (Max) | Acc | 4K / 24K PP | Slots | Peak VRAM |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -88,20 +88,36 @@ On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP
 - **DFlash2** is used in place of MTP only when a whole Qwen4-35B-A3B pack is found. Setup looks for `qwen4-35b-a3b-dflash2-q4_0.df2p` in `Strata-data/dflash2/` and next to the model, and checks that the pack is complete and has Qwen4's taps. Setup does not download it. Without it, MTP stays on.
 - **`--update`** compiles `engine-q4_lite/` again when the engine source changed (or with `--build`). If that cannot happen, it says so and does not report the update as done.
 
-### 1. Build the `q4_lite` `sm_89` CUDA engine
+### 1. Build the `q4_lite` `sm_89` CUDA engine & run its build checks
+
+Run these from `engine/`: `cmake --build --preset` and `ctest --preset` read `CMakePresets.json` from the working directory.
 
 ```bash
-cmake -S engine -B build-q4lite -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=89 \
-  -DSTRATA_GEOMETRY=q4_lite \
-  -DSTRATA_PORTABLE=OFF \
-  -DSTRATA_NATIVE_EXPERTS=ON \
-  -DSTRATA_Q6K_EXPERTS=ON \
-  -DSTRATA_BUILD_TESTS=OFF
-cmake --build build-q4lite --target strata
+cd engine
+cmake --preset q4lite-sm89-check
+cmake --build --preset q4lite-sm89-check
+ctest --preset q4lite-sm89-check
 ```
+
+The preset builds the `q4_lite` `sm_89` CUDA `strata` target with `STRATA_BUILD_TESTS=OFF` (no full GPU test suite) into
+`engine/build/q4lite-sm89-check/`. `ctest` then runs three checks, none of which needs a GPU:
+
+- `cuda_spill_guard`: the kernel libraries against `tools/cuda_spill_baseline.json` (`sm_89`). The host-only FP4 stub
+  library of a build without `sm_120` has no kernels and is left out, so it cannot turn a spill into a skipped test.
+  CUDA 13.1.115 builds 14 `sm_89` kernels with more stack than the allowed table permits. Unchanged `main` has the same
+  14 at the same bytes, so they are listed as known, under `"toolkits": {"13.1.115": ...}` of the `sm_89` block. That
+  list counts only for kernels whose own toolkit note (`.note.nv.tkinfo`) says ptxas `V13.1.115` built them. Any other
+  CUDA release, or a library whose note cannot be read, gets no allowance from it. The note is read for each SASS image.
+  If one object name holds several images (two archive members with the same name, or the images of one linked
+  program), every image with code there must name the same single ptxas release. One image with no note (CUDA 12.x
+  writes none) or with two releases takes the allowance away from all of them. A new spill, or one of the 14 with more
+  bytes, still fails.
+- The 14 were measured only with this preset, on the `q4_lite` geometry. Other presets and geometries (`flash_next` among
+  them) build other kernel instances and may show more `sm_89` violations with the same CUDA. Those are real findings:
+  fix them or measure them on their own. Do not loosen the guard to hide them.
+- `check_cuda_spills_unit`: the checker's own tests.
+- `q4_8gb_budget_parity_test`: the 256K KV sizing that the offline gate uses, compared with the engine's own
+  `qsa_state_bytes` and `kv_block_bytes`.
 
 ### 2. Prepare `UD-IQ4_XS` trunk & pack
 
@@ -142,10 +158,40 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 *(Adjust `--pool-cores` to match one logical CPU per physical core on your machine; keep `STRATA_PREFILL_CPU_SHARE=0` if host `MemAvailable` is below ~24 GiB. Note: `--spec 6` already caps `ndraft_` at `5`; `STRATA_DF2_MAX_DRAFTS` only trims draft rows when set below `spec - 1`.)*
 
+### 4. Two-Tier Regression Gate (`tools/check` & `tools/exp_runner.py`)
+
+- **Tier 1 (offline, no GPU, no weights):** checks the 256K `int8` KV sizing (`262,144` cells, `--kv-resident 16384`:
+  10 pinned host allocations of 276,825,088 bytes, 51,203,728 bytes of QSA state per layer), the 8 GB VRAM reserve
+  math (`7,807 MiB` allocatable, `7,743 MiB` ceiling) and the `0.1.75.2` version metadata (the source version, the
+  Control packages of the release and the cited upstream commit must agree):
+  ```bash
+  python tools/check --only cmake-cpu,docs
+  ```
+- **Tier 2 (8 GB `sm_89` hardware gate):** starts the real server (`terminal/serve/server.py --engine strata --config`,
+  as `strata launch` does; the server starts the engine) from your setup-written config with the `iq4-256k` flags
+  and environment laid over it. It checks that the engine process got them, runs 3 short greedy decode probes, cold
+  salted 4K and 24K prefill probes (sized with the server's own token count) and, in `gate-256k`, needles at 50% and
+  94% depth in prompts of 205,000+ tokens. It enforces `<= 7,743 MiB` peak VRAM (`nvidia-smi` every 250 ms through
+  every request, plus the server's own samples), `<= 24.0 GiB` peak RSS (the engine process's `VmHWM`, not the
+  system's RAM) and `>= 2,000` resident expert slots. A missing metric or probe fails. At the end it stops the server
+  and checks that the engine and the ready file are gone. It writes a JSON report and exits non-zero on any failure:
+  ```bash
+  # Full 256K gate: launch with the iq4-256k profile (no download; your config's model files are used)
+  python tools/exp_runner.py --mode gate-256k \
+    --config ~/.local/share/strata/install/strata-qwen4-35b-a3b-ud-iq4_xs.json \
+    --exe engine/build/q4lite-sm89-check/strata \
+    --draft-model <path to the RadixArk/Qwen4-35B-A3B-Dflash2 pack>
+
+  # Screening panel against a server that is already running (its PID lets the runner find the engine for VmHWM)
+  python tools/exp_runner.py --mode screen --url http://127.0.0.1:8080 --server-pid <server.py PID>
+  ```
+
 ---
 
 ## Limits & Not Tested
 
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
-- Re-benchmarking the freshly rebased `0.1.75.2` binary from `main` (which also includes upstream `7f7dda380` changes such as `STRATA_UBTREE` and `sm_86`/`sm_89` kernels) against the measured `0.1.75.0` binary is still pending.
+- The source version stays `0.1.75.2`, the version of upstream `7f7dda380` and of the `v0.2.28` Control packages. No `0.1.75.2` hardware numbers from the rebased `main` are published yet: the table above is from the `0.1.75.0` binary. They come from running `python tools/exp_runner.py --mode gate-256k` on the 8 GB `sm_89` machine.
+- `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 14 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 3 in `libstrata_qwen35.a`. Each still needs a fix or a measured allowance. On `main` the test passes the FP4 stub library to the check, which then exits as skipped and hides them. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
+- The Tier 2 runner reads engine processes through Linux `/proc` and samples NVIDIA cards with `nvidia-smi`. On other systems the engine RSS is not observed, so the gate fails rather than passing without it.

@@ -59,6 +59,101 @@
       }
     ]
   },
+  "sm_89": {
+    "measured_with": "cuobjdump CUDA 13.2 (sm_89-real, d6f9f68f9 + af6226a3c; all 52 measured sm_89 stack-using kernels are covered at their exact ALLOWED limits in tools/check_cuda_spills.py with 0 inherited violations; refresh with tools/check_cuda_spills.py --print-baseline if a different toolkit reports inherited instances)",
+    "instances": [],
+    "toolkits": {
+      "13.1.115": {
+        "measured_with": "ptxas Cuda compilation tools, release 13.1, V13.1.115 (Build cuda_13.1.r13.1/compiler.37061995_0), GCC 13.4 host; q4lite-sm89-check flags (q4_lite, sm_89, Release, STRATA_BUILD_TESTS=OFF) on unchanged main 73dd2dc95 and on #31 merged with it: the same 14 instances and bytes (10 libstrata_kernels.a, 1 libstrata_prefill.a, 3 libstrata_qwen35.a). Applies only to SASS whose .note.nv.tkinfo names ptxas V13.1.115, and only where every SASS image with code under the same object and architecture names it. Measured on the q4lite-sm89-check preset (q4_lite geometry) only: flash_next and other geometries were not measured and may show further genuine sm_89 violations, which must fail until fixed or measured, never be hidden by widening this list",
+        "instances": [
+          {
+            "name": "strata::kernels::{anonymous}::block_scores_slot_groups_multi_kernel",
+            "stack": 136,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::copy_groups_kernel",
+            "stack": 88,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::gr_up_v3_kernel<1, 8, true, 0>",
+            "stack": 8,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::native_down_kernel<8>",
+            "stack": 16,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::native_gu_kernel<2>",
+            "stack": 16,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::native_gu_kernel<42>",
+            "stack": 16,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::native_gu_multi_kernel<144, true, true>",
+            "stack": 176,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<11, false>",
+            "stack": 8,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::native_gu_swiglu_kernel<19, true>",
+            "stack": 8,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::kernels::{anonymous}::prompt_attn_i8v3_kernel",
+            "stack": 48,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "strata::prefill::{anonymous}::gr_write_norm_rs_kernel",
+            "stack": 64,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "{anonymous}::k_attn_prep_h",
+            "stack": 32,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "{anonymous}::k_attn_prep_q4",
+            "stack": 32,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          },
+          {
+            "name": "{anonymous}::k_attn_prep_q8",
+            "stack": 32,
+            "local": 0,
+            "reason": "inherited, not yet fixed"
+          }
+        ]
+      }
+    }
+  },
   "sm_86": {
     "measured_with": "cuobjdump Build cuda_13.2.r13.2/compiler.37953736_0; the guard libraries of the base bb1bdb4da (MMQ on, tests on) compiled for sm_86-real on a CUDA 13.2 box: the same 16 instances and bytes as measured on CUDA 13.1 on an RTX A6000",
     "instances": [

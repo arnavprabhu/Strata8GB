@@ -209,8 +209,14 @@ def check_runs():
     return out
 
 
+# opt-in tools/check steps no GitHub-hosted runner can run, and why: under --strict they would exit 2 on every pull request
+LOCAL_ONLY = {"cmake-cuda": "needs nvcc (and for --device-tests an NVIDIA device the runtime can use); a hosted runner has neither",
+              "cmake-hip": "needs hipcc (and for --device-tests an AMD device the runtime can use); a hosted runner has neither"}
+
+
 class OptInSteps(unittest.TestCase):
-    """The opt-in tools/check steps (the sanitizer builds) run in CI once each, with --strict like every other tools/check call."""
+    """The opt-in tools/check steps: the sanitizer builds run in CI once each, with --strict like every other tools/check call;
+    the GPU steps (LOCAL_ONLY) never run on a hosted runner."""
 
     def test_every_tools_check_call_is_strict(self):
         for wf, job, line, _ in check_runs():
@@ -220,9 +226,32 @@ class OptInSteps(unittest.TestCase):
     def test_each_opt_in_step_runs_in_exactly_one_job(self):
         tc = tools_check()
         runs = [s for _, _, _, steps_ in check_runs() for s in steps_]
-        for step in sorted(getattr(tc, "OPT_IN_STEPS", ())):
+        for step in sorted(set(getattr(tc, "OPT_IN_STEPS", ())) - set(LOCAL_ONLY)):
             with self.subTest(step=step):
                 self.assertEqual(runs.count(step), 1, f"{step} must run once across the fork's workflows")
+
+    def test_gpu_steps_are_opt_in_and_never_run_on_a_hosted_runner(self):
+        tc = tools_check()
+        opt_in = set(getattr(tc, "OPT_IN_STEPS", ()))
+        self.assertLessEqual(set(LOCAL_ONLY), set(tc.STEPS), "LOCAL_ONLY names a step tools/check does not have")
+        self.assertLessEqual(set(LOCAL_ONLY), opt_in, "a GPU step in the default run would make every plain --strict run exit 2")
+        self.assertEqual(set(getattr(tc, "GPU_STEPS", LOCAL_ONLY)), set(LOCAL_ONLY))
+        runs = [s for _, _, _, steps_ in check_runs() for s in steps_]
+        for step in sorted(LOCAL_ONLY):
+            with self.subTest(step=step):
+                self.assertEqual(runs.count(step), 0, f"{step}: {LOCAL_ONLY[step]}")
+        for wf, job, line, _ in check_runs():
+            with self.subTest(workflow=wf, job=job):
+                self.assertNotIn("--device-tests", line.split(), f"{wf}/{job}: no hosted runner has a GPU")
+
+    def test_sanitizer_steps_run_in_their_own_workflow_not_in_check_yml(self):
+        tc = tools_check()
+        sanitizers = set(getattr(tc, "SANITIZER_STEPS", set(getattr(tc, "OPT_IN_STEPS", ())) - set(LOCAL_ONLY)))
+        self.assertTrue(sanitizers, "tools/check has no sanitizer steps")
+        for wf, job, _, steps_ in check_runs():
+            with self.subTest(workflow=wf, job=job):
+                if wf == CHECK.name:
+                    self.assertFalse(sanitizers & set(steps_), f"{wf}/{job}: the sanitizer builds run in ci.yml")
 
 
 if __name__ == "__main__":
