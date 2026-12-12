@@ -146,7 +146,8 @@ export interface ChatTransport {
   list(): Promise<{ chats: HostChatEntry[]; damaged?: string[]; newer?: string[] }>;
   get(id: string): Promise<{ rev: number; session: Session } | null>;
   put(id: string, text: string, baseRev: number | null, opts?: { durable?: boolean }): Promise<{ rev: number; conflict: boolean }>;
-  remove(id: string): Promise<void>;
+  /** `baseRev` is the revision this window saw: the host refuses the removal if another window saved a newer copy since. */
+  remove(id: string, baseRev?: number | null): Promise<void>;
   importMany(sessions: Session[]): Promise<{ imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] }>;
   search?(query: string, signal?: AbortSignal): Promise<{ ids: string[] }>;
 }
@@ -175,6 +176,12 @@ export function failureReason(error: unknown): FailureReason {
     if (e.code === 'permission' || e.status === 403) return 'permission';
   }
   return 'other';
+}
+
+/** A removal the host refused because another window saved a newer copy since this page last saw it. */
+function staleRevision(error: unknown): boolean {
+  const e = error as Partial<TransportError> | null;
+  return !!e && e.name === 'TransportError' && e.status === 409 && e.code === 'stale-rev';
 }
 
 export interface SessionWriterOptions {
@@ -313,8 +320,9 @@ export function createSessionWriter(options: SessionWriterOptions) {
     // Removed chats first (never delete an unhydrated stub absent from a partial list).
     for (const id of [...known]) {
       if (ids.has(id) || stubs.has(id) || remoteDuringPass.has(id)) continue;
+      const expected = revs.get(id) ?? null;
       try {
-        await transport.remove(id);
+        await transport.remove(id, expected);
         known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++;
         if (remoteDuringPass.has(id) && lastSessions.some(s => s.id === id)) {
           // Another window saved a newer copy of this chat while the removal was on its way, and the page took it back (takeRemote).
@@ -324,7 +332,21 @@ export function createSessionWriter(options: SessionWriterOptions) {
           rerunDurable = true;
         }
       }
-      catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
+      catch (error) {
+        if (staleRevision(error)) {
+          // Another window saved a newer copy while this removal was already on its way: the host kept it instead of deleting it.
+          // Stop here, so an unopened chat is never lost by a delete that left before the reconnect brought it back. When this page
+          // has not heard of that copy yet, keep the id covered as a stub: a later list must not try to delete it, and the next
+          // reconnect (or the load of that stub) brings it in whole. A page that did register or adopt it meanwhile already has it.
+          if ((revs.get(id) ?? null) === expected) {
+            stubs.add(id);
+            sent.delete(id);
+          }
+          failedIds.delete(id);
+          continue;
+        }
+        failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) });
+      }
     }
     for (const s of sessions) {
       if (skip(s.id) || remoteDuringPass.has(s.id)) continue;

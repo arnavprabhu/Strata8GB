@@ -37,7 +37,11 @@ export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch
       const data = await res.json() as { rev: number; conflict?: boolean };
       return { rev: Number(data.rev) || 0, conflict: data.conflict === true };
     },
-    async remove(id) { await call('DELETE', `/api/chats/${encodeURIComponent(id)}`); },
+    async remove(id, baseRev = null) {
+      await call('DELETE', `/api/chats/${encodeURIComponent(id)}`, {
+        headers: baseRev !== null && baseRev !== undefined ? { 'x-strata-base-rev': String(baseRev) } : {},
+      });
+    },
     async importMany(sessions) {
       const res = await call('POST', '/api/chats/import', { body: JSON.stringify({ sessions }), headers: { 'content-type': 'application/json' } });
       return await res.json() as { imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] };

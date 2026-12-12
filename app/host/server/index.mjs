@@ -1253,7 +1253,10 @@ async function api(req, res, path, method, url) {
         return json(res, 200, saved);
       }
       if (id && method === 'DELETE') {
-        const removed = await trackChatSave(() => chatStore.remove(id));
+        // The revision the page last saw: a newer copy saved in another window while the removal was on its way stays.
+        const base = req.headers['x-strata-base-rev'];
+        const baseRev = typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null;
+        const removed = await trackChatSave(() => chatStore.remove(id, { baseRev }));
         try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
         try { void agent.forget(id); } catch { /* best-effort cleanup */ }
         hub.send('chats', { id, deleted: true, from });

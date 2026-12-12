@@ -221,11 +221,19 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
         return { id, rev, bytes, conflict };
       });
     },
-    /** Delete a chat (the person deleted it). A chat that is not there is already gone. */
-    remove(id) {
+    /**
+     * Delete a chat (the person deleted it). A chat that is not there is already gone.
+     * `baseRev` is the revision this window saw: a removal is refused once another window has saved a newer copy, so a delete
+     * that was already on its way can never destroy work done after it. Without `baseRev` the delete is unconditional.
+     */
+    remove(id, { baseRev = null } = {}) {
       if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
       return queue(async () => {
+        const current = index.get(id);
+        if (current && baseRev !== null && Number(baseRev) !== current.rev) {
+          throw new ChatStoreError('This chat changed in another window.', 409, 'stale-rev');
+        }
         try { await io.unlink(fileOf(id)); } catch (e) { if (e?.code !== 'ENOENT') throw storeFailure(e); }
         try {
           const prefix = `${id}.rev`;

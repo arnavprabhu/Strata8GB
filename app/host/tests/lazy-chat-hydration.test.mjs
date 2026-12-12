@@ -1040,7 +1040,7 @@ test('a save waiting when a reconnect finds a loaded chat removed in another win
   }
 });
 
-for (const variant of ['opened', 'changed there again']) {
+for (const variant of ['opened', 'changed there again', 'unopened']) {
   test(`a chat deleted here while another window saves it, brought back as a stub by a reconnect and then ${variant}, stays on the host whole after a preference save that waited`, async () => {
     const h = await lazyStoreHarness();
     const { store } = h;
@@ -1067,29 +1067,35 @@ for (const variant of ['opened', 'changed there again']) {
       let shown = newer;
       if (variant === 'opened') {
         assert.ok(await store.ensureSessionHydrated(gone), 'the person opens it');
-      } else {
+      } else if (variant === 'changed there again') {
         shown = { ...newer, title: 'changed there again', messages: [...newer.messages, { id: 'm_there2', role: 'assistant', content: 'and again', at: '2026-11-20T10:01:00.000Z' }] };
         ({ rev } = await h.chatStore.save(gone, JSON.stringify(shown), { baseRev: rev }));
         await store.applyChatChange(gone, rev, false);
         assert.equal(store.isSessionHydrated(gone), true, 'the change loads it');
       }
-      // The held removal lands after the other window's copy.
+      // The held removal lands after the other window's copy: the host refuses it against the revision this page saw.
       release();
-      for (let i = 0; i < 100 && !(await h.onDisk(gone)); i++) await new Promise(r => setTimeout(r, 10));
       await h.settle();
       const inPage = store.getState().sessions.filter(s => s.id === gone);
       assert.equal(inPage.length, 1, 'the page shows the chat once');
-      assert.deepEqual(inPage[0].messages.map(m => m.content), shown.messages.map(m => m.content));
+      if (variant === 'unopened') {
+        assert.equal(store.isSessionHydrated(gone), false, 'it is still a stub');
+        assert.equal(inPage[0].messages.length, 0, 'its messages were never loaded');
+        assert.equal(inPage[0].messageCount, shown.messages.length, 'the stub keeps the newer index metadata');
+      } else {
+        assert.deepEqual(inPage[0].messages.map(m => m.content), shown.messages.map(m => m.content));
+      }
       const disk = await h.onDisk(gone);
-      assert.ok(disk, 'the host has the chat again');
+      assert.ok(disk, 'newer chat survives without being opened');
       assert.equal(disk.title, shown.title);
-      assert.deepEqual(disk.messages.map(m => m.content), shown.messages.map(m => m.content), 'with the whole history the page shows');
+      assert.deepEqual(disk.messages.map(m => m.content), shown.messages.map(m => m.content), 'with its whole history');
       assert.ok(await h.onDisk(open), 'the open chat is saved');
+      assert.equal(h.fake.calls.filter(c => c.method === 'PUT' && c.path === `/api/chats/${gone}`).length, 0, 'never written over the newer copy');
       // Nothing more is written for it, and a host started again from its files has it once, whole.
       const writes = h.writesTo(gone);
       await store.flushSessions();
       await h.settle();
-      assert.equal(h.writesTo(gone), writes, 'written back once');
+      assert.equal(h.writesTo(gone), writes, 'nothing more is written');
       await h.chatStore.idle();
       const reopened = createChatStore({ dir: h.dir });
       const ids = reopened.list().chats.map(c => c.id);
@@ -1102,3 +1108,48 @@ for (const variant of ['opened', 'changed there again']) {
     }
   });
 }
+
+test('a chat deleted here, saved newer elsewhere and brought back as a stub whose load fails while the removal waits stays whole on the host', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    const open = 's_002', gone = 's_006';
+    assert.ok(await store.ensureSessionHydrated(open));
+    assert.ok(await store.ensureSessionHydrated(gone));
+    store.selectSession(open);
+    await h.settle();
+    let release;
+    h.heldRemove.set(gone, new Promise(r => { release = r; }));
+    store.deleteSession(gone);
+    for (let i = 0; i < 100 && !h.removing.has(gone); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(h.removing.has(gone), 'the removal is on its way');
+    const before = JSON.parse(await h.chatStore.read(gone));
+    const newer = { ...before.session, title: 'kept in another window', messages: [...before.session.messages, { id: 'm_there', role: 'user', content: 'written there', at: '2026-11-20T10:00:00.000Z' }] };
+    await h.chatStore.save(gone, JSON.stringify(newer), { baseRev: before.rev });
+    await store.loadChatsFromHost();
+    assert.equal(store.isSessionHydrated(gone), false, 'the reconnect brings it back as a stub');
+    // The person opens it while the host is busy: the load fails, and the held removal then lands.
+    h.failing.set(gone, 503);
+    store.selectSession(gone);
+    assert.equal(await store.ensureSessionHydrated(gone), null, 'the load failed');
+    assert.equal(store.isSessionHydrated(gone), false);
+    release();
+    await h.settle();
+    const disk = await h.onDisk(gone);
+    assert.ok(disk, 'the newer copy is still on the host');
+    assert.equal(disk.title, newer.title);
+    assert.deepEqual(disk.messages.map(m => m.content), newer.messages.map(m => m.content));
+    assert.equal(h.fake.calls.filter(c => c.method === 'PUT' && c.path === `/api/chats/${gone}`).length, 0, 'the failed load is never written');
+    // A later load succeeds and shows the whole newer copy.
+    h.failing.delete(gone);
+    const loaded = await store.ensureSessionHydrated(gone);
+    assert.ok(loaded, 'the retry loads it');
+    assert.equal(store.isSessionHydrated(gone), true);
+    assert.equal(loaded.title, newer.title);
+    assert.deepEqual(loaded.messages.map(m => m.content), newer.messages.map(m => m.content));
+    await h.settle();
+    assert.deepEqual((await h.onDisk(gone)).messages.map(m => m.content), newer.messages.map(m => m.content), 'still whole after the load');
+  } finally {
+    h.done();
+  }
+});
