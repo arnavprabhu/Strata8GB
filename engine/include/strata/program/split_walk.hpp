@@ -65,6 +65,21 @@ inline bool draft_layer_short(uint64_t free_bytes, uint64_t layer_bytes, uint64_
 inline uint64_t dflash2_need_bytes(uint64_t pack_bytes, uint64_t head_bytes) {
     return pack_bytes + (250ull << 20) + head_bytes + (220ull << 20) + (1550ull << 20);
 }
+inline bool dflash2_short(uint64_t free_bytes, uint64_t pack_bytes, uint64_t head_bytes) {
+    return free_bytes > 0 && free_bytes < dflash2_need_bytes(pack_bytes, head_bytes);
+}
+
+/// Whether the pre-load VRAM guard should shed solo DFlash2 (`df2_solo`) before loading.
+/// Applies to both multi-GPU layer splits and single-GPU runs, matching the MTP pre-load guard,
+/// while keeping STRATA_MTP_KEEP=1 and STRATA_SPILL_OFF=1 overrides intact.
+inline bool should_shed_df2_solo(bool multi_gpu, bool has_stages, bool df2_solo, bool use_df2,
+                                 bool discrete_gpu, bool mtp_keep_env, bool spill_off_env,
+                                 uint64_t free_bytes, uint64_t pack_bytes, uint64_t head_bytes) {
+    if (!df2_solo || use_df2 || !discrete_gpu || mtp_keep_env || spill_off_env) return false;
+    const bool split_walk_drafter = multi_gpu && has_stages;
+    if (!(split_walk_drafter || (!multi_gpu && !has_stages))) return false;
+    return dflash2_short(free_bytes, pack_bytes, head_bytes);
+}
 
 /// The next KV window down from `current` (0: the whole context in VRAM) for a context of `ctx` cells, or 0 when it is already the smallest (`min_cells`).
 inline int64_t next_kv_window(int64_t current, int64_t ctx, int64_t min_cells) {
