@@ -203,13 +203,13 @@ int main(int argc, char** argv) {
             // Decoupled L3 prefetch (static_slices() == false) under dynamic two-phase (STRATA_POOL_DEP=0)
             // and single-batch dependency mode (STRATA_POOL_DEP=1) must match the reference bits.
             if (cpu::cpu_avx2_ok()) {
+                ScopedEnv saved_dep("STRATA_POOL_DEP");
                 for (const char* dep : {"0", "1"}) {
                     put_env("STRATA_POOL_DEP", dep);
                     for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
                         cpu::ExpertPool pool(workers, false, host);
                         if (pool.static_slices()) {
                             std::fprintf(stderr, "decoupled prefetch pool unexpectedly had static_slices enabled\n");
-                            unset_env("STRATA_POOL_DEP");
                             return 1;
                         }
                         for (int repeat = 0; repeat < 3; ++repeat) {
@@ -230,14 +230,12 @@ int main(int argc, char** argv) {
                             if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
                                 std::fprintf(stderr, "decoupled-prefetch mismatch n=%d workers=%d host=%d dep=%s repeat=%d\n",
                                              n, workers, host, dep, repeat);
-                                unset_env("STRATA_POOL_DEP");
                                 return 1;
                             }
                             ++checks;
                         }
                     }
                 }
-                unset_env("STRATA_POOL_DEP");
             }
             // Destroying the pool while a prefetch is still active and workers sleep (STRATA_POOL_SPIN_US=0)
             // must abort the prefetch cleanly instead of deadlocking at pf_arrive_.
