@@ -12,7 +12,8 @@
         "CMAKE_BUILD_TYPE": "Release",
         "STRATA_BUILD_TESTS": "ON",
         "STRATA_BUILD_CONVERSATION_TESTS": "ON",
-        "STRATA_NATIVE_EXPERTS": "OFF"
+        "STRATA_NATIVE_EXPERTS": "OFF",
+        "STRATA_CPU_PLE_SELFTEST": "ON"
       }
     },
     {
