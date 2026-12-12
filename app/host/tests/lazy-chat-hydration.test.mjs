@@ -320,6 +320,9 @@ test('startup issues <= 2 HTTP chat requests for 50 chats, renders sidebar metad
     assert.equal(fake.calls.filter(c => c.method === 'PUT' && c.path === '/api/chats/s_020').length, putsBeforeDelete, 'deleting a stub never PUTs it');
 
     // syncChatsFromHost (second call to loadChatsFromHost):
+    // Nothing of this page is still waiting to be written (selecting s_015 marks it read, saved "soon"): such a save landing after the
+    // host change below would make s_015 newer here than on the host, and the sync would rightly keep this page's copy.
+    await store.flushSessions();
     // Update one hydrated chat (s_015) and one unhydrated stub (s_025) directly on host
     const updated15 = { ...makeChat('s_015', 15), title: 'Updated hydrated 15' };
     const updated25 = { ...makeChat('s_025', 25), title: 'Updated stub 25' };
@@ -431,10 +434,17 @@ async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new 
   const hostFetch = globalThis.fetch;
   const failing = new Map();   // id -> status answered to GET /api/chats/:id
   const held = new Map();      // id -> promise the GET waits for
+  const refusePut = new Map(); // id -> status answered once to the next PUT /api/chats/:id
   globalThis.fetch = async (url, init = {}) => {
     const path = String(url).replace(/^https?:\/\/[^/]+/, '');
     const m = /^\/api\/chats\/([^/?]+)$/.exec(path);
     const id = m ? decodeURIComponent(m[1]) : null;
+    if (id && init.method === 'PUT' && refusePut.has(id)) {
+      const status = refusePut.get(id);
+      refusePut.delete(id);
+      fake.calls.push({ method: 'PUT', path, headers: {}, failed: status });
+      return { ok: false, status, json: async () => ({ error: 'The disk is full.', code: 'disk-full' }), text: async () => '{}' };
+    }
     if (id && (init.method ?? 'GET') === 'GET') {
       if (held.has(id)) await held.get(id);
       if (failing.has(id)) {
@@ -490,7 +500,7 @@ async function lazyStoreHarness(count = 30, { extra = () => ({}), browser = new 
   const writesTo = (id) => fake.calls.filter(c => (c.method === 'PUT' || c.method === 'DELETE') && c.path === `/api/chats/${id}`).length;
   const settle = async () => { await new Promise(r => setTimeout(r, 20)); await store.flushSessions(); };
   return {
-    store, chatStore, fake, failing, held, onDisk, writesTo, settle,
+    store, chatStore, fake, failing, held, refusePut, onDisk, writesTo, settle,
     done() { globalThis.fetch = hostFetch; fake.restore(); rmSync(dir, { recursive: true, force: true }); },
   };
 }
@@ -957,6 +967,66 @@ test('a chat deleted after a pick that could not be saved stays deleted and the 
     await h.settle();
     assert.equal(await h.onDisk(id), null, 'and is not written back by the forgotten pick');
     assert.equal(h.fake.calls.filter(c => c.method === 'PUT' && c.path === `/api/chats/${id}`).length, 0, 'never written');
+  } finally {
+    h.done();
+  }
+});
+
+test('a save tried again after a refusal does not remove a chat another window made that a reconnect brought in and the person then opened', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    const mine = 's_003';
+    assert.ok(await store.ensureSessionHydrated(mine));
+    await h.settle();
+    // This window's rename is refused (disk full): the writer keeps that list to try again.
+    h.refusePut.set(mine, 507);
+    store.renameSession(mine, 'renamed here');
+    // Wait for the refusal without a flush (a flush would try the refused chat again at once).
+    for (let i = 0; i < 100 && !h.fake.calls.some(c => c.failed === 507); i++) await new Promise(r => setTimeout(r, 5));
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(h.fake.calls.some(c => c.failed === 507), 'the rename was refused');
+    assert.notEqual((await h.onDisk(mine)).title, 'renamed here');
+    // Meanwhile another window makes a chat; this page hears of it only at the reconnect.
+    const made = 's_made_there';
+    await h.chatStore.save(made, JSON.stringify({ ...makeChat(made, 99), title: 'made in another window' }));
+    await store.loadChatsFromHost();
+    assert.equal(store.isSessionHydrated(made), false, 'the reconnect brings it in as a stub');
+    assert.ok(await store.ensureSessionHydrated(made), 'the person opens it');
+    // The retry of the refused save.
+    await store.flushSessions();
+    assert.equal((await h.onDisk(mine)).title, 'renamed here', 'the refused rename is saved by the retry');
+    const kept = await h.onDisk(made);
+    assert.ok(kept, 'the chat made in another window is still on the host');
+    assert.equal(kept.messages.length, 2);
+    assert.equal(h.writesTo(made), 0, 'the retry neither removes nor rewrites it');
+    assert.ok(store.getState().sessions.some(s => s.id === made));
+  } finally {
+    h.done();
+  }
+});
+
+test('a save waiting when a reconnect finds a loaded chat removed in another window does not write it back', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    const gone = 's_004', open = 's_005';
+    assert.ok(await store.ensureSessionHydrated(gone));
+    assert.ok(await store.ensureSessionHydrated(open));
+    store.selectSession(open);
+    await h.settle();
+    // A preference change of the open chat waits (saved "soon"); its list holds the loaded chat s_004.
+    store.selectRemoteModel(null);
+    // Another window removes s_004; this page hears of it only at the reconnect.
+    await h.chatStore.remove(gone);
+    await store.loadChatsFromHost();
+    assert.equal(store.getState().sessions.some(s => s.id === gone), false, 'the reconnect forgets it');
+    const before = h.writesTo(gone);
+    await store.flushSessions();
+    assert.equal(await h.chatStore.read(gone), null, 'the waiting save does not bring it back');
+    assert.equal(h.writesTo(gone), before, 'nothing is written for it');
+    assert.equal(store.getState().sessions.some(s => s.id === gone), false);
+    assert.ok(await h.onDisk(open), 'the open chat is still saved');
   } finally {
     h.done();
   }

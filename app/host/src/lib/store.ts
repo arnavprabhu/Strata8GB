@@ -1920,6 +1920,9 @@ export async function ensureSessionHydrated(id: string): Promise<Session | null>
         const fixed = fixSession(got.session);
         sessionWriter.adopt(fixed, got.rev);
         hydratedIds.add(id);
+        // A save already waiting (a retry after a refusal, a list scheduled before a reconnect brought this chat in) may not hold it: it
+        // is no longer a stub, so such a list would remove it on the host. Every waiting list takes the loaded chat; nothing is written.
+        sessionWriter.takeRemote(id, fixed);
         set({ sessions: state.sessions.map(s => (s.id === id ? fixed : s)) });
         restoreModelAfterLoad(id, fixed);
         return fixed;
@@ -2084,6 +2087,8 @@ async function syncChatsFromHost() {
   for (const s of state.sessions) {
     if (!onHost.has(s.id) && sessionWriter.rev(s.id) > 0 && !liveTurns.has(s.id) && !sessionWriter.dirty(s)) {
       sessionWriter.forget(s.id);
+      // A save already waiting (a preference change, a streaming checkpoint, a retry) still holds this chat: it must not write it back.
+      sessionWriter.takeRemote(s.id, null);
       hydratedIds.delete(s.id);
       pendingModelPicks.delete(s.id);
       nextById.delete(s.id);
