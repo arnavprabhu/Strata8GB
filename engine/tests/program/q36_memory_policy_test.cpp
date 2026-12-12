@@ -358,6 +358,14 @@ void test_kv_resident_streaming_plan() {
         check(!p.stream_on && p.vram_cells == 65536 && p.host_kv_bytes == 0 && p.stage_bytes == 0,
               "default --kv-resident=0 disables streaming");
     }
+    // The default path (fp32 --kv, no --kv-resident) per token: 11 x fp32 K and V + one fp16 K/V copy = 47,104 B, the figure
+    // terminal/strata_control/own_path_fit.py (BYTES_PER_TOKEN) gives setup, the start and the app.
+    {
+        const auto p = plan_kv_resident(65536, 0, HKV, HD, N_ATTN, KV_FP32);
+        check(!p.stream_on && p.vram_cells == 65536 && p.tile_cells == 65536, "fp32 default keeps every cell on the card");
+        check(p.vram_kv_bytes == 45056ull * 65536 && p.scratch16_bytes == 2048ull * 65536,
+              "fp32 default: 45,056 B K/V + 2,048 B fp16 copy per token (own_path_fit BYTES_PER_TOKEN 47,104)");
+    }
     // 262K context with --kv k8v4 --kv-resident 16384:
     // VRAM KV = 11 * 808 * 16384 = ~139 MiB, staging = 2 * 808 * 4096 = ~6.3 MiB, k16/v16 = 2*256*4*4096 = 8 MiB.
     // Host KV = 11 * 808 * 262144 = ~2.17 GiB.
