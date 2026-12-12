@@ -59954,37 +59954,37 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
+     "line": 4759,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
+     "line": 4759,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
+     "line": 4892,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
+     "line": 4892,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
+     "line": 5169,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
+     "line": 5169,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59997,7 +59997,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN36.md:73",
+    "docs/QWEN36.md:140"
+   ],
    "first_commit": "43da4fda21",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
@@ -60005,7 +60008,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "qwen35/q36",
-   "note": "PR #6536: allow MTP drafting on sampled (non-greedy) strata-q36 requests",
+   "note": "PR #6536 + exact host verification: allow MTP drafting on sampled (temperature > 0 via spec_row) and penalized greedy (temperature <= 0) strata-q36 single-request and --batch-mtp serving",
    "retire_after": "",
    "retired_in": ""
   },
