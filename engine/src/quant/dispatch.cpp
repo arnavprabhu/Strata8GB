@@ -1,5 +1,6 @@
 // src/quant/dispatch.cpp - kernel lookup: the best kernel of an arithmetic contract that this CPU can run.
 #include <algorithm>
+#include <cstdlib>
 
 #include "registry.hpp"
 #include "strata/quant/act.hpp"
@@ -23,11 +24,25 @@ int gather(const T (&tables)[N], Type t, Arith a, const K** out, int cap, Type K
 
 constexpr int kMaxK = 16;
 
+#if defined(STRATA_QUANT_X86_TIERS) && defined(STRATA_FORK_OPTS)
+bool avx2_reg_scales_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_AVX2_REG_SCALES");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+#endif
+
 int collect_dots(Type w, Arith a, const DotKernel** out, int cap) {
     const DotTable tables[] = {
         generic_dot_table(),
 #ifdef STRATA_QUANT_X86_TIERS
-        avx_dot_table(), avx2_dot_table(), avx512_dot_table(),
+        avx_dot_table(),
+#ifdef STRATA_FORK_OPTS
+        avx2_reg_scales_enabled() ? avx2_fork_dot_table() : DotTable{nullptr, 0},
+#endif
+        avx2_dot_table(), avx512_dot_table(),
 #endif
 #ifdef STRATA_QUANT_ARM_TIERS
         neon_dot_table(),
@@ -65,7 +80,13 @@ const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, 
 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
 #ifdef STRATA_QUANT_X86_TIERS
-    const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
+    const DotX4Table tables[] = {
+        avx512_dot_x4_table(),
+#ifdef STRATA_FORK_OPTS
+        avx2_reg_scales_enabled() ? avx2_fork_dot_x4_table() : DotX4Table{nullptr, 0},
+#endif
+        avx2_dot_x4_table(),
+    };
     const DotX4Kernel* best = nullptr;
     for (const DotX4Table& tb : tables) {
         for (int i = 0; i < tb.n; ++i) {

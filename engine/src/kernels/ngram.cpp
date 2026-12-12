@@ -9,6 +9,9 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
+#ifdef STRATA_FORK_OPTS
+#include "strata/fork/ple_partial_hit.hpp"
+#endif
 
 #include <cerrno>
 #include <cmath>
@@ -687,66 +690,51 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
-        // Fast path: match each requested token to any in-flight/completed prefetch slot; reuse matched slots even on partial hits
-        // (e.g. suffix drafts overriding DFlash2) and only issue a reader ticket for the un-prefetched tokens.
-        if (n_tokens <= Impl::kMaxPrefetch && impl_->n_prefetch > 0) {
-            int matched[Impl::kMaxPrefetch];
-            size_t n_miss_tok = 0;
-            uint32_t miss_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
-            size_t miss_pos[Impl::kMaxPrefetch];
+#ifdef STRATA_FORK_OPTS
+        if (strata::fork::ple_partial_hit_enabled()) {
+            strata::fork::PlePartialHitContext ctx{
+                Impl::kMaxPrefetch, impl_->n_prefetch, impl_->prefetch_keys, impl_->prefetch_tickets,
+                impl_->prefetch_raw, impl_->reader, impl_->rb, impl_->bytes_read, impl_->fmt, impl_->scale,
+                Impl::check_on(),
+                [](const void* p, const char* where, uint32_t row, const uint8_t* raw, const float* out160) {
+                    static_cast<const Impl*>(p)->check_row(where, row, raw, out160);
+                },
+                impl_,
+            };
+            bool ok = false;
+            if (strata::fork::ple_try_partial_hit_gather(ctx, rows, n_tokens, out, err, ok)) return ok;
+        }
+#endif
+        // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
+        // without issuing a second PleReader ticket or copying through RowCache.
+        if (n_tokens <= Impl::kMaxPrefetch) {
+            size_t matched[Impl::kMaxPrefetch];
+            bool exact_match = true;
             for (size_t t = 0; t < n_tokens; ++t) {
                 size_t i = 0;
                 while (i < impl_->n_prefetch &&
                        std::memcmp(impl_->prefetch_keys[i], rows + t * PLE_N_HEADS,
                                    sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
-                if (i < impl_->n_prefetch) {
-                    matched[t] = (int) i;
-                } else {
-                    matched[t] = -1;
-                    std::memcpy(miss_rows + n_miss_tok * PLE_N_HEADS, rows + t * PLE_N_HEADS,
-                                sizeof(uint32_t) * PLE_N_HEADS);
-                    miss_pos[n_miss_tok++] = t;
-                }
+                if (i == impl_->n_prefetch) { exact_match = false; break; }
+                matched[t] = i;   // duplicate requests may share one immutable prefetch slot
             }
-            if (n_miss_tok < n_tokens) {
-                std::vector<uint8_t> miss_raw;
-                strata::ngram::PleReader::Ticket miss_ticket{};
-                if (n_miss_tok > 0) {
-                    miss_raw.resize(n_miss_tok * (size_t) PLE_N_HEADS * impl_->rb);
-                    miss_ticket = impl_->reader.issue(miss_rows, n_miss_tok * (size_t) PLE_N_HEADS, miss_raw.data());
-                }
+            if (exact_match) {
                 bool collect_ok = true;
                 for (size_t i = 0; i < impl_->n_prefetch; ++i) {
                     std::string ignored;
                     if (!impl_->reader.collect(impl_->prefetch_tickets[i], collect_ok ? err : ignored))
-                        collect_ok = false;
+                        collect_ok = false;   // retain the first error, but drain every output buffer
                 }
                 impl_->n_prefetch = 0;
-                if (n_miss_tok > 0) {
-                    std::string ignored;
-                    if (!impl_->reader.collect(miss_ticket, collect_ok ? err : ignored)) collect_ok = false;
-                }
                 if (!collect_ok) return false;
                 for (size_t t = 0; t < n_tokens; ++t) {
-                    if (matched[t] >= 0) {
-                        for (int h = 0; h < PLE_N_HEADS; ++h) {
-                            impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                          out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
-                            if (Impl::check_on())
-                                impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
-                                                 impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
-                                                 out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
-                        }
-                    }
-                }
-                for (size_t m = 0; m < n_miss_tok; ++m) {
-                    const size_t t = miss_pos[m];
                     for (int h = 0; h < PLE_N_HEADS; ++h) {
-                        const uint8_t* src = miss_raw.data() + (m * PLE_N_HEADS + (size_t) h) * impl_->rb;
-                        impl_->decode(src, out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                        impl_->decode(impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                      out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                         if (Impl::check_on())
-                            impl_->check_row("gather_batch (partial)", rows[t * PLE_N_HEADS + (size_t) h],
-                                             src, out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
+                            impl_->check_row("gather_batch (prefetched)", rows[t * PLE_N_HEADS + (size_t) h],
+                                             impl_->prefetch_raw[matched[t]] + (size_t) h * impl_->rb,
+                                             out + (t * PLE_N_HEADS + (size_t) h) * PLE_HEAD_DIM);
                     }
                 }
                 impl_->bytes_read += (uint64_t) n * impl_->rb;

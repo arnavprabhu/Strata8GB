@@ -2209,6 +2209,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_AVX2_REG_SCALES",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/quant/dispatch.cpp",
+     "line": 28,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "quant",
+   "note": "opt-in (requires STRATA_FORK_OPTS=ON): select register-scale AVX2 dot kernels for Q4_K, Q5_K, and IQ4_XS (engine/src/quant/x86/dot_avx2_fork.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_B6_MMVQ_ROWS",
    "backends": [
     "cuda-hip"
@@ -55616,6 +55649,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_OVERLAP_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/fork/ple_overlap_pf.hpp",
+     "line": 15,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "opt-in (requires STRATA_FORK_OPTS=ON): overlap anchor-token PLE prefetch with DFlash2 GPU draft pass and match draft_conf window (engine/include/strata/fork/ple_overlap_pf.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_PARTIAL_HIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/fork/ple_partial_hit.cpp",
+     "line": 12,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "opt-in (requires STRATA_FORK_OPTS=ON): reuse matched PLE Direct-mode prefetch slots on partial hits and issue a ticket only for misses (engine/src/fork/ple_partial_hit.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_PROBE",
    "backends": [
     "cuda-hip",
@@ -78310,5 +78409,5 @@
    }
   }
  ],
- "count": 1961
+ "count": 1965
 }
