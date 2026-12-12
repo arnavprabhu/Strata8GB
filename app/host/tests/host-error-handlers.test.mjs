@@ -177,6 +177,11 @@ import http from 'node:http';
 const hostPort = Number(process.env.STRATA_PORT);
 let hostServer = null;
 const isHost = server => server === hostServer;
+// Windows terminates the process on a real SIGTERM, bypassing the Node handler.
+function requestShutdown() {
+  if (process.platform === 'win32') process.emit('SIGTERM');
+  else process.kill(process.pid, 'SIGTERM');
+}
 const onListening = [];
 const onClose = [];
 const listen = http.Server.prototype.listen;
@@ -253,7 +258,7 @@ test('real host: unhandledRejection and uncaughtException exit 1 with diagnostic
 });
 
 test('real host: SIGTERM stops cleanly with exit 0', async t => {
-  const r = await runHost(t, 'sigterm', `onListening.push(() => process.kill(process.pid, 'SIGTERM'));`);
+  const r = await runHost(t, 'sigterm', `onListening.push(requestShutdown);`);
   assert.equal(r.code, 0, `stderr was:\n${r.stderr}`);
   assert.equal(r.signal, null);
   assert.doesNotMatch(r.stderr, /\[strata\] (fatal|shutdown step|error during shutdown)/);
@@ -262,7 +267,7 @@ test('real host: SIGTERM stops cleanly with exit 0', async t => {
 
 test('real host: a fatal error during a SIGTERM shutdown makes the exit status 1', async t => {
   const r = await runHost(t, 'fatal-during-sigterm', `
-    onListening.push(() => process.kill(process.pid, 'SIGTERM'));
+    onListening.push(requestShutdown);
     onClose.push(() => { Promise.reject(new Error('injected-during-shutdown')); });
   `);
   assert.equal(r.code, 1, `stderr was:\n${r.stderr}`);
@@ -283,7 +288,7 @@ test('real host: server.close() throwing during a fatal shutdown still exits 1 a
 
 test('real host: server.close() throwing during a SIGTERM shutdown exits 1', async t => {
   const r = await runHost(t, 'close-throws-sigterm', `
-    onListening.push(() => process.kill(process.pid, 'SIGTERM'));
+    onListening.push(requestShutdown);
     onClose.push(() => { throw new Error('injected-close-failure'); });
   `);
   assert.equal(r.code, 1, `stderr was:\n${r.stderr}`);
