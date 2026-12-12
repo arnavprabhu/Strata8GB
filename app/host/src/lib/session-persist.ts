@@ -196,6 +196,12 @@ export interface SessionWriterOptions {
   known?: Iterable<[string, number]>;
   /** Start saving at once. The page leaves it off until the host's chats have been read. */
   enabled?: boolean;
+  /**
+   * Called with the list a pass is about to save, at the moment it saves: returns the list to write. The page uses it to add the
+   * reply text that is still only in its streaming overlay, so a checkpoint holds what the person sees when it is written, not when
+   * it was scheduled. Must not change the list it is given.
+   */
+  prepare?: (sessions: Session[]) => Session[];
 }
 
 export interface SessionFingerprint {
@@ -276,6 +282,8 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const known = new Set<string>(revs.keys());
   const stubs = new Set<string>();
   const failedIds = new Set<string>();
+  // Chats another window changed (or removed) while a pass was writing: that pass's list is older than them, so it leaves them alone.
+  const remoteDuringPass = new Set<string>();
 
   const metaOf = (s: Session): SessionFingerprint => {
     let meta = cache.get(s);
@@ -288,11 +296,13 @@ export function createSessionWriter(options: SessionWriterOptions) {
   };
 
   async function pass(durable = true): Promise<SaveResult> {
-    const sessions = pending;
+    const queued = pending;
     const frozen = pendingStubs;
     pending = null;
     pendingStubs = new Set();
-    if (!sessions) return lastResult;
+    if (!queued) return lastResult;
+    const sessions = options.prepare ? options.prepare(queued) : queued;
+    remoteDuringPass.clear();
     lastSessions = sessions;
     lastStubs = frozen;
     const skip = (id: string) => stubs.has(id) || frozen.has(id);
@@ -302,12 +312,12 @@ export function createSessionWriter(options: SessionWriterOptions) {
 
     // Removed chats first (never delete an unhydrated stub absent from a partial list).
     for (const id of [...known]) {
-      if (ids.has(id) || stubs.has(id)) continue;
+      if (ids.has(id) || stubs.has(id) || remoteDuringPass.has(id)) continue;
       try { await transport.remove(id); known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++; }
       catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
     }
     for (const s of sessions) {
-      if (skip(s.id)) continue;
+      if (skip(s.id) || remoteDuringPass.has(s.id)) continue;
       let meta = cache.get(s);
       let text: string | undefined;
       if (meta === undefined) {
@@ -320,6 +330,12 @@ export function createSessionWriter(options: SessionWriterOptions) {
       text ??= serializeSession(s);
       try {
         const saved = await transport.put(s.id, text, revs.get(s.id) ?? null, durable ? undefined : { durable: false });
+        if (remoteDuringPass.has(s.id)) {
+          // Another window changed or removed this chat while this older copy was on its way. The host kept the newer one: it stays
+          // recorded. This copy landed after it: record what the host now has, and write the other window's state back at once.
+          if ((revs.get(s.id) ?? 0) >= saved.rev) { failedIds.delete(s.id); continue; }
+          if (pending === null) { pending = lastSessions; pendingStubs = lastStubs; }
+        }
         revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
         written++;
       } catch (error) {
@@ -384,6 +400,8 @@ export function createSessionWriter(options: SessionWriterOptions) {
     schedule,
     flush,
     hasPending: () => pending !== null || running !== null,
+    /** True when a scheduled save is waiting (or a list waits for enable()): a newer change then needs no schedule of its own. */
+    isScheduled: () => timer !== null || (!enabled && pending !== null),
     /** Start saving (the host's chats have been read). Whatever was scheduled meanwhile is saved now. */
     enable() { enabled = true; if (pending !== null) void flush(); },
     /** The chats whose newest state is not on the host. */
@@ -411,6 +429,26 @@ export function createSessionWriter(options: SessionWriterOptions) {
     isStub: (id: string) => stubs.has(id),
     /** A chat the host no longer has (removed from another window). */
     forget(id: string) { known.delete(id); stubs.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
+    /**
+     * Another window changed this chat (`session`, already adopted) or removed it (null, already forgotten). Every list still waiting to
+     * be written (scheduled, kept for a retry, or being written now) takes this state of the chat, so an older snapshot of the page can
+     * neither write the old version back over it nor remove a chat it did not know of yet. The other chats in those lists are left as
+     * they are (the page's own changes still go), and no timer is moved: the save happens when it was going to.
+     */
+    takeRemote(id: string, session: Session | null) {
+      const patch = (list: Session[]): Session[] => {
+        const at = list.findIndex(s => s.id === id);
+        if (session === null) return at < 0 ? list : list.filter(s => s.id !== id);
+        if (at < 0) return [...list, session];
+        const next = list.slice();
+        next[at] = session;
+        return next;
+      };
+      if (pending !== null) pending = patch(pending);
+      lastSessions = patch(lastSessions);
+      scheduled = patch(scheduled);
+      if (running !== null) remoteDuringPass.add(id);
+    },
     rev: (id: string) => revs.get(id) ?? 0,
     /** Compact fingerprint metadata currently recorded for a confirmed chat id (never retains full JSON). */
     sentInfo: (id: string): SessionFingerprint | null => sent.get(id) ?? null,
