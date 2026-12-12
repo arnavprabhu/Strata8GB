@@ -59,6 +59,10 @@
       }
     ]
   },
+  "sm_89": {
+    "measured_with": "cuobjdump CUDA 13.2 (sm_89-real, d6f9f68f9 + af6226a3c; all 52 measured sm_89 stack-using kernels are covered at their exact ALLOWED limits in tools/check_cuda_spills.py with 0 inherited violations; refresh with tools/check_cuda_spills.py --print-baseline if a different toolkit reports inherited instances)",
+    "instances": []
+  },
   "sm_86": {
     "measured_with": "cuobjdump Build cuda_13.2.r13.2/compiler.37953736_0; the guard libraries of the base bb1bdb4da (MMQ on, tests on) compiled for sm_86-real on a CUDA 13.2 box: the same 16 instances and bytes as measured on CUDA 13.1 on an RTX A6000",
     "instances": [

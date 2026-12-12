@@ -59,7 +59,7 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
 
 ## Dec 7 Official Qwen4 MTP Head Update vs. DFlash2 (A/B Study)
 
-On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP/graft_mtp.py` + standalone `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q4_K}.gguf`) with sharply higher acceptance on draft tokens 2–3. We tested it head-to-head against our `iq4-256k` DFlash2 default on the same laptop (`exp_runner.py --mode screen`):
+On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP/graft_mtp.py` + standalone `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q4_K}.gguf`) with sharply higher acceptance on draft tokens 2–3. We tested it head-to-head against our `iq4-256k` DFlash2 default on the same laptop (`python tools/exp_runner.py --mode screen`):
 
 | Run | Drafter & Knobs | 2K Decode Med (Max) | Acc | 4K / 24K PP | Slots | Peak VRAM |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -76,20 +76,15 @@ On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP
 
 ## Build & Run
 
-### 1. Build the `q4_lite` `sm_89` CUDA engine
+### 1. Build the `q4_lite` `sm_89` CUDA engine & run `cuda_spill_guard`
 
 ```bash
-cmake -B build-q4lite -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=89 \
-  -DSTRATA_GEOMETRY=q4_lite \
-  -DSTRATA_PORTABLE=OFF \
-  -DSTRATA_NATIVE_EXPERTS=ON \
-  -DSTRATA_Q6K_EXPERTS=ON \
-  -DSTRATA_BUILD_TESTS=OFF
-cmake --build build-q4lite --target strata
+cmake -S engine --preset q4lite-sm89-check
+cmake --build --preset q4lite-sm89-check
+ctest --preset q4lite-sm89-check -R cuda_spill_guard
 ```
+
+This preset builds the `q4_lite` `sm_89` CUDA `strata` target with `STRATA_BUILD_TESTS=OFF` and `STRATA_CUDA_SPILL_GUARD=ON` (decoupled from the full GPU test suite) and verifies the compiled kernel libraries against `tools/cuda_spill_baseline.json` (`sm_89`).
 
 ### 2. Prepare `UD-IQ4_XS` trunk & pack
 
@@ -131,10 +126,28 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 *(Adjust `--pool-cores` to match one logical CPU per physical core on your machine; keep `STRATA_PREFILL_CPU_SHARE=0` if host `MemAvailable` is below ~24 GiB.)*
 
+### 4. Two-Tier Regression Gate (`tools/check` & `tools/exp_runner.py`)
+
+- **Tier 1 (offline, zero-GPU, no weights):** Validates 256K `int8` KV sizing (`262,144` cells, `--kv-resident 16384`), 8 GB VRAM reserve math (`7,807 MiB` allocatable, `7,743 MiB` ceiling), and `0.1.76` version metadata:
+  ```bash
+  python tools/check --only cmake-cpu,docs
+  ```
+- **Tier 2 (8 GB `sm_89` hardware gate):** Runs short greedy decode, cold salted 4K/24K prefill probes, and 205K+ dual-needle recall (50% & 94% depths), enforces `<= 7,743 MiB` peak VRAM, `<= 24.0 GiB` peak RSS (`VmHWM`), and `>= 2,000` resident expert slots, and writes a timestamped JSON report (exiting non-zero on any regression):
+  ```bash
+  # Fast screening panel against a running server or fresh launch:
+  python tools/exp_runner.py --mode screen --url http://127.0.0.1:8080
+
+  # Full 256K 8 GB hardware regression gate (launches iq4-256k settings):
+  python tools/exp_runner.py --mode gate-256k \
+    --binary engine/build/q4lite-sm89-check/strata \
+    --model packs/qwen4-35b-a3b-ud-iq4_xs \
+    --draft-model RadixArk/Qwen4-35B-A3B-Dflash2
+  ```
+
 ---
 
 ## Limits & Not Tested
 
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
-- Re-benchmarking the freshly rebased `0.1.76` binary from `main` (which also includes upstream `0.1.76` changes such as `STRATA_UBTREE` and `sm_86`/`sm_89` kernels) against the measured `0.1.75.0` binary is still pending.
+- `engine/CMakeLists.txt` is aligned to `0.1.76` and guarded by Tier 1 offline checks (`tools/check --only cmake-cpu,docs`, `q4_8gb_budget_test`, and `q4lite-sm89-check` `cuda_spill_guard`); live `0.1.76` hardware numbers are captured on the 8 GB `sm_89` machine by running `python tools/exp_runner.py --mode gate-256k`.

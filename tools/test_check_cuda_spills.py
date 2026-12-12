@@ -244,8 +244,15 @@ class BaselineFile(unittest.TestCase):
     def test_the_shipped_baseline(self):
         base = CS.load_baseline(CS.BASELINE_FILE)
         self.assertIn("sm_120", base)
+        self.assertIn("sm_89", base)
         self.assertIn("sm_86", base)
         self.assertNotIn("sm_60", base)                       # about 400 violations, nothing measured per instance: no baseline
+        # A new unbaselined spill on sm_89 fails as a new violation (never "no baseline for sm_89")
+        rc, out = quiet(CS.check, "x.a", [("test.cu.o", "sm_89", MANGLED, {"REG": 32, "STACK": 16, "LOCAL": 0})],
+                        {MANGLED: DEMANGLED}, base)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("no baseline for sm_89", out)
+        self.assertIn("not in ALLOWED", out)
         for sm, per in base.items():
             for name, (stack, local, reason) in per.items():
                 self.assertTrue(reason.strip(), (sm, name))
