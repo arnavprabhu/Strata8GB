@@ -2,6 +2,7 @@
 #include "strata/core/low_vram_rules.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -58,6 +59,76 @@ int main() {
     CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16));    // >= 50% VRAM resident: OFF
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
+
+    // 4b. STRATA_POOL_STATIC with L3 prefetch (l3_pf_static_plan): the default keeps static slices on every CPU; only an
+    //     explicit value changes them (=0 decouples the prefetch, keeping dynamic STRATA_POOL_DEP).  The NUMA split and a
+    //     single worker (prefetch_ready false) never prefetch.
+    {
+        // read the way generate.cpp reads it
+        auto plan_env = [](const char* st, bool want_pf, bool native, bool ready) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_POOL_STATIC", st ? st : "");
+#else
+            if (st) setenv("STRATA_POOL_STATIC", st, 1); else unsetenv("STRATA_POOL_STATIC");
+#endif
+            return l3_pf_static_plan(std::getenv("STRATA_POOL_STATIC"), want_pf, native, ready);
+        };
+        // unset / empty: static slices with the prefetch (the default, hybrid CPUs included: no hybrid input at all)
+        for (const char* st : {(const char*) nullptr, ""}) {
+            const L3PfStaticPlan p = plan_env(st, true, true, true);
+            CHECK(p.want_static && p.static_on && p.prefetch && !p.decoupled && !p.say_off);
+            const L3PfStaticPlan q = plan_env(st, false, true, true);
+            CHECK(!q.want_static && !q.static_on && !q.prefetch && !q.decoupled && !q.say_off);
+        }
+        // explicit 0: prefetch decoupled from the slices
+        {
+            const L3PfStaticPlan p = plan_env("0", true, true, true);
+            CHECK(!p.want_static && !p.static_on && p.prefetch && p.decoupled && !p.say_off);
+            const L3PfStaticPlan q = plan_env("0", false, true, true);
+            CHECK(!q.want_static && !q.prefetch && !q.decoupled && !q.say_off);
+        }
+        // an unparseable value counts as 0, as before (std::atoi); an empty one as unset
+        {
+            const L3PfStaticPlan p = plan_env("abc", true, true, true);
+            CHECK(!p.want_static && p.prefetch && p.decoupled);
+        }
+        // explicit non-zero: static slices, with or without the prefetch
+        for (const char* st : {"1", "2"}) {
+            const L3PfStaticPlan p = plan_env(st, true, true, true);
+            CHECK(p.want_static && p.static_on && p.prefetch && !p.decoupled && !p.say_off);
+            const L3PfStaticPlan q = plan_env(st, false, true, true);
+            CHECK(q.want_static && q.static_on && !q.prefetch && !q.decoupled && !q.say_off);
+        }
+        // the NUMA split or one worker (not ready): no prefetch and no slices; the off line only when the slices were not asked
+        for (const char* st : {(const char*) nullptr, "", "0", "1"}) {
+            const L3PfStaticPlan p = plan_env(st, true, true, false);
+            CHECK(!p.static_on && !p.prefetch && !p.decoupled);
+            CHECK(p.say_off == (st != nullptr && st[0] == '0'));
+        }
+        // --no-pool or a non-native pack: nothing
+        for (const char* st : {(const char*) nullptr, "0", "1"}) {
+            const L3PfStaticPlan p = plan_env(st, true, false, true);
+            CHECK(!p.static_on && !p.prefetch && !p.decoupled && !p.say_off);
+        }
+        // the same decisions as generate.cpp made before (main 73dd2dc95), for every value, CPU and pool state
+        for (const char* st : {(const char*) nullptr, "", "0", "00", "1", "2", "abc", "-1"})
+            for (bool want_pf : {false, true}) for (bool native : {false, true}) for (bool ready : {false, true}) {
+                const bool st_set = st != nullptr && st[0] != '\0';
+                const bool explicit_off = st_set && std::atoi(st) == 0;
+                const bool want_static = !explicit_off && (want_pf || (st_set && std::atoi(st) != 0));
+                const bool static_slices = want_static && native && ready;
+                const bool prefetch = want_pf && (static_slices || (explicit_off && native && ready));
+                const bool say_off = !prefetch && want_pf && explicit_off && native;
+                const L3PfStaticPlan p = l3_pf_static_plan(st, want_pf, native, ready);
+                CHECK(p.want_static == want_static && p.static_on == static_slices && p.prefetch == prefetch &&
+                      p.say_off == say_off && p.decoupled == (prefetch && !static_slices));
+            }
+#if defined(_WIN32)
+        _putenv_s("STRATA_POOL_STATIC", "");
+#else
+        unsetenv("STRATA_POOL_STATIC");
+#endif
+    }
 
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));

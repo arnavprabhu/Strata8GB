@@ -139,4 +139,28 @@ inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64
     return pool_workers >= 8;
 }
 
+/// What the CPU expert pool does with STRATA_L3_PF and STRATA_POOL_STATIC (generate.cpp reads both and follows this).
+/// `st_env`: STRATA_POOL_STATIC as read.  Set (non-empty), its std::atoi value decides: non-zero turns static row slices
+/// on, 0 (an unparseable value too, as before) turns them off; unset or empty: static slices with L3 prefetch, as always,
+/// on every CPU (hybrid ones included).  `pool_native`: the pool runs native packs (not --no-pool);
+/// `prefetch_ready`: ExpertPool::l3_prefetch_ready() (no NUMA split and more than one worker).
+struct L3PfStaticPlan {
+    bool want_static = false;   ///< ask the pool for static row slices (set_static_slices)
+    bool static_on = false;     ///< the pool will have them
+    bool prefetch = false;      ///< L3 prefetch is set up (still subject to the RAM copy, AVX2, one GPU and BF16 routers)
+    bool decoupled = false;     ///< prefetch without static slices: STRATA_POOL_STATIC=0, dynamic STRATA_POOL_DEP kept
+    bool say_off = false;       ///< log "L3 prefetch off (the NUMA split, or one thread)" (static slices off, pool not ready)
+};
+
+inline L3PfStaticPlan l3_pf_static_plan(const char* st_env, bool want_pf, bool pool_native, bool prefetch_ready) noexcept {
+    L3PfStaticPlan p;
+    const bool st_set = st_env != nullptr && st_env[0] != '\0';
+    p.want_static = st_set ? std::atoi(st_env) != 0 : want_pf;
+    p.static_on = p.want_static && pool_native && prefetch_ready;
+    p.prefetch = want_pf && pool_native && prefetch_ready;
+    p.decoupled = p.prefetch && !p.static_on;
+    p.say_off = want_pf && !p.want_static && pool_native && !prefetch_ready;
+    return p;
+}
+
 }  // namespace strata::core

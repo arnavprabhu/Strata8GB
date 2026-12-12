@@ -206,12 +206,19 @@ int main(int argc, char** argv) {
             // and single-batch dependency mode (STRATA_POOL_DEP=1) must match the reference bits.
             if (cpu::cpu_avx2_ok()) {
                 ScopedEnv saved_dep("STRATA_POOL_DEP");
+                ScopedEnv saved_numa_pool("STRATA_NUMA_POOL");
+                put_env("STRATA_NUMA_POOL", "0");
                 for (const char* dep : {"0", "1"}) {
                     put_env("STRATA_POOL_DEP", dep);
                     for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
                         cpu::ExpertPool pool(workers, false, host);
                         if (pool.static_slices()) {
                             std::fprintf(stderr, "decoupled prefetch pool unexpectedly had static_slices enabled\n");
+                            return 1;
+                        }
+                        if (!pool.l3_prefetch_ready()) {
+                            std::fprintf(stderr, "decoupled prefetch pool expected l3_prefetch_ready() (workers=%d host=%d)\n",
+                                         workers, host);
                             return 1;
                         }
                         for (int repeat = 0; repeat < 3; ++repeat) {
@@ -229,6 +236,17 @@ int main(int argc, char** argv) {
                             q.blob = [&](int) { return (const uint8_t*) blob.data(); };
                             pool.prefetch_next(q, px.data(), res.data());
                             pool.run_split_multi_native(f, jobs.data(), n);
+                            if (dep[0] == '0') {
+                                if (!(pool.ms_multi_down > 0.0)) {
+                                    std::fprintf(stderr, "decoupled dep=0 did not take two-phase path n=%d workers=%d host=%d\n",
+                                                 n, workers, host);
+                                    return 1;
+                                }
+                            } else if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
+                                std::fprintf(stderr, "decoupled dep=1 reverted to two-phase path n=%d workers=%d host=%d\n",
+                                             n, workers, host);
+                                return 1;
+                            }
                             if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
                                 std::fprintf(stderr, "decoupled-prefetch mismatch n=%d workers=%d host=%d dep=%s repeat=%d\n",
                                              n, workers, host, dep, repeat);
@@ -317,9 +335,9 @@ int main(int argc, char** argv) {
                     put_env("STRATA_NUMA_POOL", "0");
                     for (bool host : {false, true}) {
                         cpu::ExpertPool pool(1, false, host);
-                        if (pool.numa_slices() != 0 || pool.workers() != 1) {
-                            std::fprintf(stderr, "single-worker guard test got workers=%d numa_slices=%d\n",
-                                         pool.workers(), pool.numa_slices());
+                        if (pool.numa_slices() != 0 || pool.workers() != 1 || pool.l3_prefetch_ready()) {
+                            std::fprintf(stderr, "single-worker guard test got workers=%d numa_slices=%d ready=%d\n",
+                                         pool.workers(), pool.numa_slices(), pool.l3_prefetch_ready());
                             return 1;
                         }
                         std::atomic<int> blob_calls{0};
@@ -356,9 +374,9 @@ int main(int argc, char** argv) {
                     put_env("STRATA_NUMA_SPLIT", "test");
                     for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
                         cpu::ExpertPool pool(workers, false, host);
-                        if (pool.numa_slices() != 2) {
-                            std::fprintf(stderr, "numa-split guard test expected 2 slices, got %d (workers=%d host=%d)\n",
-                                         pool.numa_slices(), workers, host);
+                        if (pool.numa_slices() != 2 || pool.l3_prefetch_ready()) {
+                            std::fprintf(stderr, "numa-split guard test expected 2 slices and !l3_prefetch_ready, got slices=%d ready=%d (workers=%d host=%d)\n",
+                                         pool.numa_slices(), pool.l3_prefetch_ready(), workers, host);
                             return 1;
                         }
                         std::atomic<int> blob_calls{0};
