@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B at 256K Context on an 8 GB GPU (`Strata8GB`)
 
-`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, engine `0.1.76`) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
+`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
 
 For the earlier Qwen3.6-35B-A3B 200K work on the same machine, see the [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) branch.
 
@@ -25,7 +25,7 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 | **Warm prefix reuse (205.6K turn 2)** | — | **196,608 cached tok** *(TTFT 6.09 s)* | — | — |
 | **Peak VRAM / Peak RSS** | 7,256 MiB | **7,642 MiB / 23.13 GiB** | ~7.6 GiB / ~22 GiB | — |
 
-> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the 5 remaining non-upstreamed engine optimizations are cleanly rebased onto upstream `0.1.76` (`7f7dda380`), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
+> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the 5 remaining non-upstreamed engine optimizations are cleanly rebased onto upstream `main` (`7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
 
 ---
 
@@ -53,7 +53,7 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
 4. **Serve-loop DFlash2 PLE prefetch fix & anchor overlap (`engine/src/program/generate.cpp`)**
    - Matches `choose_window()` (`o.draft_conf` cumulative product instead of `req_spec_min_p`) and overlaps anchor-token PLE NVMe prefetch with the 1.8 ms DFlash2 GPU pass (cutting PLE stage time `1.95 → 0.47 ms/window`).
 5. **DFlash2 draft-head trim (`engine/src/core/dflash2.cpp`)**
-   - Opt-in `STRATA_DF2_MAX_DRAFTS=5` trims unused draft rows from the head/topk/selector pass for non-tree runs.
+   - Opt-in `STRATA_DF2_MAX_DRAFTS` trims unused draft rows from the head/topk/selector pass for non-tree runs when set below `spec - 1` (for example, `STRATA_DF2_MAX_DRAFTS=5` with `--spec 8`).
 
 ---
 
@@ -76,10 +76,22 @@ On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP
 
 ## Build & Run
 
+### What setup does for you
+
+`./setup.sh --family qwen4-35b-a3b --model UD-IQ4_XS` (or `START-HERE.bat`) on an 8 GB NVIDIA card:
+
+- **The engine.** Setup compiles the `q4_lite` engine into `engine-q4_lite/` when CMake, a C++ compiler and the CUDA toolkit are already installed. It does not install them by itself: without them, or when that automatic compile fails, it uses the signed ready-made engine and says so. `--build` compiles it for any GGUF build and installs the tools if needed; a `--build` failure stops setup. `--use-upstream-prebuilt` always uses the ready-made engine. The two flags cannot be used together.
+- **The .strata builds** (Compact, Balanced, Ultra) always use the signed `strata-q4-lite` engine. This source does not build it.
+- **The settings** above (flags and environment variables) are written only for the engine the Terminal's setup compiled here. The app's Control and `strata launch` start the signed engine package and get none of these settings. `--context`, `--kv`, `--mtp`, `--drafting` and `--vram-reserve-mib` are kept as you give them. Without `--context`, the default is 256K when the PC has at least 24 GiB of RAM. Otherwise it is setup's usual 128K.
+- **Running setup again** updates or drops only values recorded as setup's own in the run config (for example `STRATA_PREFILL_CPU_SHARE` becomes `0` when free RAM drops below 24 GiB). A value you set yourself is kept, including every value in a config with no such record.
+- **`--pool-cores`** is generated only from a readable CPU topology (Linux `sysfs` or `/proc/cpuinfo`). On Windows, or anywhere the topology cannot be read, setup writes none rather than guessing from core counts, and an existing `--pool-cores` is kept.
+- **DFlash2** is used in place of MTP only when a whole Qwen4-35B-A3B pack is found. Setup looks for `qwen4-35b-a3b-dflash2-q4_0.df2p` in `Strata-data/dflash2/` and next to the model, and checks that the pack is complete and has Qwen4's taps. Setup does not download it. Without it, MTP stays on.
+- **`--update`** compiles `engine-q4_lite/` again when the engine source changed (or with `--build`). If that cannot happen, it says so and does not report the update as done.
+
 ### 1. Build the `q4_lite` `sm_89` CUDA engine
 
 ```bash
-cmake -B build-q4lite -G Ninja \
+cmake -S engine -B build-q4lite -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES=89 \
@@ -121,7 +133,6 @@ STRATA_L3_PF=1
 STRATA_POOL_STATIC=0
 STRATA_L3_PF_TOP=8
 STRATA_DF2_GEMM_TC=1
-STRATA_DF2_MAX_DRAFTS=5
 STRATA_L2_PF=1
 STRATA_L2_PF_MIB=24
 STRATA_PREFILL_CPU_SHARE=auto
@@ -129,7 +140,7 @@ STRATA_PREFILL_CPU_SHARE_MAX=16384
 STRATA_PREFILL_CPU_SHARE_NT=256
 ```
 
-*(Adjust `--pool-cores` to match one logical CPU per physical core on your machine; keep `STRATA_PREFILL_CPU_SHARE=0` if host `MemAvailable` is below ~24 GiB.)*
+*(Adjust `--pool-cores` to match one logical CPU per physical core on your machine; keep `STRATA_PREFILL_CPU_SHARE=0` if host `MemAvailable` is below ~24 GiB. Note: `--spec 6` already caps `ndraft_` at `5`; `STRATA_DF2_MAX_DRAFTS` only trims draft rows when set below `spec - 1`.)*
 
 ---
 
@@ -137,7 +148,7 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
-- Re-benchmarking the freshly rebased `0.1.76` binary from `main` (which also includes upstream `0.1.76` changes such as `STRATA_UBTREE` and `sm_86`/`sm_89` kernels) against the measured `0.1.75.0` binary is still pending.
+- Re-benchmarking the freshly rebased `0.1.75.2` binary from `main` (which also includes upstream `7f7dda380` changes such as `STRATA_UBTREE` and `sm_86`/`sm_89` kernels) against the measured `0.1.75.0` binary is still pending.
 
 ---
 

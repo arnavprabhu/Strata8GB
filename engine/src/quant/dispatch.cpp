@@ -49,9 +49,21 @@ int collect_acts(Type act, Arith a, const ActKernel** out, int cap) {
     return gather(tables, act, a, out, cap, &ActKernel::act);
 }
 
+int collect_dot_x4(Type w, Arith a, const DotX4Kernel** out, int cap) {
+#ifdef STRATA_QUANT_X86_TIERS
+    const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
+    return gather(tables, w, a, out, cap, &DotX4Kernel::weight);
+#else
+    (void) w; (void) a; (void) out; (void) cap;
+    return 0;
+#endif
+}
+
 }  // namespace
 
 int dot_kernels(Type w, Arith a, const DotKernel** out, int cap) noexcept { return collect_dots(w, a, out, cap); }
+
+int dot_x4_kernels(Type w, Arith a, const DotX4Kernel** out, int cap) noexcept { return collect_dot_x4(w, a, out, cap); }
 
 const DotKernel* dot_kernel(Type w, Arith a, Isa max_isa) noexcept {
     const DotKernel* v[kMaxK];
@@ -64,22 +76,11 @@ const DotKernel* dot_kernel(Type w, Arith a, Isa max_isa) noexcept {
 const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, best_isa()); }
 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a, Isa max_isa) noexcept {
-#ifdef STRATA_QUANT_X86_TIERS
-    const DotX4Table tables[] = {avx512_dot_x4_table(), avx2_dot_x4_table()};
-    const DotX4Kernel* best = nullptr;
-    for (const DotX4Table& tb : tables) {
-        for (int i = 0; i < tb.n; ++i) {
-            const DotX4Kernel& k = tb.v[i];
-            if (k.weight == w && k.arith == a && (int) k.isa <= (int) max_isa && isa_ok(k.isa)) {
-                if (!best || (int) k.isa > (int) best->isa) best = &k;
-            }
-        }
-    }
-    return best;
-#else
-    (void) w; (void) a; (void) max_isa;
+    const DotX4Kernel* v[kMaxK];
+    const int n = collect_dot_x4(w, a, v, kMaxK);
+    for (int i = 0; i < n; ++i)
+        if ((int) v[i]->isa <= (int) max_isa && isa_ok(v[i]->isa)) return v[i];
     return nullptr;
-#endif
 }
 
 const DotX4Kernel* dot_x4_kernel(Type w, Arith a) noexcept { return dot_x4_kernel(w, a, best_isa()); }

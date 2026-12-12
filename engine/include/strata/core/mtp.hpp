@@ -19,6 +19,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
@@ -436,9 +437,61 @@ private:
     int32_t *h_bm_pos_ = nullptr, *m_bm_pos_ = nullptr;
     int32_t *h_bm_out_ = nullptr, *m_bm_out_ = nullptr;
     float *h_bm_prob_ = nullptr, *m_bm_prob_ = nullptr;
-    std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
+
+    // Move-only RAII owners declared in reverse teardown order:
+    // graphs -> events -> buffers -> streams (destroyed last).
+    struct Owned {
+        GpuStream cs;
+        GpuStream side;
+
+        DeviceBuffer<int32_t> pf_dev;
+        DeviceBuffer<uint8_t> dense4;
+        DeviceBuffer<void> bm_arena;
+        DeviceBuffer<strata::kernels::SamplerParams> cparams;
+        DeviceBuffer<int32_t> cring;
+        DeviceBuffer<int32_t> dinv;
+        DeviceBuffer<void> cscratch;
+        DeviceBuffer<uint8_t> dense;
+        DeviceBuffer<uint8_t> experts;
+        DeviceBuffer<void> state_arena;
+        DeviceBuffer<void> arena;
+        DeviceBuffer<float> head_logits;
+        DeviceBuffer<uint8_t> dhead;
+        DeviceBuffer<int32_t> dvocab;
+
+        HostBuffer<void> experts_host;
+        HostBuffer<strata::kernels::SamplerParams> h_cparams;
+        HostBuffer<int32_t> h_chist;
+        HostBuffer<int32_t> h_q;
+        HostBuffer<int32_t> h_tok;
+        HostBuffer<int32_t> h_step;
+        HostBuffer<int32_t> h_pos;
+        HostBuffer<int32_t> h_row;
+        HostBuffer<int32_t> h_out;
+        HostBuffer<float> h_prob;
+        HostBuffer<int32_t> h_force;
+        HostBuffer<int32_t> h_floor;
+        HostBuffer<int32_t> h_bm_tok;
+        HostBuffer<int32_t> h_bm_step;
+        HostBuffer<int32_t> h_bm_pos;
+        HostBuffer<int32_t> h_bm_out;
+        HostBuffer<float> h_bm_prob;
+
+        GpuEvent sh_fork;
+        GpuEvent sh_join;
+        GpuEvent ev_chain;
+        GpuEvent ev_step[8];
+
+        GpuGraphExec prefill_exec[9];
+        GpuGraphExec prefill_dev_exec[9];
+        GpuGraphExec round_exec[9];
+        GpuGraphExec step_exec[9];
+        GpuGraphExec round_exec_c[9];
+        GpuGraphExec step_exec_c[9];
+        std::map<std::vector<uintptr_t>, GpuGraphExec> bm_graphs;
+    } owned_;
 };
 
 }  // namespace strata::core
