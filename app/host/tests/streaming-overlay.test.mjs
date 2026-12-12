@@ -551,6 +551,11 @@ async function streamingPage(t, { failSaveOnce = null } = {}) {
   return {
     store, chatStore, fake, a, b, assistantId, other, readHost, settle, until,
     holdSave: (id) => hold('save', id), holdRemove: (id) => hold('remove', id),
+    /** Like until, for a write that starts only after another one lands on the slow disk: waits for the disk between looks. */
+    async untilWritten(cond, what) {
+      for (let i = 0; i < 200 && !cond(); i++) await settle();
+      assert.ok(cond(), `timed out waiting for ${what}`);
+    },
     emit: (frame) => emitFrame(frame),
     checkpoints: () => fake.calls.filter((c) => c.method === 'PUT' && c.headers['x-strata-save-mode'] === 'checkpoint'),
     writesOf: (id) => fake.calls.filter((c) => (c.method === 'PUT' || c.method === 'DELETE') && c.path === `/api/chats/${id}`),
@@ -677,6 +682,9 @@ test('a checkpoint that failed and is tried again does not undo what another win
 test('a reply that streams on after a save that was running when its checkpoint was armed still reaches the host', async (t) => {
   const p = await streamingPage(t);
   try {
+    // Nothing of the turn's start is still being written.
+    await p.store.flushSessions();
+    await p.settle();
     // A rename of b is being written (held at the host) when a streams.
     const gateB = p.holdSave(p.b.id);
     const putsB = p.writesOf(p.b.id).length;
@@ -687,7 +695,7 @@ test('a reply that streams on after a save that was running when its checkpoint 
     const before = p.checkpoints().length;
     gateB.open();
     // The running save writes the waiting list as soon as the rename lands.
-    await p.until(() => p.checkpoints().length > before, 'the checkpoint after the rename');
+    await p.untilWritten(() => p.checkpoints().length > before, 'the checkpoint after the rename');
     await p.settle();
     assert.equal((await p.readHost(p.b.id)).title, 'renamed here');
     assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'early');
@@ -707,6 +715,8 @@ test('a reply that streams on after a save that was running when its checkpoint 
 test('a chat removed here while another window saves a newer copy of it: the newer copy the page shows is written back, durably, once', async (t) => {
   const p = await streamingPage(t);
   try {
+    await p.store.flushSessions();
+    await p.settle();
     const gate = p.holdRemove(p.b.id);
     const writesB = p.writesOf(p.b.id).length;
     p.store.deleteSession(p.b.id);
@@ -718,7 +728,7 @@ test('a chat removed here while another window saves a newer copy of it: the new
     assert.equal(p.store.getState().sessions.find((x) => x.id === p.b.id)?.title, changed.title, 'the page shows the newer copy');
     const mark = p.writesOf(p.b.id).length;
     gate.open();
-    await p.until(() => p.writesOf(p.b.id).length > mark, 'the newer copy written back');
+    await p.untilWritten(() => p.writesOf(p.b.id).length > mark, 'the newer copy written back');
     await p.settle();
     const onHost = await p.readHost(p.b.id);
     assert.equal(onHost?.title, changed.title, 'the host has what the page shows');
