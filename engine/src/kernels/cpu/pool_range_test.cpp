@@ -7,8 +7,11 @@
 //   3. Repeated consecutive batches (200 back-to-back calls) on the same pool.
 //   4. Mid-run worker sleep and wake stress cycles using STRATA_POOL_SPIN_US with a watchdog thread
 //      so any park/claim hang fails immediately.
+//   5. Epoch wraparound: the 32-bit batch epoch is seeded just below 2^32 so batches run across the wrap,
+//      where 0 is a real epoch (a non-per-worker batch at epoch 0 must not be taken for a per-worker one).
 #include "strata/kernels/cpu/pool.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +22,21 @@
 #include <vector>
 
 namespace cpu = strata::kernels::cpu;
+
+namespace strata::kernels::cpu {
+// The test seam pool.hpp befriends.  Only for pools that never prefetch (wack_ is not reseeded).
+struct ExpertPoolTestAccess {
+    // Make the next published batch carry epoch `next`.  The host owns the epoch; with every worker parked a store is a
+    // spurious wake at worst: a worker that sees it drains a batch whose head carries another epoch, claims nothing and parks.
+    static void seed_next_epoch(ExpertPool& p, uint32_t next) {
+        p.wait_parked("before an epoch seed (test)");
+        p.epoch_.store(next - 1u, std::memory_order_seq_cst);
+    }
+    static uint32_t epoch(const ExpertPool& p) { return p.epoch_.load(std::memory_order_acquire); }
+    static uint64_t tag(uint32_t e, bool per_worker) { return ExpertPool::per_worker_tag(e, per_worker); }
+    static bool is_per_worker(uint64_t tag, uint32_t e) { return ExpertPool::is_per_worker(tag, e); }
+};
+}  // namespace strata::kernels::cpu
 
 namespace {
 
@@ -193,6 +211,53 @@ int main() {
                         spin_us, host ? 1 : 0, kStressBatches, sleeps);
         }
         unset_env("STRATA_POOL_SPIN_US");
+    }
+
+    // 4. Epoch wraparound.  The per-worker tag first (pure), then real run_range batches across 2^32 -> 0.
+    {
+        using A = cpu::ExpertPoolTestAccess;
+        const uint32_t edges[] = {0u, 1u, 2u, 0x7fffffffu, 0x80000000u, 0xfffffffeu, 0xffffffffu};
+        for (uint32_t e : edges) {
+            for (uint32_t other : edges) {
+                // a batch that is not per worker is never per worker, for any epoch a worker may hold (0 included)
+                if (A::is_per_worker(A::tag(e, false), other)) {
+                    std::fprintf(stderr, "pool_range_test: wrap: non-per-worker batch at epoch %u reads as per-worker for %u\n", e, other);
+                    return 1;
+                }
+                // a per-worker batch is per worker for its own epoch only
+                if (A::is_per_worker(A::tag(e, true), other) != (e == other)) {
+                    std::fprintf(stderr, "pool_range_test: wrap: per-worker tag of epoch %u misread for %u\n", e, other);
+                    return 1;
+                }
+            }
+        }
+        for (bool host : {false, true}) {
+            for (int req_workers : {1, 2, 4}) {
+                cpu::ExpertPool pool(req_workers, /*pin=*/false, host, cpu::PoolAffinity::All);
+                const int w = pool.workers();
+                if (w <= 0) continue;   // run_range runs inline without workers: no epoch to wrap
+                constexpr uint32_t kStart = 0xfffffff0u;   // 16 batches below the wrap
+                A::seed_next_epoch(pool, kStart);
+                uint64_t salt = 0xabcdef00ULL + 10ULL * static_cast<uint64_t>(req_workers) + (host ? 1ULL : 0ULL);
+                bool saw_zero = false;
+                for (int b = 0; b < 40; ++b) {
+                    const int n = 2 + (b % (2 * w + 3));   // >= 2: a single task runs inline and publishes nothing
+                    if (!verify_batch(pool, (std::min)(n, kMaxTasks), ++salt, counts, out, "wrap")) {
+                        std::fprintf(stderr, "pool_range_test: wrap: failed at epoch %u (workers=%d host=%d)\n",
+                                     A::epoch(pool), w, host ? 1 : 0);
+                        return 1;
+                    }
+                    if (A::epoch(pool) == 0u) saw_zero = true;
+                }
+                const uint32_t end = A::epoch(pool);
+                if (!saw_zero || end != kStart + 39u) {   // 40 published batches from kStart, wrapped
+                    std::fprintf(stderr, "pool_range_test: wrap: epoch ended at %u (saw 0: %d), expected %u\n",
+                                 end, saw_zero ? 1 : 0, kStart + 39u);
+                    return 1;
+                }
+            }
+        }
+        std::printf("pool_range_test: epoch wraparound (2^32 -> 0) OK\n");
     }
 
     std::printf("pool_range_test OK\n");

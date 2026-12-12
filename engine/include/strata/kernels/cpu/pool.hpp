@@ -319,7 +319,14 @@ private:
     void native_quant_expert(int e);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
-    std::atomic<uint32_t> per_worker_epoch_{0};   // epoch of the current per-worker batch, or 0 (atomic so late-waking workers never race with the next batch's setup)
+    // The epoch of the current per-worker batch, or kNoPerWorker.  The epoch is 32 bits and wraps, so after 2^32 batches 0 is a
+    // real epoch: the tag is 64 bits wide and "no per-worker batch" is a value no epoch can take.  Atomic so a late-waking worker
+    // never races with the next batch's setup (stored before the publish, read after it).
+    static constexpr uint64_t kNoPerWorker = ~uint64_t{0};
+    static constexpr uint64_t per_worker_tag(uint32_t epoch, bool per_worker) { return per_worker ? uint64_t{epoch} : kNoPerWorker; }
+    static constexpr bool is_per_worker(uint64_t tag, uint32_t epoch) { return tag == uint64_t{epoch}; }
+    std::atomic<uint64_t> per_worker_epoch_{kNoPerWorker};
+    friend struct ExpertPoolTestAccess;   // pool_range_test: seeds the epoch near the wrap (tests only)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not

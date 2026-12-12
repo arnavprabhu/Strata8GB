@@ -1269,7 +1269,7 @@ uint32_t ExpertPool::begin_batch(int n, bool per_worker) {
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
-    per_worker_epoch_.store(per_worker ? e : 0u, std::memory_order_release);
+    per_worker_epoch_.store(per_worker_tag(e, per_worker), std::memory_order_release);   // e may be 0 after a wrap: the tag keeps it apart from "none"
     if (numa_phase()) {
         // every slice's head, even a slice with no task, and never `head_`: for this epoch only the slice heads
         // carry `e`, so a claim on `head_` fails, and every head left from an earlier batch is exhausted (pool.hpp)
@@ -1411,7 +1411,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_epoch_.load(std::memory_order_acquire) == epoch) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+    if (is_per_worker(per_worker_epoch_.load(std::memory_order_acquire), epoch)) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
