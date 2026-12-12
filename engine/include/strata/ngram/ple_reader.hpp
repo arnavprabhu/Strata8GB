@@ -49,6 +49,11 @@ public:
         uint32_t id = 0;
     };
 
+    enum class Priority : uint8_t {
+        Urgent = 0,
+        Prefetch = 1,
+    };
+
     PleReader();
     ~PleReader();
     PleReader(const PleReader&) = delete;
@@ -66,8 +71,15 @@ public:
     bool is_open() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
-    /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+    /// until `collect` returns or `cancel` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
+    /// `Urgent` jobs are always submitted ahead of queued `Prefetch` jobs.
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio = Priority::Urgent);
+
+    /// Non-blocking cancellation of `t`: removes all unsubmitted jobs for `t` from the queue and marks `t`
+    /// cancelled. Any already in-flight jobs for `t` still populate the row cache on completion without writing
+    /// to `out_raw`, so the caller may reuse or free `out_raw` as soon as `cancel` returns. Do not call `collect`
+    /// on a cancelled ticket.
+    void cancel(Ticket t);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
@@ -89,6 +101,7 @@ public:
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
+    /// The row cache's bound and fill. Safe while reads are outstanding: with the worker they take the reader's lock.
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
 

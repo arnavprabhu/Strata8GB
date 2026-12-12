@@ -1105,6 +1105,10 @@ bool Dflash2Drafter::prepare(const float*, std::string& err) {
     return w->df2_prepare(err);
 }
 
+int Dflash2Drafter::effective_drafts() const {
+    return ndraft_;
+}
+
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     ndraft_ = n;

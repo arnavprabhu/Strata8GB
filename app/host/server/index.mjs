@@ -33,6 +33,7 @@ import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
+import { createFatalShutdown } from './fatal-handlers.mjs';
 /**
  * Strata engine host.
  *
@@ -1215,6 +1216,18 @@ async function api(req, res, path, method, url) {
     const from = typeof req.headers['x-strata-window'] === 'string' ? req.headers['x-strata-window'].slice(0, 64) : null;
     try {
       if (!id && method === 'GET') return json(res, 200, chatStore.list());
+      if (id === 'search' && method === 'GET') {
+        const abort = new AbortController();
+        const onClose = () => abort.abort();
+        req.on('close', onClose);
+        try {
+          const result = await chatStore.search(url.searchParams.get('q') ?? '', { signal: abort.signal });
+          if (res.writableEnded || abort.signal.aborted) return undefined;
+          return json(res, 200, result);
+        } finally {
+          req.off('close', onClose);
+        }
+      }
       if (id === 'import' && method === 'POST') {
         const result = await trackChatSave(async () => {
           const body = JSON.parse((await readRaw(req, 512 * 1024 * 1024)).toString('utf8') || '{}');
@@ -1241,7 +1254,10 @@ async function api(req, res, path, method, url) {
         return json(res, 200, saved);
       }
       if (id && method === 'DELETE') {
-        const removed = await trackChatSave(() => chatStore.remove(id));
+        // The revision the page last saw: a newer copy saved in another window while the removal was on its way stays.
+        const base = req.headers['x-strata-base-rev'];
+        const baseRev = typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null;
+        const removed = await trackChatSave(() => chatStore.remove(id, { baseRev }));
         try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
         try { void agent.forget(id); } catch { /* best-effort cleanup */ }
         hub.send('chats', { id, deleted: true, from });
@@ -2862,6 +2878,7 @@ async function api(req, res, path, method, url) {
 const V1_FOREIGN_PAGE = 'Other websites can\'t use this API while no API key is set. Set an API key in Serving to allow it.';
 /** `via`: the listener the request came in on: 'app' (this app's own port), 'share' (LAN sharing) or 'tunnel' (#5661: MCP tools only on 'app'). */
 async function openai(req, res, path, method, via) {
+  req._strataVia = via;
   if (!serving.authorized(req)) return error(res, 401, 'Invalid API key');
   // Without an API key, a web page of another site may not use the model (serving.mjs v1OriginRefused; strata serve has the same rule).
   if (serving.v1OriginRefused(req, via)) return error(res, 403, V1_FOREIGN_PAGE);
@@ -3109,24 +3126,33 @@ server.listen(PORT, HOST, () => {
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
-let stopping=false;
-const shutdown = async () => {
-  if(stopping)return;stopping=true;
-  clearInterval(housekeepingTimer);
-  clearInterval(taskTimer);tasks.close();
-  const timeout=setTimeout(()=>process.exit(0),control?45000:10000);timeout.unref();   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
-  server.close();
-  // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
-  await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
-  server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
-  cognitiveMemoryStore.close();
-  try { await workspaceIndexManager.close(); } catch { /* ignore */ }
-  await drainChatStore(chatStore, { timeoutMs: 1000 });
-  process.exit(0);
-};
+// One coordinator for every way of stopping (a signal, the shell going away, a fatal error): teardown runs once, a fatal error
+// during an ordinary stop still ends the host with status 1, and the host exits even when a teardown step throws or hangs.
+const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
+  timeoutMs: control ? 45000 : 10000,   // stopping an engine through Control: drained (15 s), then ended; the shell's deadline is longer
+  teardown: async ({ step }) => {
+    await step('timers', () => { clearInterval(housekeepingTimer); clearInterval(taskTimer); });
+    await step('tasks.close', () => tasks.close());
+    await step('server.close', () => { server.close(); });
+    // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
+    await step('chat drain', () => drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS }));
+    await step('server.closeAllConnections', () => { server.closeAllConnections?.(); });
+    // Each service stops on its own; one that fails (as before) does not stop the others or change the exit status.
+    await step('services', () => Promise.allSettled([
+      () => localShare.stop(), () => cloudflare.stop(), () => native.close(), () => agent.close(), () => visualBrowser.close(),
+    ].map(stop => Promise.resolve().then(stop))));
+    await step('cognitiveMemoryStore.close', () => cognitiveMemoryStore.close());
+    // A workspace index that cannot close is logged and, as before, does not change the exit status.
+    await step('workspaceIndexManager.close', async () => {
+      try { await workspaceIndexManager.close(); } catch (err) { console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err); }
+    });
+    await step('chat drain (final)', () => drainChatStore(chatStore, { timeoutMs: 1000 }));
+  },
+});
+process.on('unhandledRejection', reason => handleFatalError('unhandledRejection', reason));
+process.on('uncaughtException', error => handleFatalError('uncaughtException', error));
 // Every ordinary way of being told to stop takes the clean path: Ctrl+C, kill, the terminal closing (SIGHUP), Ctrl+Break.
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) { try { process.on(signal, shutdown); } catch { /* not on this platform */ } }
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) { try { process.on(signal, () => void shutdown(0)); } catch { /* not on this platform */ } }
 // Started by the desktop shell: when the shell is gone (killed, crashed, logged off) stop what this app started and leave.
 // POSIX re-parents us (ppid changes); Windows keeps the old ppid, so the pid is probed (signal 0 never signals).
 if (process.env.STRATA_EXIT_WITH_PARENT === '1') {

@@ -1,6 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/core/geometry.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -46,36 +47,19 @@ Dflash2Drafter::~Dflash2Drafter() {
     prof_report();
     prof_free();
     const OnDevice on_device(device_);
-    if (cs_) cudaStreamSynchronize(cs_);
-    for (cudaGraphExec_t& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
-    for (cudaGraphExec_t& e : exec_tree_)
-        if (e) cudaGraphExecDestroy(e);
-    auto fr = [](void* p) { if (p) cudaFree(p); };
-    if (h_logq_) cudaFreeHost(h_logq_);
-    if (h_logd_) cudaFreeHost(h_logd_);
-    fr(rb_q_); fr(rb_d_); fr(rb_pos_);
-    if (!blob_shared_) fr(blob_);
-    fr(landing_); if (dpend_) { cudaFreeHost(dpend_); dpend_ = nullptr; dpend_dev_ = nullptr; } fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
-    for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
-    fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
-    fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
-    if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
-    if (h_meta_) cudaFreeHost(h_meta_);
-    if (h_out_) cudaFreeHost(h_out_);
-    if (cs_) cudaStreamDestroy(cs_);
-    if (cs2_) cudaStreamDestroy(cs2_);
-    if (ev_fork_) cudaEventDestroy(ev_fork_);
-    if (ev_join_) cudaEventDestroy(ev_join_);
-    for (cudaEvent_t e : ev_ctx_) if (e) cudaEventDestroy(e);
-    for (cudaEvent_t e : ev_hs_) if (e) cudaEventDestroy(e);
-    if (ev_a_) cudaEventDestroy(ev_a_);
-    if (ev_b_) cudaEventDestroy(ev_b_);
+    owned_.cs.sync();
+    owned_.cs2.sync();
     free_ctx_batch();
+    // owned_ members destroy in reverse declaration order:
+    // 1. exec / exec_tree (GpuGraphExec)
+    // 2. events (GpuEvent)
+    // 3. device & host buffers (DeviceBuffer / HostBuffer, skipping borrowed blob/dhead/dvocab)
+    // 4. cs / cs2 (GpuStream)
 }
 
 struct Dflash2Drafter::CtxBatch {
     static constexpr int kB = 64;
+    std::vector<DeviceBuffer<void>> dev_bufs;
     int32_t* pos = nullptr;
     float* rt = nullptr;
     uint8_t* xqc = nullptr;
@@ -83,32 +67,30 @@ struct Dflash2Drafter::CtxBatch {
     float* fcy = nullptr;
     float* kc = nullptr;
     float* vc = nullptr;
+    HostBuffer<int8_t> h_logq_own[2];
+    HostBuffer<float> h_logd_own[2];
+    GpuEvent ev_own[2];
     int8_t* h_logq[2] = {};
     float* h_logd[2] = {};
     cudaEvent_t ev[2] = {};
 };
 
 void Dflash2Drafter::free_ctx_batch() {
-    if (!ctx_batch_) return;
-    auto* cb = ctx_batch_;
+    delete ctx_batch_;
     ctx_batch_ = nullptr;
-    auto fr = [](void* p) { if (p) cudaFree(p); };
-    fr(cb->pos); fr(cb->rt); fr(cb->xqc); fr(cb->xdc); fr(cb->fcy); fr(cb->kc); fr(cb->vc);
-    for (int i = 0; i < 2; ++i) {
-        if (cb->h_logq[i]) cudaFreeHost(cb->h_logq[i]);
-        if (cb->h_logd[i]) cudaFreeHost(cb->h_logd[i]);
-        if (cb->ev[i]) cudaEventDestroy(cb->ev[i]);
-    }
-    delete cb;
 }
 
 bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
     if (ctx_batch_) return true;
-    auto* cb = new CtxBatch();
+    auto cb = std::make_unique<CtxBatch>();
     constexpr int B = CtxBatch::kB;
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-        return cudaMalloc((void**) p, n * sizeof(T)) == cudaSuccess;
+        if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
+        DeviceBuffer<void> h;
+        h.adopt(*p, device_);
+        cb->dev_bufs.push_back(std::move(h));
+        return true;
     };
     const size_t tap_n = taps_.size() * (size_t) N_;
     bool ok = dev(&cb->pos, B) && dev(&cb->rt, (size_t) B * 128) &&
@@ -117,19 +99,22 @@ bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
               dev(&cb->vc, (size_t) B * NKV_ * HD_);
     for (int i = 0; ok && i < 2; ++i) {
         ok = cudaEventCreateWithFlags(&cb->ev[i], cudaEventDisableTiming) == cudaSuccess;
+        if (ok) cb->ev_own[i].adopt(cb->ev[i], device_);
         if (ok && log_on_) {
-            ok = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault) == cudaSuccess &&
-                 cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+            ok = cudaHostAlloc((void**) &cb->h_logq[i], (size_t) B * N_, cudaHostAllocDefault) == cudaSuccess;
+            if (ok) cb->h_logq_own[i].adopt(cb->h_logq[i], device_);
+            if (ok) {
+                ok = cudaHostAlloc((void**) &cb->h_logd[i], (size_t) B * (N_ / 32) * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+                if (ok) cb->h_logd_own[i].adopt(cb->h_logd[i], device_);
+            }
         }
     }
     if (!ok) {
         (void) cudaGetLastError();
-        ctx_batch_ = cb;
-        free_ctx_batch();
         (void) err;
         return false;
     }
-    ctx_batch_ = cb;
+    ctx_batch_ = cb.release();
     return true;
 }
 
@@ -317,13 +302,15 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         return false;
     }
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
+    owned_.blob.adopt(blob_, device_);
     vram_ += total;
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
     std::vector<uint8_t> stage(max_bytes);
-    uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
-    struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
+    uint8_t* tmp_raw = nullptr;
+    if (cudaMalloc((void**) &tmp_raw, max_bytes) != cudaSuccess) { err = "dflash2: upload scratch"; return false; }
+    DeviceBuffer<uint8_t> tmp;
+    tmp.adopt(tmp_raw, device_);
     for (const Tensor& t : tensors_) {
 #if defined(_WIN32)
         _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
@@ -332,14 +319,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 #endif
         if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "dflash2: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
-            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-            kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
+            if (cudaMemcpy(tmp.get(), stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q8_tile(tmp.get(), blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
         } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {   // the selector's Q4_0 rows stay in block order (read row by row)
             if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
         } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
-            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
-            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
+            if (cudaMemcpy(tmp.get(), stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q4_tile(tmp.get(), blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
             q4_ = true;
         } else if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -358,30 +345,47 @@ bool Dflash2Drafter::make_streams(std::string& err) {
 #if defined(STRATA_USE_HIP)
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
     if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
-#else
-    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
-    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
-    if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
-#endif
+    if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
         err = "dflash2: stream";
         return false;
     }
-    for (auto& e : ev_hs_)
-        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
-    if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "dflash2: events";
+    owned_.cs.adopt(cs_, device_);
+    if (hipStreamCreateWithPriority(&cs2_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+        err = "dflash2: stream";
         return false;
     }
-    for (int l = 0; l < L_; ++l)
+    owned_.cs2.adopt(cs2_, device_);
+#else
+    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return !(e && e[0] == '0'); }();
+    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+    if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+        err = "dflash2: stream";
+        return false;
+    }
+    owned_.cs.adopt(cs_, device_);
+    if (cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
+        err = "dflash2: stream";
+        return false;
+    }
+    owned_.cs2.adopt(cs2_, device_);
+#endif
+    for (int i = 0; i < 2; ++i) {
+        if (cudaEventCreateWithFlags(&ev_hs_[i], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: head events"; return false; }
+        owned_.ev_hs[i].adopt(ev_hs_[i], device_);
+    }
+    if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
+    owned_.ev_fork.adopt(ev_fork_, device_);
+    if (cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
+    owned_.ev_join.adopt(ev_join_, device_);
+    for (int l = 0; l < L_; ++l) {
         if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "dflash2: events"; return false; }
+        owned_.ev_ctx[l].adopt(ev_ctx_[l], device_);
+    }
     if (const char* e = std::getenv("STRATA_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
     if (const char* e = std::getenv("STRATA_DF2_TIMING"); e && e[0] == '1') {
         timing_ = true;
-        cudaEventCreate(&ev_a_);
-        cudaEventCreate(&ev_b_);
+        if (cudaEventCreate(&ev_a_) == cudaSuccess) owned_.ev_a.adopt(ev_a_, device_);
+        if (cudaEventCreate(&ev_b_) == cudaSuccess) owned_.ev_b.adopt(ev_b_, device_);
     }
     return true;
 }
@@ -390,6 +394,9 @@ bool Dflash2Drafter::alloc(std::string& err) {
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
         if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;
+        DeviceBuffer<void> h;
+        h.adopt(*p, device_);
+        owned_.dev_bufs.push_back(std::move(h));
         vram_ += n * sizeof(T);
         return true;
     };
@@ -408,23 +415,29 @@ bool Dflash2Drafter::alloc(std::string& err) {
     ring_bf16_ = kernels::df2_bf16_ring_supported();
     const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
     for (int l = 0; ok && l < L_; ++l) {
-        ok = cudaMalloc(&kring_[l], ring_bytes) == cudaSuccess && cudaMalloc(&vring_[l], ring_bytes) == cudaSuccess;
-        if (ok) vram_ += 2 * (uint64_t) ring_bytes;
+        if (cudaMalloc(&kring_[l], ring_bytes) != cudaSuccess) { ok = false; break; }
+        { DeviceBuffer<void> h; h.adopt(kring_[l], device_); owned_.dev_bufs.push_back(std::move(h)); }
+        if (cudaMalloc(&vring_[l], ring_bytes) != cudaSuccess) { ok = false; break; }
+        { DeviceBuffer<void> h; h.adopt(vring_[l], device_); owned_.dev_bufs.push_back(std::move(h)); }
+        vram_ += 2 * (uint64_t) ring_bytes;
     }
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
+    owned_.h_meta.adopt(h_meta_, device_);
     m_meta_ = (int32_t*) dd;
     if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
+    owned_.h_out.adopt(h_out_, device_);
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
     if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "dflash2: ring tags"; return false; }
+    { DeviceBuffer<void> h; h.adopt(tag_, device_); owned_.dev_bufs.push_back(std::move(h)); }
     vram_ += (uint64_t) kRing * 8;
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
     for (int64_t& t : slot_pos_) t = -1;
@@ -447,14 +460,19 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         n_dvocab_ = (int64_t) vocab.size();
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
+            owned_.dvocab.borrow(dvocab_, device_);
         } else {
             if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+            owned_.dvocab.adopt(dvocab_, device_);
             vram_ += vocab.size() * 4;
             cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+    if (!logits_) {
+        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+        owned_.logits.adopt(logits_, device_);
+    }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
     return true;
@@ -508,33 +526,40 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
         dhead_ = const_cast<uint8_t*>(shared_.rows);
+        owned_.dhead.borrow(dhead_, device_);
         dhead_shared_ = true;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty() && head_device >= 0 && head_device != device_) {
         // the head is on another card: gather the subset's rows there, copy them over once
         const size_t bytes = (size_t) ((int64_t) vocab.size() * row_bytes);
-        uint8_t* tmp = nullptr;
-        int32_t* dv = nullptr;
+        DeviceBuffer<uint8_t> tmp;
         {
             const OnDevice on_head(head_device);
-            if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
-                if (dv) cudaFree(dv);
+            int32_t* dv_raw = nullptr;
+            uint8_t* tmp_raw = nullptr;
+            DeviceBuffer<int32_t> dv;
+            if (cudaMalloc((void**) &dv_raw, vocab.size() * 4) != cudaSuccess) {
                 err = "dflash2: the draft vocabulary's head rows do not fit on the head's card";
                 return false;
             }
-            cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
-            kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), tmp, nullptr);
+            dv.adopt(dv_raw, head_device);
+            if (cudaMalloc((void**) &tmp_raw, bytes) != cudaSuccess) {
+                err = "dflash2: the draft vocabulary's head rows do not fit on the head's card";
+                return false;
+            }
+            tmp.adopt(tmp_raw, head_device);
+            cudaMemcpy(dv.get(), vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+            kernels::gather_rows((const uint8_t*) hw, row_bytes, dv.get(), (int64_t) vocab.size(), tmp.get(), nullptr);
             cudaDeviceSynchronize();
-            cudaFree(dv);
         }
         if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
-            { const OnDevice on_head(head_device); cudaFree(tmp); }
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
-        const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
-        { const OnDevice on_head(head_device); cudaFree(tmp); }
+        owned_.dhead.adopt(dhead_, device_);
+        const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp.get(), head_device, bytes);
+        tmp.reset();
         if (pe != cudaSuccess) { err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
         vram_ += bytes;
         hw = dhead_;
@@ -545,8 +570,9 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
+        owned_.dhead.adopt(dhead_, device_);
         if (!head->gather_rows(vocab.data(), (int64_t) vocab.size(), device_, dhead_, err)) {
-            cudaFree(dhead_);
+            owned_.dhead.reset();
             dhead_ = nullptr;
             return false;
         }
@@ -554,16 +580,21 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty()) {
-        int32_t* dv = nullptr;
-        if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
-            if (dv) cudaFree(dv);
+        int32_t* dv_raw = nullptr;
+        DeviceBuffer<int32_t> dv;
+        if (cudaMalloc((void**) &dv_raw, vocab.size() * 4) != cudaSuccess) {
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
-        cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
-        kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
+        dv.adopt(dv_raw, device_);
+        if (cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
+            err = "dflash2: the draft vocabulary's head rows do not fit";
+            return false;
+        }
+        owned_.dhead.adopt(dhead_, device_);
+        cudaMemcpy(dv.get(), vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+        kernels::gather_rows((const uint8_t*) hw, row_bytes, dv.get(), (int64_t) vocab.size(), dhead_, nullptr);
         cudaDeviceSynchronize();
-        cudaFree(dv);
         vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
@@ -697,10 +728,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        const int eff_draft = [&] {
-            static const int cap = [] { const char* e = std::getenv("STRATA_DF2_MAX_DRAFTS"); return e ? std::atoi(e) : 0; }();
-            return (!tree_mode_ && cap >= 1 && cap < ndraft_) ? cap : ndraft_;
-        }();
+        const int eff_draft = effective_drafts();
         native_quantize_q8_1(fn_ + N_, xq_, N_, eff_draft, cs);   // rows 1..eff_draft, the head's format
         df2_quant_rows(fn_ + N_, N_, eff_draft, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
@@ -815,6 +843,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    (tree_mode_ ? owned_.exec_tree[n] : owned_.exec[n]).adopt(slot, device_);
     // Upload is optional; the first launch uploads a graph if the warm-up could not.
     if (cudaGraphUpload(slot, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();
@@ -829,6 +858,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     group_ = parent.group_; rank_ = parent.rank_; mask_token_ = parent.mask_token_; theta_ = parent.theta_; eps_ = parent.eps_;
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     blob_ = parent.blob_; blob_shared_ = true;
+    owned_.blob.borrow(blob_, device_);
     return make_streams(err) && alloc(err);
 }
 
@@ -837,8 +867,11 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
+    owned_.dvocab.borrow(dvocab_, device_);
+    owned_.dhead.borrow(dhead_, device_);
     ndraft_ = parent.ndraft_;
     if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
+    owned_.logits.adopt(logits_, device_);
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
     return true;
@@ -876,6 +909,7 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
         dpend_dev_ = nullptr;
         if (df2_mapped_ring_on()) {
             if (cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+                owned_.dpend.adopt(dpend_, device_);
                 if (cudaHostGetDevicePointer((void**) &dpend_dev_, dpend_, 0) != cudaSuccess) {
                     (void) cudaGetLastError();
                     dpend_dev_ = nullptr;   // (kept as plain pinned memory: catch_up() uses the default replay)
@@ -885,12 +919,15 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
                 dpend_ = nullptr;
             }
         }
-        if (dpend_ == nullptr && cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            dpend_ = nullptr;
-            dpend_dev_ = nullptr;
-            err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
-            return nullptr;
+        if (dpend_ == nullptr) {
+            if (cudaHostAlloc((void**) &dpend_, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dpend_ = nullptr;
+                dpend_dev_ = nullptr;
+                err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
+                return nullptr;
+            }
+            owned_.dpend.adopt(dpend_, device_);
         }
     }
     if (!has_deferred() || pos0 != dpend_hi_) { dpend_lo_ = pos0; dpend_hi_ = pos0; }
@@ -938,15 +975,21 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     return true;
 }
 
+int Dflash2Drafter::effective_drafts() const {
+    return dflash2_effective_drafts(ndraft_, tree_mode_, dflash2_env_max_drafts());
+}
+
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     if (n == ndraft_) return;
     const OnDevice on_device(device_);
     cudaDeviceSynchronize();
-    for (auto& e : exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& e : exec_tree_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (int i = 0; i <= kRows; ++i) {
+        owned_.exec[i].reset();
+        exec_[i] = nullptr;
+        owned_.exec_tree[i].reset();
+        exec_tree_[i] = nullptr;
+    }
     graph_taps_ = nullptr;
     ndraft_ = n;
 }
@@ -956,8 +999,10 @@ void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
     if (tail_sink != tree_sink_) {
         const OnDevice on_device(device_);
         cudaDeviceSynchronize();
-        for (auto& e : exec_tree_)
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (int i = 0; i <= kRows; ++i) {
+            owned_.exec_tree[i].reset();
+            exec_tree_[i] = nullptr;
+        }
     }
     tree_mode_ = on;
     tree_sink_ = tail_sink;
@@ -1056,8 +1101,18 @@ void Dflash2Drafter::init_ring_log() {
     const char* off = std::getenv("STRATA_DF2_RING_LOG");
     if (off && off[0] == '0') { log_on_ = false; return; }
     if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
-    if (h_logq_ == nullptr && cudaHostAlloc((void**) &h_logq_, (size_t) kRows * N_, cudaHostAllocDefault) != cudaSuccess) h_logq_ = nullptr;
-    if (h_logd_ == nullptr && cudaHostAlloc((void**) &h_logd_, (size_t) kRows * (N_ / 32) * 4, cudaHostAllocDefault) != cudaSuccess) h_logd_ = nullptr;
+    if (h_logq_ == nullptr) {
+        if (cudaHostAlloc((void**) &h_logq_, (size_t) kRows * N_, cudaHostAllocDefault) == cudaSuccess)
+            owned_.h_logq.adopt(h_logq_, device_);
+        else
+            h_logq_ = nullptr;
+    }
+    if (h_logd_ == nullptr) {
+        if (cudaHostAlloc((void**) &h_logd_, (size_t) kRows * (N_ / 32) * 4, cudaHostAllocDefault) == cudaSuccess)
+            owned_.h_logd.adopt(h_logd_, device_);
+        else
+            h_logd_ = nullptr;
+    }
     log_on_ = h_logq_ != nullptr && h_logd_ != nullptr;
     if (!log_on_) {
         (void) cudaGetLastError();
@@ -1142,10 +1197,11 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     const size_t blocks = N_ / 32;
     const size_t cap = (size_t) kRing;   // a window is at most 2048 rows
     if (rb_q_ == nullptr) {
-        if (cudaMalloc((void**) &rb_q_, (cap + kRows) * N_) != cudaSuccess || cudaMalloc((void**) &rb_d_, (cap + kRows) * blocks * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) != cudaSuccess) {
-            if (rb_q_) cudaFree(rb_q_);
-            if (rb_d_) cudaFree(rb_d_);
+        if (cudaMalloc((void**) &rb_q_, (cap + kRows) * N_) == cudaSuccess) owned_.rb_q.adopt(rb_q_, device_);
+        if (rb_q_ != nullptr && cudaMalloc((void**) &rb_d_, (cap + kRows) * blocks * sizeof(float)) == cudaSuccess) owned_.rb_d.adopt(rb_d_, device_);
+        if (rb_d_ != nullptr && cudaMalloc((void**) &rb_pos_, (cap + kRows) * sizeof(int32_t)) == cudaSuccess) owned_.rb_pos.adopt(rb_pos_, device_);
+        if (rb_q_ == nullptr || rb_d_ == nullptr || rb_pos_ == nullptr) {
+            owned_.rb_q.reset(); owned_.rb_d.reset(); owned_.rb_pos.reset();
             rb_q_ = nullptr; rb_d_ = nullptr; rb_pos_ = nullptr;
             (void) cudaGetLastError();
             err = "dflash2: the ring rebuild's scratch does not fit";
@@ -1467,7 +1523,10 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[17] = (int32_t) s;
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
-    for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
+    for (int i = 0; i < kDrafts; ++i) {
+        ((volatile int32_t*) h_out_)[i] = -1;
+        ((volatile float*) h_out_)[16 + i] = 0.0f;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
@@ -1486,6 +1545,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;
     launch_n_ = n_new;
+    launch_eff_draft_ = effective_drafts();
     launch_pos0_ = pos0;
     launched_ = true;
     return true;
@@ -1496,15 +1556,15 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     launched_ = false;
     const OnDevice on_device(device_);
     const int n_new = launch_n_;
+    const int eff_draft = launch_eff_draft_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
-    for (int i = 0; i < kDrafts; ++i) {
-        const bool made = i < ndraft_;
-        drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
-        if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
-    }
+    dflash2_mask_outputs(kDrafts, eff_draft,
+                         reinterpret_cast<const volatile int32_t*>(h_out_),
+                         reinterpret_cast<const volatile float*>(h_out_) + 16,
+                         drafts, probs);
     if (timing_) {
         float ms = 0;
         if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;

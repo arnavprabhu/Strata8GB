@@ -526,6 +526,12 @@ export interface Session {
    *  been updated since — which is the only way to tell, with more than a
    *  handful of conversations, which ones have something new in them. */
   lastReadAt?: string;
+  /** Lightweight metadata populated for unhydrated sidebar stubs from index.json (replaced on hydration, never persisted). */
+  messageCount?: number;
+  lastMessagePreview?: string;
+  hasRunningLoop?: boolean;
+  hasActiveTimeSkip?: boolean;
+  hasPendingReply?: boolean;
 }
 
 export interface Skill {
