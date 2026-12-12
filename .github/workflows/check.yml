@@ -3,6 +3,8 @@ name: Checks
 # Fork-scoped Linux CI checks via tools/check --strict on ubuntu-24.04.
 # One job per step so a failure names its step cleanly. No GPU, no model weights,
 # no self-hosted runners, and no upstream bot or registry-publishing workflows.
+# Every tools/check step runs except py-optional (needs torch). The contract is pinned by
+# terminal/tests/terminal/test_fork_ci_contract.py.
 # Run locally: python3 tools/check --strict --only <step>
 
 on:
@@ -33,7 +35,8 @@ jobs:
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
           - { name: app-mode install gate, only: app-gate }
-          - { name: host typecheck + test + build, only: "host-typecheck,host-test,host-build" }
+          # snapshot (terminal/tests/snapshot) runs the app's Load in Node from app/host/node_modules, which the host steps install first
+          - { name: host typecheck + test + build + config snapshot, only: "host-typecheck,host-test,host-build,snapshot" }
     steps:
       - uses: actions/checkout@v4
         with:
