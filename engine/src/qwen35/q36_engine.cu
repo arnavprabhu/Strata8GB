@@ -3987,7 +3987,7 @@ struct Engine {
         }
         const int N = (int) m->g.n_embd;
         D = strata::qwen35::clamp_mtp_drafts(D, pos, ctx, kVerify);
-        if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
+        if (main_hybrid) D = strata::qwen35::clamp_mtp_drafts_hybrid(D, pos, kRebalanceEvery);
         if (D < 0) D = 0;
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         CK(cudaStreamSynchronize(st));
@@ -4008,6 +4008,10 @@ struct Engine {
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             drafts[0] = hpin[2];
+        } else if (strata::qwen35::mtp_verify_staging_needs_drain(D)) {
+            // no draft read-back drained the stream: the copies above still read hpin[1] and hpin[16..], which the
+            // verify window restages below (a zero-draft step near ctx or before a hybrid rebalance position)
+            CK(cudaStreamSynchronize(st));
         }
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
