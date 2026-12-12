@@ -50,22 +50,9 @@ bool finish_capture(sycl::queue* cs, bool ok, dpct::experimental::command_graph_
 
 }  // namespace
 
-Dflash2Drafter::~Dflash2Drafter() try {
+Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
-    const OnDevice on_device(device_);
-    if (cs_) cs_->wait();
-    for (auto& e : exec_)
-        if (e) delete e;
-    auto fr = [&](void* p) { if (p) sycl::free(p, *cs_); };
-    fr(blob_); fr(slab_);   // every work buffer, the rings and the rebuild scratch live in the slab
-    if (dhead_) kernels::native_q6_k_unpack(dhead_);   // a planar draft head (#5286) is in the planar registry under its address
-    fr(logits_); fr(dvocab_); fr(dhead_);
-    if (h_logq_) sycl::free(h_logq_, *cs_);
-    if (h_logd_) sycl::free(h_logd_, *cs_);
-    if (h_meta_) strata::host_free_polled(h_meta_, *cs_);
-    if (h_out_) strata::host_free_polled(h_out_, *cs_);
-    if (cs_) dpct::get_current_device().destroy_queue(cs_);
-} catch (...) {
+    owned_.cs.sync();
 }
 
 const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) const {
@@ -123,16 +110,20 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
         return false;
     }
-    if (cs_ == nullptr) cs_ = dpct::get_current_device().create_queue(true);
-    blob_ = sycl::malloc_device<uint8_t>(total, *cs_);
+    if (cs_ == nullptr) {
+        owned_.cs.adopt(dpct::get_current_device().create_queue(true), device_);
+        cs_ = owned_.cs.get();
+    }
+    owned_.blob.adopt(sycl::malloc_device<uint8_t>(total, *cs_), device_, cs_);
+    blob_ = owned_.blob.get();
     if (blob_ == nullptr) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
     std::vector<uint8_t> stage(max_bytes);
-    uint8_t* tmp = sycl::malloc_device<uint8_t>(max_bytes, *cs_);
-    if (tmp == nullptr) { err = "dflash2: upload scratch"; return false; }
-    struct TmpFree { uint8_t* p; sycl::queue* q; ~TmpFree() { sycl::free(p, *q); } } tmp_free{tmp, cs_};
+    DeviceBuffer<uint8_t> tmp;
+    tmp.adopt(sycl::malloc_device<uint8_t>(max_bytes, *cs_), device_, cs_);
+    if (!tmp) { err = "dflash2: upload scratch"; return false; }
     for (const Tensor& t : tensors_) {
 #if defined(_WIN32)
         _fseeki64(f, data_off + (long long) t.off, SEEK_SET);
@@ -148,8 +139,8 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             return false;
         }
         if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
-            cs_->memcpy(tmp, stage.data(), t.bytes).wait();
-            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, cs_);
+            cs_->memcpy(tmp.get(), stage.data(), t.bytes).wait();
+            kernels::df2_q4_tile(tmp.get(), blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, cs_);
             cs_->wait();
         } else if (t.dtype == "q8_0") {
             err = "dflash2: this build runs the Q4_0 pack only (tools/dflash2_pack.py --q4_0); " + path + " holds Q8_0 matrices";
@@ -194,7 +185,8 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     };
     carve();
     const size_t slab_total = slab_bytes;
-    slab_ = sycl::malloc_device<uint8_t>(slab_total, *cs_);
+    owned_.slab.adopt(sycl::malloc_device<uint8_t>(slab_total, *cs_), device_, cs_);
+    slab_ = owned_.slab.get();
     if (slab_ == nullptr) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
     slab = slab_;
     slab_bytes = 0;
@@ -202,8 +194,10 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     vram_ += slab_total;
     rb_bytes_ = rb_cap * (2560 + 80 * sizeof(float) + sizeof(int32_t));
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
-    h_meta_ = (int32_t*) strata::host_malloc_polled(kMetaBytes, *cs_);
-    h_out_ = (int32_t*) strata::host_malloc_polled(64 * 4, *cs_);
+    owned_.h_meta.adopt((int32_t*) strata::host_malloc_polled(kMetaBytes, *cs_), device_, cs_);
+    owned_.h_out.adopt((int32_t*) strata::host_malloc_polled(64 * 4, *cs_), device_, cs_);
+    h_meta_ = owned_.h_meta.get();
+    h_out_ = owned_.h_out.get();
     if (h_meta_ == nullptr || h_out_ == nullptr) { err = "dflash2: host staging"; return false; }
     std::memset(h_meta_, 0, kMetaBytes);
     std::memset(h_out_, 0, 64 * 4);
@@ -215,11 +209,13 @@ bool Dflash2Drafter::alloc(std::string& err) try {
     if (const char* e = std::getenv("STRATA_DF2_RING_LOG"); e && e[0] == '0') log_on_ = false;
     if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0]) stash_budget_ = (uint64_t) std::max(0, std::atoi(e)) << 20;
     if (log_on_) {
-        h_logq_ = (int8_t*) sycl::malloc_host((size_t) kRows * N_, *cs_);
-        h_logd_ = (float*) sycl::malloc_host((size_t) kRows * (N_ / 32) * 4, *cs_);
+        owned_.h_logq.adopt((int8_t*) sycl::malloc_host((size_t) kRows * N_, *cs_), device_, cs_);
+        owned_.h_logd.adopt((float*) sycl::malloc_host((size_t) kRows * (N_ / 32) * 4, *cs_), device_, cs_);
+        h_logq_ = owned_.h_logq.get();
+        h_logd_ = owned_.h_logd.get();
         if (h_logq_ == nullptr || h_logd_ == nullptr) {
-            if (h_logq_) sycl::free(h_logq_, *cs_);
-            if (h_logd_) sycl::free(h_logd_, *cs_);
+            owned_.h_logq.reset();
+            owned_.h_logd.reset();
             h_logq_ = nullptr; h_logd_ = nullptr; log_on_ = false;
             std::fprintf(stderr, "strata dflash2: the ring log's staging does not fit in host memory: the log is off\n");
         }
@@ -244,13 +240,17 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     n_dvocab_ = head_rows;
     if (!vocab.empty()) {
         n_dvocab_ = (int64_t) vocab.size();
-        dvocab_ = sycl::malloc_device<int32_t>(vocab.size(), *cs_);
+        owned_.dvocab.adopt(sycl::malloc_device<int32_t>(vocab.size(), *cs_), device_, cs_);
+        dvocab_ = owned_.dvocab.get();
         if (dvocab_ == nullptr) { err = "dflash2: draft vocabulary"; return false; }
         vram_ += vocab.size() * 4;
         cs_->memcpy(dvocab_, vocab.data(), vocab.size() * 4).wait();
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if (!logits_) logits_ = sycl::malloc_device<float>((size_t) kDrafts * (size_t) n_dvocab_, *cs_);
+    if (!logits_) {
+        owned_.logits.adopt(sycl::malloc_device<float>((size_t) kDrafts * (size_t) n_dvocab_, *cs_), device_, cs_);
+        logits_ = owned_.logits.get();
+    }
     if (logits_ == nullptr) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
@@ -314,14 +314,17 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const int64_t row_bytes = (int64_t) head->row_bytes();
     int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
     if (!vocab.empty()) {
-        int32_t* dv = sycl::malloc_device<int32_t>(vocab.size(), *cs_);
-        if (dv == nullptr) {
+        DeviceBuffer<int32_t> dv;
+        dv.adopt(sycl::malloc_device<int32_t>(vocab.size(), *cs_), device_, cs_);
+        if (!dv) {
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
-        cs_->memcpy(dv, vocab.data(), vocab.size() * 4).wait();
-        dhead_ = gather_draft_head(hw, head->type(), row_bytes, dv, (int64_t) vocab.size(), cs_, err);
-        sycl::free(dv, *cs_);
+        cs_->memcpy(dv.get(), vocab.data(), vocab.size() * 4).wait();
+        owned_.dhead.adopt(gather_draft_head(hw, head->type(), row_bytes, dv.get(), (int64_t) vocab.size(), cs_, err),
+                           device_, cs_, [](void* p) { kernels::native_q6_k_unpack(p); });
+        dhead_ = owned_.dhead.get();
+        dv.reset();
         if (dhead_ == nullptr) return false;
         vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);
         hw = dhead_;
@@ -447,16 +450,22 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) { err = "dflash2: begin capture"; return false; }
     bool ok = record_context(taps, n, err);
     if (ok) ok = record_block(err);
-    return finish_capture(cs_, ok, exec_[n], err);
+    dpct::experimental::command_graph_exec_ptr captured = nullptr;
+    if (!finish_capture(cs_, ok, captured, err)) return false;
+    owned_.exec[n].adopt(captured, device_);
+    exec_[n] = owned_.exec[n].get();
+    return true;
 }
 
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     if (n == ndraft_) return;
     const OnDevice on_device(device_);
-    if (cs_) cs_->wait();
-    for (auto& e : exec_)
-        if (e) { delete e; e = nullptr; }
+    owned_.cs.sync();
+    for (int i = 0; i <= kRows; ++i) {
+        owned_.exec[i].reset();
+        exec_[i] = nullptr;
+    }
     graph_taps_ = nullptr;
     ndraft_ = n;
 }

@@ -1,6 +1,7 @@
 // Unit and regression tests for DFlash2 effective draft cap unification.
 // - CPU unit tests (always built): dflash2_effective_drafts() for unset, invalid, in-range,
-//   out-of-range, and tree-mode cases, plus choose_window() under zero thresholds.
+//   out-of-range, and tree-mode cases, tree_mode -> linear transition output zeroing,
+//   and choose_window() under zero and non-zero thresholds.
 // - Synthetic DF2P GPU test (built when STRATA_TEST_DFLASH2_GPU=1; skips with exit code 77
 //   when no CUDA/HIP device is present): checks zeroed tail outputs, trimmed logits_ VRAM in
 //   bind_raw() and clone_bind(), and safe growth when toggling set_tree_mode(true).
@@ -29,48 +30,135 @@ static int g_fail = 0;
 
 namespace {
 
-void run_unit_tests() {
+void test_cap_clamping_and_fallback() {
     using strata::core::dflash2_effective_drafts;
-    using strata::core::dflash2_mask_outputs;
-    using strata::spec::WindowRuleIn;
-    using strata::spec::choose_window;
 
     constexpr int kDrafts = 7;
 
     // 1. Unset / zero / negative env cap falls back to ndraft.
     CHECK(dflash2_effective_drafts(kDrafts, false, 0) == kDrafts);
     CHECK(dflash2_effective_drafts(kDrafts, false, -1) == kDrafts);
+    CHECK(dflash2_effective_drafts(kDrafts, false, -2) == kDrafts);
     CHECK(dflash2_effective_drafts(kDrafts, false, -99) == kDrafts);
     CHECK(dflash2_effective_drafts(5, false, 0) == 5);
     CHECK(dflash2_effective_drafts(5, false, -3) == 5);
 
-    // 2. In-range env cap trims linear mode to [1, ndraft - 1].
+    // 2. Non-tree mode: 1 <= cap < ndraft trims effective drafts.
     CHECK(dflash2_effective_drafts(kDrafts, false, 1) == 1);
     CHECK(dflash2_effective_drafts(kDrafts, false, 3) == 3);
     CHECK(dflash2_effective_drafts(kDrafts, false, 5) == 5);
     CHECK(dflash2_effective_drafts(kDrafts, false, 6) == 6);
     CHECK(dflash2_effective_drafts(5, false, 3) == 3);
 
-    // 3. Env cap >= ndraft preserves ndraft.
+    // 3. cap >= ndraft preserves ndraft (e.g. --spec 6 sets ndraft = 5).
     CHECK(dflash2_effective_drafts(kDrafts, false, kDrafts) == kDrafts);
+    CHECK(dflash2_effective_drafts(kDrafts, false, kDrafts + 3) == kDrafts);
     CHECK(dflash2_effective_drafts(kDrafts, false, 12) == kDrafts);
+    CHECK(dflash2_effective_drafts(5, false, 5) == 5);
+    CHECK(dflash2_effective_drafts(5, false, 6) == 5);
+    CHECK(dflash2_effective_drafts(5, false, 7) == 5);
     CHECK(dflash2_effective_drafts(4, false, 4) == 4);
     CHECK(dflash2_effective_drafts(4, false, 7) == 4);
 
-    // 4. Tree mode always ignores STRATA_DF2_MAX_DRAFTS.
+    // 4. tree_mode_ always ignores STRATA_DF2_MAX_DRAFTS and preserves full ndraft.
     CHECK(dflash2_effective_drafts(kDrafts, true, 0) == kDrafts);
     CHECK(dflash2_effective_drafts(kDrafts, true, 1) == kDrafts);
     CHECK(dflash2_effective_drafts(kDrafts, true, 3) == kDrafts);
+    CHECK(dflash2_effective_drafts(kDrafts, true, 4) == kDrafts);
     CHECK(dflash2_effective_drafts(5, true, 2) == 5);
+}
 
-    // 5. choose_window() under zero thresholds (spec_min_p == 0, draft_conf == 0) respects df2_cap.
+void test_tree_mode_transition_zeroes_trailing_slots() {
+    using strata::core::dflash2_effective_drafts;
+    using strata::core::dflash2_mask_outputs;
+
+    constexpr int kDrafts = 7;
+    constexpr int env_cap = 3;
+
+    // Simulate mapped host buffer h_out_ across a tree_mode_ -> linear transition (e.g. STRATA_UBTREE=2 after round 0).
+    volatile int32_t h_tok[kDrafts] = {};
+    volatile float h_prob[kDrafts] = {};
+    int32_t drafts[kDrafts] = {};
+    float probs[kDrafts] = {};
+
+    // Round 0: tree_mode_ = true -> all kDrafts slots written by GPU.
+    const int eff_round0 = dflash2_effective_drafts(kDrafts, /*tree_mode=*/true, env_cap);
+    CHECK(eff_round0 == kDrafts);
+    for (int i = 0; i < eff_round0; ++i) {
+        h_tok[i] = 100 + i;
+        h_prob[i] = 0.95f - 0.05f * (float) i;
+    }
+    dflash2_mask_outputs(kDrafts, eff_round0, h_tok, h_prob, drafts, probs);
+    for (int i = 0; i < kDrafts; ++i) {
+        CHECK(drafts[i] == 100 + i && probs[i] == h_prob[i]);
+    }
+
+    // Round 1: tree_mode_ = false -> draft_launch resets h_tok to -1 and h_prob to 0.0f;
+    // GPU select kernels only write slots 0..eff_round1-1.
+    const int eff_round1 = dflash2_effective_drafts(kDrafts, /*tree_mode=*/false, env_cap);
+    CHECK(eff_round1 == env_cap);
+    for (int i = 0; i < kDrafts; ++i) {
+        h_tok[i] = -1;
+        h_prob[i] = 0.0f;
+    }
+    for (int i = 0; i < eff_round1; ++i) {
+        h_tok[i] = 200 + i;
+        h_prob[i] = 0.90f - 0.10f * (float) i;
+    }
+    dflash2_mask_outputs(kDrafts, eff_round1, h_tok, h_prob, drafts, probs);
+    for (int i = 0; i < eff_round1; ++i) {
+        CHECK(drafts[i] == 200 + i && probs[i] == h_prob[i]);
+    }
+    for (int i = eff_round1; i < kDrafts; ++i) {
+        CHECK(drafts[i] == 0 && probs[i] == 0.0f);
+    }
+
+    // Even if stale probabilities remained in h_prob[eff_round1..kDrafts-1], draft_finish masking zeroes them.
+    for (int i = eff_round1; i < kDrafts; ++i) {
+        h_tok[i] = -1;
+        h_prob[i] = 0.88f;
+    }
+    dflash2_mask_outputs(kDrafts, eff_round1, h_tok, h_prob, drafts, probs);
+    for (int i = eff_round1; i < kDrafts; ++i) {
+        CHECK(drafts[i] == 0 && probs[i] == 0.0f);
+    }
+}
+
+void test_choose_window_bounds_with_zero_thresholds() {
+    using strata::core::dflash2_effective_drafts;
+    using strata::core::dflash2_mask_outputs;
+    using strata::spec::WindowRuleIn;
+    using strata::spec::choose_window;
+
+    constexpr int kDrafts = 7;
+    constexpr int S_mtp = 8;
+    constexpr int env_cap = 3;
+
+    const int eff_draft = dflash2_effective_drafts(kDrafts, /*tree_mode=*/false, env_cap);
+    const int df2_cap = std::min(S_mtp, eff_draft + 1);
+    CHECK(df2_cap == 4);
+
+    const float probs[kDrafts] = {0.95f, 0.90f, 0.85f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    // Zero thresholds (spec_min_p == 0, draft_conf == 0): choose_window returns in.start,
+    // which must be bounded by df2_cap so trailing slots never enter the verify window.
     {
-        const int S_mtp = 8;
-        const int eff = dflash2_effective_drafts(kDrafts, false, 3);
-        const int df2_cap = std::min(S_mtp, eff + 1);
-        CHECK(df2_cap == 4);
+        WindowRuleIn wr;
+        wr.use_mtp = false;
+        wr.draft_on = true;
+        wr.df2_active = true;
+        wr.spec_cost = false;
+        wr.first_window = false;
+        wr.cap = df2_cap;
+        wr.start = df2_cap;
+        wr.spec_min_p = 0.0;
+        wr.draft_conf = 0.0;
+        wr.dprob = probs;
+        CHECK(choose_window(wr) == df2_cap);
+    }
 
-        const float probs[kDrafts] = {0.9f, 0.8f, 0.7f, 0.0f, 0.0f, 0.0f, 0.0f};
+    // With use_mtp/spec_cost also enabled and zero or non-zero thresholds, df2_cap still bounds the window.
+    {
         WindowRuleIn wr;
         wr.use_mtp = true;
         wr.draft_on = true;
@@ -83,30 +171,53 @@ void run_unit_tests() {
         wr.spec_min_p = 0.0;
         wr.draft_conf = 0.0;
         wr.dprob = probs;
-        CHECK(choose_window(wr) == 4);
+        CHECK(choose_window(wr) == df2_cap);
+
+        wr.draft_conf = 0.25;
+        CHECK(choose_window(wr) == df2_cap);
 
         // Even if probabilities were stale/non-zero in tail slots, df2_cap still bounds the window.
         const float stale_probs[kDrafts] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
         wr.dprob = stale_probs;
         wr.spec_min_p = 0.1;
-        CHECK(choose_window(wr) == 4);
+        wr.draft_conf = 0.0;
+        CHECK(choose_window(wr) == df2_cap);
         wr.spec_min_p = 0.0;
         wr.draft_conf = 0.1;
-        CHECK(choose_window(wr) == 4);
+        CHECK(choose_window(wr) == df2_cap);
     }
 
-    // 6. Output masking zeroes trimmed tail slots even with -1 sentinels and stale probabilities.
+    // Fallback when cap >= ndraft (e.g. --spec 6 -> S_mtp = 6, ndraft = 5, env_cap = 5):
+    // df2_cap equals S_mtp and preserves full-width window behavior.
+    {
+        const int eff_full = dflash2_effective_drafts(5, /*tree_mode=*/false, 5);
+        const int full_cap = std::min(6, eff_full + 1);
+        CHECK(full_cap == 6);
+
+        const float full_probs[5] = {0.95f, 0.90f, 0.85f, 0.80f, 0.75f};
+        WindowRuleIn wr;
+        wr.draft_on = true;
+        wr.df2_active = true;
+        wr.cap = full_cap;
+        wr.start = full_cap;
+        wr.spec_min_p = 0.0;
+        wr.draft_conf = 0.0;
+        wr.dprob = full_probs;
+        CHECK(choose_window(wr) == 6);
+    }
+
+    // Output masking zeroes trimmed tail slots even with -1 sentinels and stale probabilities.
     {
         volatile int32_t raw_tok[kDrafts] = {42, 43, 44, -1, -1, -1, -1};
         volatile float raw_prob[kDrafts] = {0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f};
         int32_t drafts[kDrafts] = {7, 7, 7, 7, 7, 7, 7};
-        float probs[kDrafts] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-        dflash2_mask_outputs(kDrafts, 3, raw_tok, raw_prob, drafts, probs);
+        float out_probs[kDrafts] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        dflash2_mask_outputs(kDrafts, 3, raw_tok, raw_prob, drafts, out_probs);
         CHECK(drafts[0] == 42 && drafts[1] == 43 && drafts[2] == 44);
-        CHECK(probs[0] == 0.8f && probs[1] == 0.7f && probs[2] == 0.6f);
+        CHECK(out_probs[0] == 0.8f && out_probs[1] == 0.7f && out_probs[2] == 0.6f);
         for (int i = 3; i < kDrafts; ++i) {
             CHECK(drafts[i] == 0);
-            CHECK(probs[i] == 0.0f);
+            CHECK(out_probs[i] == 0.0f);
         }
     }
 }
@@ -324,7 +435,9 @@ int run_gpu_tests() {
 }  // namespace
 
 int main() {
-    run_unit_tests();
+    test_cap_clamping_and_fallback();
+    test_tree_mode_transition_zeroes_trailing_slots();
+    test_choose_window_bounds_with_zero_thresholds();
     if (g_fail != 0) {
         std::fprintf(stderr, "dflash2_max_drafts_test: %d unit checks failed\n", g_fail);
         return 1;

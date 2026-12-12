@@ -17,6 +17,7 @@
 #include <cstdlib>
 
 #include "strata/core/dflash2_draft_limit.hpp"
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/session.hpp"
 
 #include <cuda_runtime.h>
@@ -157,7 +158,7 @@ public:
     /// many rows only: the first `n` drafts and probabilities are bitwise the ones a full block makes (every row is its own column, the walk goes left to right);
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
-    /// Active draft count after applying STRATA_DF2_MAX_DRAFTS in non-tree mode.
+    /// Effective number of draft tokens produced per round after applying STRATA_DF2_MAX_DRAFTS (non-tree runs only).
     int effective_drafts() const;
     /// Spec S2 (STRATA_UBTREE): enable zero-retrain compact T<=8 UBTree selection inside the draft graph.
     void set_tree_mode(bool on, bool tail_sink = true);
@@ -201,6 +202,25 @@ private:
     void prof_free();
 
     int device_ = -1;
+    // One limit for the per-layer ring buffers and events (the drafter supports at most this many layers).
+    static constexpr int kMaxLayers = 8;
+    // Deterministic teardown order (C++ destroys members in reverse declaration order):
+    // ~Dflash2Drafter() syncs both cs and cs2 first; then exec/exec_tree -> events -> buffers -> streams are destroyed.
+    struct Owned {
+        GpuStream cs, cs2;
+        DeviceBuffer<uint8_t> blob, dhead, rb_q;
+        DeviceBuffer<int32_t> dvocab, rb_pos;
+        DeviceBuffer<float> logits, rb_d;
+        std::vector<DeviceBuffer<void>> dev_bufs;
+        HostBuffer<int8_t> h_logq;
+        HostBuffer<float> h_logd, dpend;
+        HostBuffer<int32_t> h_meta, h_out;
+        GpuEvent ev_fork, ev_join, ev_a, ev_b;
+        GpuEvent ev_hs[2];
+        GpuEvent ev_ctx[kMaxLayers];
+        GpuGraphExec exec[kRows + 1];
+        GpuGraphExec exec_tree[kRows + 1];
+    } owned_;
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
@@ -212,7 +232,6 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
-    static constexpr int kMaxLayers = 8;
     int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
     // DF2P v1 Flash-Next defaults; cfg records override these before allocation.
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;

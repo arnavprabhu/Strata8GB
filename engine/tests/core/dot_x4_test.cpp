@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-// tests/core/dot_x4_test.cpp - bit-exact parity tests for 4-row shared-activation VPDPBUSD dot kernels
-// (dot_q4_0_q8_0_x4, dot_mxfp4_q8_0_x4, dot_q4_K_q8_K_x4, dot_iq4_xs_q8_K_x4) against 1-row Arith::Avx2 kernels.
+// tests/core/dot_x4_test.cpp - bit-exact parity tests for all registered 4-row shared-activation dot kernels
+// against 1-row Arith::Avx2 kernels across contiguous and padded strides, including -128 activations.
 
 #include "strata/quant/dot.hpp"
+#include "strata/quant/isa.hpp"
 #include "strata/quant/types.hpp"
 
-#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -19,26 +19,44 @@ namespace {
 
 using namespace strata::quant;
 
+uint32_t float_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
 void verify_x4_type(Type wt, Type at, int n) {
     const TypeInfo* wi = strata::quant::type_info(wt);
     const TypeInfo* ai = strata::quant::type_info(at);
     assert(wi != nullptr && ai != nullptr);
 
-    const DotKernel* k1 = dot_kernel(wt, Arith::Avx2);
-    const DotX4Kernel* k4 = dot_x4_kernel(wt, Arith::Avx2);
-    if (k4 == nullptr || k4->fn == nullptr) {
-        std::printf("dot_x4_test: %s x4 skipped (CPU lacks AVX-512 VNNI)\n", wi->name);
+    const DotX4Kernel* ks4[16];
+    const int nk4 = dot_x4_kernels(wt, Arith::Avx2, ks4, 16);
+    std::vector<const DotX4Kernel*> run4;
+    for (int i = 0; i < nk4; ++i) {
+        if (ks4[i] != nullptr && ks4[i]->fn != nullptr && isa_ok(ks4[i]->isa)) {
+            run4.push_back(ks4[i]);
+        }
+    }
+    if (run4.empty()) {
+        std::printf("dot_x4_test: %s x4 skipped (no runnable kernel on this CPU)\n", wi->name);
         return;
     }
+
+    const DotKernel* k1 = dot_kernel(wt, Arith::Avx2);
     assert(k1 != nullptr && k1->fn != nullptr);
 
     const size_t w_row = row_bytes((int) wt, n);
     const size_t a_row = row_bytes((int) at, n);
+    constexpr size_t kPadBytes = 64;
+    const size_t w_row_pad = w_row + kPadBytes;
     std::vector<uint8_t> w(4 * w_row);
+    std::vector<uint8_t> w_pad(4 * w_row_pad);
     std::vector<uint8_t> a(a_row);
 
-    std::mt19937 rng(0x57A7A000u ^ static_cast<uint32_t>(wt));
-    for (int trial = 0; trial < 16; ++trial) {
+    std::mt19937 rng(0x57A7A000u ^ static_cast<uint32_t>(wt) ^ static_cast<uint32_t>(n));
+    constexpr int kTrials = 20;
+    for (int trial = 0; trial < kTrials; ++trial) {
         for (auto& b : w) b = static_cast<uint8_t>(rng() & 0xFFu);
         for (auto& b : a) b = static_cast<uint8_t>(rng() & 0xFFu);
 
@@ -50,21 +68,26 @@ void verify_x4_type(Type wt, Type at, int n) {
             const uint16_t h = static_cast<uint16_t>(sign | exp | man);
             std::memcpy(p, &h, 2);
         };
+        // Trials 0..11: standard [-127, 127]; trials 12..15: full int8 [-128, 127]; trials 16..19: all -128 activations.
+        auto make_act_q = [&]() -> int8_t {
+            if (trial >= 16) return static_cast<int8_t>(-128);
+            if (trial >= 12) return static_cast<int8_t>(static_cast<int>(rng() % 256) - 128);
+            return static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+        };
         const int nb_a = n / ai->blck;
         const size_t bs_a = ai->bytes;
         for (int i = 0; i < nb_a; ++i) {
             uint8_t* bp = a.data() + i * bs_a;
             if (at == Type::Q8_0) {
                 make_small_half(bp);
-                // Real quantize_q8_0 outputs symmetric int8 in [-127, 127] (never -128).
                 int8_t* qs = reinterpret_cast<int8_t*>(bp + 2);
-                for (int k = 0; k < 32; ++k) qs[k] = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+                for (int k = 0; k < 32; ++k) qs[k] = make_act_q();
             } else if (at == Type::Q8_K) {
                 float d = static_cast<float>(static_cast<int>(rng() % 200) - 100) * 0.01f;
                 std::memcpy(bp, &d, 4);
                 int8_t* qs = reinterpret_cast<int8_t*>(bp + 4);
                 int16_t* bsums = reinterpret_cast<int16_t*>(bp + 4 + 256);
-                for (int k = 0; k < 256; ++k) qs[k] = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+                for (int k = 0; k < 256; ++k) qs[k] = make_act_q();
                 for (int g = 0; g < 16; ++g) {
                     int s = 0;
                     for (int k = 0; k < 16; ++k) s += qs[g * 16 + k];
@@ -78,46 +101,71 @@ void verify_x4_type(Type wt, Type at, int n) {
             uint8_t* rowp = w.data() + r * w_row;
             for (int i = 0; i < nb_w; ++i) {
                 uint8_t* bp = rowp + i * bs_w;
-                if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::IQ4_XS) {
+                if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::Q8_0 || wt == Type::IQ4_XS || wt == Type::IQ3_XXS) {
                     make_small_half(bp);
-                } else if (wt == Type::Q4_K) {
+                } else if (wt == Type::Q4_K || wt == Type::Q5_K) {
                     make_small_half(bp);
                     make_small_half(bp + 2);
+                } else if (wt == Type::Q6_K) {
+                    make_small_half(bp + 208);
                 } else if (wt == Type::MXFP4) {
                     bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
                 }
             }
         }
 
+        std::fill(w_pad.begin(), w_pad.end(), static_cast<uint8_t>(0xA5));
+        for (int r = 0; r < 4; ++r) {
+            std::memcpy(w_pad.data() + (size_t) r * w_row_pad, w.data() + (size_t) r * w_row, w_row);
+        }
+
         float ref[4] = {};
         for (int r = 0; r < 4; ++r) {
-            k1->fn(n, &ref[r], w.data() + r * w_row, a.data());
+            k1->fn(n, &ref[r], w.data() + (size_t) r * w_row, a.data());
         }
-        float got[4] = {};
-        k4->fn(n, got, w.data(), w_row, a.data());
 
-        for (int r = 0; r < 4; ++r) {
-            const float diff = std::fabs(got[r] - ref[r]);
-            const float tol = std::max(1e-5f, 1e-5f * std::fabs(ref[r]));
-            if (!(diff <= tol) || std::isnan(got[r])) {
-                std::fprintf(stderr, "dot_x4_test FAIL: %s (%s vs %s) trial=%d row=%d ref=%.8g got=%.8g diff=%.8g\n",
-                             wi->name, k4->name, k1->name, trial, r, ref[r], got[r], diff);
-                std::abort();
+        for (const DotX4Kernel* k4 : run4) {
+            const struct {
+                const char* label;
+                const uint8_t* ptr;
+                size_t stride;
+            } cases[2] = {
+                {"contiguous", w.data(), w_row},
+                {"padded", w_pad.data(), w_row_pad},
+            };
+            for (const auto& c : cases) {
+                float got[4] = {};
+                k4->fn(n, got, c.ptr, c.stride, a.data());
+                for (int r = 0; r < 4; ++r) {
+                    if (std::isnan(got[r]) || std::memcmp(&got[r], &ref[r], sizeof(float)) != 0) {
+                        std::fprintf(stderr,
+                                     "dot_x4_test FAIL: %s (%s vs %s) [%s] trial=%d row=%d ref=%.9g (%08x) got=%.9g (%08x)\n",
+                                     wi->name, k4->name, k1->name, c.label, trial, r, ref[r], float_bits(ref[r]), got[r],
+                                     float_bits(got[r]));
+                        std::abort();
+                    }
+                }
             }
         }
     }
-    std::printf("dot_x4_test: %s (%s) vs %s PASS (n=%d, 16x4 rows)\n", wi->name, k4->name, k1->name, n);
+    for (const DotX4Kernel* k4 : run4) {
+        std::printf("dot_x4_test: %s (%s) vs %s PASS (n=%d, %dx4 rows, contiguous+padded, -128)\n", wi->name, k4->name, k1->name, n, kTrials);
+    }
 }
 
 }  // namespace
 
 int main() {
-    verify_x4_type(Type::Q2_0,   Type::Q8_0, 2048);
-    verify_x4_type(Type::Q2_0,   Type::Q8_0, 1152);
-    verify_x4_type(Type::Q4_0,   Type::Q8_0, 2048);
-    verify_x4_type(Type::MXFP4,  Type::Q8_0, 2048);
-    verify_x4_type(Type::Q4_K,   Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ4_XS, Type::Q8_K, 2048);
+    verify_x4_type(Type::Q2_0,    Type::Q8_0, 2048);
+    verify_x4_type(Type::Q2_0,    Type::Q8_0, 1152);
+    verify_x4_type(Type::Q4_0,    Type::Q8_0, 2048);
+    verify_x4_type(Type::Q8_0,    Type::Q8_0, 2048);
+    verify_x4_type(Type::MXFP4,   Type::Q8_0, 2048);
+    verify_x4_type(Type::Q4_K,    Type::Q8_K, 2048);
+    verify_x4_type(Type::Q5_K,    Type::Q8_K, 2048);
+    verify_x4_type(Type::Q6_K,    Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ4_XS,  Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ3_XXS, Type::Q8_K, 2048);
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }
