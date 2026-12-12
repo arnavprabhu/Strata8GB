@@ -237,9 +237,55 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            // Decoupled L3 prefetch stress (STRATA_POOL_SPIN_US=0, static_slices() == false): alternate
+            // run_split_multi_native (mode 7) with prefetch_next (mode 9) while workers sleep between batches
+            // so late-waking workers exercise epoch-tagged claim gating.
+            if (n == 7) {
+                ScopedEnv saved_dep("STRATA_POOL_DEP");
+                ScopedEnv saved_spin("STRATA_POOL_SPIN_US");
+                put_env("STRATA_POOL_DEP", "1");
+                put_env("STRATA_POOL_SPIN_US", "0");
+                for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
+                    cpu::ExpertPool pool(workers, false, host);
+                    if (pool.static_slices()) {
+                        std::fprintf(stderr, "decoupled-prefetch stress pool unexpectedly had static_slices enabled\n");
+                        return 1;
+                    }
+                    for (int repeat = 0; repeat < 16; ++repeat) {
+                        std::fill(out.begin(), out.end(), 0.0f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                            std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                        pool.run_split_multi_native(f, jobs.data(), n);
+                        if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
+                            std::fprintf(stderr, "decoupled-prefetch stress reverted from mode 7 workers=%d host=%d repeat=%d\n",
+                                         workers, host, repeat);
+                            return 1;
+                        }
+                        if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "decoupled-prefetch stress mismatch n=%d workers=%d host=%d repeat=%d\n",
+                                         n, workers, host, repeat);
+                            return 1;
+                        }
+                        ++checks;
+                        cpu::ExpertPool::L3Prefetch q;
+                        q.router = router.data();
+                        q.n_embd = cpu::H;
+                        q.n_expert = ne;
+                        q.nt = 2;
+                        q.k = 10;
+                        q.top = 4;
+                        q.fmt = f;
+                        q.blob = [&](int) { return (const uint8_t*) blob.data(); };
+                        pool.prefetch_next(q, px.data(), res.data());
+                        if (repeat % 4 == 3)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            }
             // Destroying the pool while a prefetch is still active and workers sleep (STRATA_POOL_SPIN_US=0)
             // must abort the prefetch cleanly instead of deadlocking at pf_arrive_.
             if (n == 7) {
+                ScopedEnv saved_spin("STRATA_POOL_SPIN_US");
                 put_env("STRATA_POOL_SPIN_US", "0");
                 for (int workers : {2, 3, 5}) {
                     for (int repeat = 0; repeat < 8; ++repeat) {
@@ -258,7 +304,6 @@ int main(int argc, char** argv) {
                         pool.prefetch_next(q, px.data(), res.data());
                     }
                 }
-                unset_env("STRATA_POOL_SPIN_US");
             }
         }
         // STRATA_NUMA_SPLIT=test: two slices without a real second node (thread j -> slice j % 2), every worker

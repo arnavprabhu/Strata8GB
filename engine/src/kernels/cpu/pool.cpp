@@ -1410,28 +1410,28 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
-        if (id < 0 || id >= n_) return;
-        wstate_[(size_t) id].store(id, std::memory_order_relaxed);
-        if (mode_ == 9) prefetch_task(id);
-        else {
-            const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
-            const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
-            const int nb = (int) (mrows_ / per);
-            if (r1 > r0)
-                for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
-        }
-        done_.fetch_add(1, std::memory_order_release);
-        return;
-    }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
-        // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
+        // other family's claim fail, so `mode_` and `per_worker_` are never read before a claim has succeeded (pool.hpp)
         int ci = numa_n_ > 0 ? claim_slice(epoch, s) : -1;
         const bool sliced = ci >= 0;
         if (!sliced) ci = claim(epoch);
         if (ci < 0) break;
+        if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+            if (id < 0 || id >= n_) return;
+            wstate_[(size_t) id].store(id, std::memory_order_relaxed);
+            if (mode_ == 9) prefetch_task(id);
+            else {
+                const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
+                const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
+                const int nb = (int) (mrows_ / per);
+                if (r1 > r0)
+                    for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
+            }
+            done_.fetch_add(1, std::memory_order_release);
+            return;
+        }
         const uint32_t i = (uint32_t) ci;
         const bool dg_task = diag_pool_on() && mode_ >= 5;
         const int64_t dg_t0 = dg_task ? now_ns() : 0;
@@ -1720,6 +1720,7 @@ void ExpertPool::prefetch_task(int j) {
     auto stop = [&] {
         return pf_abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire);
     };
+    if (stop()) return;
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
     if (ne > 0) {
