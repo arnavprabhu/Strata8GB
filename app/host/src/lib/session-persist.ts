@@ -177,6 +177,12 @@ export interface SessionWriterOptions {
   known?: Iterable<[string, number]>;
   /** Start saving at once. The page leaves it off until the host's chats have been read. */
   enabled?: boolean;
+  /**
+   * Called with the list a pass is about to save, at the moment it saves: returns the list to write. The page uses it to add the
+   * reply text that is still only in its streaming overlay, so a checkpoint holds what the person sees when it is written, not when
+   * it was scheduled. Must not change the list it is given.
+   */
+  prepare?: (sessions: Session[]) => Session[];
 }
 
 export interface SessionFingerprint {
@@ -263,9 +269,10 @@ export function createSessionWriter(options: SessionWriterOptions) {
   };
 
   async function pass(durable = true): Promise<SaveResult> {
-    const sessions = pending;
+    const queued = pending;
     pending = null;
-    if (!sessions) return lastResult;
+    if (!queued) return lastResult;
+    const sessions = options.prepare ? options.prepare(queued) : queued;
     lastSessions = sessions;
     const ids = new Set(sessions.map(s => s.id));
     const failed: SaveFailure[] = [];
@@ -353,6 +360,8 @@ export function createSessionWriter(options: SessionWriterOptions) {
     schedule,
     flush,
     hasPending: () => pending !== null || running !== null,
+    /** True when a scheduled save is waiting (or a list waits for enable()): a newer change then needs no schedule of its own. */
+    isScheduled: () => timer !== null || (!enabled && pending !== null),
     /** Start saving (the host's chats have been read). Whatever was scheduled meanwhile is saved now. */
     enable() { enabled = true; if (pending !== null) void flush(); },
     /** The chats whose newest state is not on the host. */

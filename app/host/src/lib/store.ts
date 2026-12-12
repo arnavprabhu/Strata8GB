@@ -607,6 +607,34 @@ export function commitStreamingOverlay(sessionId?: string, messageId?: string, s
   for (const entry of toCommit) notifyOverlay(overlayKey(entry.sessionId, entry.messageId));
 }
 
+/**
+ * The chat list as the person sees it: each message with live overlay text gets that text, without touching `state.sessions`
+ * (no store notification, no re-render). The session writer calls it when it writes, so a streaming checkpoint holds the newest
+ * visible reply. Chats with no overlay keep their object, so their saved fingerprint is reused.
+ */
+function withStreamingOverlays(sessions: Session[]): Session[] {
+  if (!streamingOverlays.size) return sessions;
+  const bySession = new Map<string, Map<string, StreamingOverlayEntry>>();
+  for (const entry of streamingOverlays.values()) {
+    let map = bySession.get(entry.sessionId);
+    if (!map) { map = new Map(); bySession.set(entry.sessionId, map); }
+    map.set(entry.messageId, entry);
+  }
+  let changed = false;
+  const out = sessions.map((s) => {
+    const entries = bySession.get(s.id);
+    if (!entries || !s.messages.some((m) => entries.has(m.id))) return s;
+    changed = true;
+    return { ...s, messages: s.messages.map((m) => { const entry = entries.get(m.id); return entry ? applyOverlayToMessage(m, entry) : m; }) };
+  });
+  return changed ? out : sessions;
+}
+
+/** Overlay text changed: make sure a streaming checkpoint is on its way, as each token's patchSession used to schedule one. */
+function scheduleOverlayCheckpoint() {
+  if (!sessionWriter.isScheduled()) sessionWriter.schedule(withStreamingOverlays(state.sessions));
+}
+
 function dropSessionOverlays(sessionId: string) {
   const prefix = `${sessionId}\0`;
   const removed: string[] = [];
@@ -1698,6 +1726,8 @@ const sessionWriter = createSessionWriter({
   transport: chatTransport,
   delayMs: 15_000,
   maxDelayMs: 30_000,
+  // A reply in flight keeps its newest text in the streaming overlay: every save writes it, so a checkpoint keeps the visible reply.
+  prepare: withStreamingOverlays,
   enabled: false,   // on once the host's chats have been read (loadChatsFromHost), so an older copy here never replaces a newer file
   // Nothing is trimmed to fit (#5192). A chat the host cannot write keeps its last file and stays whole here; it is reported and
   // tried again. A host that does not answer is retried quietly: that is the app being down, not a full disk.
@@ -2642,6 +2672,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     }
     streamingOverlays.set(key, m);
     notifyOverlay(key);
+    scheduleOverlayCheckpoint();
   };
   pendingTextFlushers.set(sessionId, flushWaiting);
   const queueText = (kind: 'reasoning' | 'delta', text: string) => {

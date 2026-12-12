@@ -9,7 +9,7 @@ function makeClientStub() {
   return `
     export class ApiError extends Error { constructor(status, message) { super(message); this.status = status; } }
     export const api = {
-      get: async () => ({}),
+      get: async (path) => (typeof globalThis.__testApiGet === 'function' ? globalThis.__testApiGet(path) : ({})),
       post: async () => ({ stopped: false }),
       del: async () => ({}),
       put: async () => ({}),
@@ -368,4 +368,101 @@ test('UI wiring guards: focused useLiveMessage, IntersectionObserver, rAF Resize
   assert.match(sidebar, /const allMatching = useMemo\(\(\) => \(recentOpen \?/);
 
   assert.match(telemetry, /getSessionStreamingOverlay\(session\.id\)/);
+});
+
+test('scheduled streaming checkpoints save the visible overlay reply with no structural frame, and leave state.sessions alone', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { installFakeHostFetch } = await import('./helpers/fake-host-chats.mjs');
+  const { createChatStore } = await import('../server/chat-store.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'strata-overlay-checkpoint-'));
+  const chatStore = createChatStore({ dir });
+  const fake = installFakeHostFetch(chatStore);
+  const prevStorage = globalThis.localStorage;
+  const kept = new Map([['strata.chats.host.v1', '1']]);
+  globalThis.localStorage = {
+    getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => { kept.set(k, String(v)); }, removeItem: (k) => { kept.delete(k); },
+    key: (i) => [...kept.keys()][i] ?? null, get length() { return kept.size; },
+  };
+  // Fake setTimeout only: the host's file writes are real I/O, so wait for them with setImmediate turns.
+  const turnOver = () => new Promise((r) => setImmediate(r));
+  const until = async (cond, what) => {
+    for (let i = 0; i < 5000 && !cond(); i++) await turnOver();
+    assert.ok(cond(), `timed out waiting for ${what}`);
+  };
+  const checkpoints = () => fake.calls.filter((c) => c.method === 'PUT' && c.headers['x-strata-save-mode'] === 'checkpoint');
+  const onDisk = async (id) => JSON.parse(await chatStore.read(id)).session.messages.at(-1);
+
+  // The host has no turns to take over (loadChatsFromHost resumes them).
+  globalThis.__testApiGet = async () => ({ turns: [], woken: [] });
+  let finishStream = () => {};
+  let turn = Promise.resolve();
+  try {
+    const store = await loadStore();
+    await store.loadChatsFromHost();
+    await sleep(50);
+    const s = store.newSession();
+    await store.flushSessions();
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let emitFrame;
+    globalThis.__testStreamPost = async (_path, _body, onFrame) => {
+      emitFrame = onFrame;
+      await new Promise((resolve) => { finishStream = resolve; });
+    };
+    turn = store.sendMessage('checkpoint');
+    await until(() => emitFrame, 'the stream to start');
+    emitFrame({ type: 'start', model: 'qwen-test' });
+    const sessionsAfterStart = store.getState().sessions;
+    const assistantId = sessionsAfterStart.find((x) => x.id === s.id).messages.at(-1).id;
+
+    // One delta, then nothing: no structural frame commits the overlay.
+    emitFrame({ type: 'delta', text: 'visible before checkpoint' });
+    t.mock.timers.tick(100);
+    assert.equal(store.getStreamingOverlay(s.id, assistantId)?.content, 'visible before checkpoint');
+    const before = checkpoints().length;
+    t.mock.timers.tick(16_000);
+    await until(() => checkpoints().length > before, 'the first checkpoint');
+    for (let i = 0; i < 200; i++) await turnOver();
+    assert.equal((await onDisk(s.id)).content, 'visible before checkpoint', 'the checkpoint holds the visible reply, not an empty message');
+    assert.strictEqual(store.getState().sessions, sessionsAfterStart, 'a checkpoint must not replace state.sessions');
+    assert.equal(store.getStreamingOverlay(s.id, assistantId)?.content, 'visible before checkpoint', 'the overlay stays live');
+    assert.equal(store.getState().sessions.find((x) => x.id === s.id).messages.at(-1).content, '');
+
+    // More text later: the next checkpoint is armed by the overlay and writes the newest text once, not stale and not doubled.
+    emitFrame({ type: 'delta', text: ' and after.' });
+    t.mock.timers.tick(100);
+    const second = checkpoints().length;
+    t.mock.timers.tick(31_000);
+    await until(() => checkpoints().length > second, 'the second checkpoint');
+    for (let i = 0; i < 200; i++) await turnOver();
+    assert.equal((await onDisk(s.id)).content, 'visible before checkpoint and after.');
+    assert.strictEqual(store.getState().sessions, sessionsAfterStart);
+
+    // Nothing new: no further writes.
+    const idle = fake.calls.filter((c) => c.method === 'PUT').length;
+    t.mock.timers.tick(60_000);
+    for (let i = 0; i < 200; i++) await turnOver();
+    assert.equal(fake.calls.filter((c) => c.method === 'PUT').length, idle, 'an unchanged overlay schedules no more saves');
+
+    emitFrame({ type: 'delta', text: ' End.' });
+    emitFrame({ type: 'done', tokensIn: 3, tokensOut: 6, durationMs: 50, usageSource: 'reported' });
+    finishStream();
+    await turn;
+    await store.flushSessions();
+    const final = await onDisk(s.id);
+    assert.equal(final.content, 'visible before checkpoint and after. End.');
+    assert.equal(final.streaming, false);
+    assert.equal(store.getState().sessions.find((x) => x.id === s.id).messages.at(-1).content, 'visible before checkpoint and after. End.');
+  } finally {
+    t.mock.timers.reset();
+    finishStream();
+    await turn.catch(() => {});
+    fake.restore();
+    globalThis.localStorage = prevStorage;
+    globalThis.__testApiGet = null;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

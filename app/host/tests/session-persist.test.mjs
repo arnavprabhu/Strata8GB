@@ -428,3 +428,32 @@ test('#7435: 15-30s streaming checkpoints pass durable:false and turn-end flush 
   await writer.flush();
   assert.equal(calls.at(-1).durable, true, 'turn-end flush persists durably');
 });
+
+test('prepare: a scheduled save writes the list as it is when the save runs, and isScheduled reports the waiting timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const base = chat('prep', 2, 10);
+  let live = 'first';
+  const seen = [];
+  const tr = countingTransport();
+  const writer = createSessionWriter({
+    transport: tr, delayMs: 15_000, maxDelayMs: 30_000,
+    prepare: (list) => { seen.push(list); return list.map(s => ({ ...s, messages: [...s.messages.slice(0, -1), { ...s.messages.at(-1), content: live }] })); },
+  });
+  writer.adopt(base, 1);
+  assert.equal(writer.isScheduled(), false);
+  writer.schedule([base]);
+  assert.equal(writer.isScheduled(), true);
+  live = 'newest';   // changed after the schedule, before the save runs
+  t.mock.timers.tick(15_000);
+  for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+  assert.equal(writer.isScheduled(), false);
+  assert.equal(tr.puts, 1);
+  assert.equal(JSON.parse(tr.last).messages.at(-1).content, 'newest', 'the save holds the text from when it ran, not when it was scheduled');
+  assert.equal(seen[0][0], base, 'prepare gets the scheduled list itself');
+  assert.equal(base.messages.at(-1).content.startsWith('prep:1:'), true, 'prepare must not change the scheduled list');
+  // The same prepared text again is the same content: no second write.
+  writer.schedule([base]);
+  t.mock.timers.tick(15_000);
+  for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+  assert.equal(tr.puts, 1);
+});
