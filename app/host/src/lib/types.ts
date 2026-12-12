@@ -309,7 +309,9 @@ export interface MonitorState {
     tempLimitC: number;
   };
   history: MonitorSample[];
+  latestSample?: MonitorSample | null;
   requests?: ServeRequest[];
+  requestsVersion?: string;
   conversationCache?: { enabled?:boolean; parked?:number; slots?:number; memoryGb?:number; budgetGb?:number; parks?:number; restores?:number; evictions?:number; lastEvent?:string; lastAt?:number; lastTokens?:number; requests?:number;requestsReused?:number;lastPrompt?:number;lastReused?:number; diskOn?:boolean; diskFiles?:number; diskMemoryGb?:number; diskWrites?:number; diskReads?:number; source:string };
   mcp?: { servers:{ name:string; state:string; transport?:string; info?:{name?:string;version?:string}; error?:string; tools:{name:string;description?:string}[] }[]; tools:number };
   totals: {
@@ -327,6 +329,11 @@ export interface MonitorState {
     uncachedTokens: number;
   };
 }
+
+export type MonitorFrame = Omit<MonitorState, 'history' | 'requests'> & {
+  history?: MonitorSample[];
+  requests?: ServeRequest[];
+};
 
 export interface ChatMessage {
   /** Durable, human-readable activity records. Unlike the live status line these remain after the turn ends. */
