@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B at 256K Context on an 8 GB GPU (`Strata8GB`)
 
-`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, source version `0.1.75.2`: `project(strata VERSION ...)` and the Control packages of the `v0.2.28` release) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
+`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
 
 For the earlier Qwen3.6-35B-A3B 200K work on the same machine, see the [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) branch.
 
@@ -25,7 +25,7 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 | **Warm prefix reuse (205.6K turn 2)** | — | **196,608 cached tok** *(TTFT 6.09 s)* | — | — |
 | **Peak VRAM / Peak RSS** | 7,256 MiB | **7,642 MiB / 23.13 GiB** | ~7.6 GiB / ~22 GiB | — |
 
-> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the 5 remaining non-upstreamed engine optimizations are cleanly rebased onto upstream `0.1.75.2` (`7f7dda380`), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
+> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the 5 remaining non-upstreamed engine optimizations are cleanly rebased onto upstream `main` (`7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
 
 ---
 
