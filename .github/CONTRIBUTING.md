@@ -90,6 +90,47 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
   runs a third of the test files for a machine that only allows short jobs. macOS: `py-tools` and the host steps (Chrome or Edge installed).
 - Report what you ran: the command, the platform and the table it printed.
 
+## GitHub Actions in the Strata8GB fork
+
+This section is about the Strata8GB fork only. Two things decide what runs on GitHub, and they are separate:
+
+- **The workflow files** in `.github/workflows/` are tracked in git. A pull request changes them like any
+  other file, and the contract test below checks them.
+- **The repository setting** (Settings → Actions → General) decides whether GitHub runs any of them. It is not in git, and a pull
+  request cannot change it. **Actions are turned off for this repository** (checked through the GitHub API on 2026-12-12). While
+  they are off, no workflow runs, a pull request shows no checks, and the per-workflow "active" state in the Actions list changes
+  nothing. Run `python tools/check` yourself and put its table in the pull request.
+
+The fork keeps two workflows. Both run on pushes to `main`, on every pull request (no path filter) and by hand
+(`workflow_dispatch`). Both have `permissions: contents: read`, run on GitHub-hosted `ubuntu-24.04`, check out with
+`persist-credentials: false`, read no secrets, publish no image or release (a failed job keeps its logs as a run artifact for 7 days), and call `python tools/check --strict`, so a step that cannot start
+fails instead of passing quietly.
+
+| Workflow | Name | Runs |
+|---|---|---|
+| [`check.yml`](workflows/check.yml) ([#34](https://github.com/arnavprabhu/Strata8GB/pull/34)) | Checks | One job per entry: `docs`, `cmake-cpu`, `py-tests`, `py-serve`, `py-tools`, `app-gate`, and `host-typecheck,host-test,host-build,snapshot` together. That is every step plain `python tools/check` runs, except `py-optional` (it needs torch, which is several GB). Linux only: the Windows and macOS notes above describe upstream's Checks. |
+| `ci.yml` ([#33](https://github.com/arnavprabhu/Strata8GB/pull/33)) | Sanitizers | `cmake-tsan` and `cmake-asan-ubsan`, one job each. These steps are opt-in: plain `python tools/check` does not run them; `--only` does. The job installs `ninja-build` and `ccache`. |
+
+Upstream's other workflows are not in the fork: the triage bots (`intake.yml`, `reopen.yml`, `title-area.yml`), the self-hosted
+Intel runner (`intel-runner.yml`), the GHCR image publisher (`docker-images.yml`), and the Windows, macOS, GPU and other matrices
+(`backends.yml`, `docs.yml`, `metal-build.yml`, `scripts-test.yml`, `snapshot.yml`, `terminal-minimal-server.yml`,
+`terminal-portable-monitor.yml`). Without `title-area.yml`, nothing checks the title area here; the [title rule](#titles) still applies.
+
+`terminal/tests/terminal/test_fork_ci_contract.py` pins this. It reads the YAML and runs nothing on GitHub, and it is part of the
+`py-tests` step. It fails when:
+
+- `check.yml` is missing, or `intake.yml`, `reopen.yml`, `title-area.yml`, `intel-runner.yml` or `docker-images.yml` exists (the
+  other upstream files are not named; a workflow added back must pass every rule below);
+- any workflow has a trigger other than `push` to `main`, `pull_request` or `workflow_dispatch`, permissions other than
+  `contents: read` (job-level permissions may only be `read` or `none`), a runner that is not `ubuntu-<n>` or is self-hosted, the text
+  `secrets.`, a publishing command, or a checkout that keeps its credentials;
+- `check.yml` leaves out a default `tools/check` step other than `py-optional`, runs a step twice, drops `--strict`, uses `--skip`,
+  `--shard` or `continue-on-error`, or lacks the Python, pip packages, Node or time a step needs;
+- any `tools/check` call in any workflow drops `--strict`, or an opt-in step does not run in exactly one job across all workflows.
+
+Run it alone with `python -m pytest terminal/tests/terminal/test_fork_ci_contract.py`. Run a sanitizer step with
+`python tools/check --strict --only cmake-tsan` or `--only cmake-asan-ubsan` (Linux or macOS only).
+
 ## Show the validation you actually performed
 
 List exact commands, the revision and environment tested, and observed outcomes. Keep **passed**, **failed**,
