@@ -46,6 +46,7 @@
 #include "strata/core/batch_telemetry.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/program/adaptive_range.hpp"
+#include "strata/program/owned_prefill_policy.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/remote_expert_opt.hpp"
@@ -10109,26 +10110,20 @@ int main(int argc, char** argv) {
         // cache, smaller prompt chunks), never a refused start.  Not with a split, a cache or chunk given on the command line, or STRATA_SPILL_OFF=1.
         if (auto_cache && pf_borrow && o.prefill_auto && !o.vram_reserve_given && o.expert_cache < min_slots && !profile.empty() &&
             std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
-            constexpr int64_t kSpillFloorMib = 100;   // the verify arena, the head check and the cuBLAS workspace beside the late allocations
-            int64_t pick_chunk = 0, pick_slots = 0, pick_own = 0, pick_late = 0;
-            for (const int64_t c : {(int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
-                const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
-                const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
-                const int64_t room = (int64_t) free_b - mtp_bind - pipe_first - ((own + late + kSpillFloorMib) << 20);
-                const int64_t s = room > 0 ? std::min<int64_t>(room / blob, (int64_t) profile.size()) : 0;
-                if (s >= 64 || (s >= 1 && pick_slots < 64)) { pick_chunk = c; pick_slots = s; pick_own = own; pick_late = late; }
-                if (s >= 64) break;
-            }
-            if (pick_slots >= 1) {
+            const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
+            const strata::program::owned_prefill::SpillPick pick = strata::program::owned_prefill::select_spill_fallback(
+                (int64_t) free_b, mtp_bind + pipe_first, blob, (int64_t) profile.size(), late,
+                [&](int64_t c) { return strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr); });
+            if (pick.slots >= 1) {
                 std::fprintf(stderr, "strata generate: short of GPU memory: the cache cannot lend the prompt path its buffers, so the prompt path keeps its own "
                                      "(%lld MiB for %lld-token chunks) and the cache is %lld slots (%lld MiB): more is read from RAM and the SSD, expect it to be slower\n",
-                             (long long) pick_own, (long long) pick_chunk, (long long) pick_slots, (long long) ((pick_slots * blob) >> 20));
-                o.expert_cache = (int) pick_slots;
-                o.vram_reserve_mib = (int) (pick_own + pick_late + kSpillFloorMib);
+                             (long long) pick.own_mib, (long long) pick.chunk, (long long) pick.slots, (long long) ((pick.slots * blob) >> 20));
+                o.expert_cache = (int) pick.slots;
+                o.vram_reserve_mib = (int) (pick.own_mib + pick.late_mib + pick.floor_mib);
                 o.no_prefill_borrow = true;
                 pf_borrow = false;
                 o.prefill_auto = false;
-                o.prefill_chunk = pick_chunk;
+                o.prefill_chunk = pick.chunk;
                 reserve_adapted = true;
             }
         }
@@ -10166,22 +10161,21 @@ int main(int argc, char** argv) {
             // Track 6A (#525): 4 GB VRAM cap (k_floor = 0). If dense trunk + KV fit and small owned prefill buffers
             // fit in the remaining VRAM, run cleanly with 0 VRAM expert slots (100% experts from host RAM + PCIe share).
             const size_t fb0 = strata::core::device_free_bytes();
-            int64_t pick_c0 = 0, pick_own0 = 0;
-            for (const int64_t c : {(int64_t) 512, (int64_t) 256, (int64_t) 128}) {
-                const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
-                if (((own + 96) << 20) <= (int64_t) fb0) { pick_c0 = c; pick_own0 = own; break; }
-            }
-            if (pick_c0 > 0) {
+            const strata::program::owned_prefill::ZeroSlotPick pick0 =
+                strata::program::owned_prefill::select_zero_slot_fallback(
+                    (int64_t) fb0,
+                    [&](int64_t c) { return strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr); });
+            if (pick0.chunk > 0) {
                 o.no_prefill_borrow = true;
                 pf_borrow = false;
                 o.prefill_auto = false;
-                o.prefill_chunk = pick_c0;
+                o.prefill_chunk = pick0.chunk;
                 o.adapt_swaps = 0;
                 reserve_adapted = true;
                 std::fprintf(stderr, "strata generate: 0-slot expert cache mode (k_floor = 0): %.2f GiB free after trunk and KV; "
                                      "prompt path keeps its own buffers (%lld MiB for %lld-token chunks) and all routed experts "
                                      "run from host RAM + PCIe share\n",
-                             (double) fb0 / 1073741824.0, (long long) pick_own0, (long long) pick_c0);
+                             (double) fb0 / 1073741824.0, (long long) pick0.own_mib, (long long) pick0.chunk);
             }
         }
         if (o.expert_cache == 0 && !(native_pack && !profile.empty() && !o.no_pool && !multi_gpu && stages.empty() && !pf_borrow && o.prefill_chunk > 0)) {
@@ -13890,12 +13884,11 @@ int main(int argc, char** argv) {
                                      "prompt reads with its own ring\n", mtp.device());
             return 0;
         };
-        static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
         {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
-            // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then
-            // failed to launch on gfx1201 and the prompt hung).  `bytes_needed` is the same count `init` makes.
-            const int64_t kHeadroom = (o.prefill_chunk <= 512 ? 128ll : 512ll) << 20;   // (a 512-token chunk or less is the tight-card path: its buffers are priced with a floor of their own)
+            // per-candidate headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs
+            // then failed to launch on gfx1201 and the prompt hung).  `bytes_needed_owned` matches `init`'s 2 MiB-aligned
+            // owned allocations, and `owned_stage_fits` applies each candidate chunk's own headroom tier.
             auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
                 for (size_t i = 0; i <= stages.size(); ++i) {
                     const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
@@ -13904,9 +13897,9 @@ int main(int argc, char** argv) {
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
-                    const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
-                    if (need + kHeadroom > (int64_t) fb) {
-                        dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
+                    const uint64_t need = strata::prefill::Prefill::bytes_needed_owned(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
+                    if (!strata::program::owned_prefill::owned_stage_fits(c, need, (int64_t) fb)) {
+                        dev_out = dev < 0 ? 0 : dev; need_out = (int64_t) need; free_out = (int64_t) fb;
                         return false;
                     }
                 }
@@ -13928,12 +13921,11 @@ int main(int argc, char** argv) {
                                      "unified pool; STRATA_PF_OWN_CHECK=1 steps the chunk down by that figure)\n",
                              (long long) o.prefill_chunk, (long long) (need >> 20), (long long) (fb >> 20));
               } else {
-                int64_t c = 0;
-                for (const int64_t s : kStepChunks) {
+                const int64_t c = strata::program::owned_prefill::select_step_down_chunk(o.prefill_chunk, [&](int64_t s) {
                     int d2 = 0;
                     int64_t n2 = 0, f2 = 0;
-                    if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
-                }
+                    return own_fits(s, d2, n2, f2);
+                });
                 if (c > 0) {
                     std::fprintf(stderr, "strata serve: a %lld-token chunk's prompt buffers need %lld MiB on CUDA%d, "
                                          "%lld MiB free: %lld-token chunks\n", (long long) o.prefill_chunk,
@@ -13947,9 +13939,7 @@ int main(int argc, char** argv) {
         for (;;) {
             const int r = init_prompt_paths();
             if (r == 0) break;
-            int64_t next = 0;
-            for (const int64_t c : kStepChunks)
-                if (c < o.prefill_chunk) { next = c; break; }
+            const int64_t next = strata::program::owned_prefill::next_step_down(o.prefill_chunk);
             if (r == 2 && next > 0) {
                 std::fprintf(stderr, "strata serve: %s: trying a %lld-token chunk\n", err.c_str(), (long long) next);
                 // start the prompt paths over (a failed init may hold buffers), and consume the failed allocation's
@@ -13980,7 +13970,8 @@ int main(int argc, char** argv) {
             if (err.find("fit") != std::string::npos && !batch_memory)   // #85: say what frees VRAM
                 std::fprintf(stderr, "strata serve: the GPU has too little free VRAM for the prompt path: turn images "
                                      "off (setup: --vision no), close other programs using the GPU, use a shorter "
-                                     "context, or read prompts in smaller chunks (--prefill 512)\n");
+                                     "context, or read prompts in smaller chunks (--prefill %lld)\n",
+                             (long long) strata::program::owned_prefill::kMinChunk);
             if (batch_memory)   // (the chunk list has been tried by now, and a failed attempt leaves the pool full: no retry can follow)
                 std::fprintf(stderr, "strata: %d requests at once do not fit in this PC's memory: start with --batch %d\n", o.batch, o.batch - 1);
             return 1;
