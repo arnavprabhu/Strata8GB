@@ -14,7 +14,7 @@ import { Bar, Btn, Icon, Seg, Select, type IconName } from '../components/ui';
 import { Screen } from '../components/layout';
 import { contextLabel, duration, tokens, tps } from '../lib/format';
 import { defaultGpuSet, gpuCapacity, gpuId, gpuMetric, gpuReported, gpuTotalShown, hasReading, shortGpuName } from '../lib/monitor-hardware';
-import { useStore } from '../lib/store';
+import { setMonitorSnapshot, useStore } from '../lib/store';
 import { api } from '../lib/client';
 import { useMoney } from '../lib/money';
 import { useKept } from '../lib/kept-state';
@@ -62,14 +62,34 @@ function requestStatus(request: ServeRequest) {
 }
 export function MonitorScreen() {
     const native = useNative();
+    const requestsVersion = useStore(s => s.monitor?.requestsVersion);
+    const lastRequestsVersion = useRef<string | undefined>(requestsVersion);
     // While this screen is open and visible the host reads the graphics card every 3 s; otherwise it asks only every 30 s (#4066).
     useEffect(() => {
         const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden')
-            void api.get('/api/monitor?drives=1').catch(() => undefined); };
+            void api.get('/api/monitor?drives=1').then(res => {
+                const snapshot = res as MonitorState | undefined;
+                if (snapshot) {
+                    lastRequestsVersion.current = snapshot.requestsVersion;
+                    setMonitorSnapshot(snapshot);
+                }
+            }).catch(() => undefined); };
         ask();
         const timer = setInterval(ask, 10000);
         return () => clearInterval(timer);
     }, []);
+    useEffect(() => {
+        if (requestsVersion === undefined || requestsVersion === lastRequestsVersion.current) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        lastRequestsVersion.current = requestsVersion;
+        void api.get('/api/monitor?drives=1').then(res => {
+            const snapshot = res as MonitorState | undefined;
+            if (snapshot) {
+                lastRequestsVersion.current = snapshot.requestsVersion;
+                setMonitorSnapshot(snapshot);
+            }
+        }).catch(() => undefined);
+    }, [requestsVersion]);
     return <LegacyMonitorScreen native={native?.instances.length ? native : null}/>;
 }
 function LegacyMonitorScreen({ native }: {

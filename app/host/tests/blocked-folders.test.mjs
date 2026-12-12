@@ -4,11 +4,11 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { blockedForms, checkFolder } from '../server/agent/blocked-folders.mjs';
-import { BLOCKED_REASON, apply, blockedFolderIn, pathForm } from '../server/agent/plugins/strata-gate.mjs';
+import { join, resolve } from 'node:path';
+import { blockedForms, checkFolder, shortName } from '../server/agent/blocked-folders.mjs';
+import { BLOCKED_REASON, apply, blockedFolderIn, inject as gateInject, pathForm } from '../server/agent/plugins/strata-gate.mjs';
 import { createAgentTools } from '../server/agent/tools-settings.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 import { TurnProjector } from '../server/agent/events.mjs';
@@ -104,4 +104,166 @@ test('the reply says which folder was blocked, once, in the person\'s language',
   assert.equal(line.length, 1);
   assert.deepEqual({ key: line[0].key, values: line[0].values, text: line[0].text },
     { key: 'Blocked: {0} is in your blocked folders (Settings → Tools).', values: ['D:\\Private Files'], text: '\n\nBlocked: D:\\Private Files is in your blocked folders (Settings → Tools).' });
+});
+
+test('relative paths, relative shell commands, and blocked session cwd are refused across all modes', async () => {
+  assert.ok(gateInject.includes('workingDirectory'), 'strata-gate injects workingDirectory');
+  const wsDir = mkdtempSync(join(tmpdir(), 'strata-rel-blocked-'));
+  const privateDir = resolve(wsDir, 'private');
+  const publicDir = resolve(wsDir, 'public');
+  const subDir = resolve(wsDir, 'sub');
+  mkdirSync(privateDir);
+  mkdirSync(publicDir);
+  mkdirSync(subDir);
+  writeFileSync(join(privateDir, 'canary.txt'), 'secret');
+  writeFileSync(join(publicDir, 'ok.txt'), 'ok');
+  const blocked = blockedForms([privateDir]);
+
+  // Direct blockedFolderIn checks with cwd
+  for (const [exec, cwd] of [
+    [call('read', { file_path: 'private/canary.txt' }), wsDir],
+    [call('read', { file_path: './private/canary.txt' }), wsDir],
+    [call('read', { file_path: '../private/canary.txt' }), subDir],
+    [call('bash', { command: 'cat ./private/canary.txt' }), wsDir],
+    [call('bash', { command: 'cat -n "private/canary.txt"; echo done' }), wsDir],
+    [call('bash', { command: 'head --lines=5 ../private/canary.txt' }), subDir],
+    [call('bash', { command: 'ls' }), privateDir],
+    [call('glob', { pattern: '*' }), privateDir],
+  ]) {
+    assert.equal(blockedFolderIn(exec, blocked, cwd), privateDir, `${JSON.stringify(exec.arguments)} @ ${cwd}`);
+  }
+
+  // Non-blocked relative paths and plain text / flags must not false-positive
+  for (const [exec, cwd] of [
+    [call('read', { file_path: 'public/ok.txt' }), wsDir],
+    [call('read', { file_path: './public/ok.txt' }), wsDir],
+    [call('read', { file_path: 'private-docs/readme.md' }), wsDir],
+    [call('bash', { command: 'cat -n ./public/ok.txt' }), wsDir],
+    [call('bash', { command: 'echo "this is a private note"' }), wsDir],
+  ]) {
+    assert.equal(blockedFolderIn(exec, blocked, cwd), null, `should allow ${JSON.stringify(exec.arguments)}`);
+  }
+
+  // Full gate hook check across Plan, Manual, and Bypass modes (including reproduction script cases)
+  const signal = new AbortController().signal;
+  for (const preset of ['strata-plan', 'strata-manual', 'strata-bypass']) {
+    let handler = null;
+    apply({
+      on: (name, fn) => { if (name === 'tools/pre-execute') handler = fn; },
+      inject: () => {},
+      sessions: { get: () => null },
+      permissionPresets: { current: () => preset },
+      approval: { overrideOf: () => null },
+      workingDirectory: { get: () => wsDir },
+    }, { blocked });
+    const session = { header: { cwd: wsDir }, append: () => {} };
+    let ran = false;
+    const next = async () => { ran = true; return { kind: 'allow' }; };
+
+    for (const args of [
+      { name: 'read', arguments: { file_path: 'private/canary.txt' } },
+      { name: 'read', arguments: { file_path: './private/canary.txt' } },
+      { name: 'bash', arguments: { command: 'cat ./private/canary.txt' } },
+    ]) {
+      const decision = await handler({ ...args, agent: { session }, signal }, next);
+      assert.equal(decision.kind, 'deny', `${preset} ${JSON.stringify(args)}`);
+    }
+    assert.equal(ran, false, `${preset}: blocked relative call must not reach next()`);
+
+    // Sibling subdirectory traversal (../private/canary.txt) via session.header.cwd fallback when workingDirectory throws
+    let fallbackHandler = null;
+    apply({
+      on: (name, fn) => { if (name === 'tools/pre-execute') fallbackHandler = fn; },
+      inject: () => {},
+      sessions: { get: () => null },
+      permissionPresets: { current: () => preset },
+      approval: { overrideOf: () => null },
+      workingDirectory: { get: () => { throw new Error('unavailable'); } },
+    }, { blocked });
+    const subSession = { header: { cwd: subDir }, append: () => {} };
+    const traversal = await fallbackHandler({ name: 'read', arguments: { file_path: '../private/canary.txt' }, agent: { session: subSession }, signal }, next);
+    assert.equal(traversal.kind, 'deny', `${preset}: ../private/canary.txt via header.cwd fallback`);
+
+    // Session cwd inside a blocked folder denies calls even with no path argument
+    const insideSession = { header: { cwd: privateDir }, append: () => {} };
+    const inBlockedCwd = await fallbackHandler({ name: 'bash', arguments: { command: 'ls' }, agent: { session: insideSession }, signal }, next);
+    assert.equal(inBlockedCwd.kind, 'deny', `${preset}: cwd inside blocked folder`);
+
+    // Non-blocked relative path is not denied by blocked-folder check
+    const allowed = await handler({ name: 'read', arguments: { file_path: 'public/ok.txt' }, agent: { session }, signal }, next);
+    assert.notEqual(allowed.kind, 'deny', `${preset}: non-blocked relative path stays allowed`);
+  }
+
+  // Symlink pointing to a blocked folder is caught via realpathSync.native
+  const linkDir = join(wsDir, 'alias');
+  try {
+    symlinkSync(privateDir, linkDir, 'dir');
+    assert.equal(blockedFolderIn(call('read', { file_path: 'alias/canary.txt' }), blocked, wsDir), privateDir);
+    assert.equal(blockedFolderIn(call('bash', { command: 'ls' }), blocked, linkDir), privateDir);
+  } catch {
+    // Symlink creation may require elevated privileges on some Windows setups.
+  }
+
+  // Windows-style relative paths and blocked cwd work across platforms
+  const winBlocked = win(['D:\\Private Files']);
+  assert.equal(blockedFolderIn(call('read', { file_path: '..\\Private Files\\notes.txt' }), winBlocked, 'D:\\Work'), 'D:\\Private Files');
+  assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-Content "..\\Private Files\\a.txt"' }), winBlocked, 'D:\\Work'), 'D:\\Private Files');
+  assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-ChildItem' }), winBlocked, 'D:\\Private Files'), 'D:\\Private Files');
+  assert.equal(blockedFolderIn(call('read', { file_path: 'Public\\notes.txt' }), winBlocked, 'D:\\Work'), null);
+});
+
+test('win32 checkFolder rejects quotes and illegal Windows path characters while keeping valid folder characters', () => {
+  for (const bad of [
+    'C:\\folder" & echo STRATA_CMDI_MARKER & rem ',
+    '"C:\\folder" & echo STRATA_CMDI_MARKER & rem "',
+    'D:\\Private<1>',
+    'D:\\Private>1',
+    'D:\\Private|pipe',
+    'D:\\Private?name',
+    'D:\\Private*glob',
+    'D:\\Private\tname',
+    'D:\\Private\x1fname',
+    '\\\\nas\\share\\"bad',
+  ]) {
+    assert.ok(checkFolder(bad, 'win32').error, `should reject: ${JSON.stringify(bad)}`);
+  }
+  assert.deepEqual(checkFolder('D:\\R&D (2026)\\100% Private', 'win32'), { folder: 'D:\\R&D (2026)\\100% Private' });
+  assert.deepEqual(checkFolder(' "D:\\R&D (2026)\\100% Private\\" ', 'win32'), { folder: 'D:\\R&D (2026)\\100% Private' });
+});
+
+test('shortName passes the folder out-of-band via env with shell: false and never uses cmd.exe interpolation', () => {
+  const calls = [];
+  const fakeSpawn = (file, args, opts) => {
+    calls.push({ file, args, opts });
+    return { status: 0, stdout: 'D:\\RD2026~1\\100PRI~1\r\n' };
+  };
+  const folder = 'D:\\R&D (2026)\\100% Private';
+  const resolved = shortName(folder, { spawn: fakeSpawn });
+  assert.equal(resolved, 'D:\\RD2026~1\\100PRI~1');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'powershell.exe');
+  assert.equal(calls[0].opts.shell, false);
+  assert.equal(calls[0].opts.windowsHide, true);
+  assert.equal(calls[0].opts.env.STRATA_SHORT_PATH, folder);
+  for (const arg of calls[0].args) {
+    assert.ok(!arg.includes(folder), `folder must not be interpolated into argv: ${arg}`);
+  }
+  assert.equal(shortName(folder, { spawn: () => ({ status: 1, stdout: '' }) }), null);
+  assert.equal(shortName('\\\\nas\\share\\x', { spawn: () => ({ status: 0, stdout: '\\\\nas\\share\\x\r\n' }) }), null);
+  assert.equal(shortName(folder, { spawn: () => { throw new Error('ENOENT'); } }), null);
+
+  const [entry] = blockedForms([folder], { platform: 'win32', home: 'C:\\Users\\ana', realpath: p => p, short: p => shortName(p, { spawn: fakeSpawn }) });
+  assert.ok(entry.forms.includes('d:/r&d (2026)/100% private'));
+  assert.ok(entry.forms.includes('d:/rd2026~1/100pri~1'));
+});
+
+test('Settings rejects command-injection payloads and drops invalid saved entries during normalization', () => {
+  const inertInput = 'C:\\folder" & echo STRATA_CMDI_MARKER & rem ';
+  let saved = { blockedFolders: [inertInput, 'D:\\R&D (2026)\\100% Private'] };
+  const tools = createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: mkdtempSync(join(tmpdir(), 'strata-blocked-cmdi-')), platform: 'win32' });
+  assert.deepEqual(tools.view().blockedFolders, ['D:\\R&D (2026)\\100% Private']);
+  assert.throws(() => tools.update({ blockedFolders: { add: inertInput } }), /full path/);
+  const forms = tools.profileView().blockedFolders;
+  assert.equal(forms.length, 1);
+  assert.equal(forms[0].shown, 'D:\\R&D (2026)\\100% Private');
 });

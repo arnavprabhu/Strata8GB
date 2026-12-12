@@ -10,8 +10,10 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
+import { isIP, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -39,6 +41,25 @@ const IDLE_TTL_MS = 5 * 60 * 1000;
 /** The first navigation of a browser that was just started also starts its renderer helper for the first time. On a cold machine (a new Chrome the system has not
  *  verified yet, a CI virtual machine with two busy cores) that takes far longer than any later navigation, so it gets a longer wait than the 20 s of an ordinary command. */
 export const FIRST_NAVIGATE_TIMEOUT_MS = 75_000;
+
+/**
+ * Response headers for staged HTML served by `GET /api/visual-browser/stage/<token>`.
+ * Omitting `allow-same-origin` and `allow-top-navigation` from `sandbox` isolates every staged
+ * document in a unique opaque origin (`"null"`) so untrusted preview scripts cannot read host pages
+ * or bypass `request-guard.mjs`, while `allow-scripts allow-forms` keeps interactive previews working
+ * and `connect-src 'none'` blocks script-initiated network requests.
+ */
+export function stageResponseHeaders(length) {
+  return {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': length,
+    'cache-control': 'no-store',
+    'content-security-policy': "sandbox allow-scripts allow-forms; connect-src 'none'",
+    'x-content-type-options': 'nosniff',
+    'cross-origin-opener-policy': 'same-origin',
+    'referrer-policy': 'no-referrer',
+  };
+}
 
 /** The browser's DevTools address from the `DevToolsActivePort` file in its profile folder (line 1 the port, line 2 the path), or null while it is not there. */
 export function readDevToolsPortFile(profileDir) {
@@ -71,8 +92,91 @@ const BLOCKED_HOSTS = new Set([
   '100.100.100.200',
   'metadata.google.internal',
   'metadata.internal',
-  '[fd00:ec2::254]',
+  'fd00:ec2::254',
 ]);
+
+function normalizeHostname(rawHost) {
+  let host = String(rawHost ?? '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  const zoneIdx = host.indexOf('%');
+  if (zoneIdx !== -1) host = host.slice(0, zoneIdx);
+  return host.replace(/\.+$/, '');
+}
+
+function parseIpv4Octets(ip) {
+  if (!isIPv4(ip)) return null;
+  const parts = ip.split('.').map(Number);
+  return parts.length === 4 && parts.every(n => Number.isInteger(n) && n >= 0 && n <= 255) ? parts : null;
+}
+
+function parseIpv6Groups(ip) {
+  if (isIP(ip) !== 6) return null;
+  let addr = ip.toLowerCase();
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.includes('.')) {
+    const v4 = parseIpv4Octets(addr.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 0) return null;
+  const full = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (full.length !== 8) return null;
+  const groups = full.map(part => parseInt(part, 16));
+  return groups.every(n => Number.isInteger(n) && n >= 0 && n <= 0xffff) ? groups : null;
+}
+
+function classifyIpv4Octets([a, b, c, d]) {
+  const isMetadata = (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
+  const isLoopback = a === 127 || a === 0;
+  return { isMetadata, isLoopback };
+}
+
+function classifyIpAddress(rawIp) {
+  const ip = normalizeHostname(rawIp);
+  const v4 = parseIpv4Octets(ip);
+  if (v4) return classifyIpv4Octets(v4);
+  const v6 = parseIpv6Groups(ip);
+  if (!v6) return { isMetadata: false, isLoopback: false };
+  const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff;
+  if (isV4Mapped) {
+    return classifyIpv4Octets([(v6[6] >> 8) & 0xff, v6[6] & 0xff, (v6[7] >> 8) & 0xff, v6[7] & 0xff]);
+  }
+  const isUnspecified = v6.every(g => g === 0);
+  const isLoopbackV6 = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
+  const isLinkLocal = (v6[0] & 0xffc0) === 0xfe80;
+  const isAwsImdsV6 = v6[0] === 0xfd00 && v6[1] === 0x0ec2 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 0x0254;
+  return {
+    isMetadata: isLinkLocal || isAwsImdsV6,
+    isLoopback: isUnspecified || isLoopbackV6,
+  };
+}
+
+function assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts = [] }) {
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  if (forbiddenPorts.some(p => Number(p) === port)) {
+    throw new Error('Access to internal Strata engine or bridge ports is blocked.');
+  }
+  if (hostPort && port === Number(hostPort) && !parsed.pathname.startsWith('/api/visual-browser/stage/')) {
+    throw new Error('Access to Strata internal API routes from the visual browser is blocked.');
+  }
+}
+
+function assertIpAllowed(ip, parsed, { hostPort, forbiddenPorts = [] }) {
+  const { isMetadata, isLoopback } = classifyIpAddress(ip);
+  if (isMetadata) {
+    throw new Error('Access to cloud metadata addresses is blocked.');
+  }
+  if (isLoopback) {
+    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts });
+  }
+}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -229,23 +333,47 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
     throw new Error(`Unsupported browser protocol "${parsed.protocol}" (use https://, http://, or a workspace HTML file).`);
   }
 
-  const host = parsed.hostname.toLowerCase();
-  if (BLOCKED_HOSTS.has(host) || /^169\.254\./.test(host)) {
+  const host = normalizeHostname(parsed.hostname);
+  if (BLOCKED_HOSTS.has(host)) {
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
 
-  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
-  if (isLoopback) {
-    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
-    if (forbiddenPorts.includes(port)) {
-      throw new Error('Access to internal Strata engine or bridge ports is blocked.');
-    }
-    if (hostPort && port === Number(hostPort) && !parsed.pathname.startsWith('/api/visual-browser/stage/')) {
-      throw new Error('Access to Strata internal API routes from the visual browser is blocked.');
-    }
+  if (isIP(host) !== 0) {
+    assertIpAllowed(host, parsed, { hostPort, forbiddenPorts });
+  } else if (host === 'localhost' || host.endsWith('.localhost')) {
+    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts });
   }
 
   return { url: parsed.href, displayUrl: parsed.href, localFile: null };
+}
+
+/** Validate a target URL and resolve non-literal hostnames via DNS to block loopback/metadata aliases and DNS rebinding. */
+export async function validateBrowserTargetWithDns(rawUrl, {
+  hostPort,
+  forbiddenPorts = [],
+  workspacePath = null,
+  lookup = dnsLookup,
+} = {}) {
+  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath });
+  if (checked.localFile) return checked;
+  const parsed = new URL(checked.url);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return checked;
+  const host = normalizeHostname(parsed.hostname);
+  if (!host || isIP(host) !== 0 || host === 'localhost' || host.endsWith('.localhost')) {
+    return checked;
+  }
+  let addresses;
+  try {
+    addresses = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new Error(`Could not resolve browser host "${host}".`);
+  }
+  const list = Array.isArray(addresses) ? addresses : [addresses];
+  for (const entry of list) {
+    const addr = typeof entry === 'string' ? entry : entry?.address;
+    if (addr) assertIpAllowed(addr, parsed, { hostPort, forbiddenPorts });
+  }
+  return checked;
 }
 
 class CdpConnection {
@@ -337,6 +465,7 @@ export function createVisualBrowserManager({
   publish = () => {},
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
+  lookupImpl = dnsLookup,
   animationDelayMs = 560,
   maxSessions = MAX_SESSIONS,
   screencastIdleMs = SCREENCAST_IDLE_MS,
@@ -423,7 +552,6 @@ export function createVisualBrowserManager({
     const args = [
       '--headless=new',
       '--remote-debugging-port=0',
-      '--remote-allow-origins=*',
       `--user-data-dir=${profileDir}`,
       `--window-size=${sess.viewport.width},${sess.viewport.height}`,
       '--no-first-run',
@@ -489,6 +617,39 @@ export function createVisualBrowserManager({
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('DOM.enable');
+
+    cdp.on('Fetch.requestPaused', params => {
+      const requestId = params?.requestId;
+      if (!requestId) return;
+      const reqUrl = String(params?.request?.url ?? '');
+      void (async () => {
+        try {
+          if (reqUrl && reqUrl !== 'about:blank' && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
+            await validateBrowserTargetWithDns(reqUrl, {
+              hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
+              forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
+              workspacePath: sess.workspacePath ?? null,
+              lookup: lookupImpl,
+            });
+          }
+          if (!cdp.closed) {
+            await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+          }
+        } catch (err) {
+          if (params?.resourceType === 'Document') {
+            sess.lastBlockedNavigation = {
+              url: reqUrl,
+              message: err?.message || 'Navigation to blocked address was denied.',
+            };
+          }
+          if (!cdp.closed) {
+            await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+          }
+        }
+      })();
+    });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: sess.viewport.width,
       height: sess.viewport.height,
@@ -564,6 +725,8 @@ export function createVisualBrowserManager({
         screencastTimer: null,
         screencastActive: false,
         starting: null,
+        workspacePath: null,
+        lastBlockedNavigation: null,
       };
       sessions.set(id, sess);
     }
@@ -637,9 +800,15 @@ export function createVisualBrowserManager({
 
   async function navigate(sess, url) {
     const first = !sess.navigated;
+    sess.lastBlockedNavigation = null;
     try {
-      await sess.cdp.send('Page.navigate', { url }, first ? FIRST_NAVIGATE_TIMEOUT_MS : 20_000);
+      const navRes = await sess.cdp.send('Page.navigate', { url }, first ? FIRST_NAVIGATE_TIMEOUT_MS : 20_000);
       sess.navigated = true;
+      if (navRes?.errorText === 'net::ERR_ACCESS_DENIED' || sess.lastBlockedNavigation) {
+        const reason = sess.lastBlockedNavigation?.message || 'Navigation to a blocked target was denied.';
+        sess.lastBlockedNavigation = null;
+        throw new Error(reason);
+      }
     } catch (err) {
       const said = String(sess.browserLog || '').split(/\r?\n/).map(x => x.trim()).filter(x => x && !/DevTools listening/i.test(x)).slice(-4).join(' | ').slice(-400);
       if (said && /timed out/i.test(String(err?.message))) err.message += ` The browser said: ${said}`;
@@ -855,8 +1024,9 @@ export function createVisualBrowserManager({
     },
 
     async open(sessionId, { url, html, title, workspacePath = null }) {
-      const sess = await ensureSession(sessionId);
       if (typeof html === 'string' && html.trim()) {
+        const sess = await ensureSession(sessionId);
+        sess.workspacePath = workspacePath;
         const snap = await openStageHtml(sess, { html, title: title || 'HTML Design', stepLabel: `Opened ${title || 'HTML preview'}` });
         return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
       }
@@ -867,17 +1037,22 @@ export function createVisualBrowserManager({
         if (existsSync(candidate)) {
           const real = realpathSync(candidate);
           if ((real === root || real.startsWith(root + sep)) && /\.html?$/i.test(extname(real))) {
+            const sess = await ensureSession(sessionId);
+            sess.workspacePath = workspacePath;
             const fileHtml = readFileSync(real, 'utf8');
             const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
             return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
           }
         }
       }
-      const checked = validateBrowserTarget(raw, {
+      const checked = await validateBrowserTargetWithDns(raw, {
         hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
         forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
         workspacePath,
+        lookup: lookupImpl,
       });
+      const sess = await ensureSession(sessionId);
+      sess.workspacePath = workspacePath;
       sess.isLocalStage = false;
       sess.stageHtml = null;
       sess.url = checked.url;

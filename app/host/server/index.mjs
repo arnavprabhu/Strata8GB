@@ -27,7 +27,7 @@ import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, com
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
-import { createVisualBrowserManager } from './visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
@@ -44,7 +44,7 @@ import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -76,7 +76,7 @@ import { selectSkills, withSkills, historyWithSkills } from './skill-selection.m
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, isInside, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
@@ -242,7 +242,7 @@ const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
 const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
 
-function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
+async function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
   const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
   if (name === 'memory_remember') {
     const out = cognitiveMemoryStore.remember({
@@ -278,7 +278,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
   }
   if (name === 'workspace_search') {
     const blockedFolders = agentTools.profileView().blockedFolders ?? [];
-    const { stats, results } = workspaceIndexManager.searchWorkspace({
+    const { stats, results } = await workspaceIndexManager.searchWorkspace({
       workspacePath: wsPath,
       query: args.query,
       pathFilter: args.path_filter ?? null,
@@ -1274,13 +1274,7 @@ async function api(req, res, path, method, url) {
       const page = visualBrowser.getStagePage(stageMatch[1]);
       if (!page) return error(res, 404, 'No staged preview page.');
       const htmlBuf = Buffer.from(page.html, 'utf8');
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'content-length': htmlBuf.byteLength,
-        'cache-control': 'no-store',
-        'cross-origin-opener-policy': 'same-origin',
-        'referrer-policy': 'no-referrer',
-      });
+      res.writeHead(200, stageResponseHeaders(htmlBuf.byteLength));
       res.end(htmlBuf);
       return undefined;
     }
@@ -1335,7 +1329,7 @@ async function api(req, res, path, method, url) {
       ?? (latestVisualChatId && activeVisualTurns.get(latestVisualChatId))
       ?? { workspacePath: WORKSPACE };
     try {
-      const out = executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
+      const out = await executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
       return json(res, 200, out);
     } catch (e) {
       return error(res, 400, e.message ?? 'Memory tool failed.');
@@ -1390,7 +1384,7 @@ async function api(req, res, path, method, url) {
     const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     try {
-      const out = workspaceIndexManager.searchWorkspace({
+      const out = await workspaceIndexManager.searchWorkspace({
         workspacePath: wsPath,
         query: body.query,
         pathFilter: body.pathFilter ?? null,
@@ -2158,12 +2152,27 @@ async function api(req, res, path, method, url) {
     const root = (rootId ? workspaces.find((w) => w.id === rootId)?.path : null) ?? WORKSPACE;
     const target = resolve(root, rel);
     // A relative path may not escape its workspace.
-    if (target !== resolve(root) && !target.startsWith(resolve(root) + '/')) {
+    if (!isInside(root, target)) {
+      return error(res, 400, 'That file is outside the workspace.');
+    }
+    let realTarget;
+    try {
+      realTarget = realpathSync(target);
+    } catch {
+      return error(res, 404, "That file doesn't exist any more.");
+    }
+    let realRoot;
+    try {
+      realRoot = realpathSync(root);
+    } catch {
+      realRoot = resolve(root);
+    }
+    if (!isInside(realRoot, realTarget)) {
       return error(res, 400, 'That file is outside the workspace.');
     }
     let st;
     try {
-      st = statSync(target);
+      st = statSync(realTarget);
     } catch {
       return error(res, 404, "That file doesn't exist any more.");
     }
@@ -2174,7 +2183,7 @@ async function api(req, res, path, method, url) {
     }
     let text = '';
     try {
-      text = readFileSync(target, 'utf8');
+      text = readFileSync(realTarget, 'utf8');
     } catch {
       return json(res, 200, { path: rel, binary: true, sizeKb: st.size / 1024, text: '' });
     }
@@ -2303,7 +2312,7 @@ async function api(req, res, path, method, url) {
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
     if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
-      try { workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
+      try { await workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
       try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
     }
     return json(res, 200, { ok: true });
@@ -3124,7 +3133,7 @@ const shutdown = async () => {
   server.closeAllConnections?.();
   await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
   cognitiveMemoryStore.close();
-  workspaceIndexManager.close();
+  try { await workspaceIndexManager.close(); } catch { /* ignore */ }
   await drainChatStore(chatStore, { timeoutMs: 1000 });
   process.exit(0);
 };

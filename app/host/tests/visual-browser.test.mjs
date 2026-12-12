@@ -1,10 +1,11 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -33,19 +34,80 @@ test('validateBrowserTarget blocks cloud metadata, internal Strata ports, and ou
   writeFileSync(insideHtml, '<!doctype html><html><body>ok</body></html>', 'utf8');
   try {
     assert.throws(() => validateBrowserTarget('http://169.254.169.254/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:169.254.169.254]/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://[fd00:ec2::254]/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://[fe80::1]/latest/meta-data'), /metadata/);
+    assert.throws(() => validateBrowserTarget('http://metadata.google.internal./computeMetadata/v1/'), /metadata/);
+
     assert.throws(() => validateBrowserTarget('http://127.0.0.1:18791/api/chats', { hostPort: 18791 }), /internal API/);
+    assert.throws(() => validateBrowserTarget('http://127.0.0.2:18791/api/health', { hostPort: 18791 }), /internal API/);
+    assert.throws(() => validateBrowserTarget('http://localhost.:18791/api/health', { hostPort: 18791 }), /internal API/);
+    assert.throws(() => validateBrowserTarget('http://sub.localhost:18791/api/health', { hostPort: 18791 }), /internal API/);
+
     assert.throws(() => validateBrowserTarget('http://127.0.0.1:18500/v1/models', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://127.0.0.2:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://sub.localhost:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://localhost.:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://0.0.0.0:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::1]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:127.0.0.1]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:127.0.0.2]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+    assert.throws(() => validateBrowserTarget('http://[::ffff:0.0.0.0]:18500/canary', { hostPort: 18791, forbiddenPorts: [18500] }), /internal Strata engine/);
+
     assert.throws(() => validateBrowserTarget('javascript:alert(1)'), /Unsupported browser protocol/);
     assert.throws(() => validateBrowserTarget('file:///C:/Windows/win.ini', { workspacePath: ws }), /outside|not exist/i);
 
     const allowedStage = validateBrowserTarget('http://127.0.0.1:18791/api/visual-browser/stage/abcdef1234567890', { hostPort: 18791 });
     assert.match(allowedStage.url, /\/api\/visual-browser\/stage\//);
 
+    const allowedPublic = validateBrowserTarget('https://example.com/docs', { hostPort: 18791, forbiddenPorts: [18500] });
+    assert.equal(allowedPublic.url, 'https://example.com/docs');
+
     const allowedLocal = validateBrowserTarget('index.html', { workspacePath: ws });
     assert.equal(allowedLocal.displayUrl, 'index.html');
   } finally {
     rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test('validateBrowserTargetWithDns blocks hostnames resolving to loopback, unspecified, or metadata IPs', async () => {
+  const hostPort = 18791;
+  const forbiddenPorts = [18500];
+
+  await assert.rejects(
+    () => validateBrowserTargetWithDns(`http://rebind.example:${forbiddenPorts[0]}/canary`, {
+      hostPort,
+      forbiddenPorts,
+      lookup: async () => [{ address: '127.0.0.2', family: 4 }],
+    }),
+    /internal Strata engine/,
+  );
+
+  await assert.rejects(
+    () => validateBrowserTargetWithDns(`http://rebind-v6.example:${hostPort}/api/chats`, {
+      hostPort,
+      forbiddenPorts,
+      lookup: async () => [{ address: '::ffff:127.0.0.1', family: 6 }],
+    }),
+    /internal API/,
+  );
+
+  await assert.rejects(
+    () => validateBrowserTargetWithDns('http://meta.example/latest/meta-data', {
+      hostPort,
+      forbiddenPorts,
+      lookup: async () => [{ address: '93.184.216.34', family: 4 }, { address: '169.254.169.254', family: 4 }],
+    }),
+    /metadata/,
+  );
+
+  const allowed = await validateBrowserTargetWithDns('https://example.com/page', {
+    hostPort,
+    forbiddenPorts,
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  assert.equal(allowed.url, 'https://example.com/page');
 });
 
 test('shouldUseVisualBrowser detects search, URL browsing, and visual HTML design prompts while ignoring plain chat', () => {
@@ -65,6 +127,28 @@ test('shouldUseVisualBrowser detects search, URL browsing, and visual HTML desig
   assert.match(clientSrc, /'browser-view'/, 'EventSource registers browser-view SSE listener');
 });
 
+test('stageResponseHeaders isolates staged HTML in an opaque origin with sandbox CSP and nosniff', () => {
+  const headers = stageResponseHeaders(128);
+  assert.equal(headers['content-type'], 'text/html; charset=utf-8');
+  assert.equal(headers['content-length'], 128);
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(headers['x-content-type-options'], 'nosniff');
+  assert.equal(headers['cross-origin-opener-policy'], 'same-origin');
+  assert.equal(headers['referrer-policy'], 'no-referrer');
+
+  const csp = headers['content-security-policy'] ?? '';
+  const hasSandboxDirective = /(?:^|;)\s*sandbox(?:\s+[^;]*)?(?:;|$)/i.test(csp);
+  const allowsSameOrigin = /(?:^|;)\s*sandbox\b[^;]*\ballow-same-origin\b/i.test(csp);
+  const allowsTopNavigation = /(?:^|;)\s*sandbox\b[^;]*\ballow-top-navigation\b/i.test(csp);
+  assert.equal(hasSandboxDirective && !allowsSameOrigin, true, `CSP must sandbox without allow-same-origin: ${csp}`);
+  assert.equal(allowsTopNavigation, false, `CSP must not allow top navigation: ${csp}`);
+  assert.match(csp, /(?:^|;)\s*connect-src\s+'none'(?:;|$)/i);
+
+  const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const stageBlock = indexSrc.slice(indexSrc.indexOf("if (path.startsWith('/api/visual-browser'))"), indexSrc.indexOf("if (path.startsWith('/api/visual-browser'))") + 650);
+  assert.match(stageBlock, /res\.writeHead\(200,\s*stageResponseHeaders\(htmlBuf\.byteLength\)\)/);
+});
+
 test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides cursor, clicks, and audits contrast/overflow', async (t) => {
   const probe = findBrowser();
   if (!probe.found) {
@@ -80,8 +164,9 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
     if (m && manager) {
       const page = manager.getStagePage(m[1]);
       if (page) {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        res.end(page.html);
+        const htmlBuf = Buffer.from(page.html, 'utf8');
+        res.writeHead(200, stageResponseHeaders(htmlBuf.byteLength));
+        res.end(htmlBuf);
         return;
       }
     }
@@ -106,6 +191,16 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
   <p style="color:#e5e7eb">Very faint text</p>
   <button id="inc" onclick="document.getElementById('out').textContent='Clicked!'">Run Action</button>
   <div id="out">Idle</div>
+  <div id="origin-out"></div>
+  <div id="fetch-out">pending</div>
+  <script>
+    document.getElementById('origin-out').textContent = 'ORIGIN:' + window.origin;
+    fetch('/').then(() => {
+      document.getElementById('fetch-out').textContent = 'FETCH:ALLOWED';
+    }).catch(() => {
+      document.getElementById('fetch-out').textContent = 'FETCH:BLOCKED';
+    });
+  </script>
 </body>
 </html>`;
 
@@ -115,7 +210,19 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
       args: { html: sampleHtml, title: 'Counter Page' },
     });
     assert.match(opened.text, /@e1 button "Run Action"/);
+    assert.match(opened.text, /ORIGIN:null/, 'staged page executes in an opaque null origin');
+    assert.doesNotMatch(opened.text, /FETCH:ALLOWED/, 'connect-src none blocks fetch from staged HTML');
     assert.ok(events.some(e => e.active === true && e.frame?.startsWith('data:image/jpeg;base64,')));
+
+    const stageState = manager.getState('s_test_vb');
+    const parsedStage = new URL(stageState.url);
+    const stageRes = await fetch(`${parsedStage.origin}${parsedStage.pathname}`);
+    assert.equal(stageRes.status, 200);
+    const csp = stageRes.headers.get('content-security-policy') ?? '';
+    const hasSandboxDirective = /(?:^|;)\s*sandbox(?:\s+[^;]*)?(?:;|$)/i.test(csp);
+    const allowsSameOrigin = /(?:^|;)\s*sandbox\b[^;]*\ballow-same-origin\b/i.test(csp);
+    assert.equal(hasSandboxDirective && !allowsSameOrigin, true, `expected sandbox CSP without allow-same-origin, got: ${csp}`);
+    assert.equal(stageRes.headers.get('x-content-type-options'), 'nosniff');
 
     const audited = await executeVisualBrowserTool(manager, {
       sessionId: 's_test_vb',
@@ -134,5 +241,177 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
   } finally {
     await manager.close();
     await new Promise(r => server.close(r));
+  }
+});
+
+test('spawnCdpSession does not pass --remote-allow-origins=* to headless browser', () => {
+  const src = readFileSync(new URL('../server/visual-browser.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /--remote-allow-origins=\*/, 'wildcard remote-allow-origins flag must not be passed to CDP');
+});
+
+test('headless CDP rejects cross-origin WebSocket upgrades with HTTP 403', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const http = await import('node:http');
+  let manager;
+  const server = http.createServer((req, res) => {
+    const m = /^\/api\/visual-browser\/stage\/([a-f0-9]+)$/.exec(req.url.split('?')[0]);
+    if (m && manager) {
+      const page = manager.getStagePage(m[1]);
+      if (page) {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(page.html);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  manager = createVisualBrowserManager({
+    hostPort: () => port,
+    animationDelayMs: 10,
+    sweepOnInit: false,
+  });
+
+  const beforeDirs = new Set(readdirSync(tmpdir()).filter(n => n.startsWith('strata-vbrowser-')));
+
+  try {
+    await executeVisualBrowserTool(manager, {
+      sessionId: 's_test_vb_origin',
+      name: 'browser_open',
+      args: { html: '<!doctype html><html><body><h1>Origin Test</h1></body></html>', title: 'Origin Test' },
+    });
+
+    const newDirs = readdirSync(tmpdir()).filter(n => n.startsWith('strata-vbrowser-') && !beforeDirs.has(n));
+    let wsUrl = null;
+    for (const dir of newDirs) {
+      wsUrl = readDevToolsPortFile(join(tmpdir(), dir));
+      if (wsUrl) break;
+    }
+    assert.ok(wsUrl, 'expected DevToolsActivePort to expose the CDP WebSocket URL');
+
+    const parsed = new URL(wsUrl);
+    const statusCode = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        path: parsed.pathname,
+        method: 'GET',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+          Origin: 'https://untrusted.example',
+        },
+      });
+      req.on('upgrade', (_res, socket) => {
+        socket.destroy();
+        reject(new Error('Expected cross-origin CDP WebSocket upgrade to be rejected, but received HTTP 101'));
+      });
+      req.on('response', res => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    assert.equal(statusCode, 403, 'foreign Origin header must be rejected with HTTP 403 Forbidden');
+  } finally {
+    await manager.close();
+    await new Promise(r => server.close(r));
+  }
+});
+
+test('headless CDP visual browser intercepts and blocks HTTP 302 redirects to forbidden ports and internal routes', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const http = await import('node:http');
+  let canaryHits = 0;
+  let internalApiHits = 0;
+
+  const canaryServer = http.createServer((_req, res) => {
+    canaryHits++;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('SECRET_CANARY');
+  });
+
+  const hostServer = http.createServer((req, res) => {
+    if (req.url?.startsWith('/api/health')) {
+      internalApiHits++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(r => canaryServer.listen(0, '127.0.0.1', r));
+  await new Promise(r => hostServer.listen(0, '127.0.0.1', r));
+  const forbiddenPort = canaryServer.address().port;
+  const hostPort = hostServer.address().port;
+
+  const redirectServer = http.createServer((req, res) => {
+    if (req.url === '/go') {
+      res.writeHead(302, { Location: `http://127.0.0.1:${forbiddenPort}/canary` });
+      res.end();
+      return;
+    }
+    if (req.url === '/go-internal') {
+      res.writeHead(302, { Location: `http://127.0.0.2:${hostPort}/api/health` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!doctype html><html><body>ok</body></html>');
+  });
+
+  await new Promise(r => redirectServer.listen(0, '127.0.0.1', r));
+  const redirectPort = redirectServer.address().port;
+
+  const manager = createVisualBrowserManager({
+    hostPort: () => hostPort,
+    forbiddenPorts: () => [forbiddenPort],
+    animationDelayMs: 10,
+  });
+
+  try {
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_redirect_test',
+        name: 'browser_open',
+        args: { url: `http://127.0.0.1:${redirectPort}/go` },
+      }),
+      /internal Strata engine|blocked/i,
+    );
+    assert.equal(canaryHits, 0, 'forbidden port canary server must never receive a request via HTTP 302 redirect');
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_redirect_test',
+        name: 'browser_open',
+        args: { url: `http://127.0.0.1:${redirectPort}/go-internal` },
+      }),
+      /internal API|blocked/i,
+    );
+    assert.equal(internalApiHits, 0, 'internal host API route must never receive a request via HTTP 302 redirect');
+  } finally {
+    await manager.close();
+    await new Promise(r => redirectServer.close(r));
+    await new Promise(r => hostServer.close(r));
+    await new Promise(r => canaryServer.close(r));
   }
 });

@@ -63,6 +63,8 @@ import type {
   ModelProviders,
   ModelConnectionDraft,
   RemoteModelSelection,
+  MonitorFrame,
+  MonitorSample,
   MonitorState,
   ServingState,
   Session,
@@ -1310,13 +1312,46 @@ export function setShortcuts(open: boolean) {
   set({ shortcutsOpen: open });
 }
 
+const MONITOR_HISTORY_MAX = 60;
+
+/** Merge a full or compact monitor SSE frame into the client ring buffer. */
+export function mergeMonitorFrame(prev: MonitorState | null, next: MonitorFrame): MonitorState {
+  let history: MonitorSample[];
+  if (Array.isArray(next.history)) {
+    history = next.history.slice(-MONITOR_HISTORY_MAX);
+  } else {
+    const prevHistory = prev?.history ?? [];
+    const sample = next.latestSample;
+    if (sample && typeof sample.t === 'number') {
+      const last = prevHistory.at(-1);
+      if (!last || sample.t > last.t) {
+        history = [...prevHistory.slice(-(MONITOR_HISTORY_MAX - 1)), sample];
+      } else {
+        history = prevHistory;
+      }
+    } else {
+      history = prevHistory;
+    }
+  }
+  const requests = Array.isArray(next.requests) ? next.requests : (prev?.requests ?? []);
+  return {
+    ...next,
+    history,
+    requests,
+  };
+}
+
+export function setMonitorSnapshot(snapshot: MonitorState) {
+  set((s) => ({ monitor: mergeMonitorFrame(s.monitor, snapshot) }));
+}
+
 /* --------------------------------------------------------------- transport */
 
 function applyEvent(e: StreamEvent) {
   const data = e.data as Record<string, unknown>;
   switch (e.event) {
     case 'monitor':
-      set({ monitor: data as unknown as MonitorState });
+      set((s) => ({ monitor: mergeMonitorFrame(s.monitor, data as unknown as MonitorFrame) }));
       break;
     case 'skills':
       set({ skills: data as unknown as Skill[] });
@@ -1447,7 +1482,7 @@ export async function bootstrap() {
       connection: 'live',
     });
     void late.hardware.then(hardware => { if (hardware) set({ hardware }); });
-    void late.monitor.then(monitor => { if (monitor) set({ monitor }); });
+    void late.monitor.then(monitor => { if (monitor) setMonitorSnapshot(monitor); });
     void late.skills.then(skills => { if (skills) set({ skills }); });
     void late.providers.then(providers => { if (providers) applyProviders(providers); });
     void late.imageModels.then(imageModels => { if (imageModels) set({ imageModels }); });
