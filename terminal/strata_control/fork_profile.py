@@ -11,15 +11,15 @@ lines in setup.py.  The rules it keeps:
 * The compile happens by itself (no `--build`) only for FORK_AUTO_BUILDS on an 8 GB NVIDIA card, outside the app's
   Control, without `--use-upstream-prebuilt`, and only when the build tools are already there.
 * The 8 GB tuning (env, engine flags, DFlash2) is written only for a run config that starts the locally compiled fork
-  engine.  Choices the person made (`--context`, `--kv`, `--mtp`, `--drafting`, `--vram-reserve-mib`, hand edits) win.
-  Every value it writes is recorded under AUTO_KEY, so a later setup run refreshes or drops its own stale values and
-  keeps the person's.
+  engine from the Terminal's setup.  The app's Control and `strata launch` start the signed engine package, so they get
+  none of it.  Choices the person made (`--context`, `--kv`, `--mtp`, `--drafting`, `--vram-reserve-mib`, hand edits)
+  win.  Every value it writes is recorded under AUTO_KEY, so a later setup run refreshes or drops only what that marker
+  records and keeps the person's values, including every value of a config without the marker.
 
 Nothing in this module imports outside the Python standard library at load time.
 """
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import sys
@@ -83,9 +83,6 @@ QWEN4_8GB_ENV: dict[str, str] = {
     "STRATA_PREFILL_CPU_SHARE_NT": "256",
 }
 QWEN4_8GB_ENV_KEYS: frozenset[str] = frozenset(QWEN4_8GB_ENV)
-#: Every value this module can generate per key: a config written before AUTO_KEY existed holding one of these is taken as automatic.
-_AUTO_ENV_VALUES: dict[str, frozenset[str]] = {k: frozenset({v}) for k, v in QWEN4_8GB_ENV.items()}
-_AUTO_ENV_VALUES["STRATA_PREFILL_CPU_SHARE"] = frozenset({"auto", "0"})
 
 #: Engine flags the profile sets over setup's own (docs/QWEN4_8GB.md "Key engine flags").  --kv, --max-context and --kv-resident are
 #: not here: setup's own choice already is int8 / 16384 on the measured PC, and the person's --kv / --context must stand.
@@ -269,7 +266,10 @@ def _parse_cpu_list(text: str) -> list[int]:
 
 def physical_core_cpus(*, sysfs_root: str | Path = "/sys/devices/system/cpu", cpuinfo_path: str | Path = "/proc/cpuinfo",
                        cpu_count_logical: int | None = None, cpu_count_physical: int | None = None) -> list[int]:
-    """One logical CPU index per physical core, in ascending order."""
+    """One logical CPU index per physical core, in ascending order, from this machine's own topology; [] when it is not available.
+
+    The counts are accepted for callers that still pass them but are never used: they do not say which logical CPUs share a physical
+    core (a 14-core/20-thread Intel laptop, 6 P-cores with SMT + 8 E-cores, cannot be laid out from the two numbers), so no list is guessed."""
     # 1. Linux sysfs topology (accurate for heterogeneous Intel P+E CPUs and AMD SMT alike).
     try:
         root = Path(sysfs_root)
@@ -326,31 +326,15 @@ def physical_core_cpus(*, sysfs_root: str | Path = "/sys/devices/system/cpu", cp
     except (OSError, ValueError):
         pass
 
-    # 3. Portable fallback (Windows / macOS / containers without sysfs topology).
-    phys = cpu_count_physical
-    logi = cpu_count_logical
-    if phys is None or logi is None:
-        try:
-            import psutil  # type: ignore[import-not-found]
-            if phys is None:
-                phys = psutil.cpu_count(logical=False)
-            if logi is None:
-                logi = psutil.cpu_count(logical=True)
-        except Exception:  # noqa: BLE001
-            pass
-    if logi is None:
-        logi = os.cpu_count() or 1
-    if phys and logi and logi == 2 * phys:
-        return list(range(0, logi, 2))
-    if phys and phys > 0:
-        return list(range(phys))
-    return list(range(max(1, int(logi))))
+    # No topology here (Windows, macOS, a container without /sys or /proc/cpuinfo): say so rather than guess a list.
+    return []
 
 
 def compute_pool_cores(*, exclude_host_core: bool = True, sysfs_root: str | Path = "/sys/devices/system/cpu", cpuinfo_path: str | Path = "/proc/cpuinfo",
                        cpu_count_logical: int | None = None, cpu_count_physical: int | None = None) -> str:
     """A comma-separated `--pool-cores` list with one logical CPU per physical core; logical CPU 0 (the host thread) is left
-    out when more than one physical core is present, as in docs/QWEN4_8GB.md."""
+    out when more than one physical core is present, as in docs/QWEN4_8GB.md.  Empty when this machine's topology is not
+    readable: setup then writes no `--pool-cores` (the engine decides) instead of guessing from core counts."""
     cores = physical_core_cpus(sysfs_root=sysfs_root, cpuinfo_path=cpuinfo_path, cpu_count_logical=cpu_count_logical, cpu_count_physical=cpu_count_physical)
     if exclude_host_core and len(cores) > 1 and cores[0] == 0:
         cores = cores[1:]
@@ -467,7 +451,7 @@ def apply_qwen4_setup_config(cfg: dict[str, Any], *, model: str | None, backend:
         args = _set_flag(args, flag, value)
         written[flag] = value
     cores = pool_cores if pool_cores is not None else compute_pool_cores()
-    if cores:
+    if cores and (pool_cores is not None or "--pool-cores" not in args):     # an explicit caller value wins; an existing list is the person's
         args = _set_flag(args, "--pool-cores", cores)
         written["--pool-cores"] = cores
     block = None
@@ -486,44 +470,47 @@ def apply_qwen4_setup_config(cfg: dict[str, Any], *, model: str | None, backend:
 
 
 def _was_automatic(key: str, value: Any, marker: dict[str, Any] | None) -> bool:
-    """Was this old env value one this module wrote (not the person's)?  With a marker: equal to what it recorded.  A config from
-    before the marker: one of the values the profile generates."""
-    if isinstance(marker, dict):
-        recorded = (marker.get("env") or {})
-        return key in recorded and str(recorded[key]) == str(value)
-    return str(value) in _AUTO_ENV_VALUES.get(key, frozenset())
+    """Was this old env value one this module wrote (not the person's)?  Only a marker from an earlier run says so: the value is
+    automatic when it equals what that marker recorded.  A config without a marker is the person's, value by value."""
+    if not isinstance(marker, dict):
+        return False
+    recorded = marker.get("env") or {}
+    return key in recorded and str(recorded[key]) == str(value)
 
 
 def reconcile_env(old: dict[str, Any] | None, cfg: dict[str, Any], kept: list[str]) -> list[str]:
     """setup.carry_over's step for this module's env entries and DFlash2 block, after the generic carry.  For each 8 GB env key
-    in the earlier config: a value the person set is kept over the generated one (and over none); a value this module wrote
-    earlier is replaced by this run's (a lower available RAM turns STRATA_PREFILL_CPU_SHARE auto into 0) or dropped when the
-    profile no longer applies.  The earlier automatic DFlash2 block is dropped when this run writes none.  Returns `kept`, updated."""
+    in the earlier config: a value the person set is kept over the generated one (and over none); a value an earlier run's
+    AUTO_KEY recorded and this run no longer generates is dropped, and one it still generates is refreshed (a lower available
+    RAM turns STRATA_PREFILL_CPU_SHARE auto into 0).  A config with no AUTO_KEY (written by hand, or by an earlier setup that
+    did not record) has only the person's values and none are guessed away.  The earlier automatic DFlash2 block is dropped when
+    this run writes none.  Returns `kept`, updated."""
     if not isinstance(old, dict):
         return kept
     marker = old.get(AUTO_KEY) if isinstance(old.get(AUTO_KEY), dict) else None
     oenv = old.get("env") if isinstance(old.get("env"), dict) else {}
     new_marker = cfg.get(AUTO_KEY) if isinstance(cfg.get(AUTO_KEY), dict) else None
-    generated = (new_marker or {}).get("env") or {}
-    # Only the 8 GB profile wrote these names, and before AUTO_KEY it wrote all 11 together: a config without
-    # the marker is taken as this module's only when the whole set is there.  Any other model's config may hold
-    # a hand-set value of one of these names (STRATA_L2_PF=1): it is the person's, never guessed away below.
-    unmarked_profile = marker is None and all(k in oenv for k in QWEN4_8GB_ENV_KEYS)
+    generated = dict((new_marker or {}).get("env") or {})     # a copy: a person's value is removed from the new marker below
     env = dict(cfg.get("env") or {})
     out = list(kept)
     for k in sorted(QWEN4_8GB_ENV_KEYS):
         if k not in oenv:
             continue
         label = f"env {k}"
-        auto = _was_automatic(k, oenv[k], marker) if (marker is not None or unmarked_profile) else False
+        auto = _was_automatic(k, oenv[k], marker)
         if k in generated:
             if auto:
                 env[k] = generated[k]
                 out = [x for x in out if x != label]
-            elif str(oenv[k]) != str(generated[k]):
-                env[k] = oenv[k]
-                if label not in out:
-                    out.append(label)
+            else:
+                if new_marker is not None:                    # the person's value wins: this run's marker must not claim it as automatic
+                    recorded = new_marker.get("env")
+                    if isinstance(recorded, dict):
+                        recorded.pop(k, None)
+                if str(oenv[k]) != str(generated[k]):
+                    env[k] = oenv[k]
+                    if label not in out:
+                        out.append(label)
         elif auto:
             env.pop(k, None)
             out = [x for x in out if x != label]

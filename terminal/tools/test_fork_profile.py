@@ -136,12 +136,13 @@ class ShapeEngineRouting(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def step(self, a, shape_engine_state, *, missing=(), gpu=GPU_8GB, control=False):
+    def step(self, a, shape_engine_state, *, missing=(), gpu=GPU_8GB, control=False, build_side_effect=None):
         out = io.StringIO()
+        builder = mock.Mock(side_effect=build_side_effect if build_side_effect is not None else self.fake_build)
         with mock.patch.dict(setup.SHAPE_ENGINE, shape_engine_state, clear=True), mock.patch.object(setup, "CONTROL", control), \
                 mock.patch.object(setup, "home", return_value=self.home), mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
                 mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=list(missing)), mock.patch.object(setup, "cuda_lib_dirs", return_value=[]), \
-                mock.patch.object(setup, "build_shape_engine", side_effect=self.fake_build) as bmock, \
+                mock.patch.object(setup, "build_shape_engine", builder) as bmock, \
                 mock.patch.object(setup, "shape_engine_fetch", return_value=self.found) as fmock, contextlib.redirect_stdout(out):
             got = setup.shape_engine_step(a, gpu, "none", hip=False)
             exe = setup.engine_exe(got[1])
@@ -188,6 +189,30 @@ class ShapeEngineRouting(unittest.TestCase):
         self.assertEqual(exe, "component:strata-q4-lite")
         self.assertIn("nvcc", out)
         self.assertIn("--build", out)
+
+    def test_automatic_compile_failure_falls_back_to_the_signed_component(self):
+        state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-IQ4_XS"}
+
+        def broken_build(*_args, **_kw):
+            setup.fail("nvcc exited 1 while compiling the q4_lite engine")
+
+        _got, exe, bmock, fmock, out = self.step(ns(), state, build_side_effect=broken_build)
+        bmock.assert_called_once()
+        fmock.assert_called_once()
+        self.assertEqual(exe, "component:strata-q4-lite")
+        self.assertIn("could not be compiled automatically", out)
+        self.assertIn("nvcc exited 1", out)
+        self.assertIn("signed ready-made engine", out)
+        self.assertNotIn("Setup stopped", out)                       # the fallback is not a stopped setup
+
+    def test_explicit_build_failure_still_stops_setup(self):
+        state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-IQ4_XS"}
+
+        def broken_build(*_args, **_kw):
+            setup.fail("nvcc exited 1 while compiling the q4_lite engine")
+
+        with self.assertRaises(SystemExit):
+            self.step(ns(build=True), state, build_side_effect=broken_build)
 
     def test_other_gguf_builds_compile_only_with_build(self):
         state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-Q4_K_XL"}
@@ -332,6 +357,27 @@ class EightGbOverlay(unittest.TestCase):
     def test_low_available_ram_turns_off_the_prefill_cpu_share(self):
         self.assertEqual(self.overlay(gguf_cfg(), avail=10.0)["env"]["STRATA_PREFILL_CPU_SHARE"], "0")
 
+    def test_no_topology_writes_no_pool_cores(self):
+        with mock.patch.object(fork_profile, "compute_pool_cores", return_value=""):
+            cfg = fork_profile.apply_qwen4_setup_config(gguf_cfg(), model="UD-IQ4_XS", backend="cuda", vram_gib=8.0, local_engine=True,
+                                                        ram_gib=RAM_GIB, avail_ram_gib=30.0, mtp_keys=MTP_KEYS)
+        self.assertNotIn("--pool-cores", cfg["args"])
+        self.assertNotIn("--pool-cores", cfg[fork_profile.AUTO_KEY]["args"])
+
+    def test_a_pool_cores_list_already_there_is_the_persons(self):
+        cfg = gguf_cfg()
+        cfg["args"] += ["--pool-cores", "0-3"]
+        with mock.patch.object(fork_profile, "compute_pool_cores", return_value=POOL):
+            fork_profile.apply_qwen4_setup_config(cfg, model="UD-IQ4_XS", backend="cuda", vram_gib=8.0, local_engine=True,
+                                                  ram_gib=RAM_GIB, avail_ram_gib=30.0, mtp_keys=MTP_KEYS)
+        self.assertEqual(flag(cfg["args"], "--pool-cores"), "0-3")
+        self.assertNotIn("--pool-cores", cfg[fork_profile.AUTO_KEY]["args"])
+        cfg = gguf_cfg()
+        cfg["args"] += ["--pool-cores", "0-3"]
+        fork_profile.apply_qwen4_setup_config(cfg, model="UD-IQ4_XS", backend="cuda", vram_gib=8.0, local_engine=True,
+                                              ram_gib=RAM_GIB, avail_ram_gib=30.0, pool_cores=POOL, mtp_keys=MTP_KEYS)
+        self.assertEqual(flag(cfg["args"], "--pool-cores"), POOL)      # an explicit caller value (the person's) still wins
+
     def test_dflash2_with_a_checked_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             pack = write_pack(Path(tmp) / fork_profile.DFLASH2_DEFAULT_PACK_NAME, hidden=2048, taps=QWEN4_TAPS)
@@ -421,11 +467,29 @@ class SetupAgain(unittest.TestCase):
         self.assertEqual(again["env"]["STRATA_PREFILL_CPU_SHARE"], "0")
         self.assertEqual(again[fork_profile.AUTO_KEY]["env"]["STRATA_PREFILL_CPU_SHARE"], "0")
 
-    def test_config_from_before_the_marker_is_refreshed_too(self):
-        old = eight_gb_config(avail=31.0)
+    def test_a_full_unmarked_profile_is_the_persons_and_is_kept_on_the_signed_engine(self):
+        old = gguf_cfg()
+        old["exe"] = "component:strata-q4-lite"                       # a signed-engine config with all 11 values set by hand
+        old["env"] = dict(fork_profile.QWEN4_8GB_ENV)
+        manual = dict(old["env"])
+        self.assertEqual(set(manual), EXPECTED_11_ENV_KEYS)
+        self.path.write_text(json.dumps(old), encoding="utf-8")        # no AUTO_KEY: none of them is setup's
+        cfg = gguf_cfg()
+        cfg["exe"] = "component:strata-q4-lite"                       # a signed-engine re-setup: no overlay this run
+        again = self.write(cfg)
+        self.assertEqual(again["env"], manual)
+        self.assertNotIn(fork_profile.AUTO_KEY, again)
+
+    def test_one_changed_value_in_an_unmarked_profile_is_kept_over_the_new_overlay(self):
+        old = self.write(eight_gb_config(avail=31.0))
         old.pop(fork_profile.AUTO_KEY)
+        old["env"]["STRATA_L2_PF_MIB"] = "32"                         # the one value the person changed
+        manual = dict(old["env"])
         self.path.write_text(json.dumps(old), encoding="utf-8")
-        self.assertEqual(self.write(eight_gb_config(avail=10.0))["env"]["STRATA_PREFILL_CPU_SHARE"], "0")
+        again = self.write(eight_gb_config(avail=10.0))               # the overlay applies with its own 24 / 0 this run
+        self.assertEqual(again["env"], manual)
+        self.assertNotIn("STRATA_L2_PF_MIB", again[fork_profile.AUTO_KEY]["env"])       # not claimed as automatic for a later run
+        self.assertNotIn("STRATA_PREFILL_CPU_SHARE", again[fork_profile.AUTO_KEY]["env"])
 
     def test_the_persons_values_survive(self):
         first = self.write(eight_gb_config(avail=31.0))
@@ -438,7 +502,15 @@ class SetupAgain(unittest.TestCase):
         self.assertEqual(again["env"]["STRATA_DF2_MAX_DRAFTS"], "4")
         self.assertEqual(again["env"]["STRATA_PREFILL_CPU_SHARE"], "auto")
         self.assertEqual(flag(again["args"], "--prefill"), "4096")
-        self.assertEqual(again[fork_profile.AUTO_KEY]["env"]["STRATA_DF2_MAX_DRAFTS"], "5")
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", again[fork_profile.AUTO_KEY]["env"])   # the person's value, not this run's 5
+        self.assertNotIn("STRATA_PREFILL_CPU_SHARE", again[fork_profile.AUTO_KEY]["env"])
+
+    def test_a_hand_set_pool_cores_survives_a_run_again(self):
+        first = self.write(eight_gb_config(avail=31.0))
+        first["args"][first["args"].index("--pool-cores") + 1] = "0-3"               # edited by hand
+        self.path.write_text(json.dumps(first), encoding="utf-8")
+        again = self.write(eight_gb_config(avail=31.0))
+        self.assertEqual(flag(again["args"], "--pool-cores"), "0-3")
 
     def test_moving_to_the_signed_engine_drops_the_automatic_settings_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -533,7 +605,8 @@ class UpdateLocalEngine(unittest.TestCase):
 
     def test_a_failed_or_impossible_compile_is_not_reported_as_updated(self):
         self.stamp(version="local")
-        for kw in ({"build_error": RuntimeError("nvcc exited 1")}, {"missing": ["nvcc (NVIDIA CUDA toolkit)"]}):
+        for kw in ({"build_error": RuntimeError("nvcc exited 1")}, {"build_error": SystemExit("nvcc stopped the build")},
+                   {"missing": ["nvcc (NVIDIA CUDA toolkit)"]}):
             rc, _calls, out = self.update(ns(yes=False, build=True), **kw)
             self.assertNotIn("Strata is updated", out, kw)
             self.assertIn("not the engine named above", out, kw)
@@ -567,11 +640,13 @@ class DynamicPoolCores(unittest.TestCase):
                     (tdir / "thread_siblings_list").write_text(sibs + "\n", encoding="utf-8")
             self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=root, cpuinfo_path=root / "none"), POOL)
 
-    def test_symmetric_smt_and_non_smt_fallbacks(self):
+    def test_no_topology_means_no_guess(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing"
-            self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=missing, cpuinfo_path=missing, cpu_count_logical=16, cpu_count_physical=8), "2,4,6,8,10,12,14")
-            self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=missing, cpuinfo_path=missing, cpu_count_logical=4, cpu_count_physical=4), "1,2,3")
+            # A Windows laptop (no sysfs, no /proc/cpuinfo): 6 P-cores with SMT + 8 E-cores = 14 cores / 20 threads.
+            self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=missing, cpuinfo_path=missing, cpu_count_logical=20, cpu_count_physical=14), "")
+            self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=missing, cpuinfo_path=missing, cpu_count_logical=16, cpu_count_physical=8), "")
+            self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=missing, cpuinfo_path=missing, cpu_count_logical=4, cpu_count_physical=4), "")
 
 
 if __name__ == "__main__":

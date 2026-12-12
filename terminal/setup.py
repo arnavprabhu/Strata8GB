@@ -45,6 +45,7 @@ if sys.platform == "win32":
 
 import argparse
 import calendar
+import contextlib
 import ctypes
 import glob
 import hashlib
@@ -1133,8 +1134,33 @@ def warn(msg):
     event("warning", message=str(msg))
 
 
+class _RecoverableBuildError(Exception):
+    """A build step failed where setup can go on with the signed engine; recoverable_build() has kept the reason."""
+
+
+_RECOVERABLE_BUILD: list[str] | None = None     # set while a build setup may recover from runs (the automatic q4_lite compile)
+
+
+@contextlib.contextmanager
+def recoverable_build():
+    """Run a local build whose failure setup handles (the automatic q4_lite compile): fail() records the reason in the yielded
+    list and raises _RecoverableBuildError instead of stopping setup.  Outside this context every failure stops setup as before, so
+    an explicit --build stays a real error."""
+    global _RECOVERABLE_BUILD
+    previous = _RECOVERABLE_BUILD
+    errors: list[str] = []
+    _RECOVERABLE_BUILD = errors
+    try:
+        yield errors
+    finally:
+        _RECOVERABLE_BUILD = previous
+
+
 def fail(msg, hint=None, **detail):
     """Stop setup with exit code 1. ``detail``: machine fields of the --output jsonl error event (kind="no_space" with free_bytes / needed_bytes)."""
+    if _RECOVERABLE_BUILD is not None:                 # an automatic build fallback (/--update): setup goes on, the caller warns
+        _RECOVERABLE_BUILD.append(str(msg) + (f" ({hint})" if hint else ""))
+        raise _RecoverableBuildError(str(msg))
     say(f"\n  [X]  {msg}")
     if hint:
         say(f"       {hint}")
@@ -10342,10 +10368,28 @@ def fork_q4_lite_running() -> bool:
     return SHAPE_ENGINE.get("shape") == fork_profile.Q4_LITE_SHAPE and bool(exe) and Path(str(exe)).parent == fork_q4_lite_dir()
 
 
+def fork_q4_lite_try_build(gpu, hip: bool, cuda_tk=None, *, yes: bool = False) -> tuple[Path | None, str]:
+    """Compile q4_lite where setup can go on without it.  Returns (the engine folder, "") or (None, the reason it failed); a failure
+    inside recoverable_build() is recorded instead of stopping setup, so the caller can fall back to the signed engine (an explicit
+    --build never comes here: its failure still stops setup)."""
+    errors: list[str] = []
+    with recoverable_build() as errors:
+        try:
+            built = build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, yes)
+        except (Exception, SystemExit) as e:
+            if not errors:
+                errors.append(str(e) or "the compile did not finish")
+            built = None
+    if built is None:
+        return None, (errors[-1] if errors else "the compile did not finish")
+    return built, ""
+
+
 def fork_q4_lite_engine(a, gpu, hip: bool, cuda_tk=None) -> Path | None:
     """Strata8GB, step 4 of a Qwen4 model: the q4_lite engine folder compiled here (fork_profile.local_build_mode: --build for a GGUF build, or
     by itself for the 8 GB profile's build on an 8 GB NVIDIA card when the tools are already there), or None: the signed component, as upstream.
-    A .strata build always gets the signed component: its program, strata-q4-lite, is not built from this source."""
+    A .strata build always gets the signed component: its program, strata-q4-lite, is not built from this source.  The app's Control and
+    `strata launch` run in CONTROL mode and never take this path: they start the signed component, so they get no 8 GB overlay either."""
     mode = fork_profile.local_build_mode(a, gpu, build=SHAPE_ENGINE.get("build"), program=SHAPE_ENGINE.get("program"),
                                          gguf_builds=qwen4_family.GGUF_BUILDS, hip=hip, control=CONTROL)
     if mode is None:
@@ -10369,6 +10413,12 @@ def fork_q4_lite_engine(a, gpu, hip: bool, cuda_tk=None) -> Path | None:
                  "Install them and run this again, or run it with --build to have setup install them")
             return None
         say("  compiling the Strata8GB q4_lite engine for this 8 GB NVIDIA card (--use-upstream-prebuilt uses the ready-made engine instead)")
+        eng, why = fork_q4_lite_try_build(gpu, hip, cuda_tk, yes=getattr(a, "yes", False))
+        if eng is None:
+            warn(f"the Strata8GB q4_lite engine could not be compiled automatically ({why}): the signed ready-made engine package is used "
+                 "instead, without the Strata8GB engine changes and 8 GB settings. Fix the item above and run this again; "
+                 "--build shows the compile error and stops setup")
+        return eng
     return build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, getattr(a, "yes", False))
 
 
@@ -10416,10 +10466,9 @@ def fork_q4_lite_update(have: list, a) -> list:
             return [f"the Strata8GB q4_lite engine in {eng} was not compiled again: this PC lacks " + ", ".join(missing) +
                     f" (install them, or run {'START-HERE.bat' if WIN else './setup.sh'} --setup --build to have setup install them)"]
     say(f"  compiling the Strata8GB q4_lite engine again ({'--build' if getattr(a, 'build', False) else 'its source changed'}) ...")
-    try:
-        build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, None, False)
-    except (Exception, SystemExit) as e:
-        return [f"the Strata8GB q4_lite engine in {eng} could not be compiled again{'' if isinstance(e, SystemExit) else f' ({e})'}: the installed one still starts"]
+    built, why = fork_q4_lite_try_build(gpu, hip)
+    if built is None:
+        return [f"the Strata8GB q4_lite engine in {eng} could not be compiled again ({why}): the installed one still starts"]
     return []
 
 
