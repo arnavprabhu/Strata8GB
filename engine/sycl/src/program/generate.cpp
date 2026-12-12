@@ -52,6 +52,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/pinned.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/gpu_handles.hpp"
 #include "b60_layout_host.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
@@ -1189,21 +1190,35 @@ struct GpuStage {
     int dev = 0;
     int64_t lb = 0, le = 0;
     double pcie_frac = 0.0;
+    // Declared before wt/dense/head/cache/ver/sp so those tear down first, and
+    // streams declared before buffers/events so queues stay alive during sycl::free.
+    strata::core::GpuStream owned_stream;
+    strata::core::GpuStream owned_adapt_stream;
+    strata::core::DeviceBuffer<void> owned_arena;
+    strata::core::DeviceBuffer<void> owned_sbuf;
+    strata::core::DeviceBuffer<int32_t> owned_d_res;
+    strata::core::DeviceBuffer<int32_t> owned_mrope;
+    strata::core::GpuEvent owned_adapt_ev;
     strata::core::WeightTable wt;
     strata::core::NativeDense dense;
     strata::core::NativeHead head;
     strata::core::SessionState ss;
-    dpct::queue_ptr stream = &dpct::get_in_order_queue();
+    dpct::queue_ptr stream = nullptr;
     strata::core::ExpertCache cache;
     std::vector<std::pair<int32_t, int32_t>> profile;   ///< its layers' share of the profile, hottest first
     int32_t* d_res = nullptr;                            ///< the residency table on its device
     strata::core::Verifier ver;
     strata::core::Verifier ver_b;                        ///< --pipeline-windows: the odd windows' verifier
     strata::prefill::Prefill sp;
-    dpct::queue_ptr adapt_stream = &dpct::get_in_order_queue();
+    dpct::queue_ptr adapt_stream = nullptr;
     dpct::event_ptr adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+
+    ~GpuStage() noexcept {
+        owned_stream.sync();
+        owned_adapt_stream.sync();
+    }
 };
 
 // The RAM the process can still get (bytes; 0 = unknown).  Windows: the available physical memory (the Linux build reads
@@ -1675,16 +1690,21 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 double probe_pcie_h2d_gbps(std::string *samples = nullptr, bool pin_source = false) try {
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kBursts = 4;
+    strata::core::HostBuffer<void> h_pinned;
+    std::unique_ptr<void, decltype(&std::free)> h_pageable(nullptr, &std::free);
+    strata::core::DeviceBuffer<void> d_buf;
     void* h = nullptr;
     void* d = nullptr;
     // PR #1669: a pageable source made the copy engine fault on a layer split (VM_NOT_FOUND), so a split pins it. A single card keeps the
     // pageable source of 0.1.41: pinned reads 1.7x faster, which moves the default pcie_frac (A750 0.28 -> 0.47, 10% slower decode).
     if (DPCT_CHECK_ERROR(h = pin_source ? (void *)sycl::malloc_host(kBytes, dpct::get_in_order_queue()) : (void *)malloc(kBytes)) != 0 || h == nullptr) return -1.0;
+    if (pin_source) h_pinned.adopt(h, -1, &dpct::get_in_order_queue());
+    else h_pageable.reset(h);
     if (DPCT_CHECK_ERROR(d = (void *)sycl::malloc_device(
                              kBytes, dpct::get_in_order_queue())) != 0) {
-        if (pin_source) sycl::free(h, dpct::get_in_order_queue()); else free(h);
         return -1.0;
     }
+    d_buf.adopt(d, -1, &dpct::get_in_order_queue());
     std::memset(h, 0, kBytes);   // fault the pages in before timing
     dpct::get_in_order_queue().memcpy(
         d, h, kBytes).wait(); // warmup: context up, copy engine primed
@@ -1750,8 +1770,6 @@ double probe_pcie_h2d_gbps(std::string *samples = nullptr, bool pin_source = fal
     need to rewrite this code.
     */
     if (!ok)(void) 0;
-    sycl::free(d, dpct::get_in_order_queue());
-    if (pin_source) sycl::free(h, dpct::get_in_order_queue()); else free(h);
     return bw;
 }
 catch (sycl::exception const &exc) {
@@ -3181,6 +3199,7 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
+    strata::core::DeviceBuffer<void> arena_raii;
     void* arena = nullptr;
     /*
     DPCT1000: Error handling if-stmt was detected but could not be
@@ -3235,6 +3254,7 @@ int main(int argc, char **argv) try {
             (unsigned long long)(total_b >> 20));
         return 1;
     }
+    strata::core::adopt_guarded(arena_raii, arena, 0, &dpct::get_in_order_queue());
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();
@@ -3285,6 +3305,7 @@ int main(int argc, char **argv) try {
     strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+    strata::core::DeviceBuffer<int32_t> d_mrope_raii;
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
     if (o.vision) {
@@ -3294,8 +3315,12 @@ int main(int argc, char **argv) try {
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
         if (DPCT_CHECK_ERROR(
                 d_mrope = sycl::malloc_device<int32_t>(
-                    mrope_host.size(), dpct::get_in_order_queue())) != 0 ||
-            /*
+                    mrope_host.size(), dpct::get_in_order_queue())) != 0) {
+            std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
+            return 1;
+        }
+        d_mrope_raii.adopt(d_mrope, 0, &dpct::get_in_order_queue());
+        if (/*
             DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
             assuming in the original code the source host memory is pageable
             memory. If the memory is not pageable, call wait() on event return
@@ -3327,6 +3352,7 @@ int main(int argc, char **argv) try {
     }
 
     strata::core::SessionState ss;
+    strata::core::DeviceBuffer<void> sbuf_raii;
     void* sbuf = nullptr;   // allocated after the layer-split search, sized to CUDA0's own layer range (the carve)
     // **THE ENGINE RAN ON THE LEGACY DEFAULT STREAM, WHICH ON WDDM IS THE SLOW PATH.**  All four session
     // calls - `session_capture`, `session_replay`, `session_token` and `session_loop` - were handed `nullptr`,
@@ -3335,7 +3361,8 @@ int main(int argc, char **argv) try {
     // on 10,240 floats being indistinguishable, which is a fixed per-launch cost and not execution.
     // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
     // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
-    dpct::queue_ptr main_stream = &dpct::get_in_order_queue();
+    strata::core::GpuStream main_stream_raii;
+    dpct::queue_ptr main_stream = nullptr;
     /*
     DPCT1025: The SYCL queue is created ignoring the flag and priority
     options.
@@ -3345,6 +3372,7 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: cannot create the main stream\n");
         return 1;
     }
+    main_stream_raii.adopt(main_stream, 0);
     void* const main_cs = (void*) main_stream;
 
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
@@ -3356,6 +3384,7 @@ int main(int argc, char **argv) try {
                                  (uint64_t) g.n_head * g.head_dim +
                                  (uint64_t) 5 * g.n_head_kv * g.head_dim + 8;
     std::FILE* half_dump = nullptr;
+    strata::core::HostBuffer<float> half_stage_raii;
     float* half_stage = nullptr;
     if (!o.dump_halves.empty()) {
         half_dump = std::fopen(o.dump_halves.c_str(), "wb");
@@ -3374,6 +3403,7 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: cannot pin the half-dump staging buffer\n");
             return 1;
         }
+        half_stage_raii.adopt(half_stage, 0, &dpct::get_in_order_queue());
         ss.block.dump = half_stage;
     }
 
@@ -3392,6 +3422,8 @@ int main(int argc, char **argv) try {
     // three buffers are the only allocation.
     strata::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+    strata::core::DeviceBuffer<float> ple_emb_dev_raii;
+    strata::core::DeviceBuffer<float> ple_scratch_raii;
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
@@ -3538,12 +3570,16 @@ int main(int argc, char **argv) try {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // now allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (DPCT_CHECK_ERROR(ple_emb_dev = (float *)sycl::malloc_device(
+        const bool ok_ple =
+            DPCT_CHECK_ERROR(ple_emb_dev = (float *)sycl::malloc_device(
                                  (size_t)strata::kernels::NG_N_EMBD * 4,
-                                 dpct::get_in_order_queue())) != 0 ||
+                                 dpct::get_in_order_queue())) == 0 &&
             DPCT_CHECK_ERROR(ple_scratch = (float *)sycl::malloc_device(
                                  strata::core::ple_run_scratch_bytes(),
-                                 dpct::get_in_order_queue())) != 0) {
+                                 dpct::get_in_order_queue())) == 0;
+        ple_emb_dev_raii.adopt(ple_emb_dev, 0, &dpct::get_in_order_queue());
+        ple_scratch_raii.adopt(ple_scratch, 0, &dpct::get_in_order_queue());
+        if (!ok_ple) {
             std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
             return 1;
         }
@@ -3555,11 +3591,16 @@ int main(int argc, char **argv) try {
                      "  The tokens below are NOT this model's; this is only useful for A/B measurement.\n");
     }
 
+    strata::core::DeviceBuffer<float> d_parts_raii;
     float* d_parts = nullptr;
     if (DPCT_CHECK_ERROR(
             d_parts = (float *)sycl::malloc_device(
-                (size_t)K * g.n_embd * 4, dpct::get_in_order_queue())) != 0 ||
-        DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+                (size_t)K * g.n_embd * 4, dpct::get_in_order_queue())) != 0) {
+        std::fprintf(stderr, "strata generate: the parts buffer failed\n");
+        return 1;
+    }
+    d_parts_raii.adopt(d_parts, 0, &dpct::get_in_order_queue());
+    if (DPCT_CHECK_ERROR(dpct::get_in_order_queue()
                              .memset(d_parts, 0, (size_t)K * g.n_embd * 4)
                              .wait()) != 0) {
         std::fprintf(stderr, "strata generate: the parts buffer failed\n");
@@ -3682,6 +3723,8 @@ int main(int argc, char **argv) try {
     }
     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
     // head, made on its device before the host arena is mapped (as the drafter below, for the same WDDM reason)
+    // Declared before stages so pipeline queues outlive stages[0]->ver/ver_b which borrow them.
+    strata::core::GpuStream pl_stream_raii[2];
     std::vector<std::unique_ptr<GpuStage>> stages;
     // One stage's dense weights on its device (the caller has made it current): `trim` = only layers [lb, le).
     auto load_stage_weights = [&](GpuStage &st, int64_t lb, int64_t le,
@@ -3702,8 +3745,11 @@ int main(int argc, char **argv) try {
             skip_s = skip;
         }
         void* arena_s = nullptr;
-        if (DPCT_CHECK_ERROR(arena_s = (void *)strata::malloc_device_guarded(
-                                 pool_s, dpct::get_in_order_queue())) != 0 ||
+        const bool ok_arena_s =
+            DPCT_CHECK_ERROR(arena_s = (void *)strata::malloc_device_guarded(
+                                 pool_s, dpct::get_in_order_queue())) == 0;
+        strata::core::adopt_guarded(st.owned_arena, arena_s, st.dev, &dpct::get_in_order_queue());
+        if (!ok_arena_s ||
             !st.wt.load(o.pack, arena_s, pool_s, err,
                         skip_s.empty() ? nullptr : &skip_s)) {
             /*
@@ -3761,17 +3807,22 @@ int main(int argc, char **argv) try {
         DPCT1025: The SYCL queue is created ignoring the flag and priority
         options.
         */
-        if (DPCT_CHECK_ERROR(
-                st.stream = dpct::get_current_device().create_queue(true)) !=
-                0 ||
+        const bool ok_st_streams =
+            DPCT_CHECK_ERROR(
+                st.stream = dpct::get_current_device().create_queue(true)) ==
+                0 &&
             /*
             DPCT1025: The SYCL queue is created ignoring the flag and
             priority options.
             */
             DPCT_CHECK_ERROR(
                 st.adapt_stream =
-                    dpct::get_current_device().create_queue(true)) != 0 ||
-            DPCT_CHECK_ERROR(st.adapt_ev = new sycl::event()) != 0) {
+                    dpct::get_current_device().create_queue(true)) == 0 &&
+            DPCT_CHECK_ERROR(st.adapt_ev = new sycl::event()) == 0;
+        st.owned_stream.adopt(st.stream, st.dev);
+        st.owned_adapt_stream.adopt(st.adapt_stream, st.dev);
+        st.owned_adapt_ev.adopt(st.adapt_ev, st.dev);
+        if (!ok_st_streams) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: its streams failed\n", st.dev);
             return 1;
         }
@@ -3783,9 +3834,12 @@ int main(int argc, char **argv) try {
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
-            if (DPCT_CHECK_ERROR(
+            const bool ok_mrope_s =
+                DPCT_CHECK_ERROR(
                     st.mrope = sycl::malloc_device<int32_t>(
-                        mrope_host.size(), dpct::get_in_order_queue())) != 0 ||
+                        mrope_host.size(), dpct::get_in_order_queue())) == 0;
+            st.owned_mrope.adopt(st.mrope, st.dev, &dpct::get_in_order_queue());
+            if (!ok_mrope_s ||
                 /*
                 DPCT1114: cudaMemcpy is migrated to asynchronization
                 memcpy, assuming in the original code the source host memory is
@@ -4346,6 +4400,7 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
+        sbuf_raii.adopt(sbuf, 0, &dpct::get_in_order_queue());
         if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
@@ -4379,10 +4434,13 @@ int main(int argc, char **argv) try {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (DPCT_CHECK_ERROR(sbuf_s = (void *)sycl::malloc_device(
+        const bool ok_sbuf_s =
+            DPCT_CHECK_ERROR(sbuf_s = (void *)sycl::malloc_device(
                                  strata::core::session_bytes(g, o.max_context,
                                                              K, st.lb, st.le),
-                                 dpct::get_in_order_queue())) != 0 ||
+                                 dpct::get_in_order_queue())) == 0;
+        st.owned_sbuf.adopt(sbuf_s, st.dev, &dpct::get_in_order_queue());
+        if (!ok_sbuf_s ||
             strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss,
                                        st.lb, st.le) == 0) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
@@ -4426,6 +4484,7 @@ int main(int argc, char **argv) try {
             batch_mtp = false;
         }
     }
+    std::vector<strata::core::DeviceBuffer<void>> bslot_bufs;
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
@@ -4479,18 +4538,20 @@ int main(int argc, char **argv) try {
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
+                strata::core::DeviceBuffer<void> buf_raii;
                 void* buf = nullptr;
-                if (DPCT_CHECK_ERROR(buf = (void *)sycl::malloc_device(
-                                         bytes, dpct::get_in_order_queue())) !=
-                        0 ||
+                const bool ok_buf =
+                    DPCT_CHECK_ERROR(buf = (void *)sycl::malloc_device(
+                                         bytes, dpct::get_in_order_queue())) == 0;
+                buf_raii.adopt(buf, dev, &dpct::get_in_order_queue());
+                if (!ok_buf ||
                     strata::core::session_init(g, o.max_context, K, buf, *u, lo,
                                                hi) == 0) {
                     /*
                     DPCT1026: The call to cudaGetLastError was removed
                     because this functionality is redundant in SYCL.
                     */
-                    if (buf != nullptr)
-                        sycl::free(buf, dpct::get_in_order_queue());
+                    buf_raii.reset();
                     size_t fb = 0, tb = 0;
                     /*
                     DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
@@ -4506,6 +4567,7 @@ int main(int argc, char **argv) try {
                     break;
                 }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
+                bslot_bufs.push_back(std::move(buf_raii));
                 bslot_ss[k].push_back(std::move(u));
             }
             dpct::get_current_device().queues_wait_and_throw();
@@ -4638,6 +4700,7 @@ int main(int argc, char **argv) try {
         b60_layouts.prepare_single(wt,native_head,strata::kernels::cpu::expert_layout());
     }
     std::vector<float> logits((size_t) n_vocab);
+    strata::core::DeviceBuffer<float> d_logits_raii;
     float* d_logits = nullptr;
     if (DPCT_CHECK_ERROR(
             d_logits = (float *)sycl::malloc_device(
@@ -4651,6 +4714,7 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: the logits buffer failed%s\n", vram_free_note().c_str());
         return 1;
     }
+    d_logits_raii.adopt(d_logits, 0, &dpct::get_in_order_queue());
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
     for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && !early_remote) {
@@ -5342,7 +5406,9 @@ int main(int argc, char **argv) try {
             constexpr size_t kBatch = 64;
             const size_t blob_cap = (size_t) lay.max_blob;
             sycl::queue& q = dpct::get_in_order_queue();
-            uint8_t* pin = sycl::malloc_host<uint8_t>(2 * kBatch * blob_cap, q);
+            strata::core::HostBuffer<uint8_t> pin_raii;
+            pin_raii.adopt(sycl::malloc_host<uint8_t>(2 * kBatch * blob_cap, q), 0, &q);
+            uint8_t* pin = pin_raii.get();
             if (pin == nullptr) {
                 std::fprintf(stderr, "strata generate: the profile fill could not pin %zu MiB\n",
                              (2 * kBatch * blob_cap) >> 20);
@@ -5375,7 +5441,7 @@ int main(int argc, char **argv) try {
                 }
             }
             q.wait();
-            sycl::free(pin, q);
+            pin_raii.reset();
             if (!read_ok) {
                 std::fprintf(stderr, "strata generate: the profile fill could not read an expert from the GGUF\n");
                 return 1;
@@ -5484,6 +5550,7 @@ int main(int argc, char **argv) try {
     // SYCL port, plan item 2: the experts that did not fit VRAM, mirrored once in pinned host memory the GPU reads
     // over PCIe (--stream-experts has no host copy otherwise: each routed miss was an SSD read). The share of misses
     // the GPU takes is --pcie-frac; STRATA_MIRROR_MIB caps the mirror (default: MemAvailable less 4 GiB), 0 = off.
+    strata::core::DeviceBuffer<unsigned long long> mirror_table_d_raii;
     unsigned long long* mirror_table_d = nullptr;   // [n_layers][n_expert] device-readable mirror addresses (0 = none)
     int64_t unmirrored_misses = 0;
     if (o.stream_experts && srcp == &gguf_src && o.expert_cache > 0) {
@@ -5561,6 +5628,7 @@ int main(int argc, char **argv) try {
                         if (gguf_src.pinned(l, e))
                             tab[(size_t) (l * g.n_expert + e)] = (unsigned long long) gguf_src.device_alias(l, e);
                 mirror_table_d = sycl::malloc_device<unsigned long long>(tab.size(), dpct::get_in_order_queue());
+                mirror_table_d_raii.adopt(mirror_table_d, 0, &dpct::get_in_order_queue());
                 dpct::get_in_order_queue().memcpy(mirror_table_d, tab.data(), tab.size() * sizeof(unsigned long long)).wait();
             }
         }
@@ -5881,6 +5949,13 @@ int main(int argc, char **argv) try {
     // ---- R4.2c: THE HIT PATH.  Every one of these is required for `hits_ready()`, which is all-or-nothing on
     // purpose: a half-configured hit path would compute some experts twice and others not at all, and a token
     // built on that is wrong rather than refused.
+    strata::core::DeviceBuffer<void> hit_scratch_raii;
+    strata::core::DeviceBuffer<int32_t> d_hit_slot_raii;
+    strata::core::DeviceBuffer<int32_t> d_hit_dst_raii;
+    strata::core::DeviceBuffer<uint8_t> d_hit_q8_raii;
+    strata::core::DeviceBuffer<float> d_hit_q8_scale_raii;
+    strata::core::DeviceBuffer<float> d_hit_out_raii;
+    strata::core::GpuEvent hit_done_raii;
     void* hit_scratch = nullptr;
     int32_t* d_hit_slot = nullptr;
     int32_t* d_hit_dst = nullptr;
@@ -5889,16 +5964,17 @@ int main(int argc, char **argv) try {
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
         const uint64_t sb = strata::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, strata::kernels::cpu::FF);
-        if (DPCT_CHECK_ERROR(hit_scratch = (void *)sycl::malloc_device(
-                                 (size_t)sb, dpct::get_in_order_queue())) !=
-                0 ||
+        const bool ok_hit =
+            DPCT_CHECK_ERROR(hit_scratch = (void *)sycl::malloc_device(
+                                 (size_t)sb, dpct::get_in_order_queue())) ==
+                0 &&
             DPCT_CHECK_ERROR(d_hit_slot = sycl::malloc_device<int32_t>(
-                                 (size_t)K, dpct::get_in_order_queue())) != 0 ||
+                                 (size_t)K, dpct::get_in_order_queue())) == 0 &&
             DPCT_CHECK_ERROR(d_hit_dst = sycl::malloc_device<int32_t>(
-                                 (size_t)K, dpct::get_in_order_queue())) != 0 ||
+                                 (size_t)K, dpct::get_in_order_queue())) == 0 &&
             DPCT_CHECK_ERROR(d_hit_q8 = (uint8_t *)sycl::malloc_device(
                                  (size_t)(g.n_embd / 32) * 34,
-                                 dpct::get_in_order_queue())) != 0 ||
+                                 dpct::get_in_order_queue())) == 0 &&
             // R4.2h: the fp32 activation scales.  Without this the GPU's hits
             // use the block's fp16 `d` while the CPU's misses use
             // `ActQ::scale`, which is fp32 - a 4.761e-04 relative disagreement
@@ -5906,10 +5982,17 @@ int main(int argc, char **argv) try {
             // tokens.
             DPCT_CHECK_ERROR(d_hit_q8_scale = sycl::malloc_device<float>(
                                  (size_t)(g.n_embd / 32),
-                                 dpct::get_in_order_queue())) != 0 ||
+                                 dpct::get_in_order_queue())) == 0 &&
             DPCT_CHECK_ERROR(d_hit_out = (float *)sycl::malloc_device(
                                  (size_t)K * g.n_embd * 4,
-                                 dpct::get_in_order_queue())) != 0) {
+                                 dpct::get_in_order_queue())) == 0;
+        hit_scratch_raii.adopt(hit_scratch, 0, &dpct::get_in_order_queue());
+        d_hit_slot_raii.adopt(d_hit_slot, 0, &dpct::get_in_order_queue());
+        d_hit_dst_raii.adopt(d_hit_dst, 0, &dpct::get_in_order_queue());
+        d_hit_q8_raii.adopt(d_hit_q8, 0, &dpct::get_in_order_queue());
+        d_hit_q8_scale_raii.adopt(d_hit_q8_scale, 0, &dpct::get_in_order_queue());
+        d_hit_out_raii.adopt(d_hit_out, 0, &dpct::get_in_order_queue());
+        if (!ok_hit) {
             std::fprintf(stderr, "strata generate: the R4 hit path could not allocate its device buffers\n");
             return 1;
         }
@@ -5933,6 +6016,7 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: the hit path could not create its probe event\n");
             return 1;
         }
+        hit_done_raii.adopt(hit_done, 0);
         drive.d.hit_done = (void*) hit_done;
         drive.d.hit_poke = !o.no_hit_poke;
         drive.d.h_dst.resize((size_t) K);
@@ -6068,6 +6152,7 @@ int main(int argc, char **argv) try {
         return strata::core::lm_head_mix(wt, g, ss.block, stream, err) &&
                native_head.run(ss.block.mixed, d_logits, stream, err);
     };
+    strata::core::DeviceBuffer<float> d_emb_raii;
     float* d_emb = nullptr;
     if (DPCT_CHECK_ERROR(
             d_emb = (float *)sycl::malloc_device(
@@ -6075,16 +6160,19 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: the embedding buffer failed\n");
         return 1;
     }
+    d_emb_raii.adopt(d_emb, 0, &dpct::get_in_order_queue());
     // **`sample_tokens` TAKES DEVICE POINTERS.**  It is a kernel launch; `logits` and `out` are both read and
     // written on the device.  Passing `logits.data()` - the host vector - faults inside the kernel and the
     // error surfaces at the NEXT synchronising call, which here was the next token's `embed_row`, reporting an
     // illegal access on a weight plane.  Nothing in the parameter names said device.
+    strata::core::DeviceBuffer<int> d_next_raii;
     int* d_next = nullptr;
     if (DPCT_CHECK_ERROR(d_next = sycl::malloc_device<int>(
                              1, dpct::get_in_order_queue())) != 0) {
         std::fprintf(stderr, "strata generate: the sampler output buffer failed\n");
         return 1;
     }
+    d_next_raii.adopt(d_next, 0, &dpct::get_in_order_queue());
 
     // **`R` IS BOTH THE INPUT AND THE OUTPUT, SO THE NEW TOKEN'S EMBEDDING HAS TO REPLACE THE OLD RESIDUAL.**
     // At `pos == 0` that is `session_zero`, which is the reference's own initial condition - the embedding
@@ -6175,6 +6263,7 @@ int main(int argc, char **argv) try {
     // PINNED because `session_loop` enqueues a device-to-host copy into it after every layer and the transfer
     // would otherwise be staged through a pageable bounce buffer on the critical path.
     std::FILE* layer_dump = nullptr;
+    strata::core::HostBuffer<float> layer_stage_raii;
     float* layer_stage = nullptr;
     const size_t layer_floats = (size_t) (g.n_layers + 1) * (size_t) g.hc * (size_t) g.n_embd;
     if (!o.dump_layers.empty()) {
@@ -6194,6 +6283,7 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: cannot pin the layer-dump staging buffer\n");
             return 1;
         }
+        layer_stage_raii.adopt(layer_stage, 0, &dpct::get_in_order_queue());
     }
 
     // ---- prefill is the DECODE PATH ONE TOKEN AT A TIME, which `phase-2-correct-engine.md:12-13` says is
@@ -6370,7 +6460,6 @@ int main(int argc, char **argv) try {
         std::printf("  three sum slightly above it because each launch carries the driver's gap.\n");
         strata::core::session_graphs_free(gr);
         strata::core::doorbell_free(db);
-        sycl::free(d_next, dpct::get_in_order_queue());
         return 0;
     }
 
@@ -6536,6 +6625,8 @@ int main(int argc, char **argv) try {
             return 1;
         }
     };
+    strata::core::DeviceBuffer<int32_t> d_res_raii;
+    strata::core::DeviceBuffer<int32_t> d_hit_count_raii;
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
     strata::core::TokenHits thits;
@@ -6550,12 +6641,15 @@ int main(int argc, char **argv) try {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != strata::core::kNotResident) ++resident;
             }
-        if (DPCT_CHECK_ERROR(
+        const bool ok_res =
+            DPCT_CHECK_ERROR(
                 d_res = sycl::malloc_device<int32_t>(
-                    host_res.size(), dpct::get_in_order_queue())) != 0 ||
+                    host_res.size(), dpct::get_in_order_queue())) == 0 &&
             DPCT_CHECK_ERROR(d_hit_count = sycl::malloc_device<int32_t>(
-                                 1, dpct::get_in_order_queue())) != 0 ||
-            res_put(d_res) != 0) {
+                                 1, dpct::get_in_order_queue())) == 0;
+        d_res_raii.adopt(d_res, 0, &dpct::get_in_order_queue());
+        d_hit_count_raii.adopt(d_hit_count, 0, &dpct::get_in_order_queue());
+        if (!ok_res || res_put(d_res) != 0) {
             std::fprintf(stderr, "strata generate: the device residency table could not be staged\n");
             return 1;
         }
@@ -6588,10 +6682,12 @@ int main(int argc, char **argv) try {
         }
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
             const strata::core::OnDevice on(st->dev);
-            if (DPCT_CHECK_ERROR(
+            const bool ok_st_res =
+                DPCT_CHECK_ERROR(
                     st->d_res = sycl::malloc_device<int32_t>(
-                        host_res.size(), dpct::get_in_order_queue())) != 0 ||
-                res_put(st->d_res) != 0) {
+                        host_res.size(), dpct::get_in_order_queue())) == 0;
+            st->owned_d_res.adopt(st->d_res, st->dev, &dpct::get_in_order_queue());
+            if (!ok_st_res || res_put(st->d_res) != 0) {
                 std::fprintf(stderr, "strata generate: layer split: CUDA%d residency table failed\n", st->dev);
                 return 1;
             }
@@ -7729,24 +7825,30 @@ int main(int argc, char **argv) try {
         // neutral path (no upload, no buffer handed to the sampler).
         constexpr int kPenaltyWindowCap = 4096;
         constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap * (size_t) strata::kernels::kVerifyMaxT;
+        strata::core::DeviceBuffer<int32_t> d_hist_raii;
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-        if (const strata::core::OnDevice on_h(hist_dev);
-            DPCT_CHECK_ERROR(d_hist = sycl::malloc_device<int32_t>(
-                                 kHistSlots, dpct::get_in_order_queue())) !=
-            0) {
-            std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
-            return 1;
+        {
+            const strata::core::OnDevice on_h(hist_dev);
+            if (DPCT_CHECK_ERROR(d_hist = sycl::malloc_device<int32_t>(
+                                     kHistSlots, dpct::get_in_order_queue())) !=
+                0) {
+                std::fprintf(stderr, "strata serve: the penalty-history allocation failed\n");
+                return 1;
+            }
+            d_hist_raii.adopt(d_hist, hist_dev, &dpct::get_in_order_queue());
         }
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
+        strata::core::DeviceBuffer<int32_t> usage_dev_srv_raii;
         int32_t* usage_dev_srv = nullptr;
         vh.d_res = thits.d_res;
         // 0.1.44 --expert-profile-save under STRATA_VERIFY_NO_HOST (no adaptive tier, so no host-side counts): the device
         // plan counts every routed expert of the verify windows and the saved profile is ranked from those counts.
         if (mirror_table_d && !o.expert_profile_save.empty()) {
             usage_dev_srv = sycl::malloc_device<int32_t>((size_t) (g.n_layers * g.n_expert), dpct::get_in_order_queue());
+            usage_dev_srv_raii.adopt(usage_dev_srv, 0, &dpct::get_in_order_queue());
             dpct::get_in_order_queue().memset(usage_dev_srv, 0, (size_t) (g.n_layers * g.n_expert) * 4).wait();
         }
         if (mirror_table_d) strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_table_d, usage_dev_srv, (long long) (g.n_layers * g.n_expert));
@@ -7771,8 +7873,7 @@ int main(int argc, char **argv) try {
         const bool pipe = o.pipeline_windows > 0 && n_stages == 2 && !split_same && stages.size() == 1;
         strata::core::Verifier ver_b;
         SplitDrive split_drive_b;
-        dpct::queue_ptr pl_stream[2] = {&dpct::get_in_order_queue(),
-                                        &dpct::get_in_order_queue()};
+        dpct::queue_ptr pl_stream[2] = {nullptr, nullptr};
         if (pipe) {
             /*
             DPCT1025: The SYCL queue is created ignoring the flag and
@@ -7782,6 +7883,7 @@ int main(int argc, char **argv) try {
                 DPCT_CHECK_ERROR(
                     pl_stream[0] =
                         dpct::get_current_device().create_queue(true)) == 0;
+            pl_stream_raii[0].adopt(pl_stream[0], 0);
             {
                 const strata::core::OnDevice on(stages[0]->dev);
                 /*
@@ -7793,6 +7895,7 @@ int main(int argc, char **argv) try {
                     DPCT_CHECK_ERROR(
                         pl_stream[1] =
                             dpct::get_current_device().create_queue(true)) == 0;
+                pl_stream_raii[1].adopt(pl_stream[1], stages[0]->dev);
             }
             if (!ok_p) { std::fprintf(stderr, "strata serve: --pipeline-windows: stream creation failed\n"); return 1; }
             for (strata::core::Verifier* v : {&ver, &ver_b}) {
@@ -7808,10 +7911,12 @@ int main(int argc, char **argv) try {
                 // advance the state itself, the commit graph always does
             }
         }
+        std::vector<strata::core::HostBuffer<float>> hand_raii;
         if (n_stages > 1) {
             const size_t hb = (size_t) strata::kernels::kVerifyMaxT *
                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
+            hand_raii.reserve(hand.size());
             for (float*& h : hand) {
                 float* hh = nullptr;
                 /*
@@ -7828,8 +7933,18 @@ int main(int argc, char **argv) try {
                                          hb, dpct::get_in_order_queue())) !=
                         0 ||
                     DPCT_CHECK_ERROR(*(void **)&h = (float *)hh) != 0) {
+                    if (hh != nullptr) {
+                        strata::core::HostBuffer<float> tmp;
+                        tmp.adopt(hh, 0, &dpct::get_in_order_queue());
+                        hand_raii.push_back(std::move(tmp));
+                    }
                     std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
                     return 1;
+                }
+                {
+                    strata::core::HostBuffer<float> tmp;
+                    tmp.adopt(hh, 0, &dpct::get_in_order_queue());
+                    hand_raii.push_back(std::move(tmp));
                 }
                 std::memset(hh, 0, hb);
             }
@@ -7877,6 +7992,8 @@ int main(int argc, char **argv) try {
         }
         // --pipeline-windows: the odd windows' verifiers and their hand-off (initialized before `ver`, which stays the
         // watchdog's verifier), and the drafter's own row buffer, which either parity's rows are copied into
+        strata::core::HostBuffer<float> hand_b_raii;
+        strata::core::DeviceBuffer<float> pl_mtp_R_raii;
         float* pl_mtp_R = nullptr;
         if (pipe) {
             const size_t hb = (size_t) strata::kernels::kVerifyMaxT *
@@ -7895,9 +8012,11 @@ int main(int argc, char **argv) try {
             if (DPCT_CHECK_ERROR(hh = (float *)sycl::malloc_host(
                                      hb, dpct::get_in_order_queue())) != 0 ||
                 DPCT_CHECK_ERROR(*(void **)&hand_b = (float *)hh) != 0) {
+                hand_b_raii.adopt(hh, 0, &dpct::get_in_order_queue());
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
                 return 1;
             }
+            hand_b_raii.adopt(hh, 0, &dpct::get_in_order_queue());
             std::memset(hh, 0, hb);
             GpuStage& gs = *stages[0];
             ver_b.set_stage(0, split_at[0], nullptr, hand_b);
@@ -7924,6 +8043,7 @@ int main(int argc, char **argv) try {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the drafter's row buffer does not fit\n");
                     return 1;
                 }
+                pl_mtp_R_raii.adopt(pl_mtp_R, gs.dev, &dpct::get_in_order_queue());
             }
             {
                 // Verifier::init takes the CURRENT device, so the first card's second verifier is made while card 0
@@ -7976,16 +8096,7 @@ int main(int argc, char **argv) try {
                          o.draft_model.c_str(), df2.ms_capture, o.spec);
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes
-        auto free_slot_mtp_rows = [](float *p) {
-                                                 try {
-        if (p != nullptr) (void) DPCT_CHECK_ERROR(sycl::free(p, dpct::get_in_order_queue())); }
-        catch (sycl::exception const &exc) {
-          std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-                    << ", line:" << __LINE__ << std::endl;
-          std::exit(1);
-        }
-        };
-        std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
+        std::vector<strata::core::DeviceBuffer<float>> slot_mtp_rows;
         if (batch_mtp) {
             for (int b = 0; b < o.batch; ++b) {
                 float* r = nullptr;
@@ -7997,7 +8108,11 @@ int main(int argc, char **argv) try {
                                  b, vram_free_note().c_str());
                     return 1;
                 }
-                slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
+                {
+                    strata::core::DeviceBuffer<float> tmp;
+                    tmp.adopt(r, 0, &dpct::get_in_order_queue());
+                    slot_mtp_rows.push_back(std::move(tmp));
+                }
                 if (!slot_mtp[(size_t) b]->bind(wt, &native_head, r, err, &mtp)) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
@@ -8049,8 +8164,11 @@ int main(int argc, char **argv) try {
         // on a side stream while W runs, into the buffer of W's parity, and only W's speculative commit waits for it
         // (STRATA_PIPELINE_SNAP_OVERLAP=0: one buffer, copied on the critical path).
         const size_t pl_snap_bytes = pipe ? gdn_snapshot_bytes(ss) : 0;
+        strata::core::GpuStream pl_snap_stream_raii;
+        strata::core::DeviceBuffer<float> pl_snap2_raii[2];
+        strata::core::GpuEvent pl_snap_pre_raii[2], pl_snap_ev_raii[2];
         float* pl_snap2[2] = {nullptr, nullptr};
-        dpct::queue_ptr pl_snap_stream = &dpct::get_in_order_queue();
+        dpct::queue_ptr pl_snap_stream = nullptr;
         dpct::event_ptr pl_snap_pre[2] = {nullptr, nullptr},
                         pl_snap_ev[2] = {nullptr, nullptr};
         bool pl_snap_overlap = false;
@@ -8065,30 +8183,38 @@ int main(int argc, char **argv) try {
                 this functionality is redundant in SYCL.
                 */
                 pl_snap2[0] = nullptr;
-            } else if ([] { const char* v = pipe_dbg_env("STRATA_PIPELINE_SNAP_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }()) {
-                pl_snap_overlap =
-                    DPCT_CHECK_ERROR(
-                        pl_snap2[1] = (float *)sycl::malloc_device(
-                            pl_snap_bytes, dpct::get_in_order_queue())) == 0 &&
-                    /*
-                    DPCT1025: The SYCL queue is created ignoring the flag
-                    and priority options.
-                    */
-                    DPCT_CHECK_ERROR(
-                        pl_snap_stream =
-                            dpct::get_current_device().create_queue(true)) == 0;
-                for (int i = 0; i < 2 && pl_snap_overlap; ++i)
+            } else {
+                pl_snap2_raii[0].adopt(pl_snap2[0], 0, &dpct::get_in_order_queue());
+                if ([] { const char* v = pipe_dbg_env("STRATA_PIPELINE_SNAP_OVERLAP"); return v == nullptr || std::atoi(v) != 0; }()) {
                     pl_snap_overlap =
-                        DPCT_CHECK_ERROR(pl_snap_pre[i] = new sycl::event()) ==
-                            0 &&
-                        DPCT_CHECK_ERROR(pl_snap_ev[i] = new sycl::event()) ==
-                            0;
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does
-                not use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
-                if (!pl_snap_overlap) 0;
+                        DPCT_CHECK_ERROR(
+                            pl_snap2[1] = (float *)sycl::malloc_device(
+                                pl_snap_bytes, dpct::get_in_order_queue())) == 0 &&
+                        /*
+                        DPCT1025: The SYCL queue is created ignoring the flag
+                        and priority options.
+                        */
+                        DPCT_CHECK_ERROR(
+                            pl_snap_stream =
+                                dpct::get_current_device().create_queue(true)) == 0;
+                    pl_snap2_raii[1].adopt(pl_snap2[1], 0, &dpct::get_in_order_queue());
+                    pl_snap_stream_raii.adopt(pl_snap_stream, 0);
+                    for (int i = 0; i < 2 && pl_snap_overlap; ++i) {
+                        pl_snap_overlap =
+                            DPCT_CHECK_ERROR(pl_snap_pre[i] = new sycl::event()) ==
+                                0 &&
+                            DPCT_CHECK_ERROR(pl_snap_ev[i] = new sycl::event()) ==
+                                0;
+                        pl_snap_pre_raii[i].adopt(pl_snap_pre[i], 0);
+                        pl_snap_ev_raii[i].adopt(pl_snap_ev[i], 0);
+                    }
+                    /*
+                    DPCT1010: SYCL uses exceptions to report errors and does
+                    not use the error codes. The cudaGetLastError function call was
+                    replaced with 0. You need to rewrite this code.
+                    */
+                    if (!pl_snap_overlap) 0;
+                }
             }
         }
         if (pipe)
@@ -8100,6 +8226,7 @@ int main(int argc, char **argv) try {
         // stage-1 window waits until the drafter has read the rows of the same parity's previous window)
         strata::core::Verifier* PV[2][2] = {{&ver, &ver_b}, {pipe ? &stages[0]->ver : nullptr, pipe ? &stages[0]->ver_b : nullptr}};
         SplitDrive* PSD[2] = {&split_drive, &split_drive_b};
+        strata::core::GpuEvent pl_mtp_ev_raii[2];
         dpct::event_ptr pl_mtp_ev[2] = {nullptr, nullptr};
         bool pl_mtp_live[2] = {false, false};
         bool pl_prepared = false;
@@ -8128,12 +8255,16 @@ int main(int argc, char **argv) try {
             if (!mtp.prepare_prefill(e)) return false;
             if (o.pipeline_windows >= 2 && pl_snap2[0] != nullptr && !mtp.prepare_chain(e)) return false;
             const strata::core::OnDevice on(mtp.device());
-            for (dpct::event_ptr &ev : pl_mtp_ev)
-                if (ev == nullptr &&
-                    DPCT_CHECK_ERROR(ev = new sycl::event()) != 0) {
-                    e = "pipeline: event creation failed";
-                    return false;
+            for (int ei = 0; ei < 2; ++ei) {
+                dpct::event_ptr &ev = pl_mtp_ev[ei];
+                if (ev == nullptr) {
+                    if (DPCT_CHECK_ERROR(ev = new sycl::event()) != 0) {
+                        e = "pipeline: event creation failed";
+                        return false;
+                    }
+                    pl_mtp_ev_raii[ei].adopt(ev, mtp.device());
                 }
+            }
             pl_prepared = true;
             return true;
         }
@@ -8830,7 +8961,8 @@ int main(int argc, char **argv) try {
                 heat.assign(drive.d.usage.size(), 0.0);
         }
         Clock::time_point profile_saved_at = Clock::now();
-        dpct::queue_ptr adapt_stream = &dpct::get_in_order_queue();
+        strata::core::GpuStream adapt_stream_raii;
+        dpct::queue_ptr adapt_stream = nullptr;
         /*
         DPCT1025: The SYCL queue is created ignoring the flag and priority
         options.
@@ -8841,12 +8973,15 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
             return 1;
         }
+        adapt_stream_raii.adopt(adapt_stream, 0);
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
+        strata::core::GpuEvent adapt_ev_raii;
         dpct::event_ptr adapt_ev = nullptr;
         adapt_ev = new sycl::event();
+        adapt_ev_raii.adopt(adapt_ev, 0);
         // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
         auto res_upload = [&]() {
             try {
@@ -12013,17 +12148,22 @@ int main(int argc, char **argv) try {
                     B.made = true;
                 };
                 // events after all the work both stages' streams hold now, and whether they have passed
+                strata::core::GpuEvent fence_ev_raii[2], exch_ev_raii[2];
                 dpct::event_ptr fence_ev[2] = {nullptr, nullptr},
                                 exch_ev[2] = {nullptr, nullptr};
                 {
                     const strata::core::OnDevice on0(dev0);
                     fence_ev[0] = new sycl::event();
+                    fence_ev_raii[0].adopt(fence_ev[0], dev0);
                     exch_ev[0] = new sycl::event();
+                    exch_ev_raii[0].adopt(exch_ev[0], dev0);
                 }
                 {
                     const strata::core::OnDevice on1(stages[0]->dev);
                     fence_ev[1] = new sycl::event();
+                    fence_ev_raii[1].adopt(fence_ev[1], stages[0]->dev);
                     exch_ev[1] = new sycl::event();
+                    exch_ev_raii[1].adopt(exch_ev[1], stages[0]->dev);
                 }
                 auto stage_record = [&](dpct::event_ptr *ev) {
                     try {
@@ -13803,10 +13943,12 @@ int main(int argc, char **argv) try {
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
+        strata::core::DeviceBuffer<int32_t> usage_dev_raii;
         int32_t* usage_dev = nullptr;   // STRATA_USAGE_DUMP=PATH: the device plan counts every routed expert (measurement)
         const char* usage_dump = std::getenv("STRATA_USAGE_DUMP");
         if (mirror_table_d && usage_dump && *usage_dump) {
             usage_dev = sycl::malloc_device<int32_t>((size_t) (g.n_layers * g.n_expert), dpct::get_in_order_queue());
+            usage_dev_raii.adopt(usage_dev, 0, &dpct::get_in_order_queue());
             dpct::get_in_order_queue().memset(usage_dev, 0, (size_t) (g.n_layers * g.n_expert) * 4).wait();
         }
         if (mirror_table_d) strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_table_d, usage_dev, (long long) (g.n_layers * g.n_expert));
@@ -13859,24 +14001,29 @@ int main(int argc, char **argv) try {
         if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         int64_t swaps_total = 0;
         double ms_adapt = 0;
-        dpct::queue_ptr adapt_stream = &dpct::get_in_order_queue();
+        strata::core::GpuStream adapt_stream_raii;
+        dpct::queue_ptr adapt_stream = nullptr;
         /*
         DPCT1025: The SYCL queue is created ignoring the flag and priority
         options.
         */
-        if (!drive.d.usage.empty() &&
-            DPCT_CHECK_ERROR(
-                adapt_stream = dpct::get_current_device().create_queue(true)) !=
-                0) {
-            std::fprintf(stderr, "strata generate: cannot create the refill stream\n");
-            return 1;
+        if (!drive.d.usage.empty()) {
+            if (DPCT_CHECK_ERROR(
+                    adapt_stream = dpct::get_current_device().create_queue(true)) !=
+                    0) {
+                std::fprintf(stderr, "strata generate: cannot create the refill stream\n");
+                return 1;
+            }
+            adapt_stream_raii.adopt(adapt_stream, 0);
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
+        strata::core::GpuEvent adapt_ev_raii;
         dpct::event_ptr adapt_ev = nullptr;
         adapt_ev = new sycl::event();
+        adapt_ev_raii.adopt(adapt_ev, 0);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
         auto apply_pending = [&](bool wait) {
             try {
@@ -14419,13 +14566,13 @@ int main(int argc, char **argv) try {
     }
     if (layer_dump != nullptr) {
         std::fclose(layer_dump);
-        sycl::free(layer_stage, dpct::get_in_order_queue());
+        layer_stage_raii.reset();
         std::printf("%-24s %s (%lld layers + the input x %d streams x %lld per position)\n", "layers dumped",
                     o.dump_layers.c_str(), (long long) g.n_layers, (int) g.hc, (long long) g.n_embd);
     }
     if (half_dump != nullptr) {
         std::fclose(half_dump);
-        sycl::free(half_stage, dpct::get_in_order_queue());
+        half_stage_raii.reset();
         std::printf("%-24s %s (%lld layers x %llu per position)\n", "halves dumped", o.dump_halves.c_str(),
                     (long long) g.n_layers, (unsigned long long) half_stride);
     }
@@ -14597,12 +14744,6 @@ int main(int argc, char **argv) try {
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
-    sycl::free(d_next, dpct::get_in_order_queue());
-    sycl::free(d_logits, dpct::get_in_order_queue());
-    sycl::free(d_emb, dpct::get_in_order_queue());
-    sycl::free(d_parts, dpct::get_in_order_queue());
-    sycl::free(sbuf, dpct::get_in_order_queue());
-    sycl::free(arena, dpct::get_in_order_queue());
     return 0;
 }
 catch (sycl::exception const &exc) {

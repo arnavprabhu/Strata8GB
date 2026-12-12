@@ -217,51 +217,8 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 }
 
 MtpDrafter::~MtpDrafter() {
-    if (cs_) cs_->wait();
-    for (auto &e : prefill_exec_) if (e) delete (e);
-    for (auto &e : prefill_dev_exec_) if (e) delete (e);
-    if (pf_dev_) sycl::free(pf_dev_, dpct::get_in_order_queue());
-    if (dense4_) sycl::free(dense4_, dpct::get_in_order_queue());
-    for (auto &e : round_exec_) if (e) delete (e);
-    for (auto &e : step_exec_) if (e) delete (e);
-    for (auto &e : round_exec_c_) if (e) delete (e);
-    for (auto &e : step_exec_c_) if (e) delete (e);
-    if (cparams_) sycl::free(cparams_, dpct::get_in_order_queue());
-    if (cring_) sycl::free(cring_, dpct::get_in_order_queue());
-    if (dinv_) sycl::free(dinv_, dpct::get_in_order_queue());
-    if (cscratch_) sycl::free(cscratch_, dpct::get_in_order_queue());
-    if (h_cparams_) sycl::free(h_cparams_, dpct::get_in_order_queue());
-    if (h_chist_) sycl::free(h_chist_, dpct::get_in_order_queue());
-    if (cs_) dpct::get_current_device().destroy_queue(cs_);
-    if (side_) dpct::get_current_device().destroy_queue(side_);
-    if (sh_fork_) dpct::destroy_event(sh_fork_);
-    if (sh_join_) dpct::destroy_event(sh_join_);
-    if(owns_weights_&&dense_){
-      const strata::core::OnDevice on(device_);
-      for(const auto&t:tensors_)if(strata::kernels::b60_has_mtp_q8_cache(dense_+t.off))
-        strata::kernels::b60_release_mtp_q8_cache(dense_+t.off,device_,&dpct::get_in_order_queue());
-    }
-    if (owns_weights_ && dense_) sycl::free(dense_, dpct::get_in_order_queue());
-    if (owns_weights_ && experts_)
-        sycl::free(experts_, dpct::get_in_order_queue());
-    if (state_arena_) sycl::free(state_arena_, dpct::get_in_order_queue());
-    if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
-    if (head_logits_) sycl::free(head_logits_, dpct::get_in_order_queue());
-    if (owns_draft_head_ && dhead_) {
-      if(strata::kernels::b60_cached_weight(dhead_,24)){
-        const strata::core::OnDevice on(device_);
-        strata::kernels::b60_release_weight_cache(dhead_,24,device_,&dpct::get_in_order_queue());
-      }
-
-      strata::kernels::native_q6_k_unpack(dhead_);
-      sycl::free(dhead_, dpct::get_in_order_queue());
-    }
-    if (owns_draft_head_ && dvocab_)
-        sycl::free(dvocab_, dpct::get_in_order_queue());
-    if (ev_chain_) dpct::destroy_event(ev_chain_);
-    for (dpct::event_ptr e : ev_step_) if (e) dpct::destroy_event(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
-    for (void *h : hosts) if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
+    owned_.cs.sync();
+    owned_.side.sync();
 }
 
 const float* MtpDrafter::f32(const char* name) const {
@@ -307,6 +264,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     }
     dense4_ = (uint8_t*) strata::malloc_device_guarded((size_t) total, dpct::get_in_order_queue());   // SYCL port: cudaMalloc/cudaMemcpy
     if (dense4_ == nullptr) { err = "mtp: the Q4_0 projections do not fit"; return false; }
+    adopt_guarded(owned_.dense4, dense4_, device_, &dpct::get_in_order_queue());
     dpct::get_in_order_queue().memcpy(dense4_, host.data(), (size_t) total).wait();
     vram_ += total;
     std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
@@ -373,6 +331,8 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         }
         dense_ = shared->dense_;
         experts_ = shared->experts_;
+        owned_.dense.borrow(dense_, device_, &dpct::get_in_order_queue());
+        owned_.experts.borrow(experts_, device_, &dpct::get_in_order_queue());
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
@@ -405,7 +365,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         DPCT1000: Error handling if-stmt was detected but could not be
         rewritten.
         */
-        if (alloc != 0) {
+        if (alloc != 0 || dense_ == nullptr) {
             size_t free_bytes = 0, total_bytes = 0;
             /*
             DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
@@ -431,6 +391,16 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                              : "unknown");
             return false;
         }
+        owned_.dense.adopt(dense_, device_, &dpct::get_in_order_queue(), [this](void* vp) {
+            auto* p = static_cast<uint8_t*>(vp);
+            if (p != nullptr) {
+                const strata::core::OnDevice on(device_);
+                for (const auto& t : tensors_)
+                    if (strata::kernels::b60_has_mtp_q8_cache(p + t.off))
+                        strata::kernels::b60_release_mtp_q8_cache(p + t.off, device_, &dpct::get_in_order_queue());
+                strata::device_alloc_unregister(p);
+            }
+        });
         dpct::get_in_order_queue().memcpy(dense_, blob.data(), blob.size()).wait();
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
@@ -499,9 +469,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
         if (DPCT_CHECK_ERROR(experts_ = (uint8_t *)strata::malloc_device_guarded(
-                                 bytes, dpct::get_in_order_queue())) != 0) {
+                                 bytes, dpct::get_in_order_queue())) != 0 ||
+            experts_ == nullptr) {
             err = "mtp: the experts do not fit in VRAM"; return false;
         }
+        adopt_guarded(owned_.experts, experts_, device_, &dpct::get_in_order_queue());
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
@@ -568,9 +540,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
     if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
-                             sb, dpct::get_in_order_queue())) != 0) {
+                             sb, dpct::get_in_order_queue())) != 0 ||
+        state_arena_ == nullptr) {
         err = "mtp: the K/V state does not fit"; return false;
     }
+    adopt_guarded(owned_.state_arena, state_arena_, device_, &dpct::get_in_order_queue());
     if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
         std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
@@ -578,14 +552,17 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         DPCT1026: The call to cudaGetLastError was removed because this
         functionality is redundant in SYCL.
         */
-        sycl::free(state_arena_, dpct::get_in_order_queue());
+        owned_.state_arena.reset();
+        state_arena_ = nullptr;
         st_ = QsaState{};
         ring = -1;   // fully resident
         sb = qsa_state_bytes(g, max_cells, false, ring);
         if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
-                                 sb, dpct::get_in_order_queue())) != 0) {
+                                 sb, dpct::get_in_order_queue())) != 0 ||
+            state_arena_ == nullptr) {
             err = "mtp: the K/V state does not fit"; return false;
         }
+        adopt_guarded(owned_.state_arena, state_arena_, device_, &dpct::get_in_order_queue());
         if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
     }
     qsa_set_kv_int8(kv_int8_was);
@@ -608,6 +585,13 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
+    owned_.h_tok.adopt(h_tok_, device_, &dpct::get_in_order_queue());
+    owned_.h_step.adopt(h_step_, device_, &dpct::get_in_order_queue());
+    owned_.h_pos.adopt(h_pos_, device_, &dpct::get_in_order_queue());
+    owned_.h_row.adopt(h_row_, device_, &dpct::get_in_order_queue());
+    owned_.h_out.adopt(h_out_, device_, &dpct::get_in_order_queue());
+    owned_.h_prob.adopt(h_prob_, device_, &dpct::get_in_order_queue());
+    owned_.h_force.adopt(h_force_, device_, &dpct::get_in_order_queue());
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
@@ -647,9 +631,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     Bump count;
     carve(count);
     if (DPCT_CHECK_ERROR(arena_ = (void *)strata::malloc_device_guarded(
-                             count.used, dpct::get_in_order_queue())) != 0) {
+                             count.used, dpct::get_in_order_queue())) != 0 ||
+        arena_ == nullptr) {
         err = "mtp: buffers do not fit"; return false;
     }
+    adopt_guarded(owned_.arena, arena_, device_, &dpct::get_in_order_queue());
     strata::big_fill_zero(dpct::get_in_order_queue(), arena_, count.used);
     Bump real;
     real.base = (uint8_t*) arena_;
@@ -697,6 +683,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                                       true)) != 0) {
       err = "mtp: stream"; return false;
     }
+    owned_.cs.adopt(cs_, device_);
     /*
     DPCT1025: The SYCL queue is created ignoring the flag and priority
     options.
@@ -705,9 +692,15 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             side_ = dpct::get_current_device().create_queue(true)) != 0 ||
         DPCT_CHECK_ERROR(sh_fork_ = new sycl::event()) != 0 ||
         DPCT_CHECK_ERROR(sh_join_ = new sycl::event()) != 0) {
+        owned_.side.adopt(side_, device_);
+        owned_.sh_fork.adopt(sh_fork_, device_);
+        owned_.sh_join.adopt(sh_join_, device_);
         err = "mtp: streams";
         return false;
     }
+    owned_.side.adopt(side_, device_);
+    owned_.sh_fork.adopt(sh_fork_, device_);
+    owned_.sh_join.adopt(sh_join_, device_);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
@@ -807,11 +800,17 @@ bool MtpDrafter::setup_coupled(std::string& err) try {
     sycl::queue& q = dpct::get_in_order_queue();
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
     cparams_ = sycl::malloc_device<strata::kernels::SamplerParams>(1, q);
+    owned_.cparams.adopt(cparams_, device_, &q);
     cring_ = (int32_t*) sycl::malloc_device(ring, q);
+    owned_.cring.adopt(cring_, device_, &q);
     cscratch_ = sycl::malloc_device(scratch, q);
-    if (cparams_ == nullptr || cring_ == nullptr || cscratch_ == nullptr ||
-        !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
-        !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
+    owned_.cscratch.adopt(cscratch_, device_, &q);
+    const bool ok_map =
+        mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) &&
+        mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_);
+    owned_.h_cparams.adopt(h_cparams_, device_, &q);
+    owned_.h_chist.adopt(h_chist_, device_, &q);
+    if (cparams_ == nullptr || cring_ == nullptr || cscratch_ == nullptr || !ok_map) {
         err = "mtp: the coupled draft sampler's buffers do not fit";
         return false;
     }
@@ -824,6 +823,7 @@ bool MtpDrafter::setup_coupled(std::string& err) try {
         for (size_t i = 0; i < sub.size(); ++i)
             if (sub[i] >= 0 && sub[i] < n_vocab_ && inv[(size_t) sub[i]] < 0) inv[(size_t) sub[i]] = (int32_t) i;
         dinv_ = (int32_t*) sycl::malloc_device(inv.size() * sizeof(int32_t), q);
+        owned_.dinv.adopt(dinv_, device_, &q);
         if (dinv_ == nullptr) {
             err = "mtp: the coupled draft sampler's token map does not fit";
             return false;
@@ -919,12 +919,15 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head (--native)"; return false; }
-    if (head_logits_ == nullptr &&
-        DPCT_CHECK_ERROR(head_logits_ = sycl::malloc_device<float>(
-                             (size_t)max_t_ * (size_t)n_vocab_,
-                             dpct::get_in_order_queue())) != 0) {
-        err = "mtp: the draft logits do not fit";
-        return false;
+    if (head_logits_ == nullptr) {
+        if (DPCT_CHECK_ERROR(head_logits_ = sycl::malloc_device<float>(
+                                 (size_t)max_t_ * (size_t)n_vocab_,
+                                 dpct::get_in_order_queue())) != 0 ||
+            head_logits_ == nullptr) {
+            err = "mtp: the draft logits do not fit";
+            return false;
+        }
+        owned_.head_logits.adopt(head_logits_, device_, &dpct::get_in_order_queue());
     }
     if (shared != nullptr) {
         if (shared->head_ != head || shared->device_ != device_ ||
@@ -937,6 +940,8 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
         owns_draft_head_ = false;
+        owned_.dhead.borrow(dhead_, device_, &dpct::get_in_order_queue());
+        owned_.dvocab.borrow(dvocab_, device_, &dpct::get_in_order_queue());
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
@@ -944,12 +949,25 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            if (DPCT_CHECK_ERROR(dvocab_ = (int32_t *)sycl::malloc_device(
-                                     raw.size(), dpct::get_in_order_queue())) !=
-                    0 ||
-                DPCT_CHECK_ERROR(dhead_ = (uint8_t *)sycl::malloc_device(
-                                     (size_t)(n_dvocab_ * row_bytes),
-                                     dpct::get_in_order_queue())) != 0 ||
+            auto dhead_pre_free = [dev = device_](uint8_t* p) {
+                if (p != nullptr) {
+                    if (strata::kernels::b60_cached_weight(p, 24)) {
+                        const strata::core::OnDevice on(dev);
+                        strata::kernels::b60_release_weight_cache(p, 24, dev, &dpct::get_in_order_queue());
+                    }
+                    strata::kernels::native_q6_k_unpack(p);
+                }
+            };
+            const dpct::err0 dv_err = DPCT_CHECK_ERROR(dvocab_ = (int32_t *)sycl::malloc_device(
+                                           raw.size(), dpct::get_in_order_queue()));
+            owned_.dvocab.adopt(dvocab_, device_, &dpct::get_in_order_queue());
+            const dpct::err0 dh_err = dv_err == 0
+                ? DPCT_CHECK_ERROR(dhead_ = (uint8_t *)sycl::malloc_device(
+                                       (size_t)(n_dvocab_ * row_bytes),
+                                       dpct::get_in_order_queue()))
+                : dv_err;
+            owned_.dhead.adopt(dhead_, device_, &dpct::get_in_order_queue(), dhead_pre_free);
+            if (dv_err != 0 || dh_err != 0 ||
                 dvocab_ == nullptr || dhead_ == nullptr) {   // Level Zero returns null when the VRAM is full
                 err = "mtp: the draft head does not fit";
                 draft_head_hint(n_dvocab_, row_bytes);
@@ -964,8 +982,8 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
                 void* pd = strata::kernels::native_q6_k_planar_gather(head->weights(), (int) (row_bytes / 210) * 256, dvocab_,
                                                                       n_dvocab_, "MTP draft head");
                 if (pd != nullptr) {
-                    sycl::free(dhead_, dpct::get_in_order_queue());
-                    dhead_ = (uint8_t*) pd;
+                    owned_.dhead.adopt((uint8_t*) pd, device_, &dpct::get_in_order_queue(), dhead_pre_free);
+                    dhead_ = owned_.dhead.get();
                     planar_gathered = true;
                 }
             }
@@ -1435,7 +1453,9 @@ bool MtpDrafter::capture_prefill(int T, std::string &err) try {
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
-    return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+    const bool captured = finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
+    if (captured) owned_.prefill_exec[T].adopt(prefill_exec_[T], device_);
+    return captured;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -1449,7 +1469,9 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string &err) try {
         err = "mtp: begin capture"; return false;
     }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
-    return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+    const bool captured = finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
+    if (captured) owned_.prefill_dev_exec[T].adopt(prefill_dev_exec_[T], device_);
+    return captured;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -1500,7 +1522,9 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    const bool captured = finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    if (captured) (coupled ? owned_.round_exec_c[T] : owned_.round_exec[T]).adopt(exec, device_);
+    return captured;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -1533,7 +1557,9 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
-    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    const bool captured = finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    if (captured) (coupled ? owned_.step_exec_c[j] : owned_.step_exec[j]).adopt(exec, device_);
+    return captured;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -1555,15 +1581,17 @@ bool MtpDrafter::prepare_prefill(std::string &err) try {
     const OnDevice on_device(device_);
     const int64_t per_row = 1 + 4 + g_->n_head;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
-        if (pf_dev_) sycl::free(pf_dev_, dpct::get_in_order_queue());
+        owned_.pf_dev.reset();
         pf_dev_ = nullptr;
         pf_cap_ = 0;
         if (DPCT_CHECK_ERROR(pf_dev_ = sycl::malloc_device<int32_t>(
                                  (size_t)(max_t_ * per_row),
-                                 dpct::get_in_order_queue())) != 0) {
+                                 dpct::get_in_order_queue())) != 0 ||
+            pf_dev_ == nullptr) {
             err = "mtp prefill: the input records do not fit";
             return false;
         }
+        owned_.pf_dev.adopt(pf_dev_, device_, &dpct::get_in_order_queue());
         pf_cap_ = max_t_ * per_row;
     }
     for (int T = 1; T <= max_t_; ++T)
@@ -1604,15 +1632,17 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
-            if (pf_dev_) sycl::free(pf_dev_, dpct::get_in_order_queue());
+            owned_.pf_dev.reset();
             pf_dev_ = nullptr;
             pf_cap_ = 0;
             if (DPCT_CHECK_ERROR(pf_dev_ = sycl::malloc_device<int32_t>(
                                      (size_t)(n * per_row),
-                                     dpct::get_in_order_queue())) != 0) {
+                                     dpct::get_in_order_queue())) != 0 ||
+                pf_dev_ == nullptr) {
                 err = "mtp prefill: the input records do not fit";
                 return false;
             }
+            owned_.pf_dev.adopt(pf_dev_, device_, &dpct::get_in_order_queue());
             pf_cap_ = n * per_row;
         }
         std::vector<int32_t> rec((size_t) (n * per_row));
@@ -1997,16 +2027,22 @@ bool MtpDrafter::prepare_chain(std::string &err) try {
         if (!capture_round(T, false, err)) return false;
     for (int j = 1; j <= max_t_ - 2; ++j)
         if (!capture_step(j, false, err)) return false;
-    if (ev_chain_ == nullptr &&
-        DPCT_CHECK_ERROR(ev_chain_ = new sycl::event()) != 0) {
-        err = "mtp: event creation failed";
-        return false;
-    }
-    for (dpct::event_ptr &e : ev_step_)
-        if (e == nullptr && DPCT_CHECK_ERROR(e = new sycl::event()) != 0) {
+    if (ev_chain_ == nullptr) {
+        if (DPCT_CHECK_ERROR(ev_chain_ = new sycl::event()) != 0) {
             err = "mtp: event creation failed";
             return false;
         }
+        owned_.ev_chain.adopt(ev_chain_, device_);
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (ev_step_[i] == nullptr) {
+            if (DPCT_CHECK_ERROR(ev_step_[i] = new sycl::event()) != 0) {
+                err = "mtp: event creation failed";
+                return false;
+            }
+            owned_.ev_step[i].adopt(ev_step_[i], device_);
+        }
+    }
     return true;
 }
 catch (sycl::exception const &exc) {

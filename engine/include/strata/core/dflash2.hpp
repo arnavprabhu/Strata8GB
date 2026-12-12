@@ -16,6 +16,7 @@
 #pragma once
 #include <cstdlib>
 
+#include "strata/core/gpu_handles.hpp"
 #include "strata/core/session.hpp"
 
 #include <cuda_runtime.h>
@@ -198,6 +199,23 @@ private:
     void prof_free();
 
     int device_ = -1;
+    // Deterministic teardown order (C++ destroys members in reverse declaration order):
+    // ~Dflash2Drafter() syncs both cs and cs2 first; then exec/exec_tree -> events -> buffers -> streams are destroyed.
+    struct Owned {
+        GpuStream cs, cs2;
+        DeviceBuffer<uint8_t> blob, dhead, rb_q;
+        DeviceBuffer<int32_t> dvocab, rb_pos;
+        DeviceBuffer<float> logits, rb_d;
+        std::vector<DeviceBuffer<void>> dev_bufs;
+        HostBuffer<int8_t> h_logq;
+        HostBuffer<float> h_logd, dpend;
+        HostBuffer<int32_t> h_meta, h_out;
+        GpuEvent ev_fork, ev_join, ev_a, ev_b;
+        GpuEvent ev_hs[2];
+        GpuEvent ev_ctx[kMaxLayers];
+        GpuGraphExec exec[kRows + 1];
+        GpuGraphExec exec_tree[kRows + 1];
+    } owned_;
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
