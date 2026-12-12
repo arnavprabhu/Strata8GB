@@ -430,13 +430,13 @@ macro(strata_cpu_native_experts)
     target_link_libraries(pool_determinism PRIVATE strata_kernels_cpu)
     add_test(NAME pool_determinism COMMAND pool_determinism --reps 20)
     set_tests_properties(pool_determinism PROPERTIES TIMEOUT 900)
-    # 0.1.63: STRATA_POOL_DEP is on by default; =0 (the way back to the two-phase batch) is the same bits
-    add_test(NAME pool_determinism_dep_off COMMAND ${CMAKE_COMMAND} -E env STRATA_POOL_DEP=0 $<TARGET_FILE:pool_determinism> --reps 5)
-    set_tests_properties(pool_determinism_dep_off PROPERTIES TIMEOUT 900)
     add_executable(pool_tasks_test src/kernels/cpu/pool_tasks_test.cpp)
     target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
     set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
+    # 0.1.63: STRATA_POOL_DEP is on by default; =0 (the way back to the two-phase batch) is the same bits
+    add_test(NAME pool_tasks_test_dep_off COMMAND ${CMAKE_COMMAND} -E env STRATA_POOL_DEP=0 $<TARGET_FILE:pool_tasks_test>)
+    set_tests_properties(pool_tasks_test_dep_off PROPERTIES TIMEOUT 180)
     add_test(NAME router_dot_parity COMMAND router_dot_parity)
     add_test(NAME router_dot_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:router_dot_parity>)
   endif()
@@ -616,6 +616,7 @@ if(STRATA_BUILD_TESTS)
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)
   add_test(NAME pool_stress COMMAND pool_stress 20)
+  set_tests_properties(pool_stress PROPERTIES SKIP_RETURN_CODE 77)   # no AVX-512: skipped
 
   # #795: nothing an AVX2-only CPU can reach may hold AVX-512 / AVX-VNNI-class instructions.  (1) the linked test binary
   # (every CPU kernel file plus ggml-cpu; on Linux, the kernel library) is disassembled and any function with such instructions must be a kernel of

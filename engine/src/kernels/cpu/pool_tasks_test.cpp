@@ -44,6 +44,21 @@ static void unset_env(const char* k) {
 #endif
 }
 
+struct ScopedEnv {
+    const char* key;
+    bool had;
+    std::string val;
+    explicit ScopedEnv(const char* k) : key(k) {
+        const char* cur = std::getenv(k);
+        had = cur != nullptr;
+        if (had) val = cur;
+    }
+    ~ScopedEnv() {
+        if (had) put_env(key, val.c_str());
+        else unset_env(key);
+    }
+};
+
 int main(int argc, char** argv) {
     if (argc != 1 && argc != 4) return 2;
     // its activation quantiser is the AVX one at least (act_quant_any): a CPU without AVX (Westmere) would stop on an illegal instruction
@@ -116,6 +131,33 @@ int main(int argc, char** argv) {
                     ++checks;
                 }
             }
+        { // Cross-mode parity: STRATA_POOL_DEP=0 (two-phase) and STRATA_POOL_DEP=1 (single-batch) match ref bit for bit.
+            ScopedEnv saved_dep("STRATA_POOL_DEP");
+            for (const char* dep_val : {"0", "1"}) {
+                put_env("STRATA_POOL_DEP", dep_val);
+                for (bool host : {false, true}) {
+                    cpu::ExpertPool pool(3, false, host, cpu::PoolAffinity::All, 0);
+                    std::fill(out.begin(), out.end(), 0.0f);
+                    for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                        std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                    pool.run_split_multi_native(f, jobs.data(), n);
+                    if (dep_val[0] == '0') {
+                        if (!(pool.ms_multi_down > 0.0)) {
+                            std::fprintf(stderr, "dep=0 did not take two-phase path n=%d host=%d\n", n, host);
+                            return 1;
+                        }
+                    } else if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
+                        std::fprintf(stderr, "dep=1 reverted to two-phase path n=%d host=%d\n", n, host);
+                        return 1;
+                    }
+                    if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "dep=%s mismatch n=%d workers=3 host=%d\n", dep_val, n, host);
+                        return 1;
+                    }
+                    ++checks;
+                }
+            }
+        }
         // STRATA_L3_PF's static row slices, alone and with a prefetch still reading when the batch is published
         // (the batch stops it), give the reference bits
         {
@@ -266,6 +308,7 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0},
             {GGML_TYPE_Q4_0, GGML_TYPE_Q2_0},
         };
+        ScopedEnv saved_dep("STRATA_POOL_DEP");
         put_env("STRATA_NUMA_POOL", "0");
         for (const auto& [gu_type, d_type] : q2_pairs) {
             cpu::NativeFmt qf;
@@ -334,7 +377,6 @@ int main(int argc, char** argv) {
                     }
             }
         }
-        unset_env("STRATA_POOL_DEP");
         unset_env("STRATA_NUMA_POOL");
     }
 #if defined(__linux__)
