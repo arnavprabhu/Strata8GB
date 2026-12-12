@@ -93,6 +93,7 @@ struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
     uint32_t jobs = 0;     // SYCL port trace: jobs issued, and when it was issued / first submitted / last completed
     double t_issue = 0, t_first = 0, t_last = 0;
+    bool cancelled = false;
 };
 bool ple_trace() {
     static const bool v = std::getenv("STRATA_PLE_TRACE") != nullptr;
@@ -115,7 +116,8 @@ struct PleReader::Impl {
     std::vector<uint32_t> free_slots;
     std::vector<Job> inflight;            // indexed by slot
     std::vector<Completion> delayed;      // completed but held back by fault injection
-    std::deque<Job> queue;                // not yet submitted
+    std::deque<Job> urgent_queue;         // not yet submitted (high priority)
+    std::deque<Job> prefetch_queue;       // not yet submitted (low priority)
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
@@ -139,13 +141,24 @@ struct PleReader::Impl {
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
+    bool has_queued() const { return !urgent_queue.empty() || !prefetch_queue.empty(); }
+
+    void decrement_ticket(uint32_t ticket_id) {
+        auto it = tickets.find(ticket_id);
+        if (it == tickets.end()) return;
+        if (it->second.pending > 0) --it->second.pending;
+        if (it->second.cancelled && it->second.pending == 0) tickets.erase(it);
+    }
 
     void cancel_queued() {
-        for (const Job& job : queue) {
-            auto it = tickets.find(job.ticket);
-            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-        }
-        queue.clear();
+        auto drain_q = [&](std::deque<Job>& q) {
+            for (const Job& job : q) {
+                if (!job.keepalive) decrement_ticket(job.ticket);
+            }
+            q.clear();
+        };
+        drain_q(urgent_queue);
+        drain_q(prefetch_queue);
     }
 
     void record_latency(double us) {
@@ -155,11 +168,12 @@ struct PleReader::Impl {
     }
 
     bool pump() {
-        while (!queue.empty() && !free_slots.empty()) {
+        while (has_queued() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
-            inflight[s] = std::move(queue.front());
-            queue.pop_front();
+            std::deque<Job>& src_q = !urgent_queue.empty() ? urgent_queue : prefetch_queue;
+            inflight[s] = std::move(src_q.front());
+            src_q.pop_front();
             Job& j = inflight[s];
             j.issued_us = now_us();
             if (ple_trace()) {
@@ -175,8 +189,7 @@ struct PleReader::Impl {
                     continue;
                 }
                 j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                decrement_ticket(j.ticket);
                 free_slots.push_back(s);
                 cancel_queued();
                 return false;
@@ -207,7 +220,7 @@ struct PleReader::Impl {
         j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
         j.length = PAGE;
         j.keepalive = true;
-        queue.push_back(std::move(j));
+        prefetch_queue.push_back(std::move(j));
     }
 
     bool finish(const Completion& c) {
@@ -233,8 +246,7 @@ struct PleReader::Impl {
             error = "PleReader: a table read failed";
             cancel_queued();
             j.uses.clear();
-            auto it = tickets.find(j.ticket);
-            if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+            decrement_ticket(j.ticket);
             free_slots.push_back(s);
             return false;
         }
@@ -247,19 +259,22 @@ struct PleReader::Impl {
                 error = "PleReader: short read inside the table";
                 cancel_queued();
                 j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                decrement_ticket(j.ticket);
                 free_slots.push_back(s);
                 return false;
             }
         }
+        auto it = tickets.find(j.ticket);
+        const bool cancelled = (it == tickets.end() || it->second.cancelled);
         for (const Use& u : j.uses) {
-            std::memcpy(u.dst, buf + u.in_page, row_bytes);
+            if (!cancelled) std::memcpy(u.dst, buf + u.in_page, row_bytes);
             cache.insert(u.row, buf + u.in_page);
         }
-        auto it = tickets.find(j.ticket);
-        if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
-        if (ple_trace() && it != tickets.end()) it->second.t_last = now_us();
+        if (it != tickets.end()) {
+            if (it->second.pending > 0) --it->second.pending;
+            if (ple_trace()) it->second.t_last = now_us();
+            if (it->second.cancelled && it->second.pending == 0) tickets.erase(it);
+        }
         j.uses.clear();
         free_slots.push_back(s);
         return error.empty() ? pump() : true;
@@ -315,7 +330,7 @@ struct PleReader::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
-            while (!(stop || !queue.empty() || busy())) {
+            while (!(stop || has_queued() || busy())) {
                 const double now = now_us();
                 const double due = keepalive_due(now);
                 if (due < 0) cv_work.wait(lk);
@@ -399,7 +414,8 @@ void PleReader::close() {
         {
             std::lock_guard<std::mutex> lk(m.mu);
             m.stop = true;
-            m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
+            m.urgent_queue.clear();                // unsubmitted work is dropped; in-flight reads still drain
+            m.prefetch_queue.clear();
         }
         m.cv_work.notify_all();
         m.file.wake();
@@ -419,7 +435,8 @@ void PleReader::close() {
     m.file.close();
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
-    m.queue.clear();
+    m.urgent_queue.clear();
+    m.prefetch_queue.clear();
     m.tickets.clear();
     m.delayed.clear();
     m.inflight.clear();
@@ -434,7 +451,7 @@ void PleReader::close() {
 bool PleReader::is_open() const { return impl_->file.is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
-PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio) {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();
@@ -491,7 +508,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     ts.jobs = ts.pending;
     ts.t_issue = now_us();
     const bool has_jobs = ts.pending > 0;
-    for (Job& j : jobs) m.queue.push_back(std::move(j));
+    std::deque<Job>& dst_q = (prio == Priority::Urgent) ? m.urgent_queue : m.prefetch_queue;
+    for (Job& j : jobs) dst_q.push_back(std::move(j));
     if (m.threaded) {
         lk.unlock();
         if (has_jobs) {
@@ -506,6 +524,30 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     return Ticket{id};
 }
 
+void PleReader::cancel(Ticket t) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    auto it = m.tickets.find(t.id);
+    if (it == m.tickets.end() || it->second.cancelled) return;
+    it->second.cancelled = true;
+    auto drop_from = [&](std::deque<Job>& q) {
+        auto new_end = std::remove_if(q.begin(), q.end(), [&](const Job& j) {
+            return !j.keepalive && j.ticket == t.id;
+        });
+        const uint32_t removed = (uint32_t) std::distance(new_end, q.end());
+        q.erase(new_end, q.end());
+        return removed;
+    };
+    const uint32_t dropped = drop_from(m.urgent_queue) + drop_from(m.prefetch_queue);
+    if (it->second.pending > dropped) {
+        it->second.pending -= dropped;
+    } else {
+        it->second.pending = 0;
+        m.tickets.erase(it);
+    }
+}
+
 bool PleReader::collect(Ticket t, std::string& err) {
     Impl& m = *impl_;
     const double start = now_us();
@@ -513,12 +555,14 @@ bool PleReader::collect(Ticket t, std::string& err) {
         std::unique_lock<std::mutex> lk(m.mu);
         auto it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
+        if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
         m.cv_done.wait(lk, [&] {
             const auto current = m.tickets.find(t.id);
-            return current == m.tickets.end() || current->second.pending == 0;
+            return current == m.tickets.end() || current->second.cancelled || current->second.pending == 0;
         });
         it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
+        if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
         if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
         m.stats.wait_us += now_us() - start;
         if (ple_trace() && it->second.jobs > 0 && it->second.jobs < 200) {
@@ -533,11 +577,13 @@ bool PleReader::collect(Ticket t, std::string& err) {
     }
     auto it = m.tickets.find(t.id);
     if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
+    if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
     while (it->second.pending > 0) {
         const bool drained = m.drain(-1);
         if (!drained && m.error.empty()) m.error = "PleReader: read failed";
         it = m.tickets.find(t.id);
         if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
+        if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
     }
     if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
     m.stats.wait_us += now_us() - start;
