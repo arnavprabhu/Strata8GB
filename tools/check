@@ -3,7 +3,9 @@
 
 Runs, each in its own step with its own timeout, in a scratch folder (build trees, temp files, logs):
 
-  cmake-cpu       CMake preset `cpu-check` (engine/CMakePresets.json): configure, build, CTest. No GPU, no model, no network.
+  cmake-cpu       CMake preset `cpu-check-native` (engine/CMakePresets.json): configure, build, CTest (with vendored native expert oracle). No GPU, no model, no network.
+  cmake-cuda      CMake preset `cuda-test` (when `nvcc` is on PATH): configure, build all CUDA tests, run `host-guard` checks (or all tests when an NVIDIA GPU is present).
+  cmake-hip       CMake preset `hip-test` (when `hipcc` is on PATH): configure, build all HIP tests, run `host-guard` checks (or all tests when an AMD GPU is present).
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
   py-serve        pytest terminal/serve/
   py-tools        pytest terminal/tools/test_*.py
@@ -47,8 +49,9 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
-            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-cuda": 3600, "cmake-hip": 3600, "py-tests": 3600, "py-serve": 1800,
+            "py-tools": 1200, "py-optional": 900, "host-typecheck": 600, "host-test": 1800, "host-build": 600,
+            "snapshot": 900, "docs": 300, "app-gate": 900}
 STEPS = list(TIMEOUTS)
 
 
@@ -237,6 +240,37 @@ def finish(res, rc, timed_out, log):
 
 # ---------------------------------------------------------------------------------------------------------- steps
 
+def has_cuda_gpu():
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return False
+    try:
+        r = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and any(line.strip().startswith("GPU ") for line in r.stdout.splitlines())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def has_hip_gpu():
+    rocminfo = shutil.which("rocminfo")
+    if rocminfo:
+        try:
+            r = subprocess.run([rocminfo], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and re.search(r"Device Type:\s+GPU\b", r.stdout):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    rocm_smi = shutil.which("rocm-smi")
+    if rocm_smi:
+        try:
+            r = subprocess.run([rocm_smi, "--showid"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0 and re.search(r"GPU\[\d+\]", r.stdout):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
 def step_cmake(ctx):
     r = Result("cmake-cpu")
     cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
@@ -244,7 +278,7 @@ def step_cmake(ctx):
         r.reason = "cmake is not installed"
         return r
     if not ninja:
-        r.reason = "ninja is not installed (the cpu-check preset uses the Ninja generator)"
+        r.reason = "ninja is not installed (the cpu-check-native preset uses the Ninja generator)"
         return r
     env = ctx.scratch.env()
     if WIN:
@@ -255,11 +289,11 @@ def step_cmake(ctx):
     elif not any(shutil.which(c) for c in ("c++", "g++", "clang++")):
         r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
         return r
-    build = ctx.scratch.path("build-cpu-check")
+    build = ctx.scratch.path("build-cpu-check-native")
     log = ctx.scratch.path("cmake-cpu.log")
     t = ctx.timeout("cmake-cpu")
     t0 = time.time()
-    for label, cmd in (("configure", [cmake, "--preset", "cpu-check", "-B", build]),
+    for label, cmd in (("configure", [cmake, "--preset", "cpu-check-native", "-B", build]),
                        ("build", [cmake, "--build", build, "--parallel", str(ctx.jobs)])):
         rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
         if rc is None or rc != 0:
@@ -282,6 +316,66 @@ def step_cmake(ctx):
             r.reason = line.split("-- ", 1)[-1].strip()
             break
     return finish(r, rc, False, log)
+
+
+def step_cmake_gpu(name, preset, toolkit, toolkit_label, gpu_detect):
+    def run(ctx):
+        r = Result(name)
+        if not shutil.which(toolkit):
+            r.reason = "%s is not installed (%s toolkit not on PATH)" % (toolkit, toolkit_label)
+            return r
+        cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
+        if not cmake:
+            r.reason = "cmake is not installed"
+            return r
+        if not ninja:
+            r.reason = "ninja is not installed (the %s preset uses the Ninja generator)" % preset
+            return r
+        env = ctx.scratch.env()
+        if WIN:
+            env, why = msvc_env(env)
+            if why:
+                r.reason = why
+                return r
+        elif not any(shutil.which(c) for c in ("c++", "g++", "clang++")):
+            r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
+            return r
+        build = ctx.scratch.path("build-" + preset)
+        log = ctx.scratch.path(name + ".log")
+        t = ctx.timeout(name)
+        t0 = time.time()
+        for label, cmd in (("configure", [cmake, "--preset", preset, "-B", build]),
+                           ("build", [cmake, "--build", build, "--parallel", str(ctx.jobs)])):
+            rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
+            if rc is None or rc != 0:
+                r.seconds = time.time() - t0
+                r.failures.append("cmake " + label + (" (timed out)" if rc is None else ""))
+                r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
+                return finish(r, rc if rc is not None else 1, rc is None, log)
+        junit = ctx.scratch.path(name + ".xml")
+        gpu_present = gpu_detect()
+        ctest_cmd = [shutil.which("ctest"), "--test-dir", build, "--output-on-failure",
+                     "--parallel", str(min(ctx.jobs, 8)), "--timeout", "300",
+                     "--no-tests=error", "--output-junit", junit]
+        if not gpu_present:
+            ctest_cmd.extend(["-L", "^host-guard$"])
+        rc, _ = run_cmd(ctest_cmd, ROOT, env, max(30, t - (time.time() - t0)), log)
+        r.seconds = time.time() - t0
+        if rc is None:
+            return finish(r, 1, True, log)
+        if not parse_junit(junit, r):
+            r.failures.append("ctest wrote no result file")
+            return finish(r, 1, False, log)
+        summary = ""
+        with open(log, "rb") as f:
+            for line in f.read().decode("utf-8", "replace").splitlines():
+                if "strata tests:" in line:
+                    summary = line.split("-- ", 1)[-1].strip()
+                    break
+        mode = "all tests (GPU detected)" if gpu_present else "host-guard tests only (no GPU detected)"
+        r.reason = "%s; %s" % (summary, mode) if summary else mode
+        return finish(r, rc, False, log)
+    return run
 
 
 def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
@@ -450,6 +544,8 @@ def step_app_gate(ctx):
 STEP_FUNCS = {
     "app-gate": step_app_gate,
     "cmake-cpu": step_cmake,
+    "cmake-cuda": step_cmake_gpu("cmake-cuda", "cuda-test", "nvcc", "CUDA", has_cuda_gpu),
+    "cmake-hip": step_cmake_gpu("cmake-hip", "hip-test", "hipcc", "ROCm HIP", has_hip_gpu),
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),
