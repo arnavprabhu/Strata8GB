@@ -1,11 +1,11 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile } from '../server/visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -413,5 +413,260 @@ test('headless CDP visual browser intercepts and blocks HTTP 302 redirects to fo
     await new Promise(r => redirectServer.close(r));
     await new Promise(r => hostServer.close(r));
     await new Promise(r => canaryServer.close(r));
+  }
+});
+
+test('writeWorkspaceHtmlFile enforces canonical containment, no-follow symlinks, HTML extensions, and blocked folders', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, 'workspace');
+  const outside = join(dir, 'outside');
+  const nested = join(workspace, 'nested');
+  const blockedDir = join(workspace, 'secret');
+  const htmlDir = join(workspace, 'subdir.html');
+  mkdirSync(nested, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(htmlDir, { recursive: true });
+
+  const outsideExisting = join(outside, 'existing.html');
+  writeFileSync(outsideExisting, 'ORIGINAL_OUTSIDE', 'utf8');
+  const insideReal = join(workspace, 'real.html');
+  writeFileSync(insideReal, 'ORIGINAL_INSIDE', 'utf8');
+
+  const dirEscapeTarget = join(outside, 'canary.html');
+  const fileEscapeTarget = join(outside, 'direct-canary.txt');
+  let symlinksCreated = true;
+  try {
+    symlinkSync(outside, join(workspace, 'link-out'));
+    symlinkSync(outsideExisting, join(workspace, 'existing-link.html'));
+    symlinkSync(fileEscapeTarget, join(workspace, 'file-link.html'));
+    symlinkSync(insideReal, join(workspace, 'inside-link.html'));
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksCreated = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const payload = '<!doctype html><html><body><h1>Updated</h1></body></html>';
+
+  // Non-HTML extensions rejected
+  for (const badName of ['notes.txt', 'script.js', 'index.html.txt', '.html', 'nested/data.json']) {
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: badName, content: payload }),
+      /Only \.html and \.htm files/,
+    );
+    assert.equal(existsSync(join(workspace, badName)), false);
+  }
+
+  // Workspace root, traversal, and directories rejected
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: '.', content: payload }), /inside the workspace/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: '../escape.html', content: payload }), /inside the workspace/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'nested/', content: payload }), /Invalid HTML file path/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'subdir.html', content: payload }), /non-regular file/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'missing-dir/page.html', content: payload }), /Parent directory does not exist/);
+
+  // Blocked folders rejected (both raw string and blockedForms object)
+  assert.throws(
+    () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'secret/page.html', content: payload, blockedFolders: [blockedDir] }),
+    /blocked folder/i,
+  );
+  assert.throws(
+    () => writeWorkspaceHtmlFile({
+      workspacePath: workspace,
+      filePath: 'secret/page.html',
+      content: payload,
+      blockedFolders: [{ shown: blockedDir, forms: [blockedDir.replace(/\\/g, '/').toLowerCase()] }],
+    }),
+    /blocked folder/i,
+  );
+  assert.equal(existsSync(join(blockedDir, 'page.html')), false);
+
+  if (symlinksCreated) {
+    // Directory symlink escaping workspace
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'link-out/canary.html', content: payload }),
+      /outside the workspace/i,
+    );
+    assert.equal(existsSync(dirEscapeTarget), false, 'directory symlink escape must not create outside file');
+
+    // Existing file symlink escaping workspace
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'existing-link.html', content: payload }),
+      /symbolic link/i,
+    );
+    assert.equal(readFileSync(outsideExisting, 'utf8'), 'ORIGINAL_OUTSIDE', 'existing file symlink target must remain unmodified');
+
+    // Dangling file symlink escaping workspace
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'file-link.html', content: payload }),
+      /symbolic link/i,
+    );
+    assert.equal(existsSync(fileEscapeTarget), false, 'dangling file symlink escape must not create outside file');
+
+    // In-workspace file symlink also rejected (no-follow)
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'inside-link.html', content: payload }),
+      /symbolic link/i,
+    );
+    assert.equal(readFileSync(insideReal, 'utf8'), 'ORIGINAL_INSIDE', 'in-workspace symlink target must remain unmodified');
+  }
+
+  // Normal .html and .htm writes inside workspace succeed
+  const resHtml = writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'index.html', content: payload });
+  assert.equal(resHtml.relative, 'index.html');
+  assert.equal(readFileSync(join(workspace, 'index.html'), 'utf8'), payload);
+
+  const resHtm = writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'nested/page.htm', content: payload });
+  assert.equal(resHtm.relative, 'nested/page.htm');
+  assert.equal(readFileSync(join(nested, 'page.htm'), 'utf8'), payload);
+});
+
+test('browser_update_html rejects symlink escapes, non-HTML extensions, and blocked folders while saving normal workspace HTML', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-update-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, 'workspace');
+  const outside = join(dir, 'outside');
+  const nested = join(workspace, 'nested');
+  const blockedDir = join(workspace, 'blocked');
+  mkdirSync(nested, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const dirEscapeTarget = join(outside, 'canary.html');
+  const fileEscapeTarget = join(outside, 'direct-canary.txt');
+  const existingOutside = join(outside, 'existing.html');
+  writeFileSync(existingOutside, 'SAFE_OUTSIDE', 'utf8');
+
+  let symlinksCreated = true;
+  try {
+    symlinkSync(outside, join(workspace, 'link-out'));
+    symlinkSync(fileEscapeTarget, join(workspace, 'file-link.html'));
+    symlinkSync(existingOutside, join(workspace, 'existing-link.html'));
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksCreated = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const http = await import('node:http');
+  let manager;
+  const server = http.createServer((req, res) => {
+    const m = /^\/api\/visual-browser\/stage\/([a-f0-9]+)$/.exec(req.url.split('?')[0]);
+    if (m && manager) {
+      const page = manager.getStagePage(m[1]);
+      if (page) {
+        const htmlBuf = Buffer.from(page.html, 'utf8');
+        res.writeHead(200, stageResponseHeaders(htmlBuf.byteLength));
+        res.end(htmlBuf);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  manager = createVisualBrowserManager({
+    hostPort: () => port,
+    blockedFolders: () => [{ shown: blockedDir, forms: [blockedDir.replace(/\\/g, '/').toLowerCase()] }],
+    animationDelayMs: 10,
+    sweepOnInit: false,
+  });
+
+  const sampleHtml = '<!doctype html><html><head><title>Safe</title></head><body><h1>Hello Workspace</h1></body></html>';
+
+  try {
+    if (symlinksCreated) {
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_update_sec',
+          name: 'browser_update_html',
+          args: { html: sampleHtml, filePath: 'link-out/canary.html' },
+          workspacePath: workspace,
+        }),
+        /outside the workspace/i,
+      );
+      assert.equal(existsSync(dirEscapeTarget), false);
+
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_update_sec',
+          name: 'browser_update_html',
+          args: { html: sampleHtml, filePath: 'file-link.html' },
+          workspacePath: workspace,
+        }),
+        /symbolic link/i,
+      );
+      assert.equal(existsSync(fileEscapeTarget), false);
+
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_update_sec',
+          name: 'browser_update_html',
+          args: { html: sampleHtml, filePath: 'existing-link.html' },
+          workspacePath: workspace,
+        }),
+        /symbolic link/i,
+      );
+      assert.equal(readFileSync(existingOutside, 'utf8'), 'SAFE_OUTSIDE');
+    }
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_update_sec',
+        name: 'browser_update_html',
+        args: { html: sampleHtml, filePath: 'evil.txt' },
+        workspacePath: workspace,
+      }),
+      /Only \.html and \.htm files/,
+    );
+    assert.equal(existsSync(join(workspace, 'evil.txt')), false);
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_update_sec',
+        name: 'browser_update_html',
+        args: { html: sampleHtml, filePath: 'blocked/index.html' },
+        workspacePath: workspace,
+      }),
+      /blocked folder/i,
+    );
+    assert.equal(existsSync(join(blockedDir, 'index.html')), false);
+
+    // Normal in-workspace HTML save succeeds
+    const saved = await executeVisualBrowserTool(manager, {
+      sessionId: 's_update_sec',
+      name: 'browser_update_html',
+      args: { html: sampleHtml, title: 'Demo Page', filePath: 'nested/demo.html' },
+      workspacePath: workspace,
+    });
+    assert.equal(saved.savedFile, 'nested/demo.html');
+    assert.equal(readFileSync(join(nested, 'demo.html'), 'utf8'), sampleHtml);
+    assert.match(saved.text, /Hello Workspace/);
+
+    // Stage-only preview without filePath still works
+    const stagedOnly = await executeVisualBrowserTool(manager, {
+      sessionId: 's_update_sec',
+      name: 'browser_update_html',
+      args: { html: sampleHtml, title: 'Preview Only' },
+      workspacePath: workspace,
+    });
+    assert.equal(stagedOnly.savedFile, null);
+    assert.match(stagedOnly.text, /Preview Only/);
+  } finally {
+    await manager.close();
+    await new Promise(r => server.close(r));
   }
 });
