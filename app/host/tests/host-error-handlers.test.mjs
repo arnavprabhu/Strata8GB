@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createFatalShutdown, formatFatalError } from '../server/fatal-handlers.mjs';
 import { endChild, runCli } from '../server/control-runtime.mjs';
@@ -42,86 +42,265 @@ function captureConsoleError(fn) {
   }
 }
 
-test('fatal error harness logs diagnostics, runs teardown once, and exits non-zero on unhandledRejection and uncaughtException', async () => {
+/* ---------------------------------------------------------------- coordinator --- */
+
+// A coordinator whose exit, deadline and stderr are recorded instead of acted on.
+function harness({ teardown, timeoutMs = 5000 } = {}) {
+  const lines = [];
+  const exits = [];
+  const timers = [];
+  const coordinator = createFatalShutdown({
+    teardown,
+    timeoutMs,
+    exit: code => exits.push(code),
+    writeError: line => lines.push(line),
+    setTimer: (fn, ms) => { const timer = { fn, ms, cleared: false }; timers.push(timer); return timer; },
+    clearTimer: timer => { timer.cleared = true; },
+    setExitCode: () => {},
+    defer: fn => fn(),
+  });
+  return { ...coordinator, lines, exits, timers };
+}
+
+test('a fatal error logs, runs teardown once and exits 1; a second fatal error is logged and joins the same run', async () => {
   for (const kind of ['unhandledRejection', 'uncaughtException']) {
-    const proc = new EventEmitter();
-    const stderrLines = [];
-    const exitCodes = [];
     let teardownCalls = 0;
-
-    const { onFatalError } = createFatalShutdown({
-      teardown: async () => {
-        teardownCalls += 1;
-        await delay(20);
-      },
-      exit: code => exitCodes.push(code),
-      timeoutMs: 5000,
-      writeError: line => stderrLines.push(line),
-    });
-
-    proc.on('unhandledRejection', reason => onFatalError('unhandledRejection', reason));
-    proc.on('uncaughtException', error => onFatalError('uncaughtException', error));
-
-    const first = new Error(`boom-${kind}`);
-    const second = new Error(`second-${kind}`);
-    proc.emit(kind, first);
-    // A second fatal error while teardown is in progress must still be logged,
-    // but must NOT re-enter teardown.
-    proc.emit(kind, second);
-
+    const h = harness({ teardown: async () => { teardownCalls += 1; await delay(20); } });
+    const proc = new EventEmitter();
+    proc.on(kind, err => h.onFatalError(kind, err));
+    proc.emit(kind, new Error(`boom-${kind}`));
+    proc.emit(kind, new Error(`second-${kind}`));
     await delay(60);
-
     assert.equal(teardownCalls, 1, `${kind}: teardown must run exactly once`);
-    assert.deepEqual(exitCodes, [1], `${kind}: process must exit with code 1`);
-    assert.equal(stderrLines.length, 2, `${kind}: both fatal errors are logged`);
-    assert.match(stderrLines[0], new RegExp(`\\[strata\\] fatal ${kind}: Error: boom-${kind}`));
-    assert.match(stderrLines[1], new RegExp(`\\[strata\\] fatal ${kind}: Error: second-${kind}`));
+    assert.deepEqual(h.exits, [1], `${kind}: exit exactly once with code 1`);
+    assert.equal(h.lines.length, 2, `${kind}: both fatal errors are logged`);
+    assert.match(h.lines[0], new RegExp(`\\[strata\\] fatal ${kind}: Error: boom-${kind}`));
+    assert.match(h.lines[1], new RegExp(`\\[strata\\] fatal ${kind}: Error: second-${kind}`));
+    assert.equal(h.timers[0].cleared, true, `${kind}: the deadline is cleared after a finished teardown`);
   }
 });
 
-test('formatFatalError formats Error stacks, objects, and primitives', () => {
-  const err = new Error('kaboom');
-  assert.match(formatFatalError(err), /Error: kaboom/);
+test('an ordinary stop exits 0; a fatal error during it keeps the exit status at 1', async () => {
+  const clean = harness({ teardown: async () => { await delay(5); } });
+  await clean.shutdown(0);
+  assert.deepEqual(clean.exits, [0]);
+
+  let release;
+  const h = harness({ teardown: () => new Promise(resolve => { release = resolve; }) });
+  const run = h.shutdown(0);
+  h.onFatalError('uncaughtException', new Error('during-stop'));
+  h.shutdown(0);   // another signal must not lower the status again
+  release();
+  await run;
+  assert.deepEqual(h.exits, [1]);
+  assert.equal(h.exitStatus(), 1);
+});
+
+test('a teardown that throws still exits, once, with status 1', async () => {
+  const h = harness({ teardown: async () => { throw new Error('teardown-broke'); } });
+  await h.shutdown(0);
+  assert.deepEqual(h.exits, [1]);
+  assert.ok(h.lines.some(line => line.includes('error during shutdown') && line.includes('teardown-broke')));
+});
+
+test('a failed teardown step is logged, marks status 1 and does not skip the steps after it', async () => {
+  const ran = [];
+  const h = harness({
+    teardown: async ({ step }) => {
+      await step('server.close', () => { throw new Error('close-broke'); });
+      await step('engines', async () => { ran.push('engines'); });
+    },
+  });
+  await h.shutdown(0);
+  assert.deepEqual(ran, ['engines']);
+  assert.deepEqual(h.exits, [1]);
+  assert.ok(h.lines.some(line => /shutdown step server\.close failed: Error: close-broke/.test(line)));
+});
+
+test('a hung teardown is ended by the deadline with the fatal status, and exit runs only once', async () => {
+  const h = harness({ teardown: () => new Promise(() => {}), timeoutMs: 1234 });
+  h.shutdown(0);
+  h.onFatalError('unhandledRejection', new Error('while-hung'));
+  assert.equal(h.timers.length, 1);
+  assert.equal(h.timers[0].ms, 1234);
+  h.timers[0].fn();
+  h.timers[0].fn();
+  assert.deepEqual(h.exits, [1]);
+  assert.ok(h.lines.some(line => line.includes('did not finish within 1234 ms')));
+});
+
+test('the coordinator survives a writeError that throws', async () => {
+  const exits = [];
+  const { onFatalError } = createFatalShutdown({
+    teardown: async () => {},
+    exit: code => exits.push(code),
+    writeError: () => { throw new Error('EPIPE'); },
+    setExitCode: () => {},
+  });
+  assert.doesNotThrow(() => onFatalError('uncaughtException', new Error('x')));
+  await delay(10);
+  assert.deepEqual(exits, [1]);
+});
+
+test('formatFatalError formats Error stacks, objects and primitives, and never throws', () => {
+  assert.match(formatFatalError(new Error('kaboom')), /Error: kaboom/);
   assert.equal(formatFatalError({ code: 'EFAIL' }), '{"code":"EFAIL"}');
   assert.equal(formatFatalError('plain reason'), 'plain reason');
+  assert.equal(formatFatalError(undefined), 'undefined');
+
+  const cyclic = Object.create(null);
+  cyclic.self = cyclic;
+  cyclic.name = 'cyclic-null-proto';
+  assert.match(formatFatalError(cyclic), /cyclic-null-proto/);
+
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  const stackThrows = new Error('getter');
+  Object.defineProperty(stackThrows, 'stack', { get() { throw new Error('no stack'); } });
+  const odd = [proxy, stackThrows, Object.create(null), { n: 1n }, Symbol('s'), { toJSON() { throw new Error('toJSON'); } },
+    new Proxy({}, { getPrototypeOf() { throw new Error('trap'); }, ownKeys() { throw new Error('trap'); }, get() { throw new Error('trap'); } })];
+  for (const value of odd) {
+    let out;
+    assert.doesNotThrow(() => { out = formatFatalError(value); });
+    assert.equal(typeof out, 'string');
+    assert.ok(out.length > 0);
+  }
+  assert.match(formatFatalError(stackThrows), /getter/);
 });
 
-test('real host process exits with code 1 and writes diagnostics to stderr on unhandledRejection and uncaughtException', async t => {
+/* ------------------------------------------------------- the real host process --- */
+
+// Shared preload code: hooks the host's own HTTP server (the one on STRATA_PORT) so a test can act once it listens and
+// interfere with server.close(); everything else in server/index.mjs runs unchanged.
+const PRELOAD_PRELUDE = `
+import http from 'node:http';
+const hostPort = Number(process.env.STRATA_PORT);
+let hostServer = null;
+const isHost = server => server === hostServer;
+const onListening = [];
+const onClose = [];
+const listen = http.Server.prototype.listen;
+http.Server.prototype.listen = function (...args) {
+  this.once('listening', () => {
+    let port = null;
+    try { port = this.address()?.port; } catch { /* not a TCP server */ }
+    if (port !== hostPort) return;
+    hostServer = this;
+    for (const fn of onListening) fn(this);
+  });
+  return listen.apply(this, args);
+};
+const close = http.Server.prototype.close;
+http.Server.prototype.close = function (...args) {
+  if (isHost(this)) for (const fn of onClose) fn(this);
+  return close.apply(this, args);
+};
+const closeAll = http.Server.prototype.closeAllConnections;
+http.Server.prototype.closeAllConnections = function (...args) {
+  if (isHost(this)) process.stderr.write('[test] closeAllConnections ran\\n');
+  return closeAll.apply(this, args);
+};
+`;
+
+// Runs server/index.mjs with the given preload body. The scratch folder's name holds '#', which a plain path given to
+// --import would read as a URL fragment.
+async function runHost(t, name, preloadBody) {
+  const home = await mkdtemp(join(tmpdir(), `strata-host-fatal-#-${name}-`));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const preloadPath = join(home, 'preload.mjs');
+  await writeFile(preloadPath, PRELOAD_PRELUDE + preloadBody, 'utf8');
+  const started = Date.now();
+  const child = spawn(process.execPath, ['--import', pathToFileURL(preloadPath).href, 'server/index.mjs'], {
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      HOME: home, USERPROFILE: home,
+      STRATA_HOME: home,
+      STRATA_SETTINGS_FILE: join(home, 'app-settings.json'),
+      STRATA_COMPONENTS_DIR: join(home, 'components'),
+      XDG_DATA_HOME: join(home, 'xdg-data'), XDG_STATE_HOME: join(home, 'xdg-state'), XDG_CONFIG_HOME: join(home, 'xdg-config'),
+      STRATA_MODELS_DIR: join(home, 'models'),
+      STRATA_PORT: String(await freePort()),
+      STRATA_SHARE_PORT: String(await freePort()),
+      STRATA_TUNNEL_PORT: String(await freePort()),
+      STRATA_REAL_ENGINE: '1',
+    },
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  child.stdout.resume();
+  t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
+  const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+  let deadline;
+  const result = await Promise.race([exited, new Promise(resolve => { deadline = setTimeout(() => resolve(null), 30000); })]);
+  clearTimeout(deadline);
+  assert.ok(result, `${name}: host did not exit; stderr was:\n${stderr}`);
+  return { ...result, stderr, ms: Date.now() - started };
+}
+
+test('real host: unhandledRejection and uncaughtException exit 1 with diagnostics', async t => {
   for (const kind of ['unhandledRejection', 'uncaughtException']) {
-    const home = await mkdtemp(join(tmpdir(), `strata-host-fatal-${kind}-`));
-    t.after(() => rm(home, { recursive: true, force: true }));
-    const port = await freePort();
-    const preloadPath = join(home, `trigger-${kind}.mjs`);
-    const triggerCode = kind === 'unhandledRejection'
-      ? `const t = setInterval(() => { if (process.listenerCount('unhandledRejection') > 0) { clearInterval(t); Promise.reject(new Error('injected-unhandled-rejection')); } }, 50);`
-      : `const t = setInterval(() => { if (process.listenerCount('uncaughtException') > 0) { clearInterval(t); throw new Error('injected-uncaught-exception'); } }, 50);`;
-    await writeFile(preloadPath, triggerCode, 'utf8');
-
-    const child = spawn(process.execPath, ['--import', preloadPath, 'server/index.mjs'], {
-      cwd: root,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        STRATA_HOME: home,
-        STRATA_MODELS_DIR: join(home, 'models'),
-        STRATA_PORT: String(port),
-        STRATA_SHARE_PORT: String(await freePort()),
-        STRATA_TUNNEL_PORT: String(await freePort()),
-        STRATA_REAL_ENGINE: '1',
-      },
-    });
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += String(chunk); });
-    t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
-
-    const exited = new Promise(resolve => child.once('exit', (code, sig) => resolve({ code, sig })));
-    const result = await Promise.race([exited, delay(20000).then(() => 'timeout')]);
-    assert.notEqual(result, 'timeout', `${kind}: host did not exit`);
-    assert.equal(result.code, 1, `${kind}: expected exit code 1, stderr was:\n${stderr}`);
-    assert.match(stderr, new RegExp(`\\[strata\\] fatal ${kind}:`), `${kind}: missing fatal diagnostic on stderr`);
-    assert.match(stderr, new RegExp(`injected-${kind === 'unhandledRejection' ? 'unhandled-rejection' : 'uncaught-exception'}`));
+    const trigger = kind === 'unhandledRejection'
+      ? `Promise.reject(new Error('injected-unhandled-rejection'));`
+      : `setImmediate(() => { throw new Error('injected-uncaught-exception'); });`;
+    const r = await runHost(t, kind, `onListening.push(() => { ${trigger} });`);
+    assert.equal(r.code, 1, `${kind}: expected exit code 1, stderr was:\n${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`\\[strata\\] fatal ${kind}:`));
+    assert.match(r.stderr, /injected-(unhandled-rejection|uncaught-exception)/);
+    assert.match(r.stderr, /closeAllConnections ran/, `${kind}: teardown ran`);
   }
 });
+
+test('real host: SIGTERM stops cleanly with exit 0', async t => {
+  const r = await runHost(t, 'sigterm', `onListening.push(() => process.kill(process.pid, 'SIGTERM'));`);
+  assert.equal(r.code, 0, `stderr was:\n${r.stderr}`);
+  assert.equal(r.signal, null);
+  assert.doesNotMatch(r.stderr, /\[strata\] (fatal|shutdown step|error during shutdown)/);
+  assert.match(r.stderr, /closeAllConnections ran/);
+});
+
+test('real host: a fatal error during a SIGTERM shutdown makes the exit status 1', async t => {
+  const r = await runHost(t, 'fatal-during-sigterm', `
+    onListening.push(() => process.kill(process.pid, 'SIGTERM'));
+    onClose.push(() => { Promise.reject(new Error('injected-during-shutdown')); });
+  `);
+  assert.equal(r.code, 1, `stderr was:\n${r.stderr}`);
+  assert.match(r.stderr, /\[strata\] fatal unhandledRejection: Error: injected-during-shutdown/);
+  assert.match(r.stderr, /closeAllConnections ran/);
+});
+
+test('real host: server.close() throwing during a fatal shutdown still exits 1 and runs the rest of teardown', async t => {
+  const r = await runHost(t, 'close-throws-fatal', `
+    onListening.push(() => setImmediate(() => { throw new Error('injected-uncaught-exception'); }));
+    onClose.push(() => { throw new Error('injected-close-failure'); });
+  `);
+  assert.equal(r.code, 1, `stderr was:\n${r.stderr}`);
+  assert.match(r.stderr, /\[strata\] shutdown step server\.close failed: Error: injected-close-failure/);
+  assert.match(r.stderr, /closeAllConnections ran/, 'steps after the failed one still run');
+  assert.doesNotMatch(r.stderr, /did not finish within/, 'exit came from the finished teardown, not the deadline');
+});
+
+test('real host: server.close() throwing during a SIGTERM shutdown exits 1', async t => {
+  const r = await runHost(t, 'close-throws-sigterm', `
+    onListening.push(() => process.kill(process.pid, 'SIGTERM'));
+    onClose.push(() => { throw new Error('injected-close-failure'); });
+  `);
+  assert.equal(r.code, 1, `stderr was:\n${r.stderr}`);
+  assert.match(r.stderr, /shutdown step server\.close failed: Error: injected-close-failure/);
+  assert.match(r.stderr, /closeAllConnections ran/);
+});
+
+test('real host: throwing a cyclic null-prototype object exits 1 through the clean path, not 7', async t => {
+  const r = await runHost(t, 'cyclic-null-proto', `
+    onListening.push(() => setImmediate(() => { const o = Object.create(null); o.self = o; o.tag = 'cyclic-thrown'; throw o; }));
+  `);
+  assert.equal(r.code, 1, `stderr was:\n${r.stderr}`);
+  assert.match(r.stderr, /\[strata\] fatal uncaughtException: .*cyclic-thrown/);
+  assert.match(r.stderr, /closeAllConnections ran/);
+});
+
+/* ------------------------------------------------------- lifecycle catch blocks --- */
 
 test('runCli logs unexpected tracker and kill errors while ignoring ESRCH', async () => {
   const makeFakeChild = killImpl => {
