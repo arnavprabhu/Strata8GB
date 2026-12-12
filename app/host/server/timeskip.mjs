@@ -19,7 +19,7 @@
  */
 import { spawn } from 'node:child_process';
 import { endTreeThenKill, ownGroup } from './process-tree.mjs';
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { timeSkipDir } from './platform-paths.mjs';
 
@@ -213,7 +213,16 @@ export function runImagePath(record, relPath, version) {
   const full = resolve(root, ...String(relPath).split('/'));
   const inside = relative(resolve(root), full);
   if (!inside || inside.startsWith('..') || isAbsolute(inside)) return null;
-  try { const st = statSync(full); return st.isFile() && st.size <= MAX_IMAGE_BYTES ? full : null; } catch { return null; }
+  let realRoot, realFull;
+  try {
+    realRoot = realpathSync(root);
+    realFull = realpathSync(full);
+  } catch {
+    return null;
+  }
+  const realInside = relative(realRoot, realFull);
+  if (!realInside || realInside.startsWith('..') || isAbsolute(realInside)) return null;
+  try { const st = statSync(realFull); return st.isFile() && st.size <= MAX_IMAGE_BYTES ? realFull : null; } catch { return null; }
 }
 
 /**

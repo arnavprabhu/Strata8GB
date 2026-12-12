@@ -1,5 +1,5 @@
 /**
- * The Strata approval gate: a small Harness plugin (plain ESM, no imports, loaded by absolute path from the profile).
+ * The Strata approval gate: a small Harness plugin (plain ESM, Node built-in imports only, loaded by absolute path from the profile).
  *
  * Why it exists. The Harness only asks a person when a tool escalates its sandbox. With the sandbox read-only that
  * produced a blocked attempt first (a card full of sandbox and PowerShell errors) and the real Approve/Deny card
@@ -21,8 +21,11 @@
  * start (a Manual chat with no gate would be a chat with the sandbox open and nobody asking).
  */
 
+import { realpathSync } from 'node:fs';
+import { resolve, win32 } from 'node:path';
+
 export const name = 'strata-gate';
-export const inject = ['approval', 'permissionPresets', 'sessions', 'tools'];
+export const inject = ['approval', 'permissionPresets', 'sessions', 'tools', 'workingDirectory'];
 
 /** Preset key the host writes for Manual (app/host/server/agent/profile.mjs MODE_PRESETS). */
 export const MANUAL_PRESET = 'strata-manual';
@@ -249,22 +252,32 @@ const UNSAFE_SYNTAX = /[;&<>`${}()]|\r|\n|--%|\bout-file\b|\bset-content\b|\badd
 
 /**
  * The command with every quoted text replaced by a plain stand-in, or null when it cannot be read safely. What is inside quotes is data
- * (a path like "C:\Users\x\Q&A", a pattern like 'a|b'), so an & ; | ( ) < > or { in it must not decide anything. Two things still can:
- * inside double quotes a $ or a backtick expands (a variable, a sub-command), and an unterminated quote means the text was not understood.
- * Either one gives null, and the command asks as before.
+ * (a path like "C:\Users\x\Q&A", a pattern like 'a|b'), so an & ; | ( ) < > or { in it must not decide anything. Three things still can:
+ * inside double quotes a $ or a backtick expands (a variable, a sub-command), a backslash immediately before a double quote (\" or \\")
+ * is ambiguous across POSIX and PowerShell, and an unterminated quote means the text was not understood. PowerShell doubled-quote escapes
+ * ("" and '') are only recognised when `shell` is explicitly `'pwsh'`; otherwise adjacent quotes fail closed.
  * @param {string} text
  * @param {string[]} [quoted] when given, receives the text inside each quote, in order (the checks on operands read it)
+ * @param {'bash'|'pwsh'} [shell] the shell tool running the command; omitted defaults to strict fail-closed quoting
  * @returns {string|null}
  */
-export function maskQuotes(text, quoted) {
+export function maskQuotes(text, quoted, shell) {
+  const allowDoubled = shell === 'pwsh';
   let out = '';
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (c !== '"' && c !== "'") { out += c; continue; }
-    let end = text.indexOf(c, i + 1);
-    // PowerShell writes a quote inside a quoted text by doubling it ('it''s'): the text goes on past the pair.
-    while (end >= 0 && text[end + 1] === c) end = text.indexOf(c, end + 2);
+    let end = -1;
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] !== c) continue;
+      if (c === '"' && text[j - 1] === '\\') return null;
+      // PowerShell writes a quote inside a quoted text by doubling it ('it''s'): the text goes on past the pair.
+      if (allowDoubled && text[j + 1] === c) { j++; continue; }
+      end = j;
+      break;
+    }
     if (end < 0) return null;
+    if (!allowDoubled && end === i + 1) return null;
     if (c === '"' && /[$`]/.test(text.slice(i + 1, end))) return null;
     // A quoted text is a whole word. One glued to other characters (--out"put"=f, "a"b) or one that starts with a dash could hide an option from the
     // word checks below (git diff "--output=f" writes a file), so those are not understood either.
@@ -281,14 +294,15 @@ export function maskQuotes(text, quoted) {
  * Whether a shell command only reads. Conservative by design: one unrecognised word or option and the answer is no.
  * Quoted text is data and is looked at after it has been set aside (maskQuotes): Get-ChildItem "C:\Users\x\Q&A" only lists.
  * @param {string} command
+ * @param {'bash'|'pwsh'} [shell]
  * @returns {boolean}
  */
-export function isReadOnlyShell(command) {
+export function isReadOnlyShell(command, shell) {
   const text = String(command ?? '').trim();
   if (!text || text.length > 600) return false;
   if (SAFE_VERSION.test(text)) return true;
   const quoted = [];
-  const masked = maskQuotes(text, quoted);
+  const masked = maskQuotes(text, quoted, shell);
   if (masked === null || UNSAFE_SYNTAX.test(masked)) return false;
   let next = 0;
   const tokens = masked.split('|').map(segment => segment.trim()).map(segment => words(segment).map(w => (w === '"_"' ? { t: quoted[next++] ?? '', q: true } : { t: w, q: false })));
@@ -343,7 +357,7 @@ export function manualDecision(exec, options = {}) {
   if (WEB_TOOLS.has(tool)) return webDecision(exec, options);
   if (READ_ONLY_TOOLS.has(tool)) return null;
   if (SHELL_TOOLS.has(tool)) {
-    if (isReadOnlyShell(args.command)) return null;
+    if (isReadOnlyShell(args.command, tool)) return null;
     const what = args.description ? clip(args.description, 160) : clip(args.command, 160);
     return { kind: 'ask', reason: `Run a command that may change things: ${what}` };
   }
@@ -414,10 +428,62 @@ const strings = (value, out = [], depth = 0) => {
   else if (value && typeof value === 'object' && depth < 6) for (const v of Object.values(value)) strings(v, out, depth + 1);
   return out;
 };
-/** The blocked folder a call names, or null. A spelling matches at a word start and ends at the end, a slash, a quote, a space or a `;`. */
-export function blockedFolderIn(exec, blocked = []) {
-  if (!Array.isArray(blocked) || !blocked.length) return null;
-  const texts = strings(exec?.arguments).map(pathForm);
+const isWinPath = (p) => /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
+const resolveFrom = (cwd, candidate) => (isWinPath(cwd) || isWinPath(candidate) ? win32.resolve(cwd, candidate) : resolve(cwd, candidate));
+const tryRealpath = (p) => { try { return realpathSync.native(p); } catch { return null; } };
+const addResolved = (out, cwd, candidate) => {
+  const s = candidate.trim();
+  if (!s || s.length > 1024 || s.startsWith('-') || /[\0\r\n]/.test(s)) return;
+  const full = resolveFrom(cwd, s);
+  out.add(pathForm(full));
+  const real = tryRealpath(full);
+  if (real) out.add(pathForm(real));
+};
+const commandTokens = (command, posix) => {
+  const tokens = [];
+  const pushWord = (word) => {
+    if (!word) return;
+    if (word.startsWith('-')) {
+      const sep = word.indexOf('=');
+      if (sep > 1) tokens.push(word.slice(sep + 1));
+      else {
+        const colon = word.indexOf(':');
+        if (colon > 1) tokens.push(word.slice(colon + 1));
+      }
+      return;
+    }
+    tokens.push(word);
+  };
+  let cur = '';
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '"' || c === "'") {
+      if (cur) { pushWord(cur); cur = ''; }
+      let q = '';
+      for (i++; i < command.length; i++) {
+        if (c === '"' && command[i] === '\\' && i + 1 < command.length && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+          q += command[++i];
+        } else if (command[i] === c) {
+          if (command[i + 1] === c) { q += c; i++; }
+          else break;
+        } else {
+          q += command[i];
+        }
+      }
+      if (q) tokens.push(q);
+      continue;
+    }
+    if (posix && c === '\\' && command[i + 1] === ' ') { cur += ' '; i++; continue; }
+    if (/[\s;|&<>()]/.test(c)) {
+      if (cur) { pushWord(cur); cur = ''; }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) pushWord(cur);
+  return tokens;
+};
+const matchBlocked = (texts, blocked) => {
   for (const folder of blocked) {
     for (const form of folder?.forms ?? []) {
       if (!form) continue;
@@ -432,9 +498,37 @@ export function blockedFolderIn(exec, blocked = []) {
     }
   }
   return null;
+};
+/** The blocked folder a call names, or null. A spelling matches at a word start and ends at the end, a slash, a quote, a space or a `;`. */
+export function blockedFolderIn(exec, blocked = [], cwd = null) {
+  if (!Array.isArray(blocked) || !blocked.length) return null;
+  const activeCwd = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : null;
+  let realCwd = null;
+  if (activeCwd) {
+    const cwdForms = new Set([pathForm(activeCwd)]);
+    realCwd = tryRealpath(activeCwd);
+    if (realCwd) cwdForms.add(pathForm(realCwd));
+    const inCwd = matchBlocked(cwdForms, blocked);
+    if (inCwd) return inCwd;
+  }
+  const rawStrings = strings(exec?.arguments);
+  const texts = new Set(rawStrings.map(pathForm));
+  if (activeCwd) {
+    const cwds = realCwd && realCwd !== activeCwd ? [activeCwd, realCwd] : [activeCwd];
+    for (const raw of rawStrings) {
+      for (const base of cwds) addResolved(texts, base, raw);
+    }
+    if (typeof exec?.arguments?.command === 'string') {
+      const posix = !isWinPath(activeCwd);
+      for (const tok of commandTokens(exec.arguments.command, posix)) {
+        for (const base of cwds) addResolved(texts, base, tok);
+      }
+    }
+  }
+  return matchBlocked(texts, blocked);
 }
-export function blockedDecision(exec, blocked) {
-  const shown = blockedFolderIn(exec, blocked);
+export function blockedDecision(exec, blocked, cwd = null) {
+  const shown = blockedFolderIn(exec, blocked, cwd);
   return shown ? { kind: 'deny', reason: `${BLOCKED_REASON} (${shown})` } : null;
 }
 
@@ -485,7 +579,12 @@ export function apply(ctx, config = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec.agent;
     // Blocked folders hold in every mode, for every tool (run_code included) and for helpers, before anything else decides.
-    const blocked = blockedDecision(exec, config.blocked);
+    let cwd = null;
+    if (Array.isArray(config.blocked) && config.blocked.length) {
+      try { cwd = ctx.workingDirectory?.get?.(agent?.session) || agent?.session?.header?.cwd || null; }
+      catch { cwd = agent?.session?.header?.cwd || null; }
+    }
+    const blocked = blockedDecision(exec, config.blocked, cwd);
     if (blocked) return blocked;
     if (!agent || exec.name === 'run_code') return next();
     // Fail closed (T4): a session whose preset cannot be read (a reset in progress, a helper whose chat is gone) is treated as Manual, so

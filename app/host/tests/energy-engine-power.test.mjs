@@ -39,7 +39,7 @@ test('0 Wh no more: 250 W from the engine for ten seconds is about 0.69 Wh', () 
 
 test('the host feeds the meter with the engines\' watts: the monitor tick and the native poll are wired', () => {
   const monitor = readFileSync(new URL('../server/monitor.mjs', import.meta.url), 'utf8');
-  assert.match(monitor, /addEnergy\(meteredPowerW\(reportedPowerW\(hardwareSnapshot\(\)\.gpus\)\),/);
+  assert.match(monitor, /addEnergy\(meteredPowerW\(reportedPowerW\((?:hardwareSnapshot\(\)|measuredHardware)\.gpus\)\),/);
   const native = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
   assert.match(native, /noteEnginePower\(instance\.id,metricsPowerW\(instance\.metrics\)\)/);
   assert.match(native, /noteEnginePower\(instance\.id,null\)/);

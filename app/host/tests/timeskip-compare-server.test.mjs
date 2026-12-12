@@ -1,7 +1,7 @@
 /** Item 4: the Compare view can show pictures side by side, so the host lists them as pictures and serves them safely. */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { diffRun, imageTypeOf, runImagePath } from '../server/timeskip.mjs';
@@ -77,5 +77,32 @@ test('a big file that did not change is not listed as changed; one that did is',
     const found = diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
     assert.deepEqual(found.files.map(f => f.path), ['page.html', 'data.json'], 'the untouched big file is gone from the list; the changed one is last (too big to show)');
     assert.equal(found.files[1].unreadable, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('runImagePath resolves real paths: outside symlinks and broken symlinks return null, in-root symlinks are allowed', (t) => {
+  const { dir, record } = fixture();
+  try {
+    const base = record.checkpoints[0].path;
+    const upd = record.attempts[0].path;
+    const outside = join(dir, 'secret.png');
+    try {
+      symlinkSync(outside, join(base, 'outside-link.png'));
+      symlinkSync(outside, join(upd, 'outside-link.png'));
+      symlinkSync(join(base, 'missing-target.png'), join(base, 'broken-link.png'));
+      symlinkSync(join(base, 'img', 'logo.png'), join(base, 'inside-link.png'));
+      symlinkSync(join(upd, 'img', 'logo.png'), join(upd, 'inside-link.png'));
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+        t.skip('symlink creation requires elevated privileges on this system');
+        return;
+      }
+      throw err;
+    }
+    assert.equal(runImagePath(record, 'outside-link.png', 'original'), null, 'symlink pointing outside baseline root is rejected');
+    assert.equal(runImagePath(record, 'outside-link.png', 'updated'), null, 'symlink pointing outside updated root is rejected');
+    assert.equal(runImagePath(record, 'broken-link.png', 'original'), null, 'dangling symlink returns null');
+    assert.equal(runImagePath(record, 'inside-link.png', 'original'), realpathSync(join(base, 'img', 'logo.png')), 'in-root symlink resolves to canonical path inside root');
+    assert.equal(runImagePath(record, 'inside-link.png', 'updated'), realpathSync(join(upd, 'img', 'logo.png')), 'in-root symlink resolves to canonical path inside updated root');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

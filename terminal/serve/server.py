@@ -37,6 +37,8 @@ import collections
 import base64
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import codecs
 import json
 import math
@@ -48,6 +50,7 @@ import select
 import signal
 import socket
 import socketserver
+import ssl
 import struct
 import shutil
 import subprocess
@@ -62,7 +65,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
-from urllib.parse import parse_qs, urlsplit, unquote
+from urllib.parse import parse_qs, urljoin, urlsplit, unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -3314,6 +3317,102 @@ class StrataEngine:
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+IMAGE_URL_MAX_REDIRECTS = 3
+
+
+def _is_global_ip(addr: str) -> bool:
+    """True only for globally routable unicast IP addresses (rejects loopback, private, link-local, multicast,
+    reserved, unspecified, and IPv4-mapped IPv6 wrappers around them)."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not (
+        ip.is_multicast
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _connect_pinned(pinned_ips: tuple[str, ...], port: int, timeout, source_address=None):
+    last_err: OSError | None = None
+    for ip in pinned_ips:
+        try:
+            return socket.create_connection((ip, port), timeout, source_address)
+        except OSError as e:
+            last_err = e
+    raise last_err if last_err is not None else OSError("could not connect")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=None, *, pinned_ips: tuple[str, ...], **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self):
+        self.sock = _connect_pinned(self._pinned_ips, self.port, self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, port=None, *, pinned_ips: tuple[str, ...], **kwargs):
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = pinned_ips
+
+    def connect(self):
+        sock = _connect_pinned(self._pinned_ips, self.port, self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+def _pinned_ips_for_request(req: urllib.request.Request) -> tuple[str, ...]:
+    cached = getattr(req, "_strata_pinned", None)
+    if cached is not None and cached[0] == req.full_url:
+        return cached[1]
+    return Vision._validate_image_url(req.full_url)
+
+
+class _ValidatedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        pinned_ips = _pinned_ips_for_request(req)
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPConnection(host, pinned_ips=pinned_ips, **kwargs),
+            req,
+        )
+
+
+class _ValidatedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        pinned_ips = _pinned_ips_for_request(req)
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(host, pinned_ips=pinned_ips, **kwargs),
+            req,
+            context=self._context,
+        )
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    max_redirections = IMAGE_URL_MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        hops = getattr(req, "_strata_redirects", 0) + 1
+        if hops > IMAGE_URL_MAX_REDIRECTS:
+            raise ValueError("the image URL had too many redirects")
+        target = urljoin(req.full_url, newurl)
+        pinned_ips = Vision._validate_image_url(target)
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is None:
+            return None
+        new_req._strata_redirects = hops
+        new_req._strata_pinned = (new_req.full_url, pinned_ips)
+        return new_req
 
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
@@ -3679,18 +3778,80 @@ class Vision:
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
+    def _resolve_image_host(hostname: str, port: int) -> tuple[str, ...]:
+        """Resolve `hostname` once and reject if any returned IP is not globally routable."""
+        clean_host = hostname.split("%", 1)[0]
+        try:
+            ipaddress.ip_address(clean_host)
+        except ValueError:
+            pass
+        else:
+            if not _is_global_ip(clean_host):
+                raise ValueError("the image URL is not allowed")
+            return (clean_host,)
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise ValueError("the image URL could not be read") from None
+        ips: list[str] = []
+        seen: set[str] = set()
+        for info in infos:
+            addr = info[4][0]
+            if not _is_global_ip(addr):
+                raise ValueError("the image URL is not allowed")
+            clean = addr.split("%", 1)[0]
+            if clean not in seen:
+                seen.add(clean)
+                ips.append(clean)
+        if not ips:
+            raise ValueError("the image URL could not be read")
+        return tuple(ips)
+
+    @staticmethod
+    def _validate_image_url(url: str) -> tuple[str, ...]:
+        """Validate scheme, host, port, and absence of credentials, then resolve and validate all IPs."""
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+        except ValueError:
+            raise ValueError("the image URL is not allowed") from None
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError("the image URL is not allowed")
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("the image URL is not allowed")
+        if port is None:
+            port = 443 if parsed.scheme == "https" else 80
+        elif port <= 0 or port > 65535:
+            raise ValueError("the image URL is not allowed")
+        return Vision._resolve_image_host(parsed.hostname, port)
+
+    @staticmethod
+    def _build_image_opener() -> urllib.request.OpenerDirector:
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(_ValidatedHTTPHandler())
+        opener.add_handler(_ValidatedHTTPSHandler(context=ssl.create_default_context()))
+        opener.add_handler(_SafeRedirectHandler())
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        opener.add_handler(urllib.request.HTTPErrorProcessor())
+        return opener
+
+    @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
         too_big = f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB"
+        pinned_ips = Vision._validate_image_url(url)
+        req = urllib.request.Request(url, headers={"User-Agent": "strata"})
+        req._strata_pinned = (req.full_url, pinned_ips)
+        req._strata_redirects = 0
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "strata"}), timeout=60) as r:
+            with Vision._build_image_opener().open(req, timeout=60) as r:
                 size = r.headers.get("Content-Length") or ""
                 if size.isdigit() and int(size) > IMAGE_URL_MAX:
                     raise ValueError(too_big)
                 data = r.read(IMAGE_URL_MAX + 1)
-        except (OSError, HTTPException) as e:
-            raise ValueError(f"the image URL could not be read: {e}") from None
+        except (OSError, HTTPException):
+            raise ValueError("the image URL could not be read") from None
         if len(data) > IMAGE_URL_MAX:
             raise ValueError(too_big)
         return data

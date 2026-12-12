@@ -44,8 +44,9 @@ test('the gate: quoted text is data, so an & ( ) ; { } in a quoted path does not
     'Select-String needle "C:\\x\\a & b.txt" | Measure-Object',
     'git log --oneline "docs/Q&A.md"',
     'cat "my file (1).txt"',
-    "Get-ChildItem 'it''s here'",
   ]) assert.equal(isReadOnlyShell(ok), true, ok);
+  assert.equal(isReadOnlyShell("Get-ChildItem 'it''s here'", 'pwsh'), true, "pwsh doubled single-quote escape");
+  assert.equal(isReadOnlyShell("Get-ChildItem 'it''s here'"), false, "unspecified shell fails closed on doubled quotes");
   // Quoting does not hide anything that acts: outside the quotes the same characters still ask, and inside double quotes an expansion does.
   for (const bad of [
     'Get-ChildItem C:\\Q&A',

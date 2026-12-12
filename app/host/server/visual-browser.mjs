@@ -40,6 +40,25 @@ const IDLE_TTL_MS = 5 * 60 * 1000;
  *  verified yet, a CI virtual machine with two busy cores) that takes far longer than any later navigation, so it gets a longer wait than the 20 s of an ordinary command. */
 export const FIRST_NAVIGATE_TIMEOUT_MS = 75_000;
 
+/**
+ * Response headers for staged HTML served by `GET /api/visual-browser/stage/<token>`.
+ * Omitting `allow-same-origin` and `allow-top-navigation` from `sandbox` isolates every staged
+ * document in a unique opaque origin (`"null"`) so untrusted preview scripts cannot read host pages
+ * or bypass `request-guard.mjs`, while `allow-scripts allow-forms` keeps interactive previews working
+ * and `connect-src 'none'` blocks script-initiated network requests.
+ */
+export function stageResponseHeaders(length) {
+  return {
+    'content-type': 'text/html; charset=utf-8',
+    'content-length': length,
+    'cache-control': 'no-store',
+    'content-security-policy': "sandbox allow-scripts allow-forms; connect-src 'none'",
+    'x-content-type-options': 'nosniff',
+    'cross-origin-opener-policy': 'same-origin',
+    'referrer-policy': 'no-referrer',
+  };
+}
+
 /** The browser's DevTools address from the `DevToolsActivePort` file in its profile folder (line 1 the port, line 2 the path), or null while it is not there. */
 export function readDevToolsPortFile(profileDir) {
   try {
@@ -423,7 +442,6 @@ export function createVisualBrowserManager({
     const args = [
       '--headless=new',
       '--remote-debugging-port=0',
-      '--remote-allow-origins=*',
       `--user-data-dir=${profileDir}`,
       `--window-size=${sess.viewport.width},${sess.viewport.height}`,
       '--no-first-run',
