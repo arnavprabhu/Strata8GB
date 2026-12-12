@@ -9879,8 +9879,9 @@ int main(int argc, char** argv) {
     // Track 6A + #6128/#5915: remember post-cache unpriced + priced VRAM needs so sized_slots and the post-alloc
     // shrink loop (after cudaMemset(xcache)) never leave Windows WDDM below the free-VRAM safety floor.
     bool wddm_discrete = false;
-    int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
-    int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
+    // what the first auto sizing priced (include/strata/core/auto_cache.hpp): post_cache_extra_b = prefill_mib + mtp_bind + late_alloc_b
+    // (added to reserve + pipe_first), post_cache_late_b = the late_alloc_b part of it (0 when it was not priced)
+    strata::core::AutoCacheBudget cache_budget;
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -10006,7 +10007,14 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        // #4474 / #6128: what the load allocates after the cache that no setting prices (cuBLAS, DEQUANT_SIDE, 12-tok
+        // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
+        // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (192 MiB) so post-load free VRAM stays above
+        // the WDDM floor after all late allocations and graph captures.
+        cache_budget = strata::core::make_auto_cache_budget(
+            (int64_t) o.vram_reserve_mib, prefill_mib, mtp_bind, pipe_first,
+            strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib));
+        const int64_t profile_len = (int64_t) profile.size();
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
         // smaller IQ/K layers. Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -10027,8 +10035,8 @@ int main(int argc, char** argv) {
             // mean asked for about budget x max/avg (1.5-2.5x): on WDDM that allocation spilled into shared memory and the start was slow.
             bool use_avg = !profile.empty() || o.expert_cache_per_layer;
             if (!use_avg && g_nv8211_main && min_b < max_blob && avg_blob > 0 && avg_blob < max_blob) {   // M3: HIP / Metal / SYCL keep 0.1.75.1
-                const int64_t late_fit = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
-                use_avg = strata::core::auto_cache_slots((int64_t) free_b, reserve, avg_blob, 1, late_fit).slots >= g.n_layers * g.n_expert;
+                use_avg = strata::core::auto_cache_slots((int64_t) free_b, cache_budget.reserve_b, avg_blob, 1, cache_budget.late_mib).slots >=
+                          g.n_layers * g.n_expert;
             }
             if (use_avg && avg_blob > 0 && avg_blob < max_blob)
                 blob = avg_blob;
@@ -10037,17 +10045,9 @@ int main(int argc, char** argv) {
         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
         int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + g_lend_keep : 1;
-        // #4474 / #6128: what the load allocates after the cache that no setting prices (cuBLAS, DEQUANT_SIDE, 12-tok
-        // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
-        // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
-        // the WDDM floor after all late allocations and graph captures.
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
-        strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
-            (int64_t) free_b, reserve, blob, min_slots, late_mib);
-        post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
-        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
+        const strata::core::AutoCacheSlots auto_slots =
+            strata::core::plan_initial_slots(cache_budget, (int64_t) free_b, blob, min_slots, profile_len);
         int64_t slots = auto_slots.slots;
-        if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
@@ -10072,7 +10072,7 @@ int main(int argc, char** argv) {
                          (long long) (g.n_layers * g.n_expert));
         }
         std::string late_note = auto_slots.late_priced
-            ? (", +" + std::to_string(late_mib) + " MiB for what is allocated after the cache") : std::string();
+            ? (", +" + std::to_string(cache_budget.late_mib) + " MiB for what is allocated after the cache") : std::string();
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head%s) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
@@ -10103,7 +10103,7 @@ int main(int argc, char** argv) {
         // fit".  The loan may leave 16 slots instead: the cache is smaller, prompts are read in smaller chunks and slower, the reserve stays, and the start works.
         if (o.prefill_chunk > 0 && pf_borrow && o.prefill_auto && o.expert_cache < min_slots && !o.vram_reserve_given &&
             std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
-            constexpr int64_t kTightKeep = 16;
+            constexpr int64_t kTightKeep = strata::core::kTightKeepSlots;
             const int64_t tight_min = ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + kTightKeep;
             if (tight_min < min_slots) {
                 std::fprintf(stderr, "strata generate: short of GPU memory: the cache (%d slots) is too small to lend the prompt path 256-token buffers and keep %lld more: "
@@ -10111,10 +10111,8 @@ int main(int argc, char** argv) {
                              o.expert_cache, (long long) min_slots, (long long) kTightKeep);
                 min_slots = tight_min;
                 g_lend_keep = kTightKeep;
-                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
-                int64_t s3 = auto_slots.slots;
-                if (!profile.empty()) s3 = std::min<int64_t>(s3, (int64_t) profile.size());
-                o.expert_cache = (int) std::max<int64_t>(s3, 0);
+                o.expert_cache = (int) strata::core::plan_tight_loan_slots(cache_budget, (int64_t) free_b, blob, min_slots, profile_len,
+                                                                            strata::qwen_defaults_026());
             }
         }
         // #496: the verify window cannot start without a cache (#174), and a cache too small to lend the prompt path
@@ -10127,19 +10125,18 @@ int main(int argc, char** argv) {
         // ends LOW (`reserve_adapted`).  A reserve given on the command line is kept.  No slot at all: the start
         // stops, saying what is short and what makes room.  A card the default reserve leaves that much is sized as
         // before.
-        constexpr int kSmallReserveMib = 300;
+        constexpr int kSmallReserveMib = (int) strata::core::kSmallReserveMib;
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
-            const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
-            if (fit_mib >= kSmallReserveMib) {
-                const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
-                if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
+            const strata::core::ReserveShrink rs = strata::core::plan_reserve_shrink(
+                cache_budget, (int64_t) free_b, blob, min_slots, (int64_t) o.vram_reserve_mib, profile_len);
+            if (rs.applied) {
+                const int r = (int) rs.reserve_mib;
                 std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
-                             o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);
+                             o.vram_reserve_mib, (long long) min_slots, r, (long long) rs.slots);
                 o.vram_reserve_mib = r;
-                o.expert_cache = (int) s2;
+                o.expert_cache = (int) rs.slots;
                 reserve_adapted = true;
             }
         }
@@ -10151,7 +10148,7 @@ int main(int argc, char** argv) {
         if (auto_cache && pf_borrow && o.prefill_auto && !o.vram_reserve_given && o.expert_cache < min_slots && !profile.empty() &&
             std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
             // Defaults are fork main's: a 100 MiB floor beside the late allocations and 1024, 512, 256-token candidates.
-            const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
+            const int64_t late = strata::core::auto_cache_fallback_late_mib(strata::qwen_defaults_026());
             const strata::program::owned_prefill::SpillPick pick = strata::program::owned_prefill::select_spill_fallback(
                 (int64_t) free_b, mtp_bind + pipe_first, blob, (int64_t) profile.size(), late,
                 [&](int64_t c) { return strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr); });
@@ -10177,20 +10174,14 @@ int main(int argc, char** argv) {
             std::string herr;
             if (native_head.to_host(herr)) {
                 free_b = strata::core::device_free_bytes();
-                strata::core::AutoCacheSlots a2 = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, strata::qwen_defaults_026() ? 0 : strata::core::kLateAllocMib);
-                int64_t s4 = a2.slots;
-                if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
-                if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
-                    const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
-                    if (fit_mib >= kSmallReserveMib) {
-                        const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                        s4 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
-                        if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
-                        o.vram_reserve_mib = r;
-                        reserve_adapted = true;
-                    }
+                // the reserve lowered for the smaller cache, as above, when the moved head still leaves fewer than min_slots
+                const strata::core::HeadToHostPlan h4 = strata::core::plan_head_to_host(
+                    cache_budget, (int64_t) free_b, blob, min_slots, (int64_t) o.vram_reserve_mib, profile_len, strata::qwen_defaults_026());
+                if (h4.reserve_shrunk) {
+                    o.vram_reserve_mib = (int) h4.reserve_mib;
+                    reserve_adapted = true;
                 }
-                o.expert_cache = (int) std::max<int64_t>(s4, 0);
+                o.expert_cache = (int) h4.slots;
                 std::fprintf(stderr, "strata generate: short of GPU memory: the cache had no room, so the output head (%llu MiB) moves to pinned host memory and is read over PCIe for "
                                      "every logits row: decode is slower; the cache is now %d slots\n", (unsigned long long) (native_head.weight_bytes() >> 20), o.expert_cache);
             } else {
@@ -10222,10 +10213,8 @@ int main(int argc, char** argv) {
         }
         if (o.expert_cache == 0 && !(native_pack && !profile.empty() && !o.no_pool && !multi_gpu && stages.empty() && !pf_borrow && o.prefill_chunk > 0)) {
             // what is short, and what makes room: the numbers a small card picks from
-            const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
-                                                            : std::min(o.vram_reserve_mib, kSmallReserveMib);
-            const int64_t need_b = (((int64_t) at_reserve + prefill_mib) << 20) + mtp_bind + pipe_first + min_slots * blob;
-            const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1 << 20) - 1) >> 20);
+            const int64_t short_mib = strata::core::auto_cache_short_mib(cache_budget, (int64_t) free_b, blob, min_slots,
+                                                                         (int64_t) o.vram_reserve_mib, o.vram_reserve_given);
             const int64_t session_mib =
                 (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
             const std::string reserve_tip =
@@ -10322,7 +10311,7 @@ int main(int argc, char** argv) {
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
         const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
-                                 (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+                                 (auto_cache && cache_budget.post_cache_extra_b > 0 ? (size_t) cache_budget.post_cache_extra_b : 0);
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
@@ -10533,6 +10522,7 @@ int main(int argc, char** argv) {
             free_b = strata::core::device_free_bytes(); (void) total_b;
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
+            const int64_t post_cache_extra_b = cache_budget.post_cache_extra_b, post_cache_late_b = cache_budget.post_cache_late_b;
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b;
             // 32 MiB under WDDM (0 before 0.2.21): the slot count rounds down, so the free figure after the write is a few MiB under `want` by
             // construction (902 against 904 MiB on the RTX 5070), and a shortage of 2 MiB then took a 64 MiB margin plus a re-write of the cache

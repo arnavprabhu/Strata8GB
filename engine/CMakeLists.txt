@@ -585,6 +585,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(low_vram_rules_test PRIVATE include)
   add_test(NAME low_vram_rules_test COMMAND low_vram_rules_test)
 
+  # #4474: automatic expert cache VRAM budget planner & fallback rules; header-only, no GPU
+  add_executable(auto_cache_test src/core/auto_cache_test.cpp)
+  target_include_directories(auto_cache_test PRIVATE include)
+  add_test(NAME auto_cache_test COMMAND auto_cache_test)
+
   # the Turing (sm_75) kernel series is on by default, STRATA_SM75_PERF=0 turns it off (#7041, #7076): header-only rule
   add_executable(sm75_series_test src/core/sm75_series_test.cpp)
   target_include_directories(sm75_series_test PRIVATE include)
