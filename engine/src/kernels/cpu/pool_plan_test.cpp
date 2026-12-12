@@ -429,14 +429,15 @@ int main() {
                        "hybrid quota names the container's CPU quota");
             }
 
-            // Large hypothetical hybrid CPU: kPoolReserve and kPoolWorkersCap apply to Auto and PCores too
+            // Large hypothetical hybrid CPU: the reserve comes first (as in the default plan), so Auto keeps p_cores - 1;
+            // kPoolWorkersCap applies to Auto and PCores too
             auto big = cpu_of(64, {48});
             big.p_cores = 20;
             big.e_cores = 28;
             big.affinity = cpu::PoolAffinity::Auto;
             const auto big_auto = cpu::plan_pool_workers(big);
-            expect(big_auto.workers == 18 && big_auto.limit[0] != '\0',
-                   "20P+28E Auto: 19 P-workers >= kPoolReserveFrom -> reserve 1 -> 18");
+            expect(big_auto.workers == 19 && big_auto.limit[0] != '\0',
+                   "20P+28E Auto: p_cores - 1 = 19, as before the planner took --pool-affinity auto");
 
             auto huge = cpu_of(128, {80});
             huge.p_cores = 48;
@@ -445,6 +446,121 @@ int main() {
             const auto huge_p = cpu::plan_pool_workers(huge);
             expect(huge_p.workers == cpu::kPoolWorkersCap && std::string(huge_p.limit) == "the measured cap",
                    "48P+32E PCores: clamped by kPoolWorkersCap");
+        }
+    }
+
+    // ---- The opt-in that allows the larger hybrid count: STRATA_POOL_STATIC=0 written out, STRATA_POOL_DEP on ----
+    {
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, nullptr), "opt-in: nothing set -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, ""), "opt-in: STRATA_POOL_STATIC empty -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "abc"), "opt-in: STRATA_POOL_STATIC unparseable -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0abc"), "opt-in: STRATA_POOL_STATIC '0abc' -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0 "), "opt-in: STRATA_POOL_STATIC '0 ' (trailing text) -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "1"), "opt-in: STRATA_POOL_STATIC=1 -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "2"), "opt-in: STRATA_POOL_STATIC=2 -> off");
+        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "0"), "opt-in: STRATA_POOL_STATIC=0, STRATA_POOL_DEP unset -> on");
+        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "00"), "opt-in: STRATA_POOL_STATIC=00 -> on");
+        expect(cpu::pool_dynamic_dep_opt_in("1", "0"), "opt-in: STRATA_POOL_DEP=1 -> on");
+        expect(cpu::pool_dynamic_dep_opt_in("", "0"), "opt-in: STRATA_POOL_DEP empty (the pool keeps DEP on) -> on");
+        expect(!cpu::pool_dynamic_dep_opt_in("0", "0"), "opt-in: STRATA_POOL_DEP=0 -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in("0", nullptr), "opt-in: STRATA_POOL_DEP=0, STATIC unset -> off");
+    }
+
+    // ---- The default plan is the plan before the hybrid planner work, on every shape (affinity All, no opt-in) ----
+    {
+        // a copy of plan_pool_workers as it was before (main 73dd2dc95): the default must not move
+        auto before = [](const cpu::PoolPlanInput& in) {
+            cpu::PoolPlan p;
+            int cores = 0;
+            for (int c : in.cores_per_package) cores += std::max(0, c);
+            int local = in.cores_per_package.empty() ? 0 : std::max(0, in.cores_per_package.front());
+            p.packages = std::max<int>(1, (int) in.cores_per_package.size());
+            p.topology_known = !in.cores_per_package.empty() && cores > 0;
+            if (!p.topology_known) {
+                cores = in.logical >= 16 ? in.logical / 2 : in.logical;
+                local = cores;
+                p.packages = 1;
+            }
+            const bool span = in.span_packages && p.topology_known && p.packages > 1;
+            if (span) local = cores;
+            p.cores = cores;
+            p.cores_local = local;
+            p.limit = "every physical core but the host's";
+            int n = std::max(1, local - 1);
+            if (!p.topology_known) p.limit = "half the logical processors (the OS gave no core layout)";
+            else if (span) p.limit = "every CPU socket (STRATA_NUMA_SPLIT)";
+            else if (p.packages > 1) p.limit = "the host's CPU socket";
+            if (n >= cpu::kPoolReserveFrom) {
+                n -= cpu::kPoolReserve;
+                if (p.topology_known && p.packages == 1) p.limit = "physical cores, one kept free";
+            }
+            if (in.p_cores > 0 && in.e_cores > in.p_cores) {
+                const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);
+                if (h < n) {
+                    n = h;
+                    p.limit = "the performance cores and half of the efficiency cores";
+                }
+            }
+            if (in.cpu_quota > 0.0) {
+                const int q = std::max(1, (int) in.cpu_quota - 1);
+                if (q < n) {
+                    n = q;
+                    p.limit = "the container's CPU quota";
+                }
+            }
+            if (n > cpu::kPoolWorkersCap) {
+                n = cpu::kPoolWorkersCap;
+                p.limit = "the measured cap";
+            }
+            p.workers = std::max(1, n);
+            return p;
+        };
+        int checked = 0, differ = 0;
+        for (int pc = 0; pc <= 24; ++pc)
+            for (int ec = 0; ec <= 40; ec += (ec < 20 ? 1 : 4))
+                for (int lp = 0; lp <= 2; lp += 2)
+                    for (double quota : {0.0, 6.0, 13.6})
+                        for (int pkgs = 1; pkgs <= 2; ++pkgs)
+                            for (bool span : {false, true}) {
+                                if (lp > ec) continue;
+                                const int per = std::max(1, pc + ec);
+                                auto in = cpu_of(2 * per * pkgs, std::vector<int>((size_t) pkgs, per), quota);
+                                in.p_cores = pc > 0 && ec > 0 ? pc : 0;
+                                in.e_cores = pc > 0 && ec > 0 ? ec : 0;
+                                in.lp_e_cores = pc > 0 && ec > 0 ? lp : 0;
+                                in.span_packages = span;
+                                in.affinity = cpu::PoolAffinity::All;
+                                in.dynamic_dep = false;
+                                const cpu::PoolPlan a = cpu::plan_pool_workers(in), b = before(in);
+                                ++checked;
+                                if (a.workers != b.workers || std::string(a.limit) != b.limit) ++differ;
+                            }
+        std::printf("  default plan against the plan before: %d shapes, %d differ\n", checked, differ);
+        expect(differ == 0, "default plan (All, no opt-in): the same count and limit as before on every shape");
+
+        // the counts named in the review, without the opt-in
+        struct Shape { const char* name; int p, e, lp, workers; };
+        for (const Shape& sh : {Shape{"6P+8E", 6, 8, 0, 9}, Shape{"8P+12E", 8, 12, 0, 13}, Shape{"8P+16E", 8, 16, 0, 15},
+                                Shape{"4P+8E", 4, 8, 0, 7}, Shape{"6P+8E+2LP-E", 6, 10, 2, 10}}) {
+            auto in = cpu_of(2 * (sh.p + sh.e), {sh.p + sh.e});
+            in.p_cores = sh.p;
+            in.e_cores = sh.e;
+            in.lp_e_cores = sh.lp;
+            const int got = cpu::plan_pool_workers(in).workers;
+            if (got != sh.workers) std::fprintf(stderr, "  %s: %d workers, want %d\n", sh.name, got, sh.workers);
+            expect(got == sh.workers, "hybrid default count unchanged (6P+8E 9, 8P+12E 13, 8P+16E 15, 4P+8E 7, 6P+8E+2LP-E 10)");
+        }
+        // with the opt-in: every non-LP-E core but the host's (then the reserve on 16+): 13, 19, 22, 11, 13
+        for (const Shape& sh : {Shape{"6P+8E", 6, 8, 0, 13}, Shape{"8P+12E", 8, 12, 0, 18}, Shape{"8P+16E", 8, 16, 0, 22},
+                                Shape{"4P+8E", 4, 8, 0, 11}, Shape{"6P+8E+2LP-E", 6, 10, 2, 13}}) {
+            auto in = cpu_of(2 * (sh.p + sh.e), {sh.p + sh.e});
+            in.p_cores = sh.p;
+            in.e_cores = sh.e;
+            in.lp_e_cores = sh.lp;
+            in.dynamic_dep = true;
+            const int got = cpu::plan_pool_workers(in).workers;
+            if (got != sh.workers) std::fprintf(stderr, "  %s opt-in: %d workers, want %d\n", sh.name, got, sh.workers);
+            expect(got == sh.workers, "hybrid opt-in count (STRATA_POOL_STATIC=0)");
         }
     }
 

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -46,10 +47,10 @@ struct PoolPlanInput {
     std::vector<int> cores_per_package;
     double cpu_quota = 0;               ///< CPUs a container quota allows (cgroup cpu.max); 0: no quota
     /// Physical performance / efficiency cores of a hybrid CPU (both 0 on an ordinary one).  With more E-cores than
-    /// P-cores, static barrier mode uses the P-cores but the host's plus half of the E-cores (#642: i9-14900KF 8P+16E,
-    /// 15 workers 165 / 116 tok/s against 106 / 84 with all 23; Core Ultra 7 265, 8P+12E, RTX 3060 decode at 4K: 12-16
-    /// workers +12.6% over the 19 of one-per-core, 24 workers -44%: notes-152-users.md), while dynamic STRATA_POOL_DEP
-    /// scheduling uses all non-LP-E physical cores.
+    /// P-cores the default is the P-cores but the host's plus half of the E-cores (#642: i9-14900KF 8P+16E, 15 workers
+    /// 165 / 116 tok/s against 106 / 84 with all 23; Core Ultra 7 265, 8P+12E, RTX 3060 decode at 4K: 12-16 workers
+    /// +12.6% over the 19 of one-per-core, 24 workers -44%: notes-152-users.md).  Only the `dynamic_dep` opt-in below
+    /// changes that count.
     int p_cores = 0;
     int e_cores = 0;
     int lp_e_cores = 0;                 ///< Low-power E-cores (subset of e_cores, e.g. SoC-tile LP-E on Meteor/Arrow Lake)
@@ -57,10 +58,26 @@ struct PoolPlanInput {
     /// every package instead of the host's only, and a configured count above the host's socket is not warned about.
     /// The other bounds (reserve, hybrid, quota, cap) stay.  False: the plan above, unchanged.
     bool span_packages = false;
+    /// --pool-affinity auto|p-cores (opt-in): the default count is the P-cores but the host's, still bounded by the
+    /// reserve, the container quota and the cap below.  `All` (the default): the plan as it always was.
     PoolAffinity affinity = PoolAffinity::All;
-    /// Dynamic single-batch scheduling active (STRATA_POOL_DEP != 0 and static slices off).
+    /// Opt-in (pool_dynamic_dep_opt_in): STRATA_POOL_STATIC=0 written out and STRATA_POOL_DEP not turned off.  On a hybrid
+    /// CPU with more E-cores than P-cores and `All` affinity the default then counts every physical core but the host's
+    /// and the low-power E-cores instead of half of the E-cores.  Not measured as a default; false: the plan unchanged.
     bool dynamic_dep = false;
 };
+
+/// Whether the larger hybrid worker count of `PoolPlanInput::dynamic_dep` applies: only when STRATA_POOL_STATIC is
+/// written out as 0 (a whole integer, e.g. "0"; unset, empty or anything that does not parse as a number keeps the
+/// default plan) and STRATA_POOL_DEP is not turned off (the pool's own rule: a value starting with '0' turns it off).
+inline bool pool_dynamic_dep_opt_in(const char* dep_env, const char* static_env) {
+    if (dep_env != nullptr && dep_env[0] == '0') return false;
+    if (static_env == nullptr || static_env[0] == '\0') return false;
+    char* end = nullptr;
+    const long v = std::strtol(static_env, &end, 10);
+    if (end == static_env || *end != '\0') return false;
+    return v == 0;
+}
 
 /// #3262: is a CPU an efficiency-class core?  `pmu_core` / `pmu_atom` / `pmu_lowpower` are Intel's hybrid PMU lists
 /// (/sys/devices/cpu_core/cpus, cpu_atom/cpus, cpu_lowpower/cpus; the last exists on Meteor Lake and Arrow Lake-H, where
@@ -188,39 +205,35 @@ inline PoolPlan plan_pool_workers(const PoolPlanInput& in) {
     if (!p.topology_known) p.limit = "half the logical processors (the OS gave no core layout)";
     else if (span) p.limit = "every CPU socket (STRATA_NUMA_SPLIT)";
     else if (p.packages > 1) p.limit = "the host's CPU socket";
-
-    bool hybrid_bounded = false;
-    if (in.p_cores > 0 && in.e_cores > 0) {
-        if (in.affinity == PoolAffinity::PCores || in.affinity == PoolAffinity::Auto) {
-            const int h = std::max(1, in.p_cores - 1);
-            if (h <= n) {
-                n = h;
-                p.limit = in.affinity == PoolAffinity::PCores ? "the performance cores (--pool-affinity p-cores)"
-                                                              : "the performance cores (--pool-affinity auto)";
-                hybrid_bounded = true;
-            }
-        } else if (in.e_cores > in.p_cores) {             // PoolAffinity::All on a hybrid CPU with more E-cores than P-cores
-            if (in.dynamic_dep) {
-                const int usable_e = std::max(0, in.e_cores - std::max(0, in.lp_e_cores));
-                const int h = std::max(1, in.p_cores - 1 + usable_e);
-                if (h < n) {
-                    n = h;
-                    p.limit = "the performance and non-LP efficiency cores";
-                    hybrid_bounded = true;
-                }
-            } else {
-                const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);
-                if (h < n) {
-                    n = h;
-                    p.limit = "the performance cores and half of the efficiency cores";
-                    hybrid_bounded = true;
-                }
-            }
-        }
-    }
     if (n >= kPoolReserveFrom) {                          // a big CPU keeps a core for the engine's other threads
         n -= kPoolReserve;
-        if (p.topology_known && p.packages == 1 && !hybrid_bounded) p.limit = "physical cores, one kept free";
+        if (p.topology_known && p.packages == 1) p.limit = "physical cores, one kept free";
+    }
+    const bool hybrid = in.p_cores > 0 && in.e_cores > 0;
+    if (hybrid && (in.affinity == PoolAffinity::PCores || in.affinity == PoolAffinity::Auto)) {
+        // --pool-affinity auto|p-cores (opt-in): the P-cores but the host's
+        const int h = std::max(1, in.p_cores - 1);
+        if (h <= n) {
+            n = h;
+            p.limit = in.affinity == PoolAffinity::PCores ? "the performance cores (--pool-affinity p-cores)"
+                                                          : "the performance cores (--pool-affinity auto)";
+        }
+    } else if (in.p_cores > 0 && in.e_cores > in.p_cores) {   // a hybrid CPU with more E-cores than P-cores
+        if (in.dynamic_dep) {
+            // opt-in (STRATA_POOL_STATIC=0, STRATA_POOL_DEP on): every non-LP-E physical core but the host's
+            const int usable_e = std::max(0, in.e_cores - std::max(0, in.lp_e_cores));
+            const int h = std::max(1, in.p_cores - 1 + usable_e);
+            if (h < n) {
+                n = h;
+                p.limit = "the performance and non-LP efficiency cores (STRATA_POOL_STATIC=0)";
+            }
+        } else {
+            const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);
+            if (h < n) {
+                n = h;
+                p.limit = "the performance cores and half of the efficiency cores";
+            }
+        }
     }
     if (in.cpu_quota > 0.0) {
         const int q = std::max(1, (int) in.cpu_quota - 1);

@@ -342,20 +342,12 @@ double container_cpu_quota() {
 #endif
 }
 
-static bool dynamic_dep_enabled() {
-    const char* dep = std::getenv("STRATA_POOL_DEP");
-    if (dep != nullptr && dep[0] == '0') return false;
-    const char* st = std::getenv("STRATA_POOL_STATIC");
-    if (st != nullptr && st[0] != '\0' && std::atoi(st) != 0) return false;
-    return true;
-}
-
 PoolPlanInput pool_plan_input(const CpuTopology& topo) {
     PoolPlanInput in;
     in.logical = topo.logical > 0 ? topo.logical : (int) std::thread::hardware_concurrency();
     in.cpu_quota = topo.cpu_quota;
     in.affinity = topo.affinity;
-    in.dynamic_dep = dynamic_dep_enabled();
+    in.dynamic_dep = pool_dynamic_dep_opt_in(std::getenv("STRATA_POOL_DEP"), std::getenv("STRATA_POOL_STATIC"));
     if (topo.is_hybrid) {
         in.p_cores = topo.p_cores;
         in.e_cores = topo.e_cores;
@@ -930,6 +922,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
         } else {
             topo_.worker_cores = chk.cpus;
             topo_.worker_package.assign(chk.cpus.size(), -1);
+            topo_.worker_phys_core.assign(chk.cpus.size(), -1);
             explicit_cores_ = true;
         }
     }

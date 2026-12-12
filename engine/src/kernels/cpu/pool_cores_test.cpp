@@ -191,44 +191,150 @@ int main() {
         unset_env("STRATA_NUMA_POOL");
     }
 
-    // 6. pool_plan_input(): distinct physical core accounting when SMT siblings are present (synthetic hybrid Auto/PCores)
-    //    and dynamic_dep toggling via STRATA_POOL_DEP / STRATA_POOL_STATIC.
+    // 6. The runtime path from the environment to the plan: a hybrid topology built the way detect_cpu_topology builds it
+    //    (order_hybrid_cores), every field set, then pool_plan_input() reading STRATA_POOL_STATIC / STRATA_POOL_DEP, then
+    //    plan_pool_workers().  The larger count needs STRATA_POOL_STATIC=0 written out and STRATA_POOL_DEP on; anything
+    //    else keeps the default count.
     {
-        cpu::CpuTopology syn;
-        syn.is_hybrid = true;
-        syn.p_cores = 6;
-        syn.p_threads = 12;
-        syn.e_cores = 8;
-        syn.lp_e_cores = 0;
-        syn.affinity = cpu::PoolAffinity::Auto;
-        syn.host_core = 0;
-        syn.host_sibling = 1;
-        syn.host_package = 0;
-        syn.host_phys_core = 0;
-        syn.logical = 20;
-        syn.layout_known = true;
-        // 5 non-host P primaries (cores 1..5), 8 E primaries (cores 6..13), 5 non-host P SMT siblings (cores 1..5)
-        syn.worker_cores = {2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11};
-        syn.worker_package.assign(syn.worker_cores.size(), 0);
-        syn.worker_phys_core = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1, 2, 3, 4, 5};
-
-        unset_env("STRATA_POOL_DEP");
+        struct Shape { const char* name; int p, e, lp, def, opt; };
+        auto make = [](const Shape& sh, cpu::PoolAffinity aff) {
+            // P-cores with SMT (2 logical each), E-cores and LP-E cores without; physical core ids 0..p+e-1
+            std::vector<cpu::HybridCoreDesc> cores;
+            std::vector<long> phys_of_cpu;
+            int lp = 0;
+            for (int i = 0; i < sh.p; ++i) {
+                cores.push_back({{lp, lp + 1}, 1024, false, false});
+                phys_of_cpu.push_back(i);
+                phys_of_cpu.push_back(i);
+                lp += 2;
+            }
+            for (int i = 0; i < sh.e; ++i) {
+                const bool low = i >= sh.e - sh.lp;
+                cores.push_back({{lp}, low ? 312 : 774, true, low});
+                phys_of_cpu.push_back(sh.p + i);
+                lp += 1;
+            }
+            const cpu::HybridOrderResult r = cpu::order_hybrid_cores(cores, true, aff);
+            cpu::CpuTopology t;
+            t.is_hybrid = true;
+            t.p_cores = sh.p;
+            t.p_threads = 2 * sh.p;
+            t.e_cores = sh.e;
+            t.lp_e_cores = sh.lp;
+            t.affinity = aff;
+            t.host_core = r.host_core;
+            t.host_sibling = r.host_sibling;
+            t.host_package = 0;
+            t.host_phys_core = phys_of_cpu[(size_t) r.host_core];
+            t.worker_cores = r.worker_cores;
+            t.worker_package.assign(r.worker_cores.size(), 0);
+            t.worker_phys_core.clear();
+            for (int c : r.worker_cores) t.worker_phys_core.push_back(phys_of_cpu[(size_t) c]);
+            t.logical = lp;
+            t.layout_known = true;
+            t.cpu_quota = 0;
+            return t;
+        };
+        auto plan_now = [](const cpu::CpuTopology& t) { return cpu::plan_pool_workers(cpu::pool_plan_input(t)); };
+        struct Env { const char* st; const char* dep; bool opt; const char* what; };
+        const Env envs[] = {
+            {nullptr, nullptr, false, "nothing set"},
+            {"", nullptr, false, "STRATA_POOL_STATIC empty"},
+            {"abc", nullptr, false, "STRATA_POOL_STATIC unparseable"},
+            {"0x", nullptr, false, "STRATA_POOL_STATIC '0x'"},
+            {"1", nullptr, false, "STRATA_POOL_STATIC=1 (static slices)"},
+            {nullptr, "0", false, "STRATA_POOL_DEP=0 alone"},
+            {nullptr, "1", false, "STRATA_POOL_DEP=1 alone"},
+            {"0", "0", false, "STRATA_POOL_STATIC=0 with STRATA_POOL_DEP=0 (dep off)"},
+            {"1", "1", false, "STRATA_POOL_STATIC=1 with STRATA_POOL_DEP=1"},
+            {"0", nullptr, true, "STRATA_POOL_STATIC=0"},
+            {"0", "1", true, "STRATA_POOL_STATIC=0 with STRATA_POOL_DEP=1"},
+            {"0", "", true, "STRATA_POOL_STATIC=0 with STRATA_POOL_DEP empty"},
+        };
+        for (const Shape& sh : {Shape{"6P+8E", 6, 8, 0, 9, 13}, Shape{"8P+12E", 8, 12, 0, 13, 18},
+                                Shape{"8P+16E", 8, 16, 0, 15, 22}, Shape{"4P+8E", 4, 8, 0, 7, 11},
+                                Shape{"6P+8E+2LP-E", 6, 10, 2, 10, 13}}) {
+            const cpu::CpuTopology all = make(sh, cpu::PoolAffinity::All);
+            const cpu::CpuTopology aut = make(sh, cpu::PoolAffinity::Auto);
+            const cpu::CpuTopology pco = make(sh, cpu::PoolAffinity::PCores);
+            for (const Env& e : envs) {
+                if (e.st) put_env("STRATA_POOL_STATIC", e.st); else unset_env("STRATA_POOL_STATIC");
+                if (e.dep) put_env("STRATA_POOL_DEP", e.dep); else unset_env("STRATA_POOL_DEP");
+#if defined(_WIN32)
+                // _putenv_s(k, "") removes the variable on Windows: an empty value is the same as unset there
+                if ((e.st && !*e.st) || (e.dep && !*e.dep)) continue;
+#endif
+                const cpu::PoolPlanInput in = cpu::pool_plan_input(all);
+                expect(in.cores_per_package == std::vector<int>({sh.p + sh.e}), "env->plan: every physical core counted once");
+                expect(in.affinity == cpu::PoolAffinity::All, "env->plan: the topology's affinity reaches the plan");
+                expect(in.dynamic_dep == e.opt, "env->plan: dynamic_dep only with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on");
+                const int got = plan_now(all).workers;
+                const int want = e.opt ? sh.opt : sh.def;
+                if (got != want)
+                    std::fprintf(stderr, "  %s, %s: %d workers, want %d\n", sh.name, e.what, got, want);
+                expect(got == want, "env->plan (All): the default count unless the explicit opt-in");
+                // --pool-affinity auto / p-cores (opt-in): P-cores but the host's, whatever the environment
+                const cpu::PoolPlanInput ia = cpu::pool_plan_input(aut);
+                expect(ia.cores_per_package == std::vector<int>({sh.p + sh.e}),
+                       "env->plan Auto: SMT siblings in worker_cores do not count as cores");
+                expect(plan_now(aut).workers == sh.p - 1, "env->plan Auto: p_cores - 1");
+                const cpu::PoolPlanInput ip = cpu::pool_plan_input(pco);
+                expect(ip.cores_per_package == std::vector<int>({sh.p}),
+                       "env->plan PCores: only the P-cores (siblings de-duplicated)");
+                expect(plan_now(pco).workers == sh.p - 1, "env->plan PCores: p_cores - 1");
+            }
+        }
         unset_env("STRATA_POOL_STATIC");
-        const cpu::PoolPlanInput in_auto = cpu::pool_plan_input(syn);
-        expect(in_auto.cores_per_package == std::vector<int>({14}),
-               "pool_plan_input Auto: deduplicates SMT siblings to 14 distinct physical cores");
-        expect(in_auto.affinity == cpu::PoolAffinity::Auto && in_auto.dynamic_dep,
-               "pool_plan_input Auto: preserves affinity and dynamic_dep=true by default");
-
-        put_env("STRATA_POOL_DEP", "0");
-        expect(!cpu::pool_plan_input(syn).dynamic_dep, "STRATA_POOL_DEP=0 sets dynamic_dep=false");
         unset_env("STRATA_POOL_DEP");
+    }
 
-        put_env("STRATA_POOL_STATIC", "1");
-        expect(!cpu::pool_plan_input(syn).dynamic_dep, "STRATA_POOL_STATIC=1 sets dynamic_dep=false");
+    // 7. The same on this machine's own pools (ExpertPool picks its count from the plan): the default count is the same
+    //    for every non-opt-in environment, STRATA_POOL_STATIC=0 never lowers it, and an explicit count or --pool-cores list
+    //    is never changed by the opt-in.
+    {
+        put_env("STRATA_NUMA_POOL", "0");
+        cpu::set_pool_cores({});
+        auto count = [&](const char* st, const char* dep, cpu::PoolAffinity aff) {
+            if (st) put_env("STRATA_POOL_STATIC", st); else unset_env("STRATA_POOL_STATIC");
+            if (dep) put_env("STRATA_POOL_DEP", dep); else unset_env("STRATA_POOL_DEP");
+            cpu::ExpertPool pool(0, true, true, aff);
+            return pool.workers();
+        };
+        const int def = count(nullptr, nullptr, cpu::PoolAffinity::All);
+        const int opt = count("0", nullptr, cpu::PoolAffinity::All);
+        std::printf("  this machine (%s): default %d workers, STRATA_POOL_STATIC=0 %d\n",
+                    topo.is_hybrid ? "hybrid" : "not hybrid", def, opt);
+        expect(count("", nullptr, cpu::PoolAffinity::All) == def, "live: STRATA_POOL_STATIC empty -> default count");
+        expect(count("abc", nullptr, cpu::PoolAffinity::All) == def, "live: STRATA_POOL_STATIC unparseable -> default count");
+        expect(count("1", nullptr, cpu::PoolAffinity::All) == def, "live: STRATA_POOL_STATIC=1 -> default count");
+        expect(count(nullptr, "0", cpu::PoolAffinity::All) == def, "live: STRATA_POOL_DEP=0 -> default count");
+        expect(count("0", "0", cpu::PoolAffinity::All) == def, "live: STRATA_POOL_STATIC=0 + STRATA_POOL_DEP=0 -> default count");
+        expect(opt >= def, "live: the opt-in never lowers the count");
+        if (!topo.is_hybrid || topo.e_cores <= topo.p_cores)
+            expect(opt == def, "live: not a hybrid with more E- than P-cores -> the opt-in changes nothing");
+        for (cpu::PoolAffinity aff : {cpu::PoolAffinity::Auto, cpu::PoolAffinity::PCores}) {
+            const int a0 = count(nullptr, nullptr, aff);
+            expect(count("0", nullptr, aff) == a0, "live: --pool-affinity auto/p-cores ignore the opt-in");
+            if (topo.is_hybrid) expect(a0 == std::max(1, topo.p_cores - 1), "live: auto/p-cores -> p_cores - 1 (as before)");
+        }
+        // explicit core selection and an explicit count stay as given under the opt-in
         put_env("STRATA_POOL_STATIC", "0");
-        expect(cpu::pool_plan_input(syn).dynamic_dep, "STRATA_POOL_STATIC=0 keeps dynamic_dep=true");
+        unset_env("STRATA_POOL_DEP");
+        if (topo.worker_cores.size() >= 3) {
+            const std::vector<int> want{topo.worker_cores[2], topo.worker_cores[0]};
+            cpu::set_pool_cores(want);
+            cpu::ExpertPool listed(0, true, true);
+            expect(listed.explicit_cores() && listed.workers() == 2, "live opt-in + --pool-cores: the list's length");
+            expect(std::equal(want.begin(), want.end(), listed.worker_cores().begin()),
+                   "live opt-in + --pool-cores: the listed processors, in order");
+            cpu::set_pool_cores({});
+        }
+        {
+            cpu::ExpertPool two(2, true, true);
+            expect(two.workers() == 2, "live opt-in + --pool-workers 2: 2 workers");
+        }
         unset_env("STRATA_POOL_STATIC");
+        unset_env("STRATA_NUMA_POOL");
     }
 
     if (g_fail) {
