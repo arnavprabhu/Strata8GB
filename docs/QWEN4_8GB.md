@@ -53,7 +53,7 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
 4. **Serve-loop DFlash2 PLE prefetch fix & anchor overlap (`engine/src/program/generate.cpp`)**
    - Matches `choose_window()` (`o.draft_conf` cumulative product instead of `req_spec_min_p`) and overlaps anchor-token PLE NVMe prefetch with the 1.8 ms DFlash2 GPU pass (cutting PLE stage time `1.95 → 0.47 ms/window`).
 5. **DFlash2 draft-head trim (`engine/src/core/dflash2.cpp`)**
-   - Opt-in `STRATA_DF2_MAX_DRAFTS=5` trims unused draft rows from the head/topk/selector pass for non-tree runs.
+   - Opt-in `STRATA_DF2_MAX_DRAFTS` trims unused draft rows from the head/topk/selector pass for non-tree runs when set below `spec - 1` (for example, `STRATA_DF2_MAX_DRAFTS=5` with `--spec 8`).
 
 ---
 
@@ -121,7 +121,6 @@ STRATA_L3_PF=1
 STRATA_POOL_STATIC=0
 STRATA_L3_PF_TOP=8
 STRATA_DF2_GEMM_TC=1
-STRATA_DF2_MAX_DRAFTS=5
 STRATA_L2_PF=1
 STRATA_L2_PF_MIB=24
 STRATA_PREFILL_CPU_SHARE=auto
@@ -129,7 +128,7 @@ STRATA_PREFILL_CPU_SHARE_MAX=16384
 STRATA_PREFILL_CPU_SHARE_NT=256
 ```
 
-*(Adjust `--pool-cores` to match one logical CPU per physical core on your machine; keep `STRATA_PREFILL_CPU_SHARE=0` if host `MemAvailable` is below ~24 GiB.)*
+*(Adjust `--pool-cores` to match one logical CPU per physical core on your machine; keep `STRATA_PREFILL_CPU_SHARE=0` if host `MemAvailable` is below ~24 GiB. Note: `--spec 6` already caps `ndraft_` at `5`; `STRATA_DF2_MAX_DRAFTS` only trims draft rows when set below `spec - 1`.)*
 
 ---
 
