@@ -403,24 +403,25 @@ with `tools/packaging/package_engine.py` and use `tools/docker/build.sh`.
 
 ## Publishing the images (for maintainers)
 
-The images are built from the **engine packages of a release**, never from a build on the runner, so an image holds exactly the
-files the signed update feed names. Nothing publishes by itself: a maintainer starts the workflow, after the owner's OK.
+The images are built from the **engine packages of a release**, never from a build on a CI runner, so an image holds exactly the
+files the signed update feed names. This fork does not run an automated GHCR publishing workflow; a maintainer builds and publishes
+release images manually with [tools/docker/publish.sh](../tools/docker/publish.sh).
 
-1. Make the release first (its `strata-feed.json`, `strata-feed.json.sig` and the engine archives must be on the GitHub release).
-2. GitHub, **Actions, Docker images, Run workflow** ([.github/workflows/docker-images.yml](../.github/workflows/docker-images.yml); the file has to be on
-   the default branch to show up). Inputs: the release tag (`v0.2.20`), the flavors (empty: every flavor the release has a package
-   for), **push** and **latest**. Run it once with **push off**: it builds every image and publishes nothing (a dry run).
-3. Run it again with **push on**. It logs in to `ghcr.io` with the job's `GITHUB_TOKEN` (`packages: write`) and pushes
-   `ghcr.io/niko1221/strata:0.2.20-<flavor>` and `latest-<flavor>`. Turn **latest** off for a pre-release.
+1. Make the release first (its `strata-feed.json`, `strata-feed.json.sig` and the engine archives must be on the GitHub release, or in a local release folder passed via `--source`).
+2. Run a dry run first without `--push` so every flavor is verified and built locally without publishing:
+   `tools/docker/publish.sh --release-tag v0.2.20 --image ghcr.io/<owner>/strata`
+   (omit `--flavors` to build every flavor the release has a package for, or pass `--flavors cuda13,cuda12` to select specific flavors).
+3. Log in to the registry (`docker login ghcr.io`) and run `tools/docker/publish.sh` again with `--push` to publish
+   `ghcr.io/<owner>/strata:0.2.20-<flavor>` and `latest-<flavor>`. Pass `--no-latest` for a pre-release.
 4. The first push creates each package as private. In the repository's Packages, open every package, **Package settings, Change
    visibility, Public**, and check it is linked to the repository (the image carries the `org.opencontainers.image.source` label).
-5. Check one pull from a computer that is not logged in: `docker pull ghcr.io/niko1221/strata:0.2.20-cuda13`.
+5. Check one pull from a computer that is not logged in: `docker pull ghcr.io/<owner>/strata:0.2.20-cuda13`.
 
-For each flavor the job runs [docker/fetch-engines.py](../tools/docker/fetch-engines.py), which reads the release's signed feed (the
+For each flavor the script runs [docker/fetch-engines.py](../tools/docker/fetch-engines.py), which reads the release's signed feed (the
 Ed25519 key in `terminal/strata_control/update_keys.json`), downloads the package, and checks the archive's size and SHA-256, the manifest
-hash, the package signature and every file's hash, exactly as `strata update` does; a package that fails stops the job before
+hash, the package signature and every file's hash, exactly as `strata update` does; a package that fails stops the run before
 anything is built. [docker/build.sh](../tools/docker/build.sh) then builds the image (and checks the package again inside the build), and
-the job starts the image once to see that the Terminal inside it runs.
+the script starts the image once to see that the Terminal inside it runs.
 
 | Flavor (tag suffix) | Engine package in the release feed |
 | --- | --- |
