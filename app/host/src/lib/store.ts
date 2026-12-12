@@ -1039,13 +1039,15 @@ export function pruneExpiredArchivedSessions(now = Date.now()): number {
   const stamp = stampLegacyArchivedSessions(state.sessions, nowIso);
   if (stamp.stamped) {
     const stampedStubIds = state.sessions
-      .filter(s => s.archived && !s.archivedAt && !hydratedIds.has(s.id) && sessionWriter.isStub(s.id))
+      .filter(s => s.archived && !s.archivedAt && isStubbed(s.id))
       .map(s => s.id);
     persistSessions(stamp.sessions);
     set({ sessions: stamp.sessions });
     for (const id of stampedStubIds) {
+      // Stamped on the host only once the chat's messages are here; a chat that did not load keeps the stamp in memory and is stamped next start.
       void ensureSessionHydrated(id).then(hydrated => {
-        if (!hydrated || !hydrated.archived || hydrated.archivedAt) return;
+        const current = hydrated && !isStubbed(id) ? state.sessions.find(s => s.id === id) : undefined;
+        if (!current || !current.archived || current.archivedAt) return;
         const sessions = state.sessions.map(s => (s.id === id ? { ...s, archivedAt: nowIso } : s));
         persistSessions(sessions);
         set({ sessions });
@@ -1601,8 +1603,13 @@ let chatsRead = false;
 const hydratedIds = new Set<string>(state.sessions.map(s => s.id));
 const hydrating = new Map<string, Promise<Session | null>>();
 
+/** True while this chat is only a sidebar stub from index.json: its messages are not in memory, so it must not be changed or sent to. */
+function isStubbed(id: string): boolean {
+  return !hydratedIds.has(id) && sessionWriter.isStub(id);
+}
+
 export function isSessionHydrated(id: string): boolean {
-  return hydratedIds.has(id);
+  return !isStubbed(id);
 }
 
 /** Search chats on the host by title and message content (covers unhydrated chats without downloading them). */
@@ -1616,29 +1623,48 @@ export async function searchChats(query: string, signal?: AbortSignal): Promise<
   }
 }
 
-/** Idempotently hydrate an unhydrated chat stub via GET /api/chats/:id and adopt it into sessionWriter. */
+/** One notice per chat while its load keeps failing in quick succession (select, the chat view and a send can all ask at once). */
+const loadFailNoticeAt = new Map<string, number>();
+export function noticeChatNotLoaded(id: string) {
+  const now = Date.now();
+  if (now - (loadFailNoticeAt.get(id) ?? 0) < 3000) return;
+  loadFailNoticeAt.set(id, now);
+  pushToast('error', 'This chat did not load', 'Nothing was changed or sent. Try again in a moment.');
+}
+
+/**
+ * Load the messages of a chat that is still a stub (GET /api/chats/:id) and adopt it into sessionWriter. Calls for the same chat share one
+ * request. Answers the loaded chat, or null when it could not be loaded (the host failed or has no file for it, or the chat went away
+ * meanwhile): the stub then stays a stub, nothing is marked loaded and nothing is remembered, so the next call asks the host again.
+ */
 export async function ensureSessionHydrated(id: string): Promise<Session | null> {
   if (!id) return null;
   const existing = state.sessions.find(s => s.id === id);
   if (!existing) return null;
-  if (hydratedIds.has(id)) return existing;
+  if (!isStubbed(id)) return existing;
   const inflight = hydrating.get(id);
   if (inflight) return inflight;
-  const work = (async () => {
+  const work = (async (): Promise<Session | null> => {
     try {
-      const got = await chatTransport.get(id);
-      if (!got) {
+      // Two tries: the index may list a newer revision while the first read is under way (another window saved).
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const got = await chatTransport.get(id);
+        // The world may have moved during the await: the chat deleted, or loaded by another path (a change event from another window).
+        const now = state.sessions.find(s => s.id === id);
+        if (!now) return null;
+        if (!isStubbed(id)) return now;
+        // No file on the host for this chat: never treat the empty stub as the chat.
+        if (!got) return null;
+        if (got.rev < sessionWriter.rev(id)) continue;
+        const fixed = fixSession(got.session);
+        sessionWriter.adopt(fixed, got.rev);
         hydratedIds.add(id);
-        return state.sessions.find(s => s.id === id) ?? null;
+        set({ sessions: state.sessions.map(s => (s.id === id ? fixed : s)) });
+        return fixed;
       }
-      const fixed = fixSession(got.session);
-      if (!state.sessions.some(s => s.id === id)) return null;
-      sessionWriter.adopt(fixed, got.rev);
-      hydratedIds.add(id);
-      set({ sessions: state.sessions.map(s => (s.id === id ? fixed : s)) });
-      return fixed;
+      return null;
     } catch {
-      return state.sessions.find(s => s.id === id) ?? null;
+      return null;
     } finally {
       hydrating.delete(id);
     }
@@ -1648,15 +1674,15 @@ export async function ensureSessionHydrated(id: string): Promise<Session | null>
 }
 
 /**
- * Mutate one session safely. If the session is still an unhydrated stub, apply the change optimistically in memory
- * (sessionWriter ignores stubs so it can never write an empty stub to disk) and hydrate first before persisting.
+ * Change one session. A chat that is still a stub is loaded first and changed only once its messages are here; if it cannot be loaded
+ * nothing is changed in memory or on the host (an empty stub must never be written over the chat's file) and, unless `quiet`, the
+ * person is told so they can try again.
  */
-function mutateSession(id: string, fn: (s: Session) => Session, soon = false) {
-  if (!hydratedIds.has(id) && sessionWriter.isStub(id)) {
-    const optimistic = state.sessions.map(s => (s.id === id ? fn(s) : s));
-    set({ sessions: optimistic });
+function mutateSession(id: string, fn: (s: Session) => Session, soon = false, quiet = false) {
+  if (isStubbed(id)) {
     void ensureSessionHydrated(id).then(hydrated => {
-      if (!hydrated) return;
+      if (!state.sessions.some(s => s.id === id)) return;   // deleted meanwhile
+      if (!hydrated || isStubbed(id)) { if (!quiet) noticeChatNotLoaded(id); return; }
       const sessions = state.sessions.map(s => (s.id === id ? fn(s) : s));
       persistSessions(sessions, soon);
       set({ sessions });
@@ -1754,7 +1780,7 @@ async function syncChatsFromHost() {
 
   for (const entry of list.chats) {
     const here = byId.get(entry.id);
-    if (here && hydratedIds.has(entry.id)) {
+    if (here && !isStubbed(entry.id)) {
       if (entry.rev > sessionWriter.rev(entry.id) && !liveTurns.has(entry.id) && !sessionWriter.dirty(here)) {
         toRefresh.push(entry);
       }
@@ -1890,14 +1916,14 @@ export function selectSession(id: string) {
   set(change ? { activeSession: id, activeWorkspace: workspace } : { activeSession: id });
   saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target?.previewOpen ?? null });
   if (change) void loadWorkspaceFiles();
-  if (target && !hydratedIds.has(id)) void ensureSessionHydrated(id);
+  if (target && isStubbed(id)) void ensureSessionHydrated(id).then(loaded => { if (!loaded && state.activeSession === id) noticeChatNotLoaded(id); });
   markRead(id);
 }
 
 /** Records that a conversation has been looked at. */
 export function markRead(id: string) {
   const at = new Date().toISOString();
-  mutateSession(id, (s) => ({ ...s, lastReadAt: at }));
+  mutateSession(id, (s) => ({ ...s, lastReadAt: at }), false, true);
 }
 
 /**
@@ -1912,10 +1938,25 @@ export function isUnread(s: Session, activeSession: string | null): boolean {
   return s.updatedAt > s.lastReadAt;
 }
 
+/**
+ * Delete the stored pictures of removed messages that no other chat shows. A branch copies its pictures, so another chat may show the same
+ * one; while any other chat is still a stub its messages are unknown here, and the pictures are kept rather than risk deleting a used one.
+ */
+function deleteOrphanPhotos(removedMessages: ChatMessage[], remaining: Session[]) {
+  const ids = removedMessages.flatMap(m => (m.photos ?? []).map(p => p.id));
+  if (!ids.length || remaining.some(s => isStubbed(s.id))) return;
+  const kept = new Set(remaining.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
+  const orphan = ids.filter(pid => !kept.has(pid));
+  if (orphan.length) void deleteStoredChatPhotos(orphan);
+}
+
 export function deleteSession(id: string) {
   const removed = state.sessions.find((s) => s.id === id);
-  const wasStub = !hydratedIds.has(id) && sessionWriter.isStub(id);
+  const wasStub = isStubbed(id);
   hydratedIds.delete(id);
+  // A stub is removed on the host by the writer like any other chat that left the list, so a refused delete is tried again
+  // (a stub is otherwise never deleted by the writer, and a delete lost to a busy host would bring the chat back at the next start).
+  if (wasStub) sessionWriter.releaseStub(id);
   const sessions = state.sessions.filter((s) => s.id !== id);
   persistSessions(sessions);
   set({ sessions, activeSession: state.activeSession === id ? (sessions[0]?.id ?? null) : state.activeSession });
@@ -1923,23 +1964,10 @@ export function deleteSession(id: string) {
   else forgetBrowserView(id);
   dropChatPhotoQueue(id);
   if (wasStub) {
-    // Hydrate to clean up any orphan photos, then remove on the host directly (sessionWriter skips stubs).
-    void (async () => {
-      try {
-        const got = await chatTransport.get(id).catch(() => null);
-        if (got?.session) {
-          const keptPhotoIds = new Set(state.sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
-          const orphanPhotoIds = (got.session.messages ?? []).flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
-          if (orphanPhotoIds.length) void deleteStoredChatPhotos(orphanPhotoIds);
-        }
-        await chatTransport.remove(id);
-        sessionWriter.forget(id);
-      } catch { /* best-effort delete when offline */ }
-    })();
+    // The stub has no messages here: read them (best effort, sent before the scheduled delete) to find its pictures.
+    void chatTransport.get(id).then(got => { if (got?.session) deleteOrphanPhotos(got.session.messages ?? [], state.sessions); }, () => undefined);
   } else if (removed) {
-    const keptPhotoIds = new Set(sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
-    const orphanPhotoIds = removed.messages.flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
-    if (orphanPhotoIds.length) void deleteStoredChatPhotos(orphanPhotoIds);
+    deleteOrphanPhotos(removed.messages, sessions);
   }
   // Tell the host too: its agent keeps a Harness session per chat id, and nothing else drops it.
   void api.post('/api/agent/chat/forget', { chatId: id }).catch(() => undefined);
@@ -1950,15 +1978,16 @@ export function moveSession(id: string, workspaceId: string): boolean {
   const result = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
   if (result.refused) return false;
   const follow = state.activeSession === id && state.activeWorkspace !== workspaceId;
-  if (!hydratedIds.has(id) && sessionWriter.isStub(id)) {
-    set(follow ? { sessions: result.sessions, activeWorkspace: workspaceId } : { sessions: result.sessions });
-    if (follow) void loadWorkspaceFiles();
+  if (isStubbed(id)) {
+    // Moved once its messages are here, never as an empty stub; a chat that does not load stays where it was.
     void ensureSessionHydrated(id).then(hydrated => {
-      if (!hydrated) return;
+      if (!hydrated || isStubbed(id)) { if (state.sessions.some(s => s.id === id)) noticeChatNotLoaded(id); return; }
       const moved = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
       if (moved.refused) return;
+      const followNow = state.activeSession === id && state.activeWorkspace !== workspaceId;
       persistSessions(moved.sessions);
-      set({ sessions: moved.sessions });
+      set(followNow ? { sessions: moved.sessions, activeWorkspace: workspaceId } : { sessions: moved.sessions });
+      if (followNow) void loadWorkspaceFiles();
     });
     return true;
   }
@@ -2476,6 +2505,17 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     }
     return;
   }
+  // A chat that is still a stub has no messages here. It is loaded before anything is taken from the composer (pictures, quotes) or
+  // sent, so the model never gets an empty history and the turn is never saved over the chat's file. If it does not load, nothing is
+  // taken or sent, and the next send asks the host again.
+  const target = reattach ?? state.activeSession;
+  if (target && isStubbed(target)) {
+    const loaded = await ensureSessionHydrated(target);
+    if (!loaded || isStubbed(target)) { if (state.sessions.some(s => s.id === target)) noticeChatNotLoaded(target); return; }
+    // The person moved to another chat while this one loaded: what was meant for this chat is not sent to that one.
+    if (!reattach && state.activeSession !== target) return;
+    return sendMessage(text, options);
+  }
   const resume = options.goalAction === 'resume';
   const planStart = options.planId;
   const loopCommand = options.fromLoop || resume || planStart || reattach ? null : parseLoop(text.trim());
@@ -2502,9 +2542,6 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
 
   let sessionId = reattach ?? state.activeSession;
   if (!sessionId) sessionId = newSession().id;
-  if (!hydratedIds.has(sessionId) && sessionWriter.isStub(sessionId)) {
-    await ensureSessionHydrated(sessionId);
-  }
 
   const quoteSources = takeQuoteSources(body);   // #5993: the numbers of a numbered quote and the messages they came from
   const userMsg: ChatMessage = { id: uid('m'), role: 'user', content: options.shown ?? body, at: new Date().toISOString(),...(pictures.length?{photos:pictures}:{}),...(options.markdown?{markdown:true}:{}),...(quoteSources?{quotes:quoteSources}:{}) };
@@ -2920,7 +2957,7 @@ async function resumeSessions() {
   if (sessionsResumed) return;
   sessionsResumed = true;
   const resumeStubIds = state.sessions
-    .filter(s => !hydratedIds.has(s.id) && (s.hasRunningLoop || s.hasActiveTimeSkip))
+    .filter(s => isStubbed(s.id) && (s.hasRunningLoop || s.hasActiveTimeSkip))
     .map(s => s.id);
   if (resumeStubIds.length) await Promise.allSettled(resumeStubIds.map(id => ensureSessionHydrated(id)));
   for (const session of state.sessions) for (const run of session.timeSkips ?? []) { scheduleTimeSkip(session.id, run); if (run.job && !run.completedAt) { markTurn(session.id, { abort: new AbortController(), agent: false }); void followTimeSkip(session.id, run.id); } }
@@ -2944,8 +2981,8 @@ async function takeOverTurns() {
   let woken: { chatId: string; requestId: string }[] = [];
   try { const active = await api.get<{ turns: { chatId: string; requestId?: string; wake?: boolean }[]; woken?: { chatId: string; requestId: string }[] }>('/api/chat/active'); running = active.turns; woken = active.woken ?? []; } catch { /* an older host, or none reachable: nothing to take over */ }
   const activeStubIds = new Set<string>();
-  for (const t of running) if (state.sessions.some(s => s.id === t.chatId) && !hydratedIds.has(t.chatId)) activeStubIds.add(t.chatId);
-  for (const w of woken) if (state.sessions.some(s => s.id === w.chatId) && !hydratedIds.has(w.chatId)) activeStubIds.add(w.chatId);
+  for (const t of running) if (state.sessions.some(s => s.id === t.chatId) && isStubbed(t.chatId)) activeStubIds.add(t.chatId);
+  for (const w of woken) if (state.sessions.some(s => s.id === w.chatId) && isStubbed(w.chatId)) activeStubIds.add(w.chatId);
   if (activeStubIds.size) await Promise.allSettled([...activeStubIds].map(id => ensureSessionHydrated(id)));
   const live = new Set(running.map(t => t.chatId));
   for (const t of running) if (state.sessions.some(s => s.id === t.chatId) && !liveTurns.has(t.chatId)) void sendMessage('', { reattach: t.chatId, ...(t.wake && t.requestId ? { requestId: t.requestId, wake: true } : {}) });
@@ -2960,7 +2997,7 @@ async function takeOverTurns() {
     .slice()
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
     .slice(0, 12)
-    .filter(s => !hydratedIds.has(s.id) && s.hasPendingReply)
+    .filter(s => isStubbed(s.id) && s.hasPendingReply)
     .map(s => s.id);
   if (pendingStubIds.length) await Promise.allSettled(pendingStubIds.map(id => ensureSessionHydrated(id)));
   const cut = state.sessions.filter(s => !live.has(s.id) && !liveTurns.has(s.id)).slice().sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)).slice(0, 12).flatMap(s => {

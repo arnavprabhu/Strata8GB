@@ -411,3 +411,245 @@ test('bootstrap() overlaps GET /api/chats with core shell fetches instead of wai
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * A store over `count` host chats with a fake host fetch that can fail (503), lose a file (404) or hold the GET of one chat, a mock
+ * client that records every streamed turn, and a picture queue the test can see (the real one lives in IndexedDB).
+ */
+async function lazyStoreHarness(count = 30) {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-lazy-fail-'));
+  const chatStore = createChatStore({ dir });
+  for (let i = 0; i < count; i++) {
+    const id = `s_${String(i).padStart(3, '0')}`;
+    await chatStore.save(id, JSON.stringify(makeChat(id, i)));
+  }
+  const fake = installFakeHostFetch(chatStore);
+  const hostFetch = globalThis.fetch;
+  const failing = new Map();   // id -> status answered to GET /api/chats/:id
+  const held = new Map();      // id -> promise the GET waits for
+  globalThis.fetch = async (url, init = {}) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, '');
+    const m = /^\/api\/chats\/([^/?]+)$/.exec(path);
+    const id = m ? decodeURIComponent(m[1]) : null;
+    if (id && (init.method ?? 'GET') === 'GET') {
+      if (held.has(id)) await held.get(id);
+      if (failing.has(id)) {
+        fake.calls.push({ method: 'GET', path, headers: {}, failed: failing.get(id) });
+        const status = failing.get(id);
+        return { ok: false, status, json: async () => ({ error: 'The host is busy.', code: 'busy' }), text: async () => '{}' };
+      }
+    }
+    return hostFetch(url, init);
+  };
+  setupBrowserGlobals(new Map([[HOST_FLAG_KEY, '1']]));
+  globalThis.__streamPosts = [];
+  globalThis.__photoQueues = new Map();
+  const mockClient = {
+    name: 'mock-client',
+    setup(b) {
+      b.onResolve({ filter: /\/client$/ }, () => ({ path: 'mock-client', namespace: 'mock' }));
+      b.onLoad({ filter: /.*/, namespace: 'mock' }, () => ({
+        loader: 'js',
+        contents: `
+          export class ApiError extends Error { constructor(m, status) { super(m); this.status = status; } }
+          export const api = {
+            get: async (path) => path === '/api/chat/active' ? { turns: [], woken: [] } : ({}),
+            post: async (path, body) => path === '/api/workspaces' ? { id: body.path.split('/').pop(), name: body.path.split('/').pop(), path: body.path } : ({}),
+            put: async () => ({}), patch: async () => ({}), del: async () => ({}), delete: async () => ({}),
+          };
+          export function onEvent() { return () => {}; }
+          export async function streamPost(path, body) { globalThis.__streamPosts.push({ path, body }); }`,
+      }));
+    },
+  };
+  const realPhotos = here('../src/lib/chat-photos.ts');
+  const visiblePhotos = {
+    name: 'visible-photos',
+    setup(b) {
+      b.onResolve({ filter: /\/chat-photos$/ }, (args) => (args.importer.endsWith('visible-photos') ? undefined : { path: 'visible-photos', namespace: 'photos' }));
+      b.onLoad({ filter: /.*/, namespace: 'photos' }, () => ({
+        loader: 'js', resolveDir: here('../src/lib'),
+        contents: `
+          export * from ${JSON.stringify(realPhotos)};
+          const q = () => globalThis.__photoQueues, key = (id) => id ?? 'new';
+          export function pendingChatPhotos(id) { return q().get(key(id)) ?? []; }
+          export function takeChatPhotos(id) { const v = q().get(key(id)) ?? []; q().delete(key(id)); return v; }
+          export function dropChatPhotoQueue(id) { q().delete(key(id)); }
+          export async function deleteStoredChatPhotos() {}`,
+      }));
+    },
+  };
+  const store = await bundle('../src/lib/store.ts', [mockClient, visiblePhotos]);
+  await store.loadChatsFromHost();
+  const onDisk = async (id) => { const t = await chatStore.read(id); return t === null ? null : JSON.parse(t).session; };
+  const writesTo = (id) => fake.calls.filter(c => (c.method === 'PUT' || c.method === 'DELETE') && c.path === `/api/chats/${id}`).length;
+  const settle = async () => { await new Promise(r => setTimeout(r, 20)); await store.flushSessions(); };
+  return {
+    store, chatStore, fake, failing, held, onDisk, writesTo, settle,
+    done() { globalThis.fetch = hostFetch; fake.restore(); rmSync(dir, { recursive: true, force: true }); },
+  };
+}
+
+test('a chat that fails to load (503) is never sent to with an empty history, keeps the pictures, and sends whole on retry', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    h.failing.set('s_012', 503);
+    assert.equal(store.isSessionHydrated('s_012'), false);
+    store.selectSession('s_012');
+    assert.equal(await store.ensureSessionHydrated('s_012'), null, 'a failed load answers null, never the empty stub');
+    assert.equal(store.isSessionHydrated('s_012'), false, 'a failed load is not marked loaded');
+
+    globalThis.__photoQueues.set('s_012', [{ id: 'p1', name: 'cat.png' }]);
+    await store.sendMessage('What did we decide?');
+    assert.equal(globalThis.__streamPosts.length, 0, 'nothing is sent while the chat has not loaded');
+    assert.equal(store.getState().streaming, false, 'no turn is started');
+    assert.deepEqual(globalThis.__photoQueues.get('s_012'), [{ id: 'p1', name: 'cat.png' }], 'the pictures stay attached');
+    assert.equal(store.getState().sessions.find(s => s.id === 's_012').messages.length, 0, 'nothing is added to the stub');
+    assert.ok(store.getState().toasts.some(t => t.title === 'This chat did not load'), 'the person is told');
+    await h.settle();
+    assert.equal(h.writesTo('s_012'), 0, 'the stub is never written');
+    assert.equal((await h.onDisk('s_012')).messages.length, 2, 'the file keeps both messages');
+
+    // Retry: the host answers again. The same send loads the chat first, and the model gets the two messages before it.
+    h.failing.delete('s_012');
+    globalThis.__photoQueues.delete('s_012');   // pictures need a model that reads them; this send is text only
+    await store.sendMessage('What did we decide?');
+    assert.equal(store.isSessionHydrated('s_012'), true);
+    assert.equal(globalThis.__streamPosts.length, 1);
+    const sent = globalThis.__streamPosts[0].body;
+    assert.equal(sent.sessionId, 's_012');
+    assert.equal(sent.history.length, 2, 'the history holds the two messages on disk');
+    assert.match(String(sent.history[0].content), /secret-token-s_012/);
+    await h.settle();
+    const saved = await h.onDisk('s_012');
+    assert.equal(saved.messages.length, 4, 'the two old messages, the question and the reply');
+    assert.equal(saved.messages[2].content, 'What did we decide?');
+  } finally {
+    h.done();
+  }
+});
+
+test('rename, pin, archive, move and read marks on a chat that fails to load change nothing, and work after a retry', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    await store.addWorkspace('/ws/main');
+    await store.addWorkspace('/ws/other');
+    const before = structuredClone(store.getState().sessions.find(s => s.id === 's_020'));
+    h.failing.set('s_020', 503);
+    store.renameSession('s_020', 'Renamed while failing');
+    store.togglePin('s_020');
+    store.toggleArchive('s_020');
+    store.moveSession('s_020', 'other');
+    store.markRead('s_020');
+    await store.ensureSessionHydrated('s_020');
+    await h.settle();
+    const after = store.getState().sessions.find(s => s.id === 's_020');
+    assert.deepEqual(after, before, 'the stub in memory is unchanged');
+    assert.equal(store.isSessionHydrated('s_020'), false);
+    assert.equal(h.writesTo('s_020'), 0, 'nothing is written');
+    const disk = await h.onDisk('s_020');
+    assert.equal(disk.title, 'Chat s_020');
+    assert.equal(disk.pinned, undefined);
+    assert.equal(disk.workspace, '/ws/main');
+    assert.equal(disk.messages.length, 2);
+
+    h.failing.delete('s_020');
+    store.renameSession('s_020', 'Renamed after retry');
+    store.togglePin('s_020');
+    assert.equal(store.moveSession('s_020', 'other'), true);
+    await store.ensureSessionHydrated('s_020');
+    await h.settle();
+    const saved = await h.onDisk('s_020');
+    assert.equal(saved.title, 'Renamed after retry');
+    assert.equal(saved.pinned, true);
+    assert.equal(saved.workspace, '/ws/other');
+    assert.equal(saved.messages.length, 2, 'the messages are kept');
+  } finally {
+    h.done();
+  }
+});
+
+test('a stub whose file is gone (404) is not marked loaded and is never written or sent to', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    await h.chatStore.remove('s_013');
+    store.selectSession('s_013');
+    assert.equal(await store.ensureSessionHydrated('s_013'), null);
+    assert.equal(store.isSessionHydrated('s_013'), false, 'a 404 is not taken as an empty chat');
+    await store.sendMessage('hello?');
+    store.renameSession('s_013', 'Ghost');
+    await store.ensureSessionHydrated('s_013');
+    await h.settle();
+    assert.equal(globalThis.__streamPosts.length, 0);
+    assert.equal(h.writesTo('s_013'), 0);
+    assert.equal(await h.chatStore.read('s_013'), null, 'no empty file is made for it');
+  } finally {
+    h.done();
+  }
+});
+
+test('a load that ends after the chat was deleted, or after the person moved on, changes nothing', async () => {
+  const h = await lazyStoreHarness();
+  const { store } = h;
+  try {
+    // Deleted while its load is under way: the late answer does not bring it back.
+    let release;
+    h.held.set('s_014', new Promise(r => { release = r; }));
+    const loading = store.ensureSessionHydrated('s_014');
+    store.deleteSession('s_014');
+    release();
+    assert.equal(await loading, null);
+    assert.equal(store.getState().sessions.some(s => s.id === 's_014'), false, 'the deleted chat stays deleted');
+    await h.settle();
+    assert.equal(await h.chatStore.read('s_014'), null, 'the stub is deleted on the host through the writer');
+
+    // A send whose chat loads after the person opened another chat is not sent to either chat.
+    let release2;
+    h.held.set('s_016', new Promise(r => { release2 = r; }));
+    store.selectSession('s_016');
+    const sending = store.sendMessage('meant for s_016');
+    store.selectSession('s_001');
+    release2();
+    await sending;
+    assert.equal(globalThis.__streamPosts.length, 0, 'nothing is sent to the chat now open');
+    await store.ensureSessionHydrated('s_001');
+    assert.equal(store.getState().sessions.find(s => s.id === 's_001').messages.length, 2, 'the chat now open gets nothing');
+    assert.equal(store.isSessionHydrated('s_016'), true, 'the chat itself did load');
+    assert.equal(store.getState().sessions.find(s => s.id === 's_016').messages.length, 2, 'and nothing was added to it');
+  } finally {
+    h.done();
+  }
+});
+
+test('sessionWriter.releaseStub lets a deleted stub be removed on the host, tried again after a refusal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-release-stub-'));
+  try {
+    const store = createChatStore({ dir });
+    await store.save('s_a', JSON.stringify(makeChat('s_a', 1)));
+    await store.save('s_b', JSON.stringify(makeChat('s_b', 2)));
+    const base = storeTransport(store, TransportError);
+    let refuse = 1;
+    const transport = {
+      ...base,
+      remove: (id) => (refuse-- > 0 ? Promise.reject(new TransportError('busy', 503, 'busy')) : base.remove(id)),
+    };
+    const writer = createSessionWriter({ transport, retryMs: 5, delayMs: 1 });
+    writer.enable();
+    const fullA = JSON.parse(await store.read('s_a')).session;
+    writer.adopt(fullA, 1);
+    writer.registerStub('s_b', 1);
+    writer.releaseStub('s_b');
+    assert.equal(writer.isStub('s_b'), false);
+    writer.schedule([fullA]);
+    const first = await writer.flush();
+    assert.equal(first.ok, false, 'the first delete is refused');
+    for (let i = 0; i < 100 && (await store.read('s_b')) !== null; i++) await new Promise(r => setTimeout(r, 10));
+    assert.equal(await store.read('s_b'), null, 'the delete is tried again and goes through');
+    assert.equal(JSON.parse(await store.read('s_a')).session.messages.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

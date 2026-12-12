@@ -395,6 +395,8 @@ export function createSessionWriter(options: SessionWriterOptions) {
       sent.delete(id);
       failedIds.delete(id);
     },
+    /** A stub the person deleted: no longer protected, so the next save removes it on the host (and tries again if that fails). */
+    releaseStub(id: string) { stubs.delete(id); },
     /** True while this chat id is tracked as an unhydrated metadata stub. */
     isStub: (id: string) => stubs.has(id),
     /** A chat the host no longer has (removed from another window). */
