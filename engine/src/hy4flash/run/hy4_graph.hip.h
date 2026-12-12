@@ -292,7 +292,8 @@ public:
         bool started = false, stop = false;
         int gen = 0, done_cnt = 0;
         uint8_t* dst = nullptr;
-        const PfGroup* cur_G = nullptr;
+        std::vector<PfRun> cur_runs;
+        size_t cur_total_bytes = 0;
         hipEvent_t wait_ev = nullptr;
         bool busy = false;
         int active_buf = -1;
@@ -303,7 +304,7 @@ public:
                 th[t] = std::thread([this, t]() {
                     int my_gen = 0;
                     for (;;) {
-                        const PfGroup* G = nullptr;
+                        size_t total_bytes = 0;
                         uint8_t* d = nullptr;
                         hipEvent_t ev = nullptr;
                         {
@@ -311,17 +312,17 @@ public:
                             cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
                             if (stop) return;
                             my_gen = gen;
-                            G = cur_G;
+                            total_bytes = cur_total_bytes;
                             d = dst;
                             ev = wait_ev;
                         }
                         // Only worker 0 waits for the prior DMA on this bounce slot if needed, then all workers pack in parallel?
                         // Actually to avoid a barrier, kick wait_ev on the dispatcher thread or wait per-worker (CUDA/HIP events are thread-safe).
                         if (ev) HCK(hipEventSynchronize(ev));
-                        if (G && !G->runs.empty()) {
-                            const size_t lo = (G->total_bytes * (size_t)t) / (size_t)NW;
-                            const size_t hi = (G->total_bytes * (size_t)(t + 1)) / (size_t)NW;
-                            for (const PfRun& r : G->runs) {
+                        if (!cur_runs.empty() && total_bytes > 0) {
+                            const size_t lo = (total_bytes * (size_t)t) / (size_t)NW;
+                            const size_t hi = (total_bytes * (size_t)(t + 1)) / (size_t)NW;
+                            for (const PfRun& r : cur_runs) {
                                 const size_t r0 = r.dev_off, r1 = r.dev_off + r.bytes;
                                 const size_t a = std::max(r0, lo), z = std::min(r1, hi);
                                 if (a < z) std::memcpy(d + a, r.host + (a - r0), z - a);
@@ -338,11 +339,15 @@ public:
                 });
             }
         }
-        void kick(int b, uint8_t* d, const PfGroup* G, hipEvent_t ev) {
+        void kick(int b, uint8_t* d, const PfGroup& G, hipEvent_t ev) {
             if (!started) start();
             wait();
             std::lock_guard<std::mutex> lk(mu);
-            dst = d; cur_G = G; wait_ev = ev; active_buf = b;
+            dst = d;
+            cur_runs.assign(G.runs.begin(), G.runs.end());
+            cur_total_bytes = G.total_bytes;
+            wait_ev = ev;
+            active_buf = b;
             done_cnt = 0; busy = true; ++gen;
             cv_work.notify_all();
         }
@@ -351,6 +356,15 @@ public:
             std::unique_lock<std::mutex> lk(mu);
             cv_done.wait(lk, [&]() { return !busy; });
         }
+        struct WaitGuard {
+            PfPackPool& pool;
+            explicit WaitGuard(PfPackPool& p) : pool(p) {}
+            WaitGuard(const WaitGuard&) = delete;
+            WaitGuard& operator=(const WaitGuard&) = delete;
+            WaitGuard(WaitGuard&&) = delete;
+            WaitGuard& operator=(WaitGuard&&) = delete;
+            ~WaitGuard() { pool.wait(); }
+        };
         void shutdown() {
             if (!started) return;
             {
@@ -410,8 +424,9 @@ public:
         const int b = k % pf_nbuf;
         if (pf_packed_seq[b] == k) return;
         const PfGroup* G = pf_find(k);
+        if (!G) return;
         pf_packed_seq[b] = k;
-        pf_pool.kick(b, h_bounce[b], G, ev_pf_copy_set[b] ? ev_pf_copy[b] : nullptr);
+        pf_pool.kick(b, h_bounce[b], *G, ev_pf_copy_set[b] ? ev_pf_copy[b] : nullptr);
     }
     void pf_build_groups(bool log_init = false) {
         if (!pf_cap) return;
@@ -2410,7 +2425,8 @@ public:
                 }
                 if (use_pf_pool && !dec_grp.runs.empty()) {
                     dec_grp.total_bytes = off;
-                    pf_pool.kick(b, h_bounce[b], &dec_grp, nullptr);
+                    PfPackPool::WaitGuard pf_wait(pf_pool);
+                    pf_pool.kick(b, h_bounce[b], dec_grp, nullptr);
                     pf_pool.wait();
                 }
                 if (rec_cal) pack_ms = (now_s() - t_pk0) * 1000.0;
@@ -2545,9 +2561,10 @@ public:
                 gbatches.back().total_bytes = cur_off;
                 const int nb = (int)gbatches.size();
                 pf_pool.wait();
+                PfPackPool::WaitGuard pf_wait(pf_pool);
                 pf_packed_seq[0] = pf_packed_seq[1] = -1;
                 if (!gbatches[0].runs.empty()) {
-                    pf_pool.kick(0, h_bounce[0], &gbatches[0], ev_pf_copy_set[0] ? ev_pf_copy[0] : nullptr);
+                    pf_pool.kick(0, h_bounce[0], gbatches[0], ev_pf_copy_set[0] ? ev_pf_copy[0] : nullptr);
                 }
                 // Group 0 runs all VRAM/vcache experts + first batch of active host experts; subsequent batches add into zout_f
                 for (int bi = 0; bi < nb; ++bi) {
@@ -2563,7 +2580,7 @@ public:
                     // Lookahead parallel pack of batch bi+1 into the alternate bounce buffer while GPU executes batch bi
                     if (pf_nbuf > 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
                         const int bn = (bi + 1) % pf_nbuf;
-                        pf_pool.kick(bn, h_bounce[bn], &gbatches[bi + 1], ev_pf_copy_set[bn] ? ev_pf_copy[bn] : nullptr);
+                        pf_pool.kick(bn, h_bounce[bn], gbatches[bi + 1], ev_pf_copy_set[bn] ? ev_pf_copy[bn] : nullptr);
                     }
                     if (ev_pf_done_set[b]) HCK(hipEventSynchronize(ev_pf_done[b]));  // safe to overwrite h_pf_dyn_table[b]
                     ExpertDev* tbl = h_pf_dyn_table[b];
