@@ -59,6 +59,20 @@ int main() {
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
 
+    // 4b. Hybrid CPU static-slice decoupling policy (STRATA_POOL_STATIC)
+    CHECK(!l3_pf_static_slices_default(nullptr, true, true));            // hybrid + auto L3 PF -> static slices OFF
+    CHECK(l3_pf_static_slices_default(nullptr, true, false));            // homogeneous + auto L3 PF -> static slices ON
+    CHECK(!l3_pf_static_slices_default(nullptr, false, false));          // no L3 PF -> static slices OFF
+    CHECK(!l3_pf_static_slices_default(nullptr, false, true));           // hybrid + no L3 PF -> static slices OFF
+    CHECK(!l3_pf_static_slices_default("", true, true));                 // empty env behaves like unset
+    CHECK(l3_pf_static_slices_default("", true, false));
+    CHECK(l3_pf_static_slices_default("1", true, true));                 // explicit =1 forces ON on hybrid
+    CHECK(l3_pf_static_slices_default("1", false, true));                // explicit =1 forces ON without L3 PF
+    CHECK(l3_pf_static_slices_default("1", false, false));               // explicit =1 forces ON on homogeneous
+    CHECK(!l3_pf_static_slices_default("0", true, false));               // explicit =0 forces OFF on homogeneous
+    CHECK(!l3_pf_static_slices_default("0", true, true));                // explicit =0 forces OFF on hybrid
+    CHECK(!l3_pf_static_slices_default("0", false, false));
+
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));
     CHECK(!is_wddm_discrete(false, false, false));   // Linux

@@ -11313,16 +11313,17 @@ int main(int argc, char** argv) {
         size_t fb_pf = 0, tb_pf = 0;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
-        // Allow STRATA_POOL_STATIC=0 to decouple shared-L3 prefetch from static slices (keeps dynamic STRATA_POOL_DEP on heterogeneous P+E CPUs).
         const bool st_set = st_env != nullptr && st_env[0] != '\0';
-        const bool static_explicit_off = st_set && std::atoi(st_env) == 0;
-        const bool want_static = !static_explicit_off && (want_pf || (st_set && std::atoi(st_env) != 0));
-        if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
+        const bool want_static = strata::core::l3_pf_static_slices_default(st_env, want_pf, pool.is_hybrid());
+        const bool pool_native = !o.no_pool && strata::kernels::cpu::expert_layout().native;
+        if (want_static && pool_native) {
             pool.set_static_slices(true);
             std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
                          pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
+        } else if (want_pf && !st_set && pool.is_hybrid() && pool_native && pool.l3_prefetch_ready()) {
+            std::fprintf(stderr, "strata generate: expert pool: static row slices off (hybrid P+E CPU: keeping dynamic STRATA_POOL_DEP)\n");
         }
-        if (want_pf && (pool.static_slices() || (static_explicit_off && !o.no_pool && strata::kernels::cpu::expert_layout().native && pool.numa_slices() == 0 && pool.workers() > 1))) {
+        if (want_pf && pool_native && pool.l3_prefetch_ready()) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -11340,7 +11341,8 @@ int main(int argc, char** argv) {
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
                 if (const char* v = std::getenv("STRATA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
-                std::fprintf(stderr, "strata generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
+                std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
+                             pool.static_slices() ? "" : " (decoupled from static slices)",
                              drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
             } else {
                 (void) cudaGetLastError();

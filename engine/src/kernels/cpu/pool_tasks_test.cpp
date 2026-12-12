@@ -204,12 +204,19 @@ int main(int argc, char** argv) {
             // and single-batch dependency mode (STRATA_POOL_DEP=1) must match the reference bits.
             if (cpu::cpu_avx2_ok()) {
                 ScopedEnv saved_dep("STRATA_POOL_DEP");
+                ScopedEnv saved_numa_pool("STRATA_NUMA_POOL");
+                put_env("STRATA_NUMA_POOL", "0");
                 for (const char* dep : {"0", "1"}) {
                     put_env("STRATA_POOL_DEP", dep);
                     for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
                         cpu::ExpertPool pool(workers, false, host);
                         if (pool.static_slices()) {
                             std::fprintf(stderr, "decoupled prefetch pool unexpectedly had static_slices enabled\n");
+                            return 1;
+                        }
+                        if (!pool.l3_prefetch_ready()) {
+                            std::fprintf(stderr, "decoupled prefetch pool expected l3_prefetch_ready() (workers=%d host=%d)\n",
+                                         workers, host);
                             return 1;
                         }
                         for (int repeat = 0; repeat < 3; ++repeat) {
@@ -227,6 +234,17 @@ int main(int argc, char** argv) {
                             q.blob = [&](int) { return (const uint8_t*) blob.data(); };
                             pool.prefetch_next(q, px.data(), res.data());
                             pool.run_split_multi_native(f, jobs.data(), n);
+                            if (dep[0] == '0') {
+                                if (!(pool.ms_multi_down > 0.0)) {
+                                    std::fprintf(stderr, "decoupled dep=0 did not take two-phase path n=%d workers=%d host=%d\n",
+                                                 n, workers, host);
+                                    return 1;
+                                }
+                            } else if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
+                                std::fprintf(stderr, "decoupled dep=1 reverted to two-phase path n=%d workers=%d host=%d\n",
+                                             n, workers, host);
+                                return 1;
+                            }
                             if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
                                 std::fprintf(stderr, "decoupled-prefetch mismatch n=%d workers=%d host=%d dep=%s repeat=%d\n",
                                              n, workers, host, dep, repeat);
@@ -234,6 +252,87 @@ int main(int argc, char** argv) {
                             }
                             ++checks;
                         }
+                    }
+                }
+            }
+            // Guard paths: prefetch_next() must be a safe no-op (and l3_prefetch_ready() == false)
+            // when workers <= 1 or when NUMA split is active (STRATA_NUMA_SPLIT=test).
+            {
+                for (bool host : {false, true}) {
+                    cpu::ExpertPool pool(1, false, host);
+                    if (pool.l3_prefetch_ready()) {
+                        std::fprintf(stderr, "workers=1 pool unexpectedly reported l3_prefetch_ready() (host=%d)\n", host);
+                        return 1;
+                    }
+                    std::atomic<int> blob_calls{0};
+                    cpu::ExpertPool::L3Prefetch q;
+                    q.router = router.data();
+                    q.n_embd = cpu::H;
+                    q.n_expert = ne;
+                    q.nt = 2;
+                    q.k = 10;
+                    q.top = 4;
+                    q.fmt = f;
+                    q.blob = [&](int) {
+                        blob_calls.fetch_add(1, std::memory_order_relaxed);
+                        return (const uint8_t*) blob.data();
+                    };
+                    pool.prefetch_next(q, px.data(), res.data());
+                    std::fill(out.begin(), out.end(), 0.0f);
+                    for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                        std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                    pool.run_split_multi_native(f, jobs.data(), n);
+                    if (blob_calls.load(std::memory_order_relaxed) != 0) {
+                        std::fprintf(stderr, "workers=1 prefetch_next() was not a no-op (blob_calls=%d host=%d)\n",
+                                     blob_calls.load(), host);
+                        return 1;
+                    }
+                    if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "workers=1 post-prefetch mismatch n=%d host=%d\n", n, host);
+                        return 1;
+                    }
+                    ++checks;
+                }
+                {
+                    ScopedEnv saved_numa_split("STRATA_NUMA_SPLIT");
+                    ScopedEnv saved_numa_pool("STRATA_NUMA_POOL");
+                    unset_env("STRATA_NUMA_POOL");
+                    put_env("STRATA_NUMA_SPLIT", "test");
+                    for (bool host : {false, true}) for (int workers : {2, 3}) {
+                        cpu::ExpertPool pool(workers, false, host);
+                        if (pool.numa_slices() != 2 || pool.l3_prefetch_ready()) {
+                            std::fprintf(stderr, "numa-split pool expected numa_slices==2 and !l3_prefetch_ready (workers=%d host=%d slices=%d)\n",
+                                         workers, host, pool.numa_slices());
+                            return 1;
+                        }
+                        std::atomic<int> blob_calls{0};
+                        cpu::ExpertPool::L3Prefetch q;
+                        q.router = router.data();
+                        q.n_embd = cpu::H;
+                        q.n_expert = ne;
+                        q.nt = 2;
+                        q.k = 10;
+                        q.top = 4;
+                        q.fmt = f;
+                        q.blob = [&](int) {
+                            blob_calls.fetch_add(1, std::memory_order_relaxed);
+                            return (const uint8_t*) blob.data();
+                        };
+                        pool.prefetch_next(q, px.data(), res.data());
+                        std::fill(out.begin(), out.end(), 0.0f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                            std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                        pool.run_split_multi_native(f, jobs.data(), n);
+                        if (blob_calls.load(std::memory_order_relaxed) != 0) {
+                            std::fprintf(stderr, "numa-split prefetch_next() was not a no-op (blob_calls=%d workers=%d host=%d)\n",
+                                         blob_calls.load(), workers, host);
+                            return 1;
+                        }
+                        if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "numa-split post-prefetch mismatch n=%d workers=%d host=%d\n", n, workers, host);
+                            return 1;
+                        }
+                        ++checks;
                     }
                 }
             }

@@ -255,7 +255,9 @@ public:
     /// [per*j/n, per*(j+1)/n) of every expert of the phase and the host none, so the rows a worker computes are the
     /// rows `prefetch_next` had that same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.
     /// Not with the NUMA split.
-    void set_static_slices(bool on) { static_slices_ = on && numa_n_ == 0 && n_ > 1; }
+    /// Whether the pool can run L3 prefetch (coupled with static slices or decoupled): requires no NUMA split and > 1 worker.
+    bool l3_prefetch_ready() const { return numa_n_ == 0 && n_ > 1; }
+    void set_static_slices(bool on) { static_slices_ = on && l3_prefetch_ready(); }
     bool static_slices() const { return static_slices_; }
     /// The next layer's prefetch: its router (n_expert x n_embd BF16), the expert layout, how many experts the window's
     /// tokens route to (k) and how many non-resident ones to read (top), and the RAM blob of an expert (null: skip it).

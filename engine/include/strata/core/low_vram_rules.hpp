@@ -139,4 +139,14 @@ inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64
     return pool_workers >= 8;
 }
 
+/// Whether static row slices (STRATA_POOL_STATIC) should be enabled for the CPU expert pool.
+/// Explicit env value always wins ("1" forces on, "0" forces off).
+/// When unset (nullptr or empty), enables static slices alongside L3 prefetch on homogeneous CPUs,
+/// and keeps them disabled on hybrid P+E CPUs so dynamic STRATA_POOL_DEP work stealing and host
+/// P-core draining stay active.
+inline bool l3_pf_static_slices_default(const char* st_env, bool want_pf, bool is_hybrid) noexcept {
+    if (st_env != nullptr && st_env[0] != '\0') return std::atoi(st_env) != 0;
+    return want_pf && !is_hybrid;
+}
+
 }  // namespace strata::core
