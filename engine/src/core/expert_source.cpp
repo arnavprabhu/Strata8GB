@@ -382,196 +382,33 @@ bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t
 
 }  // namespace detail
 
-namespace {
-
-#if defined(__linux__)
-bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
-                             detail::CgroupMemoryStat& stat) {
-    std::ifstream input(path / "memory.stat");
-    if (!input) return false;
-
-    bool inactive_file = false, file_dirty = false, file_writeback = false, file = false;
-    std::string line;
-    while (std::getline(input, line)) {
-        std::istringstream fields(line);
-        std::string key;
-        uint64_t value = 0;
-        if (!(fields >> key >> value)) return false;
-        fields >> std::ws;
-        if (!fields.eof()) return false;
-
-        if (key == "inactive_file") {
-            if (inactive_file) return false;
-            inactive_file = true;
-            stat.inactive_file = value;
-        } else if (key == "file_dirty") {
-            if (file_dirty) return false;
-            file_dirty = true;
-            stat.file_dirty = value;
-        } else if (key == "file_writeback") {
-            if (file_writeback) return false;
-            file_writeback = true;
-            stat.file_writeback = value;
-        } else if (key == "file") {   // 149: optional (every v2 kernel has it); 0 = inactive_file alone
-            if (file) return false;
-            file = true;
-            stat.file = value;
-        }
-    }
-    if (!input.eof() || !inactive_file || !file_dirty || !file_writeback) return false;
-    stat.current = current;
-    stat.valid = true;
-    return true;
-}
-#endif
-
-}  // namespace
-
 namespace detail {
 
 bool host_available_memory(HostMemory& m, const std::string& meminfo, const std::string& self_cgroup,
                            const std::string& cgroup_root, const std::string& zfs_arcstats) {
     m = HostMemory{};
-#if defined(_WIN32)
-    (void) meminfo; (void) self_cgroup; (void) cgroup_root; (void) zfs_arcstats;
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status)) return false;
-    m.available = (uint64_t) status.ullAvailPhys;
-    // #5742: with the room the page files may still grow by (the DeepSeek engine's rule, ds4_os.hpp); the clamp of a RAM
-    // budget and the arena read this
-    m.commit = strata::platform::commit_available((uint64_t) status.ullAvailPageFile,
-                                                  strata::platform::commit_growth((uint64_t) status.ullTotalPhys));
-    return m.available > 0;
-#elif defined(__linux__)
-    // MemAvailable includes reclaimable page cache, unlike _SC_AVPHYS_PAGES.
-    std::ifstream info(meminfo);
-    std::string line;
-    uint64_t bytes = 0;
-    std::optional<uint64_t> mem_total;   // a limit below it is a container's (its /proc/meminfo is the host's)
-    while (std::getline(info, line)) {
-        std::istringstream fields(line);
-        std::string key, unit;
-        uint64_t value = 0;
-        if (fields >> key >> value >> unit && key == "MemAvailable:" && unit == "kB" &&
-            value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = value * 1024;
-        else if (key == "MemTotal:" && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) mem_total = value * 1024;
-    }
-    if (bytes == 0) { m.why = "MemAvailable is not in /proc/meminfo"; return false; }
-    // #5519: the ZFS ARC's share above its floor, which MemAvailable leaves out (the cgroup room below still bounds a container)
-    if (const uint64_t arc = strata::core::zfs_arc_reclaimable_bytes(zfs_arcstats); arc > 0)
-        bytes = bytes > std::numeric_limits<uint64_t>::max() - arc ? std::numeric_limits<uint64_t>::max() : bytes + arc;
-    const bool inactive_only = strata::core::mem_credit_inactive_only(std::getenv("STRATA_MEM_CREDIT_INACTIVE"));
-    // Account for the tightest cgroup ancestor limit when its normal mount is visible.
-    // This is a point-in-time guard, not a reservation against concurrent allocations.
-    std::ifstream groups(self_cgroup);
-    if (!groups) { m.why = "/proc/self/cgroup cannot be read"; return false; }
-    const std::filesystem::path root(cgroup_root);
-    bool v2 = false;
-    std::string v1_path;   // the memory controller's group (cgroup v1), when there is no v2 line
-    while (std::getline(groups, line)) {
-        if (line.rfind("0::/", 0) != 0) {
-            // v1: "N:controller[,controller]:/path"
-            const size_t c1 = line.find(':'), c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
-            if (c2 == std::string::npos) continue;
-            std::istringstream ctl(line.substr(c1 + 1, c2 - c1 - 1));
-            for (std::string c; std::getline(ctl, c, ',');)
-                if (c == "memory") v1_path = line.substr(c2 + 1);
-            continue;
-        }
-        // A hybrid host (cgroup v1 controllers plus a "0::/..." line for the unified hierarchy; Docker on a v1 host, e.g.
-        // Vast's containers): the root is the v1 tree, it has no cgroup.controllers, and the "0::" path is not in it.
-        // That line is no v2 limit then; the v1 branch below reads the memory controller.  (Before, this returned false
-        // and --resident-budget-gib was ignored: "cannot determine available memory".)
-        if (!std::filesystem::exists(root / "cgroup.controllers")) continue;
-        auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root.string(), 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
-        // #5196: a process whose "0::" path is not in this mount (a container without a cgroup namespace of its own: its
-        // /proc/self/cgroup names the host's path, while /sys/fs/cgroup is its own group) - the mount's root is that group.
-        // On a real v2 host the root has no memory.max and imposes nothing, so MemAvailable alone applies then.
-        if (!std::filesystem::is_directory(path)) path = root;
-        v2 = true;
-        while (path.string().rfind(root.string(), 0) == 0) {
-            // A group without a memory.max has no memory controller (it is not in its parent's subtree_control) and no limit
-            // of its own; its parents are read.  (Before: "cannot determine available memory" on such a host, with free RAM.)
-            if (!std::filesystem::exists(path / "memory.max")) {
-                if (path == root) break;
-                path = path.parent_path();
-                continue;
-            }
-            std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
-            std::string limit;
-            uint64_t current = 0;
-            const bool readable = bool(limit_file >> limit) && bool(current_file >> current);
-            if (!readable) { m.why = "a cgroup's memory.max or memory.current cannot be read"; return false; }
-            if (readable && limit != "max") {
-                try {
-                    size_t consumed = 0;
-                    const uint64_t cap = std::stoull(limit, &consumed);
-                    if (consumed != limit.size()) { m.why = "a cgroup's memory.max is not a number"; return false; }
-                    CgroupMemoryStat stat;
-                    if (!read_cgroup_memory_stat(path, current, stat)) { m.why = "a cgroup's memory.stat has no counters"; return false; }
-                    uint64_t cgroup_available = 0;
-                    if (!cgroup_available_bytes(cap, stat, cgroup_available)) { m.why = "a cgroup's counters do not add up"; return false; }
-                    // a container's limit: the memory guard's file-list credit (no shmem, no locked pages), this margin kept
-                    std::ifstream stat_file(path / "memory.stat");
-                    std::ostringstream stat_text;
-                    if (stat_file) stat_text << stat_file.rdbuf();
-                    const strata::core::ArenaCgroupRoom room =
-                        strata::core::arena_cgroup_room(cap, current, stat_text.str(), mem_total, inactive_only);
-                    if (room.applies) cgroup_available = room.room;
-                    bytes = std::min(bytes, cgroup_available);
-                    m.cgroup_limit = std::min(m.cgroup_limit, cap);
-                } catch (...) { m.why = "a cgroup's memory.max is not a number"; return false; }
-            }
-            if (path == root) break;
-            path = path.parent_path();
-        }
-    }
-    if (!v2 && !v1_path.empty()) {
-        // #633: cgroup v1 (older Docker hosts, RHEL 7/8): the memory controller's group and its ancestors.  An
-        // unlimited group says a number near 2^63 (rounded to its page size); a group whose files are not
-        // visible (no mount in this namespace) is skipped - MemAvailable alone, as with no cgroup at all.
-        const std::filesystem::path mroot = root / "memory";
-        auto path = (mroot / v1_path.substr(v1_path.rfind('/', 0) == 0 ? 1 : 0)).lexically_normal();
-        while (path.string().rfind(mroot.string(), 0) == 0) {
-            std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
-            uint64_t cap = 0, usage = 0;
-            if (limit_file >> cap && usage_file >> usage && cap < (1ull << 62)) {
-                // usage_in_bytes charges the whole page cache, which the kernel evicts before it fails an allocation at the limit
-                // (a container that read its model through the file cache sat at its limit: "only 0.1 GiB of RAM is free"): the
-                // clean file pages of the group's memory.stat count as room, as on the v2 path above (no memory.stat: none)
-                std::ifstream stat_file(path / "memory.stat");
-                std::ostringstream stat_text;
-                if (stat_file) stat_text << stat_file.rdbuf();
-                bytes = std::min(bytes, strata::core::arena_cgroup_room_v1(cap, usage, stat_text.str(), inactive_only).room);
-                m.cgroup_limit = std::min(m.cgroup_limit, cap);
-            }
-            if (path == mroot) break;
-            path = path.parent_path();
-        }
-    }
-    m.available = bytes;
-    return true;
-#elif defined(__APPLE__)
-    // macOS: free + inactive + purgeable pages (what the OS can hand out without swapping), as vm_stat reports them
-    (void) meminfo; (void) self_cgroup; (void) cgroup_root;
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t page_bytes = 0;
-    if (host_page_size(mach_host_self(), &page_bytes) != KERN_SUCCESS ||
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return false;
-    m.available = ((uint64_t) vs.free_count + vs.inactive_count + vs.purgeable_count) * (uint64_t) page_bytes;
-    return m.available > 0;
+    strata::core::HostMemoryReading reading;
+#if defined(__linux__)
+    strata::core::MemoryProbePaths paths;
+    paths.meminfo = meminfo;
+    paths.self_cgroup = self_cgroup;
+    paths.cgroup_root = cgroup_root;
+    paths.zfs_arcstats = zfs_arcstats;
+    const bool ok = strata::core::sample_host_memory(paths, strata::core::memory_limit_bytes(), reading,
+                                                     strata::core::HostMemoryPolicy::Startup);
 #else
-    (void) meminfo; (void) self_cgroup; (void) cgroup_root;
-    const long pages = sysconf(_SC_AVPHYS_PAGES);
-    const long page_bytes = sysconf(_SC_PAGESIZE);
-    if (pages <= 0 || page_bytes <= 0 ||
-        (uint64_t) pages > std::numeric_limits<uint64_t>::max() / (uint64_t) page_bytes) return false;
-    m.available = (uint64_t) pages * (uint64_t) page_bytes;
-    return m.available > 0;
+    (void) meminfo; (void) self_cgroup; (void) cgroup_root; (void) zfs_arcstats;
+    const bool ok = strata::core::sample_host_memory(reading, strata::core::HostMemoryPolicy::Startup);
 #endif
+    if (!ok) {
+        m.why = reading.why;
+        return false;
+    }
+    m.available = reading.available;
+    m.cgroup_limit = reading.cgroup_limit;
+    m.commit = reading.commit;
+    m.why = reading.why;
+    return m.available > 0 || strata::core::memory_limit_bytes() > 0 || m.cgroup_limit != ~uint64_t{0};
 }
 
 }  // namespace detail
@@ -586,7 +423,7 @@ bool available_memory_bytes(uint64_t& bytes, uint64_t* commit = nullptr, std::st
     }
     bytes = m.available;
     if (commit != nullptr) *commit = m.commit;
-    return bytes > 0;
+    return true;
 }
 
 /// #1250: the pages that are really free (MemFree), not the reclaimable cache MemAvailable counts; false when unknown.
@@ -988,11 +825,13 @@ bool file_tier_unbuffered(const std::vector<std::string>& paths, uint64_t arena_
         why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
         return env[0] != '0';
     }
-    uint64_t avail = 0;
-    if (!available_memory_bytes(avail)) {
+    strata::core::HostMemoryReading uncapped;
+    if (!strata::core::sample_host_memory(strata::core::MemoryProbePaths{}, 0, uncapped,
+                                          strata::core::HostMemoryPolicy::Startup) || uncapped.available == 0) {
         why = "the available RAM is unknown";
         return false;
     }
+    uint64_t avail = uncapped.available;
     // The room the file cache can really have (on by default; STRATA_FILE_TIER_HONEST=0 turns it off; an I/O-path change only).  available_memory_bytes credits the group's whole `file`
     // counter as reclaimable (cgroup_available_bytes), and on a RAM-budget config that credit includes pages the engine itself holds
     // (P2003, v31, 22 GiB RAM copy: the room read 18.7 GiB while the group had limit 36 GiB, current 24.8 GiB, i.e. 11 GiB left).  The re-check
@@ -6634,8 +6473,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
             }
             std::snprintf(buf, sizeof buf,
                           "ArenaExpertSource: the expert arena needs %.2f GiB of RAM but this process's memory limit "
-                          "(cgroup memory.max / memory.limit_in_bytes) is %.2f GiB: it would be killed while loading. "
-                          "Raise the container's limit, or run with less RAM: --mmap-experts with "
+                          "(cgroup / --memory-limit-mib) is %.2f GiB: it would be killed while loading. "
+                          "Raise the limit, or run with less RAM: --mmap-experts with "
                           "--resident-budget-gib N keeps only the hottest experts in RAM",
                           (double) need / gib, (double) hm.cgroup_limit / gib);
             err = buf;

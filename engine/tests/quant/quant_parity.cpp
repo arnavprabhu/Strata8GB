@@ -25,7 +25,7 @@
 //
 // usage: quant_parity [--rows N] [--type NAME] [--verbose] [--golden FILE] [--dump-group KEY] [--write-golden FILE] [--regen-check]
 //   --write-golden FILE  write this flavour's golden lines (the reference digests of the linked ggml) to FILE; tests/quant/make_golden.sh uses it
-//   --regen-check        GCC 13.x on x86 only (exit 77 = skipped elsewhere): the linked ggml regenerates this flavour's stored lines byte for byte
+//   --regen-check        GCC 13.x / MSVC 19.4x on x86 with a pinned non-native ggml-cpu contract only (exit 77 = skipped elsewhere): the linked ggml regenerates this flavour's stored lines byte for byte
 // exit 0 = every comparison of the gate leg bit-identical
 #include <cmath>
 #include <cstdint>
@@ -49,6 +49,10 @@
 
 #ifndef STRATA_QUANT_GOLDEN_FILE
 #define STRATA_QUANT_GOLDEN_FILE ""
+#endif
+
+#ifndef STRATA_GGML_NATIVE
+#define STRATA_GGML_NATIVE 0
 #endif
 
 namespace sq = strata::quant;
@@ -122,6 +126,7 @@ constexpr bool kRegenHere = true;
 constexpr bool kRegenHere = false;
 #endif
 #endif
+constexpr bool kGgmlNative = (STRATA_GGML_NATIVE != 0);
 constexpr int kGoldenRows = 24;   // the golden file holds the default --rows
 
 sq::Arith oracle_arith() {
@@ -245,7 +250,7 @@ Group& open_group(const char* section, const char* name, int n) {
 }
 
 // close a group: the reference against golden (leg 2's summary), and every kernel's digest against golden (leg 1)
-void close_group(Group& g, const std::vector<std::pair<const char*, uint64_t>>& ours) {
+void close_group(Group& g, const std::vector<std::pair<std::string, uint64_t>>& ours) {
     if (!g_golden_leg) return;
     const GoldenLine* gp = golden_for(g.key);
     if (gp == nullptr) {
@@ -262,7 +267,7 @@ void close_group(Group& g, const std::vector<std::pair<const char*, uint64_t>>& 
     for (const auto& k : ours) {
         ++g_group_checks;
         if (k.second != gl.out)
-            fail(g.name.c_str(), std::string("kernel ") + k.first + ": group \"" + g.key + "\" differs from the golden reference (ours " + hex64(k.second) +
+            fail(g.name.c_str(), "kernel " + k.first + ": group \"" + g.key + "\" differs from the golden reference (ours " + hex64(k.second) +
                                      ", golden " + hex64(gl.out) + "); rows: --dump-group \"" + g.key + "\"");
     }
 }
@@ -306,6 +311,8 @@ void test_dot(sq::Type st, int rows) {
     }
     const sq::DotKernel* ks[16];
     const int nk = sq::dot_kernels(st, ar, ks, 16);
+    const sq::DotX4Kernel* ks4[16];
+    const int nk4 = sq::dot_x4_kernels(st, ar, ks4, 16);
     const ggml_type_traits_cpu* ta = ggml_get_type_traits_cpu(tr->vec_dot_type);
     if ((int) tr->vec_dot_type != (int) ti->act) {
         fail(ti->name, "vec_dot_type differs from the layer's type table");
@@ -315,9 +322,15 @@ void test_dot(sq::Type st, int rows) {
     std::vector<const sq::DotKernel*> run;
     for (int ki = 0; ki < nk; ++ki)
         if (sq::isa_ok(ks[ki]->isa)) run.push_back(ks[ki]);
+    std::vector<const sq::DotX4Kernel*> run4;
+    for (int ki = 0; ki < nk4; ++ki)
+        if (sq::isa_ok(ks4[ki]->isa)) run4.push_back(ks4[ki]);
     const int unit = ti->blck > (int) ggml_blck_size(tr->vec_dot_type) ? ti->blck : (int) ggml_blck_size(tr->vec_dot_type);
     Rng r(1234 + (uint64_t) st);
     std::vector<int> live_bad(run.size(), 0);
+    std::vector<int> live_bad4(run4.size(), 0);
+    std::vector<int> live_bad4_pad(run4.size(), 0);
+    const int rows4 = (rows / 4) * 4;
     for (int nbk = 1; nbk <= 8; ++nbk) {
         const int n = unit * nbk;
         const float amp = nbk % 3 == 0 ? 0.02f : (nbk % 3 == 1 ? 1.0f : 40.0f);
@@ -343,7 +356,7 @@ void test_dot(sq::Type st, int rows) {
                 ++g.rows;
                 dump_row(g, "ggml", rep * 1000 + row, rin, &o, 4);
             }
-        std::vector<std::pair<const char*, uint64_t>> ours;
+        std::vector<std::pair<std::string, uint64_t>> ours;
         for (size_t ki = 0; ki < run.size(); ++ki) {
             const sq::DotKernel* k = run[ki];
             uint64_t h = kFnvBasis;
@@ -368,10 +381,64 @@ void test_dot(sq::Type st, int rows) {
                 }
             ours.emplace_back(k->name, h);
         }
+        if (!run4.empty() && rows4 > 0) {
+            constexpr size_t kPadBytes = 64;
+            const size_t wrow_pad = wrow + kPadBytes;
+            std::vector<uint8_t> w_pad((size_t) rows * wrow_pad, 0xA5);
+            for (int row = 0; row < rows; ++row)
+                std::memcpy(w_pad.data() + (size_t) row * wrow_pad, w.data() + (size_t) row * wrow, wrow);
+            for (size_t ki = 0; ki < run4.size(); ++ki) {
+                const sq::DotX4Kernel* k = run4[ki];
+                uint64_t h_contig = kFnvBasis, h_pad = kFnvBasis;
+                for (int rep = 0; rep < 3; ++rep) {
+                    const uint8_t* ar_ = act.data() + arow * rep;
+                    for (int row = 0; row < rows4; row += 4) {
+                        float got[4] = {}, got_pad[4] = {};
+                        k->fn(n, got, w.data() + (size_t) row * wrow, wrow, ar_);
+                        k->fn(n, got_pad, w_pad.data() + (size_t) row * wrow_pad, wrow_pad, ar_);
+                        for (int r4 = 0; r4 < 4; ++r4) {
+                            const int ridx = row + r4;
+                            const uint8_t* wr = w.data() + (size_t) ridx * wrow;
+                            h_contig = golden_fnv1a64(&got[r4], 4, h_contig);
+                            h_pad = golden_fnv1a64(&got_pad[r4], 4, h_pad);
+                            if (!g_dump_key.empty()) {
+                                const uint64_t rin = golden_fnv1a64(ar_, arow, golden_fnv1a64(wr, wrow));
+                                dump_row(g, k->name, rep * 1000 + ridx, rin, &got[r4], 4);
+                            }
+                            const float wv = want[(size_t) rep * rows + ridx];
+                            ++g_checked;
+                            if (!bits_equal(wv, got[r4]) && live_bad4[ki]++ < 1) {
+                                char b[220];
+                                std::snprintf(b, sizeof b, "kernel %s n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + ridx, wv,
+                                              float_bits(wv), got[r4], float_bits(got[r4]));
+                                live_diff(ti->name, b);
+                            } else if (!bits_equal(wv, got[r4])) {
+                                live_diff(ti->name, std::string("kernel ") + k->name + " n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + ridx));
+                            }
+                            ++g_checked;
+                            if (!bits_equal(wv, got_pad[r4]) && live_bad4_pad[ki]++ < 1) {
+                                char b[240];
+                                std::snprintf(b, sizeof b, "kernel %s (padded) n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + ridx, wv,
+                                              float_bits(wv), got_pad[r4], float_bits(got_pad[r4]));
+                                live_diff(ti->name, b);
+                            } else if (!bits_equal(wv, got_pad[r4])) {
+                                live_diff(ti->name, std::string("kernel ") + k->name + " (padded) n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + ridx));
+                            }
+                        }
+                    }
+                }
+                if (rows % 4 == 0) {
+                    ours.emplace_back(k->name, h_contig);
+                    ours.emplace_back(std::string(k->name) + " (padded)", h_pad);
+                }
+            }
+        }
         close_group(g, ours);
     }
-    if (g_verbose)
+    if (g_verbose) {
         for (const sq::DotKernel* k : run) std::printf("  dot %-10s %-18s (%s/%s) done\n", ti->name, k->name, sq::arith_name(k->arith), sq::isa_name(k->isa));
+        for (const sq::DotX4Kernel* k : run4) std::printf("  x4  %-10s %-18s (%s/%s) done\n", ti->name, k->name, sq::arith_name(k->arith), sq::isa_name(k->isa));
+    }
     if (run.empty() && g_verbose) std::printf("  dot %-10s no kernel of contract %s runs here\n", ti->name, sq::arith_name(ar));
     if (run.empty() && nk == 0) fail(ti->name, std::string("the layer has no kernel of contract ") + sq::arith_name(ar));
 }
@@ -659,6 +726,10 @@ int main(int argc, char** argv) {
     if (regen_check && !kRegenHere) {
         std::printf("quant_parity --regen-check: SKIPPED: the golden lines are made by GCC 13.x (family gcc) and MSVC 19.4x (family msvc) on x86; this is %s\n",
                     compiler_name().c_str());
+        return 77;
+    }
+    if (regen_check && kGgmlNative) {
+        std::printf("quant_parity --regen-check: SKIPPED: ggml-cpu was built with GGML_NATIVE=ON, which does not match the pinned portable golden contract (configure with -DSTRATA_PORTABLE=ON or -DSTRATA_ISA_FLOOR=avx|none)\n");
         return 77;
     }
     ggml_cpu_init();

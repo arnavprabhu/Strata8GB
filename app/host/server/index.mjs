@@ -1216,6 +1216,18 @@ async function api(req, res, path, method, url) {
     const from = typeof req.headers['x-strata-window'] === 'string' ? req.headers['x-strata-window'].slice(0, 64) : null;
     try {
       if (!id && method === 'GET') return json(res, 200, chatStore.list());
+      if (id === 'search' && method === 'GET') {
+        const abort = new AbortController();
+        const onClose = () => abort.abort();
+        req.on('close', onClose);
+        try {
+          const result = await chatStore.search(url.searchParams.get('q') ?? '', { signal: abort.signal });
+          if (res.writableEnded || abort.signal.aborted) return undefined;
+          return json(res, 200, result);
+        } finally {
+          req.off('close', onClose);
+        }
+      }
       if (id === 'import' && method === 'POST') {
         const result = await trackChatSave(async () => {
           const body = JSON.parse((await readRaw(req, 512 * 1024 * 1024)).toString('utf8') || '{}');
@@ -1242,7 +1254,10 @@ async function api(req, res, path, method, url) {
         return json(res, 200, saved);
       }
       if (id && method === 'DELETE') {
-        const removed = await trackChatSave(() => chatStore.remove(id));
+        // The revision the page last saw: a newer copy saved in another window while the removal was on its way stays.
+        const base = req.headers['x-strata-base-rev'];
+        const baseRev = typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null;
+        const removed = await trackChatSave(() => chatStore.remove(id, { baseRev }));
         try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
         try { void agent.forget(id); } catch { /* best-effort cleanup */ }
         hub.send('chats', { id, deleted: true, from });

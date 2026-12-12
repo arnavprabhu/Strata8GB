@@ -209,6 +209,25 @@ inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
     }
 }
 
+/// cudaHostAlloc for an optional pinned buffer (such as CPU prefill share staging): respects STRATA_TEST_PIN_BUDGET_MIB
+/// and tracks the allocation, but NEVER releases the hard reserve meant for mandatory engine buffers.
+inline cudaError_t host_alloc_optional(void** p, size_t bytes, unsigned flags) {
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
+    if (e != cudaSuccess) (void) cudaGetLastError();
+    return e;
+}
+
+/// Matching cudaFreeHost for buffers allocated through host_alloc_guarded or host_alloc_optional: uncharges the
+/// simulated pin budget.
+inline void host_free_tracked(void* p) {
+    if (p == nullptr) return;
+    auto& s = pin_detail::st();
+    std::lock_guard<std::mutex> g(s.mu);
+    pin_detail::free_locked(s, p);
+}
+
 /// The sentence every hard failure ends with, so the app can recognise it in the log.
 inline std::string pin_exhausted_hint() {
     auto& s = pin_detail::st();
