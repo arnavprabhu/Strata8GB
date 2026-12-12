@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { blockedForms, checkFolder } from '../server/agent/blocked-folders.mjs';
+import { blockedForms, checkFolder, shortName } from '../server/agent/blocked-folders.mjs';
 import { BLOCKED_REASON, apply, blockedFolderIn, inject as gateInject, pathForm } from '../server/agent/plugins/strata-gate.mjs';
 import { createAgentTools } from '../server/agent/tools-settings.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
@@ -210,4 +210,60 @@ test('relative paths, relative shell commands, and blocked session cwd are refus
   assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-Content "..\\Private Files\\a.txt"' }), winBlocked, 'D:\\Work'), 'D:\\Private Files');
   assert.equal(blockedFolderIn(call('pwsh', { command: 'Get-ChildItem' }), winBlocked, 'D:\\Private Files'), 'D:\\Private Files');
   assert.equal(blockedFolderIn(call('read', { file_path: 'Public\\notes.txt' }), winBlocked, 'D:\\Work'), null);
+});
+
+test('win32 checkFolder rejects quotes and illegal Windows path characters while keeping valid folder characters', () => {
+  for (const bad of [
+    'C:\\folder" & echo STRATA_CMDI_MARKER & rem ',
+    '"C:\\folder" & echo STRATA_CMDI_MARKER & rem "',
+    'D:\\Private<1>',
+    'D:\\Private>1',
+    'D:\\Private|pipe',
+    'D:\\Private?name',
+    'D:\\Private*glob',
+    'D:\\Private\tname',
+    'D:\\Private\x1fname',
+    '\\\\nas\\share\\"bad',
+  ]) {
+    assert.ok(checkFolder(bad, 'win32').error, `should reject: ${JSON.stringify(bad)}`);
+  }
+  assert.deepEqual(checkFolder('D:\\R&D (2026)\\100% Private', 'win32'), { folder: 'D:\\R&D (2026)\\100% Private' });
+  assert.deepEqual(checkFolder(' "D:\\R&D (2026)\\100% Private\\" ', 'win32'), { folder: 'D:\\R&D (2026)\\100% Private' });
+});
+
+test('shortName passes the folder out-of-band via env with shell: false and never uses cmd.exe interpolation', () => {
+  const calls = [];
+  const fakeSpawn = (file, args, opts) => {
+    calls.push({ file, args, opts });
+    return { status: 0, stdout: 'D:\\RD2026~1\\100PRI~1\r\n' };
+  };
+  const folder = 'D:\\R&D (2026)\\100% Private';
+  const resolved = shortName(folder, { spawn: fakeSpawn });
+  assert.equal(resolved, 'D:\\RD2026~1\\100PRI~1');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].file, 'powershell.exe');
+  assert.equal(calls[0].opts.shell, false);
+  assert.equal(calls[0].opts.windowsHide, true);
+  assert.equal(calls[0].opts.env.STRATA_SHORT_PATH, folder);
+  for (const arg of calls[0].args) {
+    assert.ok(!arg.includes(folder), `folder must not be interpolated into argv: ${arg}`);
+  }
+  assert.equal(shortName(folder, { spawn: () => ({ status: 1, stdout: '' }) }), null);
+  assert.equal(shortName('\\\\nas\\share\\x', { spawn: () => ({ status: 0, stdout: '\\\\nas\\share\\x\r\n' }) }), null);
+  assert.equal(shortName(folder, { spawn: () => { throw new Error('ENOENT'); } }), null);
+
+  const [entry] = blockedForms([folder], { platform: 'win32', home: 'C:\\Users\\ana', realpath: p => p, short: p => shortName(p, { spawn: fakeSpawn }) });
+  assert.ok(entry.forms.includes('d:/r&d (2026)/100% private'));
+  assert.ok(entry.forms.includes('d:/rd2026~1/100pri~1'));
+});
+
+test('Settings rejects command-injection payloads and drops invalid saved entries during normalization', () => {
+  const inertInput = 'C:\\folder" & echo STRATA_CMDI_MARKER & rem ';
+  let saved = { blockedFolders: [inertInput, 'D:\\R&D (2026)\\100% Private'] };
+  const tools = createAgentTools({ read: () => saved, write: v => { saved = v; }, dataDir: mkdtempSync(join(tmpdir(), 'strata-blocked-cmdi-')), platform: 'win32' });
+  assert.deepEqual(tools.view().blockedFolders, ['D:\\R&D (2026)\\100% Private']);
+  assert.throws(() => tools.update({ blockedFolders: { add: inertInput } }), /full path/);
+  const forms = tools.profileView().blockedFolders;
+  assert.equal(forms.length, 1);
+  assert.equal(forms[0].shown, 'D:\\R&D (2026)\\100% Private');
 });
