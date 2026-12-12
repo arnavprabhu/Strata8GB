@@ -64,7 +64,7 @@
     "instances": [],
     "toolkits": {
       "13.1.115": {
-        "measured_with": "ptxas Cuda compilation tools, release 13.1, V13.1.115 (Build cuda_13.1.r13.1/compiler.37061995_0), GCC 13.4 host; q4lite-sm89-check flags (q4_lite, sm_89, Release, STRATA_BUILD_TESTS=OFF) on unchanged main 73dd2dc95 and on #31 merged with it: the same 14 instances and bytes (10 libstrata_kernels.a, 1 libstrata_prefill.a, 3 libstrata_qwen35.a). Applies only to SASS whose .note.nv.tkinfo names ptxas V13.1.115",
+        "measured_with": "ptxas Cuda compilation tools, release 13.1, V13.1.115 (Build cuda_13.1.r13.1/compiler.37061995_0), GCC 13.4 host; q4lite-sm89-check flags (q4_lite, sm_89, Release, STRATA_BUILD_TESTS=OFF) on unchanged main 73dd2dc95 and on #31 merged with it: the same 14 instances and bytes (10 libstrata_kernels.a, 1 libstrata_prefill.a, 3 libstrata_qwen35.a). Applies only to SASS whose .note.nv.tkinfo names ptxas V13.1.115, and only where every SASS image with code under the same object and architecture names it. Measured on the q4lite-sm89-check preset (q4_lite geometry) only: flash_next and other geometries were not measured and may show further genuine sm_89 violations, which must fail until fixed or measured, never be hidden by widening this list",
         "instances": [
           {
             "name": "strata::kernels::{anonymous}::block_scores_slot_groups_multi_kernel",

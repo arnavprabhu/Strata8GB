@@ -38,7 +38,16 @@ sm_89: 14 instances that CUDA 13.2 does not have).  Such entries apply only to a
 exactly that ptxas: the version is read from the object's .note.nv.tkinfo (cuobjdump -elf), never from the cuobjdump on PATH or
 from the toolkit the check runs with, so a library built by another release, an object with no toolkit note, or a cuobjdump that
 cannot read the notes leaves the toolkit entries out and their violations fail.  An instance may be listed once per architecture:
-in "instances" or in one toolkit, never in both.
+in "instances" or in one toolkit, never in both.  The note is read per ELF image, but a kernel row is only known by its object and
+architecture (an archive may hold two members of one name, and a linked executable has every image under its own name): the
+toolkit entries apply to a row only when every SASS image with code under that (object, sm) has exactly one ptxas version in a
+readable note, all of them the same, and both cuobjdump dumps count the same number of such images there (an image with no code,
+such as the nvlink image of a linked executable, holds no kernel and has no ptxas note).  An image with no note, two ptxas
+versions, or a count that differs leaves the toolkit entries out for the whole (object, sm), so it cannot borrow another image's.
+
+The 13.1.115 sm_89 list was measured only on the q4lite-sm89-check preset (the q4_lite geometry).  Other presets (flash_next and
+the other geometries) instantiate other kernels and may show further, genuine sm_89 violations with the same ptxas: those fail
+and need a fix or a measured entry of their own, never a looser rule here.
 
 Exit 0 = clean (or only known violations), 1 = a new or grown violation (in any library given, even when another one could
 not be read), 2 = the baseline file cannot be read, 77 = cannot run
@@ -426,6 +435,15 @@ def find_tools(cuobjdump_hint):
     return cuobjdump, None
 
 
+class Rows(list):
+    """resource_usage's rows, and in `images` the number of SASS (ELF) images with entry functions it read per (object, sm):
+    ptxas_versions checks the toolkit notes it reads against the same images."""
+
+    def __init__(self, rows=(), images=None):
+        super().__init__(rows)
+        self.images = dict(images or {})
+
+
 def resource_usage(cuobjdump, path):
     """[(object, sm, mangled, {REG: n, STACK: n, SHARED: n, LOCAL: n, ...})] for every entry function of every SASS
     image in an archive, an object, a shared library or an executable."""
@@ -433,7 +451,7 @@ def resource_usage(cuobjdump, path):
     if run.returncode != 0:
         print("check_cuda_spills: cuobjdump failed on %s:\n%s" % (path, (run.stderr or run.stdout).strip()[:2000]))
         return None
-    rows, obj, sm, elf, func = [], os.path.basename(path), None, False, None
+    rows, obj, sm, elf, func, counted = Rows(), os.path.basename(path), None, False, None, False
     for line in run.stdout.splitlines():
         s = line.strip()
         m = re.match(r"^member .*:([^:]+):$", s)      # an archive: "member /path/libx.a:gdn.cu.o:"
@@ -441,18 +459,21 @@ def resource_usage(cuobjdump, path):
             obj, sm, elf, func = m.group(1), None, False, None
             continue
         if s.startswith("Fatbin elf code:"):
-            elf = True
+            elf, sm, func, counted = True, None, None, False
             continue
         if s.startswith("Fatbin ptx code:"):            # the PTX image has an "arch =" line too, and no resources
-            elf = False
+            elf, sm, func = False, None, None
             continue
         m = re.match(r"^arch = (\S+)$", s)
         if m:
-            sm = m.group(1)
+            sm, counted = m.group(1), False
             continue
         m = re.match(r"^Function (\S+):$", s)
         if m and elf:
             func = m.group(1)
+            if not counted:             # an image with entry functions: one that can hold a row
+                rows.images[(obj, sm)] = rows.images.get((obj, sm), 0) + 1
+                counted = True
             continue
         if func is not None and s.startswith("REG:"):
             cols = {k: int(v) for k, v in re.findall(r"([A-Z]+(?:\[\d+\])?):(\d+)", s)}
@@ -596,10 +617,20 @@ def load_toolkit_baselines(path):
     return out
 
 
-def ptxas_versions(cuobjdump, path):
+NO_PTXAS_NOTE = "an image with no ptxas toolkit note"          # never a MAJOR.MINOR.PATCH: no toolkit block can be keyed by it
+IMAGE_COUNT_DIFFERS = "an image count the two cuobjdump dumps disagree on"
+
+
+def ptxas_versions(cuobjdump, path, images=None):
     """{(object, sm): {ptxas version}} from the .note.nv.tkinfo of every SASS image in a library (cuobjdump -elf), with the
-    object named as resource_usage names it; None when cuobjdump cannot dump the library.  An image without the note (an older
-    toolkit) is absent: no toolkit-scoped entry can apply to it."""
+    object named as resource_usage names it; None when cuobjdump cannot dump the library.  Each ELF image is read on its own and
+    adds its version, or NO_PTXAS_NOTE when it has no readable ptxas note: an archive with two members of one name, or a linked
+    executable (every image under its own name), puts several images under one key, and a key whose set is not exactly one
+    version gets no toolkit-scoped entry (toolkit_entries) - an image without a note never borrows another image's version.  An
+    image with two ptxas versions adds both, so it is no single version either.  Only images with code (a .text section) are
+    read: one without (the nvlink image of a linked executable, which has no ptxas note) holds no kernel to judge.  `images`,
+    resource_usage's count of images with entry functions per key, is checked against the images with code read here: a key
+    whose count differs (an image with only device functions included) also gets IMAGE_COUNT_DIFFERS."""
     try:
         run = subprocess.run([cuobjdump, "-elf", path], capture_output=True, text=True)
     except OSError as e:
@@ -608,29 +639,52 @@ def ptxas_versions(cuobjdump, path):
     if run.returncode != 0:
         print("check_cuda_spills: cuobjdump -elf failed on %s:\n%s" % (path, (run.stderr or run.stdout).strip()[:2000]))
         return None
-    out, obj, sm, elf, tool = {}, os.path.basename(path), None, False, None
+    found = []                          # [[object, sm, {ptxas versions}, has code]], one per ELF image, in dump order
+    obj, img, tool = os.path.basename(path), None, None
     for line in run.stdout.splitlines():
         s = line.strip()
         m = re.match(r"^member .*:([^:]+):$", s)
         if m:
-            obj, sm, elf, tool = m.group(1), None, False, None
+            obj, img, tool = m.group(1), None, None
             continue
         if s.startswith("Fatbin elf code:"):
-            elf, sm, tool = True, None, None
+            img, tool = [obj, None, set(), False], None
+            found.append(img)
             continue
         if s.startswith("Fatbin ptx code:"):
-            elf, sm, tool = False, None, None
+            img, tool = None, None
+            continue
+        if img is None:
             continue
         m = re.match(r"^arch = (\S+)$", s)
         if m:
-            sm = m.group(1)
+            if img[1] is not None:      # a second arch line in one image: not a shape this parser knows
+                img[2].add(IMAGE_COUNT_DIFFERS)
+            img[1] = m.group(1)
+            continue
+        if re.search(r"(^|\s)\.text\.\S+$", s):          # a code section, in the section table or the symbol table
+            img[3] = True
+        if s.startswith(".section") or s.startswith("Entry:"):
+            tool = None
             continue
         if s.startswith("Tool Name:"):
             tool = s.split(":", 1)[1].strip()
             continue
-        m = re.match(r"^Tool Version:.*\bV(\d+\.\d+\.\d+)\s*$", s)
-        if m and elf and sm and tool == "ptxas":
-            out.setdefault((obj, sm), set()).add(m.group(1))
+        if s.startswith("Tool Version:") and tool == "ptxas":
+            m = re.match(r"^Tool Version:.*\bV(\d+\.\d+\.\d+)\s*$", s)
+            img[2].add(m.group(1) if m else NO_PTXAS_NOTE)      # a ptxas note whose version cannot be read is no version
+            tool = None
+    out, count = {}, {}
+    for o, sm, vers, code in found:
+        if sm is None or not code:
+            continue
+        key = (o, sm)
+        count[key] = count.get(key, 0) + 1
+        out.setdefault(key, set()).update(vers or {NO_PTXAS_NOTE})
+    if images is not None:
+        for key in set(images) | set(count):
+            if images.get(key, 0) != count.get(key, 0):
+                out.setdefault(key, set()).add(IMAGE_COUNT_DIFFERS)
     return out
 
 
@@ -663,11 +717,14 @@ def find_violations(rows, names):
 
 
 def toolkit_entries(toolkits, sm, built_by):
-    """(version, {instance: (stack, local, reason)}) of the toolkit-scoped entries for one SASS image, or (None, {}): only when
-    the image was built by exactly one ptxas release and the baseline lists that release for its architecture."""
+    """(version, {instance: (stack, local, reason)}) of the toolkit-scoped entries for the SASS of one (object, sm), or (None, {}):
+    only when all of its images were built by one and the same ptxas release (ptxas_versions: a single version, no image without
+    a note, no count mismatch) and the baseline lists that release for its architecture."""
     if not built_by or len(built_by) != 1:
         return None, {}
     ver = next(iter(built_by))
+    if not TOOLKIT_VERSION_RE.match(ver):
+        return None, {}
     per = (toolkits or {}).get(sm, {}).get(ver)
     return (ver, per) if per else (None, {})
 
@@ -799,7 +856,7 @@ def main():
             if any(sm in toolkits for _, sm, _, _ in rows):
                 # which ptxas built each image: a toolkit-scoped entry applies to its own release's SASS only.  Unreadable notes
                 # are not a skip: the toolkit entries are left out and the violations they would cover fail.
-                built_by = ptxas_versions(cuobjdump, lib)
+                built_by = ptxas_versions(cuobjdump, lib, getattr(rows, "images", None))
                 for (_, sm), vers in (built_by or {}).items():
                     built_seen.setdefault(sm, set()).update(vers)
             rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose, toolkits, built_by, tk_seen))

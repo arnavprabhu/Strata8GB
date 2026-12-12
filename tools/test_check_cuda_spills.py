@@ -8,7 +8,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -454,6 +456,8 @@ Fatbin elf code:
 arch = sm_89
 code version = [1,8]
 
+    d    780    180  0 80                     PROGBITS        6    3  8000008 .text._Z1kv
+
 .section .note.nv.tkinfo
 Entry: 1
   Owner                  Data size        Description
@@ -470,6 +474,7 @@ Fatbin elf code:
 ================
 arch = sm_89
 code version = [1,7]
+    d    780    180  0 80                     PROGBITS        6    3  8000008 .text._Z1kv
 
 .section .nv.info
 
@@ -478,12 +483,47 @@ member /b/libstrata_kernels.a:linked.cu.o:
 Fatbin elf code:
 ================
 arch = sm_86
+ 0x3               0               0      0x3        0    0xd     .text._Z1kv
 
 .section .note.nv.tkinfo
 \tTool Name: nvlink
 \tTool Version: Cuda compilation tools, release 12.8, V12.8.93
 \tTool Name: ptxas
 \tTool Version: Cuda compilation tools, release 13.2, V13.2.51
+"""
+
+
+ELF_IMAGE_NOTED = """
+{member}
+Fatbin elf code:
+================
+arch = sm_89
+    d    780    180  0 80                     PROGBITS        6    3  8000008 .text._Z1kv
+
+.section .note.nv.tkinfo
+Entry: 1
+\tTool Name: ptxas
+\tTool Version: Cuda compilation tools, release 13.1, V{ver}
+\tTool Command Line Arguments: -arch sm_89 -m 64
+"""
+ELF_IMAGE_BARE = """
+{member}
+Fatbin elf code:
+================
+arch = sm_89
+    d    780    180  0 80                     PROGBITS        6    3  8000008 .text._Z1kv
+
+.section .nv.info
+"""
+ELF_IMAGE_NO_CODE = """
+{member}
+Fatbin elf code:
+================
+arch = sm_89
+
+.section .note.nv.tkinfo
+\tTool Name: nvlink
+\tTool Version: Cuda compilation tools, release 13.1, V13.1.115
 """
 
 
@@ -497,8 +537,73 @@ class PtxasVersions(unittest.TestCase):
 
     def test_the_ptxas_of_each_elf_image_by_object_and_architecture(self):
         got, _ = self.run_dump(ELF_DUMP)
-        # the image without a toolkit note is absent; only the ptxas line counts, not nvlink's
-        self.assertEqual(got, {("moe_iq4_w4a8.cu.o", "sm_89"): {"13.1.115"}, ("linked.cu.o", "sm_86"): {"13.2.51"}})
+        # the image without a toolkit note says so; only the ptxas line counts, not nvlink's
+        self.assertEqual(got, {("moe_iq4_w4a8.cu.o", "sm_89"): {"13.1.115"}, ("old.cu.o", "sm_89"): {CS.NO_PTXAS_NOTE},
+                               ("linked.cu.o", "sm_86"): {"13.2.51"}})
+
+    def test_an_image_without_a_note_does_not_borrow_the_version_of_a_member_of_the_same_name(self):
+        # an archive with two members named k.cu.o: one built by 13.1.115, one with no toolkit note (an older CUDA)
+        dump = ELF_IMAGE_NOTED.format(member="member /b/lib.a:k.cu.o:", ver="13.1.115") + \
+            ELF_IMAGE_BARE.format(member="member /b/lib.a:k.cu.o:")
+        got, _ = self.run_dump(dump)
+        self.assertEqual(got, {("k.cu.o", "sm_89"): {"13.1.115", CS.NO_PTXAS_NOTE}})
+        rows = [("k.cu.o", "sm_89", KNOWN_MANGLED, {"REG": 64, "STACK": 48, "LOCAL": 0})]
+        rc, out = quiet(CS.check, "lib.a", rows, NAMES, GENERAL_89, None, False, TK_BASE, got)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("its baseline entry is for another ptxas", out)
+        self.assertIn(CS.NO_PTXAS_NOTE, out)
+
+    def test_a_linked_executable_with_an_image_without_a_note_gets_no_toolkit_entry(self):
+        # a linked executable: no member lines, every image under the executable's name
+        dump = ELF_IMAGE_NOTED.format(member="", ver="13.1.115") + ELF_IMAGE_BARE.format(member="")
+        got, _ = self.run_dump(dump)
+        self.assertEqual(got, {("libstrata_kernels.a", "sm_89"): {"13.1.115", CS.NO_PTXAS_NOTE}})
+        self.assertEqual(CS.toolkit_entries(TK_BASE, "sm_89", got[("libstrata_kernels.a", "sm_89")]), (None, {}))
+
+    def test_several_images_of_one_version_under_one_name_keep_the_toolkit_entry(self):
+        dump = ELF_IMAGE_NOTED.format(member="", ver="13.1.115") + ELF_IMAGE_NOTED.format(member="", ver="13.1.115")
+        got, _ = self.run_dump(dump)
+        self.assertEqual(got, {("libstrata_kernels.a", "sm_89"): {"13.1.115"}})
+        self.assertEqual(CS.toolkit_entries(TK_BASE, "sm_89", got[("libstrata_kernels.a", "sm_89")])[0], "13.1.115")
+
+    def test_an_image_without_code_is_not_read(self):
+        # the nvlink image of a linked executable: no .text section, no ptxas note, no kernel to judge
+        dump = ELF_IMAGE_NO_CODE.format(member="") + ELF_IMAGE_NOTED.format(member="", ver="13.1.115")
+        got, _ = self.run_dump(dump)
+        self.assertEqual(got, {("libstrata_kernels.a", "sm_89"): {"13.1.115"}})
+        got, _ = self.run_dump(ELF_IMAGE_NO_CODE.format(member=""))
+        self.assertEqual(got, {})
+
+    def test_two_versions_or_an_unreadable_version_in_one_image_are_no_single_version(self):
+        two = ELF_IMAGE_NOTED.format(member="", ver="13.1.115") + "\tTool Name: ptxas\n\tTool Version: Cuda compilation tools, release 13.2, V13.2.51\n"
+        got, _ = self.run_dump(two)
+        self.assertEqual(got, {("libstrata_kernels.a", "sm_89"): {"13.1.115", "13.2.51"}})
+        bad = ELF_IMAGE_NOTED.format(member="", ver="13.1.115").replace("V13.1.115", "V13.1")
+        got, _ = self.run_dump(bad)
+        self.assertEqual(got, {("libstrata_kernels.a", "sm_89"): {CS.NO_PTXAS_NOTE}})
+
+    def test_an_image_count_the_resource_dump_disagrees_with_is_ambiguous(self):
+        dump = ELF_IMAGE_NOTED.format(member="", ver="13.1.115")
+        done = mock.Mock(returncode=0, stdout=dump, stderr="")
+        key = ("libstrata_kernels.a", "sm_89")
+        with mock.patch.object(CS.subprocess, "run", return_value=done):
+            got, _ = quiet(CS.ptxas_versions, "cuobjdump", "/b/libstrata_kernels.a", {key: 2})
+            self.assertEqual(got, {key: {"13.1.115", CS.IMAGE_COUNT_DIFFERS}})
+            got, _ = quiet(CS.ptxas_versions, "cuobjdump", "/b/libstrata_kernels.a", {key: 1, ("other.cu.o", "sm_89"): 1})
+            self.assertEqual(got, {key: {"13.1.115"}, ("other.cu.o", "sm_89"): {CS.IMAGE_COUNT_DIFFERS}})
+            got, _ = quiet(CS.ptxas_versions, "cuobjdump", "/b/libstrata_kernels.a", {key: 1})
+            self.assertEqual(got, {key: {"13.1.115"}})
+
+    def test_resource_usage_counts_every_elf_image(self):
+        image = "Fatbin elf code:\narch = sm_89\nResource usage:\n Function _Z1fv:\n  REG:8 STACK:16 SHARED:0 LOCAL:0\n Function _Z1gv:\n  REG:8 STACK:0 SHARED:0 LOCAL:0\n"
+        dump = ("member /b/lib.a:k.cu.o:\n" + image + "Fatbin ptx code:\narch = sm_89\nmember /b/lib.a:k.cu.o:\n" + image +
+                "Fatbin elf code:\narch = sm_89\nResource usage:\n Common:\n  GLOBAL:0\n")     # the last image has no entry function
+        done = mock.Mock(returncode=0, stdout=dump, stderr="")
+        with mock.patch.object(CS.subprocess, "run", return_value=done):
+            rows = CS.resource_usage("cuobjdump", "/b/lib.a")
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0], ("k.cu.o", "sm_89", "_Z1fv", {"REG": 8, "STACK": 16, "SHARED": 0, "LOCAL": 0}))
+        self.assertEqual(rows.images, {("k.cu.o", "sm_89"): 2})
 
     def test_a_cuobjdump_that_fails_reads_nothing(self):
         got, out = self.run_dump("", rc=1)
@@ -690,6 +795,154 @@ class Demangling(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("VIOLATION %s sm_86: STACK 64 LOCAL 0 (not in ALLOWED)" % DEMANGLED, out)
 
+
+
+def _cuda_bin():
+    """The CUDA toolkit's bin/ for the tests that build real objects: STRATA_TEST_CUDA_BIN, else nvcc on PATH; None without nvcc,
+    cuobjdump, fatbinary and cu++filt there, or without a C compiler and ar."""
+    d = os.environ.get("STRATA_TEST_CUDA_BIN") or (os.path.dirname(shutil.which("nvcc")) if shutil.which("nvcc") else "")
+    tools = ("nvcc", "cuobjdump", "fatbinary", "cu++filt")
+    if not d or not all(os.access(os.path.join(d, t), os.X_OK) for t in tools):
+        return None
+    if not (shutil.which(os.environ.get("STRATA_TEST_CC", "cc")) and shutil.which("ar")):
+        return None
+    return d
+
+
+def _strip_tkinfo(src, dst):
+    """Copy a cubin with its .note.nv.tkinfo turned into a plain PROGBITS section of another name: the image an older toolkit
+    writes, with no ptxas note for cuobjdump -elf to print."""
+    import struct
+    b = bytearray(Path(src).read_bytes())
+    shoff, = struct.unpack_from("<Q", b, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+    stroff, = struct.unpack_from("<Q", b, shoff + shstrndx * shentsize + 0x18)
+    hit = 0
+    for i in range(shnum):
+        h = shoff + i * shentsize
+        name, = struct.unpack_from("<I", b, h)
+        end = b.index(0, stroff + name)
+        if bytes(b[stroff + name:end]) == b".note.nv.tkinfo":
+            struct.pack_into("<I", b, h + 4, 1)                         # SHT_NOTE -> SHT_PROGBITS
+            b[stroff + name:end] = b".nv.no_tkinfo.xx"[:end - stroff - name]
+            hit += 1
+    if hit != 1:
+        raise AssertionError("%s: %d .note.nv.tkinfo sections" % (src, hit))
+    Path(dst).write_bytes(bytes(b))
+
+
+SPILL_CU = """namespace strata { namespace kernels {
+__global__ void spill_k(float* o, int n) { float a[64]; for (int i = 0; i < 64; i++) a[(i * n) & 63] = i * o[i]; o[threadIdx.x] = a[n & 63]; }
+} }
+"""
+CLEAN_CU = """namespace strata { namespace kernels { __global__ void clean_k(float* o) { o[threadIdx.x] = 1.0f; } } }
+int main() { return 0; }
+"""
+
+
+@unittest.skipIf(_cuda_bin() is None, "needs a CUDA toolkit (nvcc on PATH or STRATA_TEST_CUDA_BIN), a C compiler and ar")
+class RealObjectsToolkitNote(unittest.TestCase):
+    """Real CUDA objects for sm_89: a kernel with a stack frame, listed for the local ptxas in a toolkit block, built once with
+    its toolkit note and once without (the note removed from the cubin, as an older toolkit's image has none).  Without the
+    note it must not pass on the version of another image filed under the same (object, sm): an archive member of the same
+    name, or another image of one linked executable."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bin = _cuda_bin()
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = Path(cls.tmp.name)
+        nvcc = [os.path.join(cls.bin, "nvcc"), "-arch=sm_89"]
+        if os.environ.get("STRATA_TEST_NVCC_CCBIN"):
+            nvcc += ["-ccbin", os.environ["STRATA_TEST_NVCC_CCBIN"]]
+        cls.nvcc = nvcc
+        d = cls.d
+        (d / "spill.cu").write_text(SPILL_CU)
+        (d / "clean.cu").write_text(CLEAN_CU)
+        for sub in ("noted", "bare", "clean"):
+            (d / sub).mkdir()
+        cls.sh(nvcc + ["-c", "spill.cu", "-o", "noted/k.cu.o"])
+        cls.sh(nvcc + ["-c", "clean.cu", "-o", "clean/k.cu.o"])
+        noted = quiet(CS.ptxas_versions, os.path.join(cls.bin, "cuobjdump"), str(d / "noted" / "k.cu.o"))[0] or {}
+        cls.ver = next(iter(noted.get(("k.cu.o", "sm_89"), ())), None)
+        if cls.ver is None or not CS.TOOLKIT_VERSION_RE.match(cls.ver):
+            cls.tmp.cleanup()
+            raise unittest.SkipTest("%s writes no ptxas toolkit note (CUDA 12.x): set STRATA_TEST_CUDA_BIN to a CUDA 13 bin/" % nvcc[0])
+        cls.sh(nvcc + ["-cubin", "spill.cu", "-o", "spill.cubin"])
+        _strip_tkinfo(d / "spill.cubin", d / "bare.cubin")
+        cls.sh([os.path.join(cls.bin, "fatbinary"), "--create=bare.fatbin", "--embedded-fatbin=bare.fatbin.c",
+                "--image3=kind=elf,sm=89,file=bare.cubin"])
+        (d / "bare_host.c").write_text('#include "bare.fatbin.c"\n')
+        cls.sh([shutil.which(os.environ.get("STRATA_TEST_CC", "cc")), "-I", os.path.join(os.path.dirname(cls.bin), "include"),
+                "-c", "bare_host.c", "-o", "bare/k.cu.o"])
+        # a genuine older toolkit's object (CUDA 12.x writes no toolkit note), when STRATA_TEST_CUDA_OLD_BIN names its bin/
+        cls.old = None
+        old_bin = os.environ.get("STRATA_TEST_CUDA_OLD_BIN")
+        if old_bin and os.access(os.path.join(old_bin, "nvcc"), os.X_OK):
+            (d / "old").mkdir()
+            cls.sh([os.path.join(old_bin, "nvcc")] + nvcc[1:] + ["-c", "spill.cu", "-o", "old/k.cu.o"])
+            cls.old = "old/k.cu.o"
+        cls.baseline = d / "baseline.json"
+        cls.baseline.write_text(json.dumps({"sm_89": {"instances": [], "toolkits": {cls.ver: {"instances": [
+            {"name": "strata::kernels::spill_k", "stack": 4096, "local": 0, "reason": CS.KNOWN_REASON}]}}}}))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    @classmethod
+    def sh(cls, cmd):
+        run = subprocess.run(cmd, cwd=cls.d, capture_output=True, text=True)
+        if run.returncode != 0:
+            raise AssertionError("%s failed:\n%s%s" % (" ".join(map(str, cmd)), run.stdout, run.stderr))
+
+    def guard(self, lib):
+        run = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "check_cuda_spills.py"), "--cuobjdump",
+                              os.path.join(self.bin, "cuobjdump"), "--baseline", str(self.baseline), str(lib)],
+                             capture_output=True, text=True)
+        return run.returncode, run.stdout + run.stderr
+
+    def archive(self, name, members):
+        lib = self.d / name
+        self.sh(["ar", "qc", str(lib)] + [str(self.d / m) for m in members])
+        return lib
+
+    def test_the_stripped_object_has_the_spill_and_no_note(self):
+        rows = CS.resource_usage(os.path.join(self.bin, "cuobjdump"), str(self.d / "bare" / "k.cu.o"))
+        self.assertEqual([(sm, r["STACK"] > 0) for _, sm, _, r in rows], [("sm_89", True)])
+        self.assertEqual(quiet(CS.ptxas_versions, os.path.join(self.bin, "cuobjdump"), str(self.d / "bare" / "k.cu.o"))[0],
+                         {("k.cu.o", "sm_89"): {CS.NO_PTXAS_NOTE}})
+
+    def unnoted(self):
+        """The objects without a toolkit note: the stripped one, and a genuine older toolkit's when there is one."""
+        return ["bare/k.cu.o"] + ([self.old] if self.old else [])
+
+    def test_an_archive_member_without_a_note_does_not_borrow_its_namesakes_version(self):
+        rc, out = self.guard(self.archive("libnoted.a", ["clean/k.cu.o", "noted/k.cu.o"]))
+        self.assertEqual(rc, 0, out)                      # both k.cu.o images built by the local ptxas: the toolkit entry applies
+        self.assertIn("baseline sm_89 ptxas %s: 1 known violations seen, 1 listed" % self.ver, out)
+        for i, obj in enumerate(self.unnoted()):
+            with self.subTest(obj=obj):
+                rc, out = self.guard(self.archive("libmixed%d.a" % i, ["clean/k.cu.o", obj]))
+                self.assertEqual(rc, 1, out)
+                self.assertIn("VIOLATION strata::kernels::spill_k(", out)
+                self.assertIn(CS.NO_PTXAS_NOTE, out)
+                # the same with the unnoted member first
+                rc, out = self.guard(self.archive("libmixed%d_r.a" % i, [obj, "clean/k.cu.o"]))
+                self.assertEqual(rc, 1, out)
+
+    def test_a_linked_executable_with_an_image_without_a_note_gets_no_toolkit_entry(self):
+        self.sh(self.nvcc + ["clean/k.cu.o", "noted/k.cu.o", "-o", "app_noted"])
+        rc, out = self.guard(self.d / "app_noted")
+        self.assertEqual(rc, 0, out)
+        for i, obj in enumerate(self.unnoted()):
+            with self.subTest(obj=obj):
+                self.sh(self.nvcc + ["clean/k.cu.o", obj, "-o", "app_mixed%d" % i])
+                rc, out = self.guard(self.d / ("app_mixed%d" % i))
+                self.assertEqual(rc, 1, out)
+                self.assertIn("VIOLATION strata::kernels::spill_k(", out)
+                self.assertIn("[app_mixed%d]" % i, out)
+                self.assertIn(CS.NO_PTXAS_NOTE, out)
 
 if __name__ == "__main__":
     unittest.main()
