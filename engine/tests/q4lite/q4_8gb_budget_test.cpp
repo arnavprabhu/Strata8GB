@@ -37,14 +37,20 @@ int main() {
     CHECK(plan.pooled_rows == 65538);
 
     const uint64_t vram_pool_layer = compute_kv_pool_bytes(s, plan.slots, /*hybrid=*/false, /*int8=*/true);
-    const uint64_t host_pool_layer = compute_kv_pool_bytes(s, plan.pages, /*hybrid=*/false, /*int8=*/true);
     CHECK(vram_pool_layer == 4096ULL * 4ULL * 1056ULL + 64ULL);   // 17,301,568 B (~16.50 MiB/layer)
-    CHECK(host_pool_layer == 65536ULL * 4ULL * 1056ULL + 64ULL);  // 276,824,128 B (~264.00 MiB/layer)
+
+    // Pinned host KV of one streamed layer: qsa_state_init pins pages x kv_block_bytes + 4 x 256 (not kv_pool_bytes' + 64)
+    CHECK(compute_kv_block_bytes(s, kKvInt8) == 4224);   // one page: 2 x (8 x 256) codes + 2 x (8 x 4) x 2 scales
+    const uint64_t host_layer = compute_layer_kv_host_bytes(s, plan, kKvInt8);
+    CHECK(host_layer == 65536ULL * 4224ULL + 1024ULL);   // 276,825,088 B (~264.00 MiB/layer)
+    CHECK(host_layer - compute_kv_pool_bytes(s, plan.pages, false, true) == 960);   // the slack an old mirror dropped
+    CHECK(compute_layer_kv_host_bytes(s, compute_kv_plan(s, k256kMaxCells, 0), kKvInt8) == 0);   // resident: nothing pinned
 
     const uint64_t total_vram_kv_pools = vram_pool_layer * static_cast<uint64_t>(g.n_qsa_layers());
     const uint64_t total_host_kv_bytes = compute_session_kv_host_bytes(
         g, k256kMaxCells, k256kDefaultKvResident, /*hybrid=*/false, /*int8=*/true);
-    CHECK(total_host_kv_bytes == host_pool_layer * 10ULL);
+    CHECK(total_host_kv_bytes == host_layer * 10ULL);
+    CHECK(total_host_kv_bytes == 2768250880ULL);   // 10 pinned allocations, 9,600 B of slack in all
     // Documented in docs/QWEN4_8GB.md: 2.58 GiB pinned 256K int8 KV across 10 QSA layers
     const double total_host_kv_gib = static_cast<double>(total_host_kv_bytes) / (1024.0 * 1024.0 * 1024.0);
     CHECK(total_host_kv_gib >= 2.55 && total_host_kv_gib <= 2.60);
@@ -52,14 +58,24 @@ int main() {
     const double total_vram_kv_mib = static_cast<double>(total_vram_kv_pools) / (1024.0 * 1024.0);
     CHECK(total_vram_kv_mib >= 164.0 && total_vram_kv_mib <= 166.0);
 
-    // Full 10-layer QSA VRAM state (1 layer with RoPE cos/sin + 9 sharing RoPE) stays under 600 MiB
+    // Full 10-layer QSA VRAM state (1 layer with RoPE cos/sin + 9 sharing RoPE), exact bytes of qsa_state_bytes:
+    // pools 17,301,632 + page table 262,144 + residency map 82,080 + tail 1,536 + dead 512 + pooled 33,555,456
+    // + block_pos 16 + step counts and attention status 32 + pos_dev 64, aligned, + 256 = 51,203,728 per layer
+    CHECK(qsa_step_bytes() == 16);
     const uint64_t first_state = compute_qsa_state_vram_bytes(
         g, k256kMaxCells, k256kDefaultKvResident, /*with_rope=*/true, /*hybrid=*/false, /*int8=*/true);
     const uint64_t rest_state = compute_qsa_state_vram_bytes(
         g, k256kMaxCells, k256kDefaultKvResident, /*with_rope=*/false, /*hybrid=*/false, /*int8=*/true);
+    CHECK(rest_state == 51203728ULL);
+    CHECK(first_state == rest_state + 262144ULL * 32ULL * 4ULL * 2ULL);   // + the cos/sin tables
     const uint64_t session_qsa_vram_bytes = first_state + 9ULL * rest_state;
+    CHECK(session_qsa_vram_bytes == 579146144ULL);
     const double session_qsa_vram_mib = static_cast<double>(session_qsa_vram_bytes) / (1024.0 * 1024.0);
     CHECK(session_qsa_vram_mib > 500.0 && session_qsa_vram_mib < 600.0);
+    // --vram-elastic: a fully resident state's pools are in their own VMM range, a streamed one's are not
+    CHECK(compute_qsa_state_vram_bytes(g, k256kMaxCells, k256kDefaultKvResident, false, false, true, false, 0, /*elastic=*/true) == rest_state);
+    CHECK(compute_qsa_state_vram_bytes(g, k256kMaxCells, 0, false, false, true, false, 0, /*elastic=*/true) <
+          compute_qsa_state_vram_bytes(g, k256kMaxCells, 0, false, false, true, false, 0, /*elastic=*/false));
 
     // 3. KV mode transitions: unstreamed (mode 0), streamed floor clamp (mode 1), and MTP ring (mode 2)
     const KvBudgetPlan full = compute_kv_plan(s, k256kMaxCells, /*kv_resident=*/0);
@@ -72,6 +88,8 @@ int main() {
     CHECK(ring.mode == 2 && ring.slots == 512 && ring.pooled_rows == 2);
 
     // Format size ordering at 256K: Q4_0 < K8V4 hybrid < INT8 < FP16
+    CHECK(compute_kv_format(true, true, true) == kKvHybrid && compute_kv_format(false, true, true) == kKvQ4);
+    CHECK(compute_kv_block_bytes(s, kKvHybrid) == 4ULL * 816ULL && compute_kv_block_bytes(s, kKvQ4) == 4ULL * 576ULL);
     const uint64_t b_q4 = compute_kv_pool_bytes(s, plan.pages, false, false, true);
     const uint64_t b_hyb = compute_kv_pool_bytes(s, plan.pages, true, false, false);
     const uint64_t b_i8 = compute_kv_pool_bytes(s, plan.pages, false, true, false);

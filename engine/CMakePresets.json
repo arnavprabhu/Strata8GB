@@ -43,7 +43,7 @@
     {
       "name": "q4lite-sm89-check",
       "displayName": "Qwen4 q4_lite sm_89 build + CUDA spill guard (no GPU needed)",
-      "description": "Builds the q4_lite sm_89 CUDA engine and registers cuda_spill_guard without full GPU test targets.",
+      "description": "Builds the q4_lite sm_89 CUDA engine, registers cuda_spill_guard and builds q4_8gb_budget_parity_test, without the full GPU test targets. Run from engine/: cmake --preset, cmake --build --preset and ctest --preset read this file from the working directory.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
@@ -55,7 +55,8 @@
         "STRATA_NATIVE_EXPERTS": "ON",
         "STRATA_Q6K_EXPERTS": "ON",
         "STRATA_BUILD_TESTS": "OFF",
-        "STRATA_CUDA_SPILL_GUARD": "ON"
+        "STRATA_CUDA_SPILL_GUARD": "ON",
+        "STRATA_Q4_8GB_PARITY_TEST": "ON"
       }
     },
     {
@@ -78,7 +79,7 @@
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
-    { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata"], "jobs": 0 },
+    { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata", "q4_8gb_budget_parity_test"], "jobs": 0 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [
@@ -96,7 +97,7 @@
     {
       "name": "q4lite-sm89-check",
       "configurePreset": "q4lite-sm89-check",
-      "filter": { "include": { "name": "cuda_spill_guard|check_cuda_spills_unit" } },
+      "filter": { "include": { "name": "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test" } },
       "output": { "outputOnFailure": true, "shortProgress": true },
       "execution": { "timeout": 600, "noTestsAction": "error" }
     }

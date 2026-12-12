@@ -267,6 +267,73 @@ class BaselineFile(unittest.TestCase):
                     self.assertEqual(rc, 1, (sm, name, grown))
 
 
+def run_main_libs(d, filt, per_lib, argv=()):
+    """main() over several libraries: `per_lib` is [(file name, rows or None)], cuobjdump's answer per library in order."""
+    paths, answers = [], {}
+    for name, rows in per_lib:
+        lib = Path(d, name)
+        lib.write_bytes(b"")
+        paths.append(str(lib))
+        answers[str(lib)] = rows
+    with mock.patch.object(CS, "find_tools", return_value=("cuobjdump", filt)), \
+         mock.patch.object(CS, "resource_usage", side_effect=lambda _tool, path: answers[path]), \
+         mock.patch.object(sys, "argv", ["check_cuda_spills.py", *argv, *paths]):
+        return quiet(CS.main)
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script")
+class SeveralLibraries(unittest.TestCase):
+    """A library that cannot be judged (the host-only FP4 stub of a build without sm_120: no SASS) must not turn a violation
+    found in another library into a skip (77): ctest reads 77 as SKIPPED, and the spill would pass unseen."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+        self.filt = demangler(self.d.name, "while read -r n; do echo '%s'; done" % DEMANGLED)
+        self.spill = [("test.cu.o", "sm_89", MANGLED, {"REG": 32, "STACK": 256, "LOCAL": 0})]   # a 256-byte spill, not in ALLOWED
+
+    def test_a_violation_then_a_stub_without_sass_still_fails(self):
+        rc, out = run_main_libs(self.d.name, self.filt, [("libstrata_kernels.a", self.spill), ("libstrata_pf_fp4.a", [])])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("VIOLATION", out)
+        self.assertIn("STACK 256", out)
+        self.assertIn("could not be checked", out)
+
+    def test_a_stub_first_then_a_violation_still_fails(self):
+        rc, out = run_main_libs(self.d.name, self.filt, [("libstrata_pf_fp4.a", []), ("libstrata_kernels.a", self.spill)])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("VIOLATION", out)
+
+    def test_a_violation_then_a_cuobjdump_failure_still_fails(self):
+        rc, out = run_main_libs(self.d.name, self.filt, [("libstrata_kernels.a", self.spill), ("libstrata_core.a", None)])
+        self.assertEqual(rc, 1, out)
+
+    def test_clean_libraries_with_one_not_checked_is_a_skip_not_a_pass(self):
+        clean = [("test.cu.o", "sm_89", MANGLED, {"REG": 32, "STACK": 0, "LOCAL": 0})]
+        rc, out = run_main_libs(self.d.name, self.filt, [("libstrata_kernels.a", clean), ("libstrata_pf_fp4.a", [])])
+        self.assertEqual(rc, 77, out)
+        rc, out = run_main_libs(self.d.name, self.filt, [("libstrata_kernels.a", clean), ("libstrata_core.a", clean)])
+        self.assertEqual(rc, 0, out)
+
+    def test_list_and_print_baseline_with_a_library_not_read_are_77(self):
+        for argv in (["--list"], ["--print-baseline"]):
+            rc, _ = run_main_libs(self.d.name, self.filt, [("libstrata_kernels.a", self.spill), ("libstrata_pf_fp4.a", [])], argv)
+            self.assertEqual(rc, 77, argv)
+
+
+class SpillGuardCMake(unittest.TestCase):
+    """The CMake side: the host-only FP4 stub is marked STRATA_NO_SASS and the guard leaves marked libraries out."""
+
+    def test_the_stub_is_marked_and_the_guard_skips_marked_libraries(self):
+        text = (ROOT / "engine" / "cmake" / "backends" / "cuda.cmake").read_text(encoding="utf-8")
+        stub = text.index("nvfp4_decode_sm120_absent.cpp")
+        self.assertIn("set_property(TARGET strata_pf_fp4 PROPERTY STRATA_NO_SASS TRUE)", text[stub:stub + 400])
+        guard = text[text.index("macro(strata_cuda_spill_guard)"):]
+        guard = guard[:guard.index("endmacro()")]
+        self.assertIn("get_target_property(_strata_no_sass ${_t} STRATA_NO_SASS)", guard)
+        self.assertIn("if(NOT _strata_no_sass)", guard)
+
+
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")
 class BaselineMain(unittest.TestCase):
     """main(): the --baseline file, the known count over the libraries, a baseline that cannot be read, --print-baseline."""

@@ -32,7 +32,8 @@ prints the known count.  An architecture with no baseline (sm_60: about 400 viol
 "no baseline for <sm>" and its violations fail as before.  --baseline FILE reads another baseline; --print-baseline prints the
 file's entries for the violations found (how the baseline was made).
 
-Exit 0 = clean (or only known violations), 1 = a new or grown violation, 2 = the baseline file cannot be read, 77 = cannot run
+Exit 0 = clean (or only known violations), 1 = a new or grown violation (in any library given, even when another one could
+not be read), 2 = the baseline file cannot be read, 77 = cannot run
 here (cuobjdump missing, a library missing; ctest SKIP_RETURN_CODE).
 """
 import argparse
@@ -654,19 +655,23 @@ def main():
         out.writerow(["library", "object", "sm", "reg", "stack", "local", "shared", "kernel", "mangled", "gated"])
     rc = 0
     seen, archs_seen, found = {}, set(), {}
+    not_run = []     # libraries this run could not judge: 77 at the end, unless another library already failed
     for lib in a.library:
         rows = resource_usage(cuobjdump, lib)
         if rows is None:
-            return 77
+            not_run.append(lib)
+            continue
         if not rows:
             # a library without one SASS entry function is not one of the kernel libraries, or cuobjdump's output
             # changed shape: either way this check did not run, and a pass with nothing counted is not a pass
             print("check_cuda_spills: %s: no SASS entry function found (not a CUDA library, or cuobjdump's format "
                   "changed)" % lib)
-            return 77
+            not_run.append(lib)
+            continue
         names = demangle(demangler, sorted({f for _, _, f, _ in rows}))
         if names is None:
-            return 77
+            not_run.append(lib)
+            continue
         if out:
             for obj, sm, func, cols in rows:
                 out.writerow([os.path.basename(lib), obj, sm, cols.get("REG", 0), cols.get("STACK", 0),
@@ -679,6 +684,8 @@ def main():
         else:
             archs_seen.update(sm for _, sm, _, _ in rows)
             rc = max(rc, check(lib, rows, names, baseline, seen, a.verbose))
+    if not_run and (a.list or a.print_baseline):
+        return 77    # an incomplete listing or baseline is not one to keep
     if a.print_baseline:
         print(json.dumps({sm: {"measured_with": toolkit_line(cuobjdump),
                                "instances": [{"name": n, "stack": s, "local": l, "reason": KNOWN_REASON}
@@ -687,6 +694,13 @@ def main():
     elif not a.list:
         for sm in sorted(archs_seen & set(baseline)):     # the known count over all the libraries given
             print("check_cuda_spills: baseline %s: %d known violations seen, %d listed" % (sm, len(seen.get(sm, ())), len(baseline[sm])))
+    if not_run:
+        print("check_cuda_spills: %d of %d libraries could not be checked: %s" % (len(not_run), len(a.library), ", ".join(not_run)))
+        if rc:
+            # a violation found in another library stays a failure: "could not run" must never hide it as a skip
+            print("check_cuda_spills: FAIL (the violations above stand; the libraries not checked do not turn them into a skip)")
+            return rc
+        return 77
     return rc
 
 
