@@ -34,7 +34,7 @@ file's entries for the violations found (how the baseline was made).
 
 Toolkit-scoped known violations: an architecture's block may also carry "toolkits": {"<ptxas version>": {"measured_with": ...,
 "instances": [...]}}, for inherited violations that one CUDA release's ptxas produces and another does not (CUDA 13.1.115 on
-sm_89: 14 instances that CUDA 13.2 does not have).  Such entries apply only to an object whose own SASS says it was built by
+sm_89: 15 instances, 14 of them absent with CUDA 13.2).  Such entries apply only to an object whose own SASS says it was built by
 exactly that ptxas: the version is read from the object's .note.nv.tkinfo (cuobjdump -elf), never from the cuobjdump on PATH or
 from the toolkit the check runs with, so a library built by another release, an object with no toolkit note, or a cuobjdump that
 cannot read the notes leaves the toolkit entries out and their violations fail.  An instance may be listed once per architecture:
@@ -47,7 +47,9 @@ versions, or a count that differs leaves the toolkit entries out for the whole (
 
 The 13.1.115 sm_89 list was measured only on the q4lite-sm89-check preset (the q4_lite geometry).  Other presets (flash_next and
 the other geometries) instantiate other kernels and may show further, genuine sm_89 violations with the same ptxas: those fail
-and need a fix or a measured entry of their own, never a looser rule here.
+and need a fix or a measured entry of their own, never a looser rule here.  The 15th entry, {anonymous}::k_attn_prep_k8v4 (STACK
+32, q36_engine.cu.o), came with #30: measured the same on unchanged main 90d8b1760 and 34ffbf956 and on #31 merged with each, not
+measured on CUDA 13.2.
 
 Exit 0 = clean (or only known violations), 1 = a new or grown violation (in any library given, even when another one could
 not be read), 2 = the baseline file cannot be read, 77 = cannot run

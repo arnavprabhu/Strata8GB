@@ -104,8 +104,9 @@ The preset builds the `q4_lite` `sm_89` CUDA `strata` target with `STRATA_BUILD_
 
 - `cuda_spill_guard`: the kernel libraries against `tools/cuda_spill_baseline.json` (`sm_89`). The host-only FP4 stub
   library of a build without `sm_120` has no kernels and is left out, so it cannot turn a spill into a skipped test.
-  CUDA 13.1.115 builds 14 `sm_89` kernels with more stack than the allowed table permits. Unchanged `main` has the same
-  14 at the same bytes, so they are listed as known, under `"toolkits": {"13.1.115": ...}` of the `sm_89` block. That
+  CUDA 13.1.115 builds 15 `sm_89` kernels with more stack than the allowed table permits. Unchanged `main` has the same
+  15 at the same bytes, so they are listed as known, under `"toolkits": {"13.1.115": ...}` of the `sm_89` block. The
+  15th, `k_attn_prep_k8v4` (32 bytes of stack), came to `main` with #30; it was measured on `main` `90d8b1760` and `34ffbf956`. That
   list counts only for kernels whose own toolkit note (`.note.nv.tkinfo`) says ptxas `V13.1.115` built them. Any other
   CUDA release, or a library whose note cannot be read, gets no allowance from it. The note is read for each SASS image.
   If one object name holds several images (two archive members with the same name, or the images of one linked
@@ -193,5 +194,5 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
 - The source version stays `0.1.75.2`, the version of upstream `7f7dda380` and of the `v0.2.28` Control packages. No `0.1.75.2` hardware numbers from the rebased `main` are published yet: the table above is from the `0.1.75.0` binary. They come from running `python tools/exp_runner.py --mode gate-256k` on the 8 GB `sm_89` machine.
-- `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 14 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 3 in `libstrata_qwen35.a`. Each still needs a fix or a measured allowance. On `main` the test passes the FP4 stub library to the check, which then exits as skipped and hides them. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
+- `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 15 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 4 in `libstrata_qwen35.a` (`k_attn_prep_k8v4` came with #30; all 15 were measured on `main` `90d8b1760` and `34ffbf956`, the other 14 also on `main` `73dd2dc95`). Each still needs a fix or a measured allowance. On `main` the test passes the FP4 stub library to the check, which then exits as skipped and hides them. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
 - The Tier 2 runner reads engine processes through Linux `/proc` and samples NVIDIA cards with `nvidia-smi`. On other systems the engine RSS is not observed, so the gate fails rather than passing without it.

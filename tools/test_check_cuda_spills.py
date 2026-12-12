@@ -656,7 +656,7 @@ class ToolkitBaselineFile(unittest.TestCase):
         self.assertEqual(sorted(toolkits), ["sm_89"])
         self.assertEqual(sorted(toolkits["sm_89"]), [TK])       # only the release it was measured with
         per = toolkits["sm_89"][TK]
-        self.assertEqual(len(per), 14)
+        self.assertEqual(len(per), 15)
         for name, (stack, local, reason) in per.items():
             mangled = "_Z%d" % len(name)
             names = {mangled: "void %s()" % name}
