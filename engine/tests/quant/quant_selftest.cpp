@@ -38,7 +38,7 @@ int main() {
     CHECK(sq::type_info(sq::Type::IQ2_S)->act == sq::Type::Q8_K, "iq2_s takes q8_K");
 
     // every dot kernel the layer has, that this CPU can run, against the Generic reference on exact data
-    int dots = 0, acts = 0;
+    int dots = 0, dots_x4 = 0, acts = 0;
     for (int t = 0; t < 150; ++t) {
         const sq::TypeInfo* ti = sq::type_info(t);
         if (ti == nullptr || !ti->has_dot) continue;
@@ -52,6 +52,17 @@ int main() {
                 CHECK(ok, "%s", why.c_str());
                 ++dots;
             }
+            const sq::DotX4Kernel* ks4[16];
+            const int n4 = sq::dot_x4_kernels(ti->type, a, ks4, 16);
+            for (int i = 0; i < n4; ++i) {
+                if (!sq::isa_ok(ks4[i]->isa)) continue;
+                std::string why;
+                const bool ok = sq::selfcheck(*ks4[i], &why);
+                CHECK(ok, "%s", why.c_str());
+                ++dots_x4;
+            }
+            CHECK(sq::checked_dot_x4_kernel(ti->type, a) == sq::dot_x4_kernel(ti->type, a),
+                  "%s (%s): checked_dot_x4_kernel differs from dot_x4_kernel", ti->name, sq::arith_name(a));
         }
         CHECK(sq::dot_kernel(ti->type, sq::Arith::Generic) != nullptr, "%s has no Generic dot", ti->name);
         CHECK(sq::checked_dot_kernel(ti->type, sq::Arith::Generic) != nullptr, "%s has no checked Generic kernel", ti->name);
@@ -75,6 +86,6 @@ int main() {
     CHECK(blk[0] == 0xC0 && blk[1] == 0xC3, "q4_0 scale of the ramp is fp16 -3.875 (0xC3C0), got %02x%02x", blk[1], blk[0]);
     CHECK(blk[2] == 0x48, "q4_0 first byte of the ramp is 0x48 (x=0 -> 8, x=16 -> 4), got %02x", blk[2]);
 
-    std::printf("quant_selftest: %d dot kernels, %d activation kernels checked, %d failures -> %s\n", dots, acts, g_fail, g_fail ? "FAIL" : "PASS");
+    std::printf("quant_selftest: %d dot kernels, %d x4 dot kernels, %d activation kernels checked, %d failures -> %s\n", dots, dots_x4, acts, g_fail, g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
 }

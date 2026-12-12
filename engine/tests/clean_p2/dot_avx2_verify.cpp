@@ -27,6 +27,7 @@ namespace strata::quant::avx2 {
     void dot_##N(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);                                                        \
     void dot_##N##_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 DECL(q8_0_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq3_xxs_q8_K) DECL(iq4_xs_q8_K)
+void dot_q2_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
@@ -38,6 +39,7 @@ typedef void (*Fn4)(int, float*, const void* STRATA_RESTRICT, size_t, const void
 
 struct T {
     const char* name;
+    Type st;
     PT pt;
     int wb, ab, elems;
     Fn plain, opt;
@@ -53,16 +55,33 @@ int main(int argc, char** argv) {
     const long rows = argc > 1 ? atol(argv[1]) : 100000;
     using namespace strata::quant::avx2;
     const T types[] = {
-        {"q8_0", PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2},
-        {"q4_K", PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2},
-        {"q5_K", PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr},
-        {"q6_K", PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr},
-        {"iq3_xxs", PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr},
-        {"iq4_xs", PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2},
+        {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2},
+        {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2},
+        {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr},
+        {"q6_K", Type::Q6_K, PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr},
+        {"iq3_xxs", Type::IQ3_XXS, PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr},
+        {"iq4_xs", Type::IQ4_XS, PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2},
     };
     std::mt19937_64 rng(424242);
     int fail = 0;
+    {
+        const DotX4Kernel* q2_k4 = dot_x4_kernel(Type::Q2_0, Arith::Avx2, Isa::Avx2);
+        if (q2_k4 == nullptr || q2_k4->fn != dot_q2_0_q8_0_x4_avx2 || q2_k4->isa != Isa::Avx2 || q2_k4->arith != Arith::Avx2) {
+            printf("FAIL q2_0     dispatch: dot_x4_kernel(Type::Q2_0, Arith::Avx2, Isa::Avx2) did not return expected kX4Table kernel\n");
+            ++fail;
+        }
+    }
     for (const T& t : types) {
+        const DotX4Kernel* dk4 = dot_x4_kernel(t.st, Arith::Avx2, Isa::Avx2);
+        if (t.x4) {
+            if (dk4 == nullptr || dk4->fn != t.x4 || dk4->isa != Isa::Avx2 || dk4->arith != Arith::Avx2) {
+                printf("FAIL %-8s dispatch: dot_x4_kernel(Avx2, Avx2) did not return expected kX4Table kernel\n", t.name);
+                ++fail;
+            }
+        } else if (dk4 != nullptr) {
+            printf("FAIL %-8s dispatch: unexpected AVX2 x4 kernel %s\n", t.name, dk4->name);
+            ++fail;
+        }
         long bad = 0, bad_x4 = 0, bad_val = 0, nx4 = 0;
         double worst_rel = 0;
         for (long it = 0; it < rows; ++it) {
@@ -114,13 +133,21 @@ int main(int argc, char** argv) {
                 if (++bad <= 3) printf("  %s MISMATCH n=%d style=%d plain %.9g (%08x) opt %.9g (%08x)\n", t.name, n, style, rp, *(uint32_t*)&rp, ro, *(uint32_t*)&ro);
             }
             if (t.x4) {
-                float o4[4];
-                t.x4(n, o4, w.data(), (size_t)nb * t.wb, a.data());
+                const size_t wrow = (size_t)nb * t.wb;
+                const size_t pad = (1 + (size_t)(it % 4)) * 16;
+                const size_t wrow_pad = wrow + pad;
+                std::vector<uint8_t> w_pad(4 * wrow_pad, 0xA5);
+                for (int r = 0; r < 4; ++r) std::memcpy(&w_pad[(size_t)r * wrow_pad], &w[(size_t)r * wrow], wrow);
+                float o4[4], o4_pad[4];
+                t.x4(n, o4, w.data(), wrow, a.data());
+                t.x4(n, o4_pad, w_pad.data(), wrow_pad, a.data());
                 for (int r = 0; r < 4; ++r) {
                     float one = 0;
-                    t.plain(n, &one, &w[(size_t)r * nb * t.wb], a.data());
+                    t.plain(n, &one, &w[(size_t)r * wrow], a.data());
                     ++nx4;
                     if (std::memcmp(&one, &o4[r], 4) && !(one != one && o4[r] != o4[r])) ++bad_x4;
+                    ++nx4;
+                    if (std::memcmp(&one, &o4_pad[r], 4) && !(one != one && o4_pad[r] != o4_pad[r])) ++bad_x4;
                 }
             }
             // float64 sanity: |opt - V| <= 2^-20 * sum |terms|, V from the exact integer lanes (types with a lane model)

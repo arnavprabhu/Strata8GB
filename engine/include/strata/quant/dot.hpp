@@ -48,6 +48,9 @@ const DotX4Kernel* dot_x4_kernel(Type w, Arith a) noexcept;
 /// Every kernel the layer has for (w, a), best first, whether or not this CPU can run it (tests, benches, the oracle tool).
 int dot_kernels(Type w, Arith a, const DotKernel** out, int cap) noexcept;
 
+/// Every 4-row shared-activation kernel the layer has for (w, a), best first, whether or not this CPU can run it (tests, benches, the oracle tool).
+int dot_x4_kernels(Type w, Arith a, const DotX4Kernel** out, int cap) noexcept;
+
 /// The Generic scalar reference.  Aborts for a type without one.
 void dot_ref(Type w, int n, float* s, const void* wrow, const void* act);
 

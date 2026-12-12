@@ -20,7 +20,10 @@
       "displayName": "CPU check build with the native expert tests",
       "description": "As cpu-check plus the native (IQ) expert kernels and their tests. The ggml oracle is the vendored third_party/strata-ggml (no download); -DSTRATA_ORACLE_GGML_DIR=<llama.cpp checkout> replaces it (tests only).",
       "inherits": "cpu-check",
-      "cacheVariables": { "STRATA_NATIVE_EXPERTS": "ON" }
+      "cacheVariables": {
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_PORTABLE": "ON"
+      }
     },
     {
       "name": "cuda-compile",

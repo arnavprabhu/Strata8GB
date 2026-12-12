@@ -1,16 +1,36 @@
 #!/usr/bin/env node
 /** Enumerate test files explicitly so npm test works without shell glob expansion. */
-import {readdirSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readdirSync} from 'node:fs';
 import {spawn} from 'node:child_process';
-import {resolve} from 'node:path';
+import {createRequire} from 'node:module';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
 const root=resolve(import.meta.dirname,'..');
+const NODE_MIN=[24,12,0];
+const [nodeMajor=0,nodeMinor=0]=process.versions.node.split('.').map(Number);
+if(nodeMajor<NODE_MIN[0]||(nodeMajor===NODE_MIN[0]&&nodeMinor<NODE_MIN[1])){
+  console.error(`Error: app/host tests require Node.js >=${NODE_MIN.join('.')} (found v${process.versions.node}).\nSwitch to Node 24+ (for example: nvm install 24 && nvm use 24) and re-run \`npm test\`.`);
+  process.exit(1);
+}
+const pkgPath=resolve(root,'package.json');
+if(existsSync(pkgPath)){
+  const nodeModulesDir=resolve(root,'node_modules');
+  let hasEsbuild=false;
+  if(existsSync(nodeModulesDir)){
+    try{
+      createRequire(pkgPath).resolve('esbuild');
+      hasEsbuild=true;
+    }catch{}
+  }
+  if(!hasEsbuild){
+    console.error(`Error: app/host test dependencies are not installed (could not resolve \`esbuild\` from ${nodeModulesDir}).\nInstall dependencies first with:\n  cd app/host && npm ci`);
+    process.exit(1);
+  }
+}
 /* Relative to the host folder, where node runs (cwd below): the command line must not grow with the length of the checkout's own path. 337 absolute paths in a worktree
    with a long name were 34,272 characters against Windows' 32,767 and the spawn failed with ENAMETOOLONG; relative, the line is about 12,000 wherever the checkout is. */
 const files=readdirSync(resolve(root,'tests')).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>`tests/${name}`);
 /* Every test file runs against scratch copies of the per-user places the host writes to (the owner's real profile is never touched). */
-import {mkdirSync,mkdtempSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
 const scratch=mkdtempSync(join(tmpdir(),'strata-host-suite-profile-'));
 // Harness discovers personal skills through the home directory, independently of APPDATA/XDG.
 const home=join(scratch,'home');mkdirSync(home);
