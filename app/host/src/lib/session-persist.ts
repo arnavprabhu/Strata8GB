@@ -284,7 +284,17 @@ export function createSessionWriter(options: SessionWriterOptions) {
     // Removed chats first.
     for (const id of [...known]) {
       if (ids.has(id) || remoteDuringPass.has(id)) continue;
-      try { await transport.remove(id); known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++; }
+      try {
+        await transport.remove(id);
+        known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++;
+        if (remoteDuringPass.has(id) && lastSessions.some(s => s.id === id)) {
+          // Another window saved a newer copy of this chat while the removal was on its way, and the page took it back (takeRemote).
+          // The removal landed after it, so the host lost that copy: write it back at once, as a chat the host does not have (no old
+          // revision or fingerprint is kept), and durably, since it is the only copy left.
+          if (pending === null) pending = lastSessions;
+          rerunDurable = true;
+        }
+      }
       catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
     }
     for (const s of sessions) {
@@ -306,6 +316,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
           // recorded. This copy landed after it: record what the host now has, and write the other window's state back at once.
           if ((revs.get(s.id) ?? 0) >= saved.rev) { failedIds.delete(s.id); continue; }
           if (pending === null) pending = lastSessions;
+          rerunDurable = true;
         }
         revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
         written++;
@@ -370,8 +381,12 @@ export function createSessionWriter(options: SessionWriterOptions) {
     schedule,
     flush,
     hasPending: () => pending !== null || running !== null,
-    /** True when a scheduled save is waiting (or a list waits for enable()): a newer change then needs no schedule of its own. */
-    isScheduled: () => timer !== null || (!enabled && pending !== null),
+    /**
+     * True when a list is waiting to be saved by a timer (or waits for enable()): a newer change then needs no schedule of its own. A
+     * timer whose list a pass already took (a save that was running when the list was scheduled writes it as soon as it ends) waits
+     * for nothing: a change after that pass needs a schedule of its own, or it is never written.
+     */
+    isScheduled: () => pending !== null && (timer !== null || !enabled),
     /** Start saving (the host's chats have been read). Whatever was scheduled meanwhile is saved now. */
     enable() { enabled = true; if (pending !== null) void flush(); },
     /** The chats whose newest state is not on the host. */

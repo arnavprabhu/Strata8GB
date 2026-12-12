@@ -488,10 +488,21 @@ async function streamingPage(t, { failSaveOnce = null } = {}) {
   const realSetTimeout = globalThis.setTimeout;
   const chatStore = createChatStore({ dir, io: { ...realIo, rename: async (...args) => { await new Promise((r) => realSetTimeout(r, 15)); return realIo.rename(...args); } } });
   const failing = { id: null };
+  // A page's write or removal that the test holds: it reaches the chat store only when the test opens the gate.
+  const gates = new Map();
+  const gateOf = (kind, id) => { const g = gates.get(`${kind}:${id}`); if (g) gates.delete(`${kind}:${id}`); return g?.p; };
+  const hold = (kind, id) => { let open; const p = new Promise((r) => { open = r; }); gates.set(`${kind}:${id}`, { p }); return { open: () => open() }; };
   const hostSide = Object.create(chatStore);
-  hostSide.save = (id, text, opts) => {
-    if (failing.id === id) { failing.id = null; return Promise.reject(new ChatStoreError('The disk is full.', 507, 'disk-full')); }
+  hostSide.save = async (id, text, opts) => {
+    if (failing.id === id) { failing.id = null; throw new ChatStoreError('The disk is full.', 507, 'disk-full'); }
+    const gate = gateOf('save', id);
+    if (gate) await gate;
     return chatStore.save(id, text, opts);
+  };
+  hostSide.remove = async (id) => {
+    const gate = gateOf('remove', id);
+    if (gate) await gate;
+    return chatStore.remove(id);
   };
   const fake = installFakeHostFetch(hostSide);
   const prevStorage = globalThis.localStorage;
@@ -539,6 +550,7 @@ async function streamingPage(t, { failSaveOnce = null } = {}) {
   };
   return {
     store, chatStore, fake, a, b, assistantId, other, readHost, settle, until,
+    holdSave: (id) => hold('save', id), holdRemove: (id) => hold('remove', id),
     emit: (frame) => emitFrame(frame),
     checkpoints: () => fake.calls.filter((c) => c.method === 'PUT' && c.headers['x-strata-save-mode'] === 'checkpoint'),
     writesOf: (id) => fake.calls.filter((c) => (c.method === 'PUT' || c.method === 'DELETE') && c.path === `/api/chats/${id}`),
@@ -659,5 +671,70 @@ test('a checkpoint that failed and is tried again does not undo what another win
     await p.finish();
     assert.ok(await p.readHost(made.id));
     assert.equal((await p.readHost(p.b.id)).title, 'renamed there');
+  } finally { await p.cleanup(); }
+});
+
+test('a reply that streams on after a save that was running when its checkpoint was armed still reaches the host', async (t) => {
+  const p = await streamingPage(t);
+  try {
+    // A rename of b is being written (held at the host) when a streams.
+    const gateB = p.holdSave(p.b.id);
+    const putsB = p.writesOf(p.b.id).length;
+    p.store.renameSession(p.b.id, 'renamed here');
+    await p.until(() => p.writesOf(p.b.id).length > putsB, 'the rename on its way');
+    p.emit({ type: 'delta', text: 'early' });
+    t.mock.timers.tick(100);   // the overlay arms a checkpoint while that save runs
+    const before = p.checkpoints().length;
+    gateB.open();
+    // The running save writes the waiting list as soon as the rename lands.
+    await p.until(() => p.checkpoints().length > before, 'the checkpoint after the rename');
+    await p.settle();
+    assert.equal((await p.readHost(p.b.id)).title, 'renamed here');
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'early');
+    // More text after that save drained: it needs a checkpoint of its own.
+    p.emit({ type: 'delta', text: ' late' });
+    t.mock.timers.tick(100);
+    const drained = p.checkpoints().length;
+    t.mock.timers.tick(61_000);
+    await p.until(() => p.checkpoints().length > drained, 'a checkpoint of the later text');
+    await p.settle();
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'early late', 'the host holds the reply the person sees, not only its start');
+    await p.finish();
+    assert.equal((await p.readHost(p.a.id)).messages.at(-1).content, 'early late');
+  } finally { await p.cleanup(); }
+});
+
+test('a chat removed here while another window saves a newer copy of it: the newer copy the page shows is written back, durably, once', async (t) => {
+  const p = await streamingPage(t);
+  try {
+    const gate = p.holdRemove(p.b.id);
+    const writesB = p.writesOf(p.b.id).length;
+    p.store.deleteSession(p.b.id);
+    await p.until(() => p.writesOf(p.b.id).length > writesB, 'the removal on its way');
+    assert.equal(p.store.getState().sessions.some((x) => x.id === p.b.id), false);
+    // Another window saves a newer b before the removal lands: the page takes it back and shows it.
+    const changed = { ...(await p.readHost(p.b.id)), title: 'kept in a different window', messages: [{ id: 'm_there', role: 'user', content: 'written there', at: new Date().toISOString() }] };
+    await p.other.save(changed);
+    assert.equal(p.store.getState().sessions.find((x) => x.id === p.b.id)?.title, changed.title, 'the page shows the newer copy');
+    const mark = p.writesOf(p.b.id).length;
+    gate.open();
+    await p.until(() => p.writesOf(p.b.id).length > mark, 'the newer copy written back');
+    await p.settle();
+    const onHost = await p.readHost(p.b.id);
+    assert.equal(onHost?.title, changed.title, 'the host has what the page shows');
+    assert.deepEqual(onHost.messages.map((m) => m.content), ['written there']);
+    const back = p.writesOf(p.b.id).slice(mark);
+    assert.deepEqual(back.map((c) => c.method), ['PUT'], 'written back once');
+    assert.equal(back[0].headers['x-strata-save-mode'], undefined, 'durably, not as a checkpoint');
+    assert.equal(back[0].headers['x-strata-base-rev'], undefined, 'as a chat the host does not have (no stale revision)');
+    // No loop: nothing more for b, now or later.
+    p.emit({ type: 'delta', text: 'streaming' });
+    t.mock.timers.tick(100);
+    t.mock.timers.tick(61_000);
+    await p.settle();
+    await p.finish();
+    assert.equal(p.writesOf(p.b.id).length, mark + 1);
+    assert.equal((await p.readHost(p.b.id))?.title, changed.title);
+    assert.equal(p.store.getState().sessions.find((x) => x.id === p.b.id)?.title, changed.title);
   } finally { await p.cleanup(); }
 });

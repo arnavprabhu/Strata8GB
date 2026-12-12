@@ -463,24 +463,33 @@ function memoryHost() {
   const files = new Map();   // id -> { rev, session }
   const ops = [];
   let gate = null;
+  let removeGate = null;
   let failNext = null;
+  const durables = [];   // [id, durable] of each write
   return {
-    files, ops,
+    files, ops, durables,
     hold(id) { let open; const p = new Promise(r => { open = r; }); gate = { id, p, open }; return gate; },
+    /** Hold a removal: it reaches the host (and removes the file) only when the test lets it. */
+    holdRemove(id) { let open; const p = new Promise(r => { open = r; }); removeGate = { id, p, open }; return removeGate; },
     failOnce(id) { failNext = id; },
     /** Another window saves or removes a chat: the host changes, nothing of this writer is involved. */
     remoteSave(session) { const rev = (files.get(session.id)?.rev ?? 0) + 1; files.set(session.id, { rev, session }); return rev; },
     remoteRemove(id) { files.delete(id); },
     transport: {
-      async put(id, text, baseRev) {
+      async put(id, text, baseRev, opts) {
         ops.push(['put', id, baseRev]);
+        durables.push([id, opts?.durable !== false]);
         if (failNext === id) { failNext = null; throw Object.assign(new TransportError('The disk is full.', 507, 'disk-full')); }
         if (gate && gate.id === id) { const g = gate; gate = null; await g.p; }
         const rev = (files.get(id)?.rev ?? 0) + 1;
         files.set(id, { rev, session: JSON.parse(text) });
         return { rev, conflict: false };
       },
-      async remove(id) { ops.push(['remove', id]); files.delete(id); },
+      async remove(id) {
+        ops.push(['remove', id]);
+        if (removeGate && removeGate.id === id) { const g = removeGate; removeGate = null; await g.p; }
+        files.delete(id);
+      },
     },
   };
 }
@@ -584,4 +593,76 @@ test('takeRemote: a pass already writing leaves a chat another window changed me
   assert.deepEqual(h.ops.map(o => o.slice(0, 2)), [['put', 's_e'], ['put', 's_e']]);
   assert.equal(writer.dirty(e2), false);
   assert.equal(writer.rev('s_e'), 4);
+});
+
+test('isScheduled: a timer whose list a running pass already wrote waits for nothing, so the next change schedules a save of its own', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = memoryHost();
+  const writer = createSessionWriter({ transport: h.transport, delayMs: 15_000, maxDelayMs: 30_000 });
+  const a = chat('s_a', 2, 10), b = chat('s_b', 2, 10);
+  for (const s of [a, b]) writer.adopt(s, h.remoteSave(s));
+  // A rename of b is being written (held) when a streams: its checkpoint is scheduled while that pass runs.
+  const b1 = { ...b, title: 'renamed' };
+  const gateB = h.hold('s_b');
+  writer.schedule([a, b1]);
+  const run = writer.flush();
+  await turns();
+  const early = { ...a, title: 'early' };
+  writer.schedule([early, b1]);
+  assert.equal(writer.isScheduled(), true, 'a list waits for its timer');
+  gateB.open();
+  await run;   // the running save writes the waiting list as soon as it ends
+  assert.equal(h.files.get('s_a').session.title, 'early');
+  assert.equal(writer.isScheduled(), false, 'the timer is still set, but its list was written: nothing waits for it');
+  // The next change: a caller that trusts isScheduled() now schedules it, and the save goes.
+  const late = { ...a, title: 'early late' };
+  if (!writer.isScheduled()) writer.schedule([late, b1]);
+  assert.equal(writer.isScheduled(), true);
+  t.mock.timers.tick(61_000);
+  await turns();
+  assert.equal(h.files.get('s_a').session.title, 'early late', 'the change after the drained pass is on the host');
+  assert.equal(writer.isScheduled(), false);
+  assert.deepEqual(writer.notOnHost(), []);
+});
+
+test('takeRemote: a removal on its way when another window saves a newer copy of that chat writes the newer copy back, durably, once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = memoryHost();
+  const writer = createSessionWriter({ transport: h.transport, delayMs: 15_000, maxDelayMs: 30_000 });
+  const a = chat('s_a', 2, 10), x = chat('s_x', 2, 10);
+  for (const s of [a, x]) writer.adopt(s, h.remoteSave(s));
+  // This window removes x (a streaming checkpoint, not durable); the removal is held.
+  const gateX = h.holdRemove('s_x');
+  writer.schedule([a]);
+  const run = writer.flush({ durable: false });
+  await turns();
+  assert.deepEqual(h.ops, [['remove', 's_x']]);
+  // Another window saves a newer x before the removal lands; this page takes it back.
+  const x2 = { ...x, title: 'newer there', messages: [...x.messages, { id: 'x-n', role: 'user', content: 'keep' }] };
+  writer.adopt(x2, h.remoteSave(x2)); writer.takeRemote(x2.id, x2);
+  gateX.open();
+  await run;
+  assert.equal(h.files.get('s_x')?.session.title, 'newer there', 'the newer copy is on the host again');
+  assert.equal(h.files.get('s_x').session.messages.length, 3);
+  assert.deepEqual(h.ops, [['remove', 's_x'], ['put', 's_x', null]], 'written back as a chat the host does not have: no stale revision');
+  assert.deepEqual(h.durables, [['s_x', true]], 'the copy written back is durable');
+  assert.equal(writer.rev('s_x'), h.files.get('s_x').rev);
+  assert.equal(writer.dirty(x2), false);
+  assert.deepEqual(writer.notOnHost(), []);
+  // No loop: nothing more is written, now or later.
+  await writer.flush();
+  t.mock.timers.tick(61_000);
+  await turns();
+  assert.deepEqual(h.ops, [['remove', 's_x'], ['put', 's_x', null]]);
+  // A removal on its way when another window removes the chat too stays removed.
+  h.ops.length = 0;
+  const gateA = h.holdRemove('s_a');
+  writer.schedule([x2]);
+  const run2 = writer.flush();
+  await turns();
+  h.remoteRemove('s_a'); writer.forget('s_a'); writer.takeRemote('s_a', null);
+  gateA.open();
+  await run2;
+  assert.equal(h.files.has('s_a'), false);
+  assert.deepEqual(h.ops, [['remove', 's_a']]);
 });
