@@ -423,7 +423,6 @@ export function createVisualBrowserManager({
     const args = [
       '--headless=new',
       '--remote-debugging-port=0',
-      '--remote-allow-origins=*',
       `--user-data-dir=${profileDir}`,
       `--window-size=${sess.viewport.width},${sess.viewport.height}`,
       '--no-first-run',
