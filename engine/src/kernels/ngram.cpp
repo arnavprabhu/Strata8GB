@@ -306,9 +306,13 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
-    void prefetch_mmap_rows(const uint32_t* row_ids, size_t count) const {
+    /// `one_token`: a single token's 16 rows (`prefetch_rows`, `issue`, `gather`). On POSIX those get no
+    /// MADV_WILLNEED unless STRATA_PLE_TOKEN_MADVISE=1 (opt-in, unmeasured: sixteen syscalls a token on the decode
+    /// path, where the release only hinted on Windows); the prompt-window hint of `gather_batch` keeps its madvise.
+    void prefetch_mmap_rows(const uint32_t* row_ids, size_t count, bool one_token) const {
         if (data == nullptr || !g_ple_prefetch || locked || faulted || count == 0) return;
 #if defined(_WIN32)
+        (void) one_token;
         constexpr size_t kChunk = 4096;
         WIN32_MEMORY_RANGE_ENTRY ranges[kChunk];
         for (size_t off = 0; off < count; off += kChunk) {
@@ -323,6 +327,11 @@ struct PleTable::Impl {
             if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
         }
 #else
+        static const bool token_madvise = [] {
+            const char* v = std::getenv("STRATA_PLE_TOKEN_MADVISE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (one_token && !token_madvise) return;
         static const uintptr_t page_size = []() -> uintptr_t {
             const long ps = sysconf(_SC_PAGESIZE);
             return ps > 0 ? (uintptr_t) ps : (uintptr_t) 4096;
@@ -601,7 +610,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
             strata::ngram::PleReader::Priority::Prefetch);
         return;
     }
-    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS);
+    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS, true);
 }
 
 void PleTable::close() {
@@ -669,7 +678,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS);
+    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS, true);
     impl_->pending = true;
     return true;
 }
@@ -856,7 +865,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        impl_->prefetch_mmap_rows(rows + a, b - a);
+        impl_->prefetch_mmap_rows(rows + a, b - a, false);
     };
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
@@ -1024,10 +1033,10 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // shard is 26.8 GB against 63 GB of RAM that the 31.6 GB expert arena is also competing for, so they are
     // not in the OS cache.  Sixteen serial NVMe reads at ~150 us is 2.4 ms, which is the measurement.
     //
-    // `PrefetchVirtualMemory` (Windows) / `madvise(..., MADV_WILLNEED)` (POSIX) issues all sixteen hints and lets
-    // them complete in parallel.  It is a hint and cannot change the answer - a range it does not fetch is simply
-    // faulted in by the read that follows - so the only risk is that it does nothing.
-    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS);
+    // `PrefetchVirtualMemory` (Windows; on POSIX `madvise(..., MADV_WILLNEED)`, only with STRATA_PLE_TOKEN_MADVISE=1)
+    // issues all sixteen hints and lets them complete in parallel.  It is a hint and cannot change the answer - a
+    // range it does not fetch is simply faulted in by the read that follows - so the only risk is that it does nothing.
+    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS, true);
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.

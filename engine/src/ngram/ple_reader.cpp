@@ -420,6 +420,12 @@ void PleReader::close() {
     // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
     // stopped on an error).
     if (m.file.is_open()) {
+        // A completion held back by fault injection (`delayed`) was already reaped from the OS: its slot will never
+        // complete again, so it is free now (its rows are dropped, as nothing will collect them). Waiting for it would
+        // block for ever - a cancelled ticket's in-flight read leaves exactly that behind in caller-thread mode.
+        for (const Completion& c : m.delayed)
+            if (c.tag < m.inflight.size()) m.free_slots.push_back((uint32_t) c.tag);
+        m.delayed.clear();
         while (m.free_slots.size() < m.max_inflight) {
             Completion c[64];
             const int n = m.file.wait(c, 64, -1);
@@ -667,7 +673,14 @@ void PleReader::reset_stats() {
     m.stats = ReaderStats{};
     m.ring_pos = 0;
 }
-uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+// Under `mu`, like `snapshot`: with the I/O worker, `finish` inserts into the cache while a caller may be asking.
+uint64_t PleReader::cache_capacity() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->cache.sets * WAYS;
+}
+uint64_t PleReader::cache_size() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->cache.used;
+}
 
 }  // namespace strata::ngram
