@@ -39,6 +39,14 @@ inline bool mtp_has_room(int64_t pos, int mtp_d, int64_t ctx) {
     return mtp_d > 0 && pos >= 0 && pos + static_cast<int64_t>(mtp_d) + 1 <= ctx;
 }
 
+/// True when a single-token fallback of the Serve loop runs `Engine::flush_mtp` before `E.process`: only for a request
+/// that drafts (`spec`: greedy, or sampled with STRATA_Q36_MTP_SAMPLED=1) with the MTP block loaded and drafts on.  Its
+/// fallbacks (beside batch slots, near ctx) keep the MTP cells below the position written for its own later steps.  A
+/// request that never drafts (a sampled one without the switch: the default) skips it, as the release did: no stream
+/// synchronize and no MTP forward per token.  Its MTP cells stay unwritten; a later drafting turn that resumes the
+/// session reads them only through its drafts, which the main model verifies, so the text is unchanged.
+inline bool mtp_fallback_flushes(bool spec, bool has_mtp, int mtp_d) { return spec && has_mtp && mtp_d > 0; }
+
 /// Number of pending `fix` rows safe to replay before `pos` during `Engine::flush_mtp`.
 inline int64_t mtp_flush_fix_count(size_t fix_size, int64_t pos) {
     if (pos <= 0 || fix_size == 0) return 0;

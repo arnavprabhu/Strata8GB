@@ -5289,7 +5289,7 @@ struct Serve {
                 continue;
             }
             if (E.pos + 1 > E.ctx) break;
-            if (E.m->has_mtp && E.mtp_d > 0) E.flush_mtp(nx, fix);
+            if (strata::qwen35::mtp_fallback_flushes(spec, E.m->has_mtp, E.mtp_d)) E.flush_mtp(nx, fix);
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
             ss.live.push_back(nx);
