@@ -76,6 +76,16 @@ On 2026-12-07, Qwen & Unsloth published an updated Qwen4-35B-A3B MTP layer (`MTP
 
 ## Build & Run
 
+### What setup does for you
+
+`./setup.sh --family qwen4-35b-a3b --model UD-IQ4_XS` (or `START-HERE.bat`) on an 8 GB NVIDIA card:
+
+- **The engine.** Setup compiles the `q4_lite` engine into `engine-q4_lite/` when CMake, a C++ compiler and the CUDA toolkit are already installed. It does not install them by itself: without them it uses the signed ready-made engine and says so. `--build` compiles it for any GGUF build and installs the tools if needed. `--use-upstream-prebuilt` always uses the ready-made engine. The two flags cannot be used together.
+- **The .strata builds** (Compact, Balanced, Ultra) always use the signed `strata-q4-lite` engine. This source does not build it.
+- **The settings** above (flags and environment variables) are written only for the engine compiled here. `--context`, `--kv`, `--mtp`, `--drafting` and `--vram-reserve-mib` are kept as you give them. Without `--context`, the default is 256K when the PC has at least 24 GiB of RAM. Otherwise it is setup's usual 128K. Running setup again updates the values it wrote before (for example `STRATA_PREFILL_CPU_SHARE` becomes `0` when free RAM drops below 24 GiB). Values you changed yourself are kept.
+- **DFlash2** is used in place of MTP only when a whole Qwen4-35B-A3B pack is found. Setup looks for `qwen4-35b-a3b-dflash2-q4_0.df2p` in `Strata-data/dflash2/` and next to the model, and checks that the pack is complete and has Qwen4's taps. Setup does not download it. Without it, MTP stays on.
+- **`--update`** compiles `engine-q4_lite/` again when the engine source changed (or with `--build`). If that cannot happen, it says so and does not report the update as done.
+
 ### 1. Build the `q4_lite` `sm_89` CUDA engine
 
 ```bash
