@@ -61,22 +61,32 @@ struct PoolPlanInput {
     /// --pool-affinity auto|p-cores (opt-in): the default count is the P-cores but the host's, still bounded by the
     /// reserve, the container quota and the cap below.  `All` (the default): the plan as it always was.
     PoolAffinity affinity = PoolAffinity::All;
-    /// Opt-in (pool_dynamic_dep_opt_in): STRATA_POOL_STATIC=0 written out and STRATA_POOL_DEP not turned off.  On a hybrid
-    /// CPU with more E-cores than P-cores and `All` affinity the default then counts every physical core but the host's
-    /// and the low-power E-cores instead of half of the E-cores.  Not measured as a default; false: the plan unchanged.
+    /// Opt-in (pool_dynamic_dep_opt_in): STRATA_POOL_HYBRID_WORKERS=1, STRATA_POOL_STATIC=0, both written out, and
+    /// STRATA_POOL_DEP not turned off.  On a hybrid CPU with more E-cores than P-cores and `All` affinity the default then
+    /// counts every physical core but the host's and the low-power E-cores instead of half of the E-cores.  Not measured
+    /// as a default; false: the plan unchanged.
     bool dynamic_dep = false;
 };
 
-/// Whether the larger hybrid worker count of `PoolPlanInput::dynamic_dep` applies: only when STRATA_POOL_STATIC is
-/// written out as 0 (a whole integer, e.g. "0"; unset, empty or anything that does not parse as a number keeps the
-/// default plan) and STRATA_POOL_DEP is not turned off (the pool's own rule: a value starting with '0' turns it off).
-inline bool pool_dynamic_dep_opt_in(const char* dep_env, const char* static_env) {
-    if (dep_env != nullptr && dep_env[0] == '0') return false;
-    if (static_env == nullptr || static_env[0] == '\0') return false;
+/// `env` written out as the whole integer `want` ("0", "00", "1"); unset, empty, other numbers or trailing text: false.
+inline bool pool_env_is_int(const char* env, long want) {
+    if (env == nullptr || env[0] == '\0') return false;
     char* end = nullptr;
-    const long v = std::strtol(static_env, &end, 10);
-    if (end == static_env || *end != '\0') return false;
-    return v == 0;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') return false;
+    return v == want;
+}
+
+/// Whether the larger hybrid worker count of `PoolPlanInput::dynamic_dep` applies.  It needs its own switch,
+/// STRATA_POOL_HYBRID_WORKERS written out as 1 (`hybrid_env`), because STRATA_POOL_STATIC=0 alone is also the 8 GB
+/// profile's scheduling choice (dynamic STRATA_POOL_DEP with L3 prefetch) and must not change the worker count.  On top
+/// of it, the dynamic scheduling it is meant for: STRATA_POOL_STATIC written out as 0 (`static_env`) and STRATA_POOL_DEP
+/// not turned off (`dep_env`, the pool's own rule: a value starting with '0' turns it off).  Anything else, an unset,
+/// empty or unparseable value included, keeps the default plan.
+inline bool pool_dynamic_dep_opt_in(const char* dep_env, const char* static_env, const char* hybrid_env) {
+    if (!pool_env_is_int(hybrid_env, 1)) return false;
+    if (dep_env != nullptr && dep_env[0] == '0') return false;
+    return pool_env_is_int(static_env, 0);
 }
 
 /// #3262: is a CPU an efficiency-class core?  `pmu_core` / `pmu_atom` / `pmu_lowpower` are Intel's hybrid PMU lists
@@ -220,12 +230,12 @@ inline PoolPlan plan_pool_workers(const PoolPlanInput& in) {
         }
     } else if (in.p_cores > 0 && in.e_cores > in.p_cores) {   // a hybrid CPU with more E-cores than P-cores
         if (in.dynamic_dep) {
-            // opt-in (STRATA_POOL_STATIC=0, STRATA_POOL_DEP on): every non-LP-E physical core but the host's
+            // opt-in (STRATA_POOL_HYBRID_WORKERS=1, STRATA_POOL_STATIC=0, STRATA_POOL_DEP on): every non-LP-E core but the host's
             const int usable_e = std::max(0, in.e_cores - std::max(0, in.lp_e_cores));
             const int h = std::max(1, in.p_cores - 1 + usable_e);
             if (h < n) {
                 n = h;
-                p.limit = "the performance and non-LP efficiency cores (STRATA_POOL_STATIC=0)";
+                p.limit = "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)";
             }
         } else {
             const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);

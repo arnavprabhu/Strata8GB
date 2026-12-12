@@ -449,21 +449,34 @@ int main() {
         }
     }
 
-    // ---- The opt-in that allows the larger hybrid count: STRATA_POOL_STATIC=0 written out, STRATA_POOL_DEP on ----
+    // ---- The opt-in that allows the larger hybrid count: STRATA_POOL_HYBRID_WORKERS=1 and STRATA_POOL_STATIC=0, both
+    //      written out, STRATA_POOL_DEP on.  STRATA_POOL_STATIC=0 alone (the 8 GB profile's scheduling choice) is not it. ----
     {
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, nullptr), "opt-in: nothing set -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, ""), "opt-in: STRATA_POOL_STATIC empty -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "abc"), "opt-in: STRATA_POOL_STATIC unparseable -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0abc"), "opt-in: STRATA_POOL_STATIC '0abc' -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0 "), "opt-in: STRATA_POOL_STATIC '0 ' (trailing text) -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "1"), "opt-in: STRATA_POOL_STATIC=1 -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "2"), "opt-in: STRATA_POOL_STATIC=2 -> off");
-        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "0"), "opt-in: STRATA_POOL_STATIC=0, STRATA_POOL_DEP unset -> on");
-        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "00"), "opt-in: STRATA_POOL_STATIC=00 -> on");
-        expect(cpu::pool_dynamic_dep_opt_in("1", "0"), "opt-in: STRATA_POOL_DEP=1 -> on");
-        expect(cpu::pool_dynamic_dep_opt_in("", "0"), "opt-in: STRATA_POOL_DEP empty (the pool keeps DEP on) -> on");
-        expect(!cpu::pool_dynamic_dep_opt_in("0", "0"), "opt-in: STRATA_POOL_DEP=0 -> off");
-        expect(!cpu::pool_dynamic_dep_opt_in("0", nullptr), "opt-in: STRATA_POOL_DEP=0, STATIC unset -> off");
+        // STRATA_POOL_HYBRID_WORKERS=1 with the dynamic scheduling conditions
+        const char* H = "1";
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, nullptr, H), "opt-in: hybrid=1, STATIC unset -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "", H), "opt-in: hybrid=1, STRATA_POOL_STATIC empty -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "abc", H), "opt-in: hybrid=1, STRATA_POOL_STATIC unparseable -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0abc", H), "opt-in: hybrid=1, STRATA_POOL_STATIC '0abc' -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0 ", H), "opt-in: hybrid=1, STRATA_POOL_STATIC '0 ' -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "1", H), "opt-in: hybrid=1, STRATA_POOL_STATIC=1 -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "2", H), "opt-in: hybrid=1, STRATA_POOL_STATIC=2 -> off");
+        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "0", H), "opt-in: hybrid=1, STATIC=0, STRATA_POOL_DEP unset -> on");
+        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "00", H), "opt-in: hybrid=1, STRATA_POOL_STATIC=00 -> on");
+        expect(cpu::pool_dynamic_dep_opt_in("1", "0", H), "opt-in: hybrid=1, STATIC=0, STRATA_POOL_DEP=1 -> on");
+        expect(cpu::pool_dynamic_dep_opt_in("", "0", H), "opt-in: hybrid=1, STATIC=0, STRATA_POOL_DEP empty -> on");
+        expect(!cpu::pool_dynamic_dep_opt_in("0", "0", H), "opt-in: hybrid=1, STATIC=0, STRATA_POOL_DEP=0 -> off");
+        expect(!cpu::pool_dynamic_dep_opt_in("0", nullptr, H), "opt-in: hybrid=1, STRATA_POOL_DEP=0, STATIC unset -> off");
+        // the dynamic scheduling conditions without STRATA_POOL_HYBRID_WORKERS=1: never on
+        for (const char* h : {(const char*) nullptr, "", "0", "2", "-1", "abc", "1x", "1 ", "true", "yes", "on"}) {
+            expect(!cpu::pool_dynamic_dep_opt_in(nullptr, "0", h), "opt-in: STATIC=0 without STRATA_POOL_HYBRID_WORKERS=1 -> off");
+            expect(!cpu::pool_dynamic_dep_opt_in("1", "0", h), "opt-in: STATIC=0, DEP=1 without STRATA_POOL_HYBRID_WORKERS=1 -> off");
+            expect(!cpu::pool_dynamic_dep_opt_in(nullptr, nullptr, h), "opt-in: nothing but an invalid hybrid value -> off");
+        }
+        expect(cpu::pool_dynamic_dep_opt_in(nullptr, "0", "01"), "opt-in: STRATA_POOL_HYBRID_WORKERS=01 (a whole 1) -> on");
+        expect(cpu::pool_env_is_int("0", 0) && cpu::pool_env_is_int("1", 1) && !cpu::pool_env_is_int("", 0) &&
+                   !cpu::pool_env_is_int(nullptr, 0) && !cpu::pool_env_is_int("1.0", 1),
+               "pool_env_is_int: whole integers only");
     }
 
     // ---- The default plan is the plan before the hybrid planner work, on every shape (affinity All, no opt-in) ----
@@ -560,7 +573,7 @@ int main() {
             in.dynamic_dep = true;
             const int got = cpu::plan_pool_workers(in).workers;
             if (got != sh.workers) std::fprintf(stderr, "  %s opt-in: %d workers, want %d\n", sh.name, got, sh.workers);
-            expect(got == sh.workers, "hybrid opt-in count (STRATA_POOL_STATIC=0)");
+            expect(got == sh.workers, "hybrid opt-in count (STRATA_POOL_HYBRID_WORKERS=1, STRATA_POOL_STATIC=0)");
         }
     }
 

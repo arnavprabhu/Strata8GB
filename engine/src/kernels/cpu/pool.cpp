@@ -347,7 +347,8 @@ PoolPlanInput pool_plan_input(const CpuTopology& topo) {
     in.logical = topo.logical > 0 ? topo.logical : (int) std::thread::hardware_concurrency();
     in.cpu_quota = topo.cpu_quota;
     in.affinity = topo.affinity;
-    in.dynamic_dep = pool_dynamic_dep_opt_in(std::getenv("STRATA_POOL_DEP"), std::getenv("STRATA_POOL_STATIC"));
+    in.dynamic_dep = pool_dynamic_dep_opt_in(std::getenv("STRATA_POOL_DEP"), std::getenv("STRATA_POOL_STATIC"),
+                                             std::getenv("STRATA_POOL_HYBRID_WORKERS"));
     if (topo.is_hybrid) {
         in.p_cores = topo.p_cores;
         in.e_cores = topo.e_cores;
