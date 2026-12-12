@@ -44,6 +44,12 @@ toolkit entries apply to a row only when every SASS image with code under that (
 readable note, all of them the same, and both cuobjdump dumps count the same number of such images there (an image with no code,
 such as the nvlink image of a linked executable, holds no kernel and has no ptxas note).  An image with no note, two ptxas
 versions, or a count that differs leaves the toolkit entries out for the whole (object, sm), so it cannot borrow another image's.
+Limit (not tested here): a device-linked image (separable compilation, nvcc -rdc with -dlink, or an executable linked from such
+objects) is written by nvlink, which can merge several objects' SASS into one image and collapse their ptxas notes into fewer
+than one per object.  The note left on such an image need not describe every kernel in it, so this check cannot vouch for the
+ptxas of a device-linked image even when it reads a single version there.  The registered cuda_spill_guard therefore passes only
+the static kernel archives (strata_kernels, strata_core, ...), whose members are whole-program objects with one note per image;
+give it no linked executable or device-linked image when the toolkit-scoped entries matter.
 
 The 13.1.115 sm_89 list was measured only on the q4lite-sm89-check preset (the q4_lite geometry).  Other presets (flash_next and
 the other geometries) instantiate other kernels and may show further, genuine sm_89 violations with the same ptxas: those fail
