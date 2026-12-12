@@ -104,6 +104,41 @@
    "note": "opt-in: MADV_WILLNEED for a single token's 16 PLE rows (prefetch_rows/issue/gather, mmap/ram table) on POSIX; unmeasured, off by default (engine/src/kernels/ngram.cpp)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_HYBRID_WORKERS",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/pool.cpp",
+     "line": 351,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1338"
+   ],
+   "first_commit": "4d447e1e77",
+   "first_date": "2026-12-12",
+   "since": null,
+   "last_commit": "4d447e1e77",
+   "last_date": "2026-12-12",
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
+   "retire_after": "",
+   "retired_in": ""
   }
  ]
 }

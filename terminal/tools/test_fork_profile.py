@@ -424,6 +424,41 @@ class EightGbOverlay(unittest.TestCase):
         self.assertNotIn("--pool-cores", cfg["args"])
         self.assertNotIn("--pool-cores", cfg[fork_profile.AUTO_KEY]["args"])
 
+    def test_the_profile_never_turns_on_the_larger_hybrid_worker_count(self):
+        # STRATA_POOL_STATIC=0 is the profile's scheduling choice; the larger hybrid worker count needs its own switch,
+        # STRATA_POOL_HYBRID_WORKERS=1 (engine/include/strata/kernels/cpu/pool_plan.hpp), which only the person sets.
+        # Without a --pool-cores list (no topology: Windows, a container) the engine's default plan picks the count.
+        self.assertEqual(fork_profile.QWEN4_8GB_ENV.get("STRATA_POOL_STATIC"), "0")
+        self.assertNotIn("STRATA_POOL_HYBRID_WORKERS", fork_profile.QWEN4_8GB_ENV)
+        for pool_cores in ("", POOL):
+            for avail in (30.0, 10.0):
+                with mock.patch.object(fork_profile, "compute_pool_cores", return_value=pool_cores):
+                    cfg = fork_profile.apply_qwen4_setup_config(gguf_cfg(), model="UD-IQ4_XS", backend="cuda", vram_gib=8.0, local_engine=True,
+                                                                ram_gib=RAM_GIB, avail_ram_gib=avail, mtp_keys=MTP_KEYS)
+                self.assertNotIn("STRATA_POOL_HYBRID_WORKERS", cfg["env"])
+                self.assertNotIn("STRATA_POOL_HYBRID_WORKERS", cfg[fork_profile.AUTO_KEY]["env"])
+                self.assertNotIn("--pool-workers", cfg["args"])
+        # the person's own opt-in is kept, and never recorded as the profile's
+        cfg = gguf_cfg()
+        cfg.setdefault("env", {})["STRATA_POOL_HYBRID_WORKERS"] = "1"
+        with mock.patch.object(fork_profile, "compute_pool_cores", return_value=""):
+            self.overlay(cfg)
+            self.overlay(cfg)
+        self.assertEqual(cfg["env"]["STRATA_POOL_HYBRID_WORKERS"], "1")
+        self.assertNotIn("STRATA_POOL_HYBRID_WORKERS", cfg[fork_profile.AUTO_KEY]["env"])
+
+    def test_the_engine_test_checks_this_profile_env(self):
+        # engine/src/kernels/cpu/pool_cores_test.cpp sets exactly this env (kProfile) and expects the default worker count
+        src = ROOT.parent / "engine" / "src" / "kernels" / "cpu" / "pool_cores_test.cpp"
+        if not src.is_file():
+            self.skipTest("no engine source in this checkout")
+        import re
+        text = src.read_text(encoding="utf-8")
+        block = text[text.index("kProfile[][2] = {"):]
+        block = block[:block.index("};")]
+        pairs = dict(re.findall(r'\{"(STRATA_[A-Z0-9_]+)", "([^"]*)"\}', block))
+        self.assertEqual(pairs, fork_profile.QWEN4_8GB_ENV)
+
     def test_a_pool_cores_list_already_there_is_the_persons(self):
         cfg = gguf_cfg()
         cfg["args"] += ["--pool-cores", "0-3"]
