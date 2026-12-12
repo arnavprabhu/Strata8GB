@@ -8,8 +8,9 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   cmake-asan-ubsan (opt-in, --only) CMake preset `cpu-asan-ubsan`: AddressSanitizer + UBSan configure, build, CTest.
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
   py-serve        pytest terminal/serve/
-  py-tools        pytest terminal/tools/test_*.py
+  py-tools        pytest terminal/tools/test_*.py, tools/test_*.py, terminal/strata_control, tools/packaging/release, terminal/tools/image/gate, tools/hy4_flash/test_clean_gate.py
   py-optional     terminal/tools/dflash2, terminal/tools/trellis tests; need torch and are skipped without it
+  rust-test       cargo test in terminal/crates/strata-gguf-preflight and app/desktop/src-tauri
   host-typecheck  app/host: npm run typecheck
   host-test       app/host: npm test (a per-test timeout, so a hang fails one test instead of the run)
   host-build      app/host: npm run build
@@ -51,6 +52,7 @@ NODE_MIN = (24, 12)
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
 TIMEOUTS = {"cmake-cpu": 1800, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
             "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
+            "rust-test": 1800,
             "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
 OPT_IN_STEPS = {"cmake-tsan", "cmake-asan-ubsan"}
 STEPS = list(TIMEOUTS)
@@ -460,6 +462,67 @@ def step_app_gate(ctx):
     return finish(r, rc, rc is None, log)
 
 
+def step_rust(ctx):
+    """Run cargo test in terminal/crates/strata-gguf-preflight and app/desktop/src-tauri."""
+    r = Result("rust-test")
+    cargo = shutil.which("cargo")
+    if not cargo:
+        r.reason = "cargo is not installed"
+        return r
+    crates = (
+        ("strata-gguf-preflight", os.path.join(ROOT, "terminal", "crates", "strata-gguf-preflight"), {}),
+        ("strata-desktop", os.path.join(ROOT, "app", "desktop", "src-tauri"), {"TAURI_CONFIG": '{"bundle":{"resources":[]}}'}),
+    )
+    log = ctx.scratch.path("rust-test.log")
+    r.log = log
+    t = ctx.timeout("rust-test")
+    t0 = time.time()
+    overall_rc = 0
+    timed_out = False
+    linux_schema = os.path.join(ROOT, "app", "desktop", "src-tauri", "gen", "schemas", "linux-schema.json")
+    had_linux_schema = os.path.exists(linux_schema)
+    try:
+        for label, crate_dir, extra_env in crates:
+            if not os.path.isdir(crate_dir):
+                r.failures.append("%s: directory not found (%s)" % (label, crate_dir))
+                overall_rc = overall_rc or 1
+                continue
+            rem = max(30, t - (time.time() - t0))
+            offset = os.path.getsize(log) if os.path.exists(log) else 0
+            env = ctx.scratch.env()
+            for k, v in extra_env.items():
+                env.setdefault(k, v)
+            rc, _ = run_cmd([cargo, "test", "-j", str(ctx.jobs)], crate_dir, env, rem, log)
+            with open(log, "rb") as f:
+                f.seek(offset)
+                out = f.read().decode("utf-8", "replace")
+            for m in re.finditer(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;", out):
+                r.passed += int(m.group(1))
+                r.failed += int(m.group(2))
+                r.skipped += int(m.group(3))
+            crate_fails = [m.group(1) for m in re.finditer(r"^test\s+(\S+)\s+\.\.\.\s+FAILED$", out, re.M)]
+            for name in crate_fails:
+                r.failures.append("%s::%s" % (label, name))
+            if rc is None:
+                timed_out = True
+                overall_rc = 1
+                break
+            if rc != 0:
+                overall_rc = rc
+                if not crate_fails:
+                    r.failures.append("%s (exit %s)" % (label, rc))
+    finally:
+        if not had_linux_schema and os.path.exists(linux_schema):
+            try:
+                os.remove(linux_schema)
+            except OSError:
+                pass
+    r.seconds = time.time() - t0
+    if r.skipped:
+        r.skips["ignored in cargo test"] = r.skipped
+    return finish(r, overall_rc, timed_out, log)
+
+
 STEP_FUNCS = {
     "app-gate": step_app_gate,
     "cmake-cpu": step_cmake("cmake-cpu", "cpu-check", ctest_timeout=120),
@@ -470,8 +533,16 @@ STEP_FUNCS = {
                                               "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True),
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
-    "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),
+    "py-tools": step_pytest("py-tools", [
+        "terminal/tools/test_*.py",
+        "tools/test_*.py",
+        "terminal/strata_control",
+        "tools/packaging/release",
+        "terminal/tools/image/gate",
+        "tools/hy4_flash/test_clean_gate.py",
+    ], cwd=TERMINAL),
     "py-optional": step_optional,
+    "rust-test": step_rust,
     "host-typecheck": step_npm("host-typecheck", "typecheck"),
     "host-test": step_npm("host-test", "test"),
     "host-build": step_npm("host-build", "build"),
