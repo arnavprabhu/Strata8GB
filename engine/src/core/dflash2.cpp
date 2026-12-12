@@ -455,8 +455,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (!ensure_logits(effective_drafts(), err)) return false;
     bound_ = true;
     return true;
 }
@@ -836,8 +835,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     ndraft_ = parent.ndraft_;
-    if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    if (!ensure_logits(effective_drafts(), err)) return false;
     bound_ = true;
     return true;
 }
@@ -940,6 +938,33 @@ int Dflash2Drafter::effective_drafts() const {
     return dflash2_effective_drafts(ndraft_, tree_mode_, dflash2_env_max_drafts());
 }
 
+bool Dflash2Drafter::ensure_logits(int rows, std::string& err) {
+    if (n_dvocab_ <= 0) { err = "dflash2: draft vocabulary is empty"; return false; }
+    rows = std::max(1, std::min(rows, (int) kDrafts));
+    if (logits_ != nullptr && logits_rows_ >= rows) return true;
+    const OnDevice on_device(device_);
+    if (logits_ != nullptr) {
+        cudaDeviceSynchronize();
+        for (auto& e : exec_)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (auto& e : exec_tree_)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        graph_taps_ = nullptr;
+        cudaFree(logits_);
+        logits_ = nullptr;
+        vram_ -= (uint64_t) logits_rows_ * (uint64_t) n_dvocab_ * 4;
+        logits_rows_ = 0;
+    }
+    const size_t bytes = (size_t) rows * (size_t) n_dvocab_ * 4;
+    if (cudaMalloc((void**) &logits_, bytes) != cudaSuccess) {
+        err = "dflash2: the draft logits do not fit";
+        return false;
+    }
+    logits_rows_ = rows;
+    vram_ += (uint64_t) bytes;
+    return true;
+}
+
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     if (n == ndraft_) return;
@@ -984,6 +1009,7 @@ void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
+    if (!ensure_logits(effective_drafts(), err)) return false;
     if (prof_ != nullptr) return true;   // the profile runs without graphs
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -1443,6 +1469,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
     if (n_new < 1) { err = "dflash2: draft rows out of range"; return false; }
+    if (!ensure_logits(effective_drafts(), err)) return false;
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const bool wide = n_new > kRows;

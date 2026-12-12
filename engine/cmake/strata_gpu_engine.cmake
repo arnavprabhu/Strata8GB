@@ -440,6 +440,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(dflash2_clear_deferred_test PRIVATE strata_engine)
     add_test(NAME dflash2_clear_deferred_test COMMAND dflash2_clear_deferred_test)
     set_tests_properties(dflash2_clear_deferred_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # DFlash2 effective draft cap: trimmed logits_ VRAM in bind_raw/clone_bind, zeroed tail outputs, and safe growth on set_tree_mode(true)
+    add_executable(dflash2_max_drafts_gpu_test tests/core/dflash2_max_drafts_test.cpp)
+    target_compile_definitions(dflash2_max_drafts_gpu_test PRIVATE STRATA_TEST_DFLASH2_GPU=1)
+    target_link_libraries(dflash2_max_drafts_gpu_test PRIVATE strata_engine)
+    add_test(NAME dflash2_max_drafts_gpu_test COMMAND dflash2_max_drafts_gpu_test)
+    set_tests_properties(dflash2_max_drafts_gpu_test PROPERTIES
+      ENVIRONMENT "STRATA_DF2_MAX_DRAFTS=3" SKIP_RETURN_CODE 77 TIMEOUT 60)
     # Dflash2Drafter::catch_up(): the default 8-row replay, and STRATA_DF2_MAPPED_RING=1 (opt-in) mapped-ring contiguous batched
     # replay with its fallback (non-wrapping, wrap-around, partial)
     add_executable(dflash2_catch_up_test tests/core/dflash2_catch_up_test.cpp)

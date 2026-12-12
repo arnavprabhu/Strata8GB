@@ -24208,7 +24208,8 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ple_pf_on) {   // match choose_window() (draft_conf product, not req_spec_min_p) so gather_batch hits exact_match
                     int n_pf = 0;
-                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                    const int df2_cap = std::min(S_mtp, df2.effective_drafts() + 1);
+                    const int cap = std::min<int>(df2_cap, (int) drafts.size() + 1);
                     double chain = 1.0;
                     for (int t = 1; t < cap; ++t) {
                         if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
@@ -24271,6 +24272,11 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+                const int df2_cap =
+#if defined(STRATA_HAVE_DFLASH2)
+                    req_df2 ? std::min(S_mtp, df2.effective_drafts() + 1) :
+#endif
+                    S_mtp;
                 if (gated_proposal) {
                     const int room = (int) std::min<int64_t>(S, o.max_context - p);
                     source_policy.apply_costs(p);   // held round times whose draws are all committed now
@@ -24282,12 +24288,12 @@ int main(int argc, char** argv) {
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
                 } else {
-                    T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                    T = draft_on ? df2_cap : 1;   // no drafter: one token a round unless a lookup draft fires
                     {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                        wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                        wr.chain_rows = chain_rows; wr.cap = df2_cap; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
@@ -24374,7 +24380,7 @@ int main(int argc, char** argv) {
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
                 bool win_forced = false;
                 if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
-                    const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
+                    const int sx = policy.explore_window(T, std::min<int>(df2_cap, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
                 const int T_mtp = T;
@@ -26709,7 +26715,8 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         int n_pf = 0;
-                        const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                        const int df2_cap = std::min(S_mtp, df2.effective_drafts() + 1);
+                        const int cap = std::min<int>(df2_cap, (int) drafts.size() + 1);
                         double chain = 1.0;
                         for (int t = 1; t < cap; ++t) {
                             if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
@@ -26754,7 +26761,12 @@ int main(int argc, char** argv) {
 #endif
         retry_round:
             strata::core::progress_at("spec loop: choosing the window", (int64_t) produced.size());
-            int T = S_mtp;
+            const int df2_cap =
+#if defined(STRATA_HAVE_DFLASH2)
+                spec_uses_df2 ? std::min(S_mtp, df2.effective_drafts() + 1) :
+#endif
+                S_mtp;
+            int T = df2_cap;
             policy.set_context(p);
             bool from_sfx = false;
             int sfx_match = 0;
@@ -26773,7 +26785,7 @@ int main(int argc, char** argv) {
                 // govern DFlash2's candidates, though the MTP may stay loaded beside it as the fallback (use_mtp)
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
+                wr.chain_rows = chain_rows; wr.cap = df2_cap; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
