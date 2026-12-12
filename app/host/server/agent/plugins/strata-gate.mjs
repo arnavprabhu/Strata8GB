@@ -1,5 +1,5 @@
 /**
- * The Strata approval gate: a small Harness plugin (plain ESM, no imports, loaded by absolute path from the profile).
+ * The Strata approval gate: a small Harness plugin (plain ESM, Node built-in imports only, loaded by absolute path from the profile).
  *
  * Why it exists. The Harness only asks a person when a tool escalates its sandbox. With the sandbox read-only that
  * produced a blocked attempt first (a card full of sandbox and PowerShell errors) and the real Approve/Deny card
@@ -21,8 +21,11 @@
  * start (a Manual chat with no gate would be a chat with the sandbox open and nobody asking).
  */
 
+import { realpathSync } from 'node:fs';
+import { resolve, win32 } from 'node:path';
+
 export const name = 'strata-gate';
-export const inject = ['approval', 'permissionPresets', 'sessions', 'tools'];
+export const inject = ['approval', 'permissionPresets', 'sessions', 'tools', 'workingDirectory'];
 
 /** Preset key the host writes for Manual (app/host/server/agent/profile.mjs MODE_PRESETS). */
 export const MANUAL_PRESET = 'strata-manual';
@@ -414,10 +417,62 @@ const strings = (value, out = [], depth = 0) => {
   else if (value && typeof value === 'object' && depth < 6) for (const v of Object.values(value)) strings(v, out, depth + 1);
   return out;
 };
-/** The blocked folder a call names, or null. A spelling matches at a word start and ends at the end, a slash, a quote, a space or a `;`. */
-export function blockedFolderIn(exec, blocked = []) {
-  if (!Array.isArray(blocked) || !blocked.length) return null;
-  const texts = strings(exec?.arguments).map(pathForm);
+const isWinPath = (p) => /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
+const resolveFrom = (cwd, candidate) => (isWinPath(cwd) || isWinPath(candidate) ? win32.resolve(cwd, candidate) : resolve(cwd, candidate));
+const tryRealpath = (p) => { try { return realpathSync.native(p); } catch { return null; } };
+const addResolved = (out, cwd, candidate) => {
+  const s = candidate.trim();
+  if (!s || s.length > 1024 || s.startsWith('-') || /[\0\r\n]/.test(s)) return;
+  const full = resolveFrom(cwd, s);
+  out.add(pathForm(full));
+  const real = tryRealpath(full);
+  if (real) out.add(pathForm(real));
+};
+const commandTokens = (command, posix) => {
+  const tokens = [];
+  const pushWord = (word) => {
+    if (!word) return;
+    if (word.startsWith('-')) {
+      const sep = word.indexOf('=');
+      if (sep > 1) tokens.push(word.slice(sep + 1));
+      else {
+        const colon = word.indexOf(':');
+        if (colon > 1) tokens.push(word.slice(colon + 1));
+      }
+      return;
+    }
+    tokens.push(word);
+  };
+  let cur = '';
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '"' || c === "'") {
+      if (cur) { pushWord(cur); cur = ''; }
+      let q = '';
+      for (i++; i < command.length; i++) {
+        if (c === '"' && command[i] === '\\' && i + 1 < command.length && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+          q += command[++i];
+        } else if (command[i] === c) {
+          if (command[i + 1] === c) { q += c; i++; }
+          else break;
+        } else {
+          q += command[i];
+        }
+      }
+      if (q) tokens.push(q);
+      continue;
+    }
+    if (posix && c === '\\' && command[i + 1] === ' ') { cur += ' '; i++; continue; }
+    if (/[\s;|&<>()]/.test(c)) {
+      if (cur) { pushWord(cur); cur = ''; }
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) pushWord(cur);
+  return tokens;
+};
+const matchBlocked = (texts, blocked) => {
   for (const folder of blocked) {
     for (const form of folder?.forms ?? []) {
       if (!form) continue;
@@ -432,9 +487,37 @@ export function blockedFolderIn(exec, blocked = []) {
     }
   }
   return null;
+};
+/** The blocked folder a call names, or null. A spelling matches at a word start and ends at the end, a slash, a quote, a space or a `;`. */
+export function blockedFolderIn(exec, blocked = [], cwd = null) {
+  if (!Array.isArray(blocked) || !blocked.length) return null;
+  const activeCwd = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : null;
+  let realCwd = null;
+  if (activeCwd) {
+    const cwdForms = new Set([pathForm(activeCwd)]);
+    realCwd = tryRealpath(activeCwd);
+    if (realCwd) cwdForms.add(pathForm(realCwd));
+    const inCwd = matchBlocked(cwdForms, blocked);
+    if (inCwd) return inCwd;
+  }
+  const rawStrings = strings(exec?.arguments);
+  const texts = new Set(rawStrings.map(pathForm));
+  if (activeCwd) {
+    const cwds = realCwd && realCwd !== activeCwd ? [activeCwd, realCwd] : [activeCwd];
+    for (const raw of rawStrings) {
+      for (const base of cwds) addResolved(texts, base, raw);
+    }
+    if (typeof exec?.arguments?.command === 'string') {
+      const posix = !isWinPath(activeCwd);
+      for (const tok of commandTokens(exec.arguments.command, posix)) {
+        for (const base of cwds) addResolved(texts, base, tok);
+      }
+    }
+  }
+  return matchBlocked(texts, blocked);
 }
-export function blockedDecision(exec, blocked) {
-  const shown = blockedFolderIn(exec, blocked);
+export function blockedDecision(exec, blocked, cwd = null) {
+  const shown = blockedFolderIn(exec, blocked, cwd);
   return shown ? { kind: 'deny', reason: `${BLOCKED_REASON} (${shown})` } : null;
 }
 
@@ -485,7 +568,12 @@ export function apply(ctx, config = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec.agent;
     // Blocked folders hold in every mode, for every tool (run_code included) and for helpers, before anything else decides.
-    const blocked = blockedDecision(exec, config.blocked);
+    let cwd = null;
+    if (Array.isArray(config.blocked) && config.blocked.length) {
+      try { cwd = ctx.workingDirectory?.get?.(agent?.session) || agent?.session?.header?.cwd || null; }
+      catch { cwd = agent?.session?.header?.cwd || null; }
+    }
+    const blocked = blockedDecision(exec, config.blocked, cwd);
     if (blocked) return blocked;
     if (!agent || exec.name === 'run_code') return next();
     // Fail closed (T4): a session whose preset cannot be read (a reset in progress, a helper whose chat is gone) is treated as Manual, so
