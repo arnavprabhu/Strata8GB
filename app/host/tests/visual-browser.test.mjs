@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, readDevToolsPortFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -65,6 +65,28 @@ test('shouldUseVisualBrowser detects search, URL browsing, and visual HTML desig
   assert.match(clientSrc, /'browser-view'/, 'EventSource registers browser-view SSE listener');
 });
 
+test('stageResponseHeaders isolates staged HTML in an opaque origin with sandbox CSP and nosniff', () => {
+  const headers = stageResponseHeaders(128);
+  assert.equal(headers['content-type'], 'text/html; charset=utf-8');
+  assert.equal(headers['content-length'], 128);
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(headers['x-content-type-options'], 'nosniff');
+  assert.equal(headers['cross-origin-opener-policy'], 'same-origin');
+  assert.equal(headers['referrer-policy'], 'no-referrer');
+
+  const csp = headers['content-security-policy'] ?? '';
+  const hasSandboxDirective = /(?:^|;)\s*sandbox(?:\s+[^;]*)?(?:;|$)/i.test(csp);
+  const allowsSameOrigin = /(?:^|;)\s*sandbox\b[^;]*\ballow-same-origin\b/i.test(csp);
+  const allowsTopNavigation = /(?:^|;)\s*sandbox\b[^;]*\ballow-top-navigation\b/i.test(csp);
+  assert.equal(hasSandboxDirective && !allowsSameOrigin, true, `CSP must sandbox without allow-same-origin: ${csp}`);
+  assert.equal(allowsTopNavigation, false, `CSP must not allow top navigation: ${csp}`);
+  assert.match(csp, /(?:^|;)\s*connect-src\s+'none'(?:;|$)/i);
+
+  const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const stageBlock = indexSrc.slice(indexSrc.indexOf("if (path.startsWith('/api/visual-browser'))"), indexSrc.indexOf("if (path.startsWith('/api/visual-browser'))") + 650);
+  assert.match(stageBlock, /res\.writeHead\(200,\s*stageResponseHeaders\(htmlBuf\.byteLength\)\)/);
+});
+
 test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides cursor, clicks, and audits contrast/overflow', async (t) => {
   const probe = findBrowser();
   if (!probe.found) {
@@ -80,8 +102,9 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
     if (m && manager) {
       const page = manager.getStagePage(m[1]);
       if (page) {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        res.end(page.html);
+        const htmlBuf = Buffer.from(page.html, 'utf8');
+        res.writeHead(200, stageResponseHeaders(htmlBuf.byteLength));
+        res.end(htmlBuf);
         return;
       }
     }
@@ -106,6 +129,16 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
   <p style="color:#e5e7eb">Very faint text</p>
   <button id="inc" onclick="document.getElementById('out').textContent='Clicked!'">Run Action</button>
   <div id="out">Idle</div>
+  <div id="origin-out"></div>
+  <div id="fetch-out">pending</div>
+  <script>
+    document.getElementById('origin-out').textContent = 'ORIGIN:' + window.origin;
+    fetch('/').then(() => {
+      document.getElementById('fetch-out').textContent = 'FETCH:ALLOWED';
+    }).catch(() => {
+      document.getElementById('fetch-out').textContent = 'FETCH:BLOCKED';
+    });
+  </script>
 </body>
 </html>`;
 
@@ -115,7 +148,19 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
       args: { html: sampleHtml, title: 'Counter Page' },
     });
     assert.match(opened.text, /@e1 button "Run Action"/);
+    assert.match(opened.text, /ORIGIN:null/, 'staged page executes in an opaque null origin');
+    assert.doesNotMatch(opened.text, /FETCH:ALLOWED/, 'connect-src none blocks fetch from staged HTML');
     assert.ok(events.some(e => e.active === true && e.frame?.startsWith('data:image/jpeg;base64,')));
+
+    const stageState = manager.getState('s_test_vb');
+    const parsedStage = new URL(stageState.url);
+    const stageRes = await fetch(`${parsedStage.origin}${parsedStage.pathname}`);
+    assert.equal(stageRes.status, 200);
+    const csp = stageRes.headers.get('content-security-policy') ?? '';
+    const hasSandboxDirective = /(?:^|;)\s*sandbox(?:\s+[^;]*)?(?:;|$)/i.test(csp);
+    const allowsSameOrigin = /(?:^|;)\s*sandbox\b[^;]*\ballow-same-origin\b/i.test(csp);
+    assert.equal(hasSandboxDirective && !allowsSameOrigin, true, `expected sandbox CSP without allow-same-origin, got: ${csp}`);
+    assert.equal(stageRes.headers.get('x-content-type-options'), 'nosniff');
 
     const audited = await executeVisualBrowserTool(manager, {
       sessionId: 's_test_vb',
