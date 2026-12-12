@@ -27,7 +27,7 @@ import { connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, com
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
-import { createVisualBrowserManager } from './visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
@@ -1262,13 +1262,7 @@ async function api(req, res, path, method, url) {
       const page = visualBrowser.getStagePage(stageMatch[1]);
       if (!page) return error(res, 404, 'No staged preview page.');
       const htmlBuf = Buffer.from(page.html, 'utf8');
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'content-length': htmlBuf.byteLength,
-        'cache-control': 'no-store',
-        'cross-origin-opener-policy': 'same-origin',
-        'referrer-policy': 'no-referrer',
-      });
+      res.writeHead(200, stageResponseHeaders(htmlBuf.byteLength));
       res.end(htmlBuf);
       return undefined;
     }
