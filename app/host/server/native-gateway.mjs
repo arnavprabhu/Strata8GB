@@ -8,8 +8,64 @@ export function unknownModelMessage(error,asked,control){
  if(ids.length<2||typeof asked!=='string'||!asked||error.message!=='Choose a loaded model ID.')return error.message;
  return `The model "${asked.slice(0,80)}" is not loaded. Loaded models: ${ids.join(', ')}. Use one of these names as "model".`;
 }
+const LOOPBACK_ADDR=/^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3})$/;
+export const LOCAL_IMAGE_REFUSED='local image file paths are not allowed: send a data: or http(s):// image URL';
+function isForeignOrigin(origin){
+ if(origin===undefined)return false;
+ try{return !['localhost','127.0.0.1','[::1]'].includes(new URL(String(origin)).hostname);}catch{return true;}
+}
+function isRemoteRequest(req,via){
+ if(via==='share'||via==='tunnel')return true;
+ if(isForeignOrigin(req?.headers?.origin))return true;
+ const addr=req?.socket?.remoteAddress;
+ if(typeof addr==='string'&&addr&&!LOOPBACK_ADDR.test(addr))return true;
+ return false;
+}
+function hasDisallowedImageSource(body){
+ if(!body||typeof body!=='object')return false;
+ const allowed=src=>typeof src==='string'&&/^(?:data:|https?:\/\/)/.test(src);
+ const checkParts=parts=>{
+  if(!Array.isArray(parts))return false;
+  for(const part of parts){
+   if(!part||typeof part!=='object')continue;
+   if(part.type==='image_url'||part.type==='input_image'){
+    const u=typeof part.image_url==='string'?part.image_url:part.image_url?.url;
+    if(!allowed(u))return true;
+   }else if(part.type==='image'){
+    const src=part.source;
+    if(src&&typeof src==='object'){
+     if(src.type!=='base64'&&!allowed(src.url??src.path??''))return true;
+    }else if(typeof src==='string'){
+     if(!allowed(src))return true;
+    }else if(part.image_url!==undefined){
+     const u=typeof part.image_url==='string'?part.image_url:part.image_url?.url;
+     if(!allowed(u))return true;
+    }else return true;
+   }else if(part.type==='tool_result'&&Array.isArray(part.content)){
+    if(checkParts(part.content))return true;
+   }
+  }
+  return false;
+ };
+ if(checkParts(body.system))return true;
+ for(const list of [body.messages,body.input]){
+  if(!Array.isArray(list))continue;
+  for(const item of list){
+   if(!item||typeof item!=='object')continue;
+   if(checkParts(item.content)||checkParts(item.output))return true;
+  }
+ }
+ return false;
+}
 /* #5661: mcpAllowed(model) says whether this request may use the model's MCP tools (serving.mjs mcpToolsAllowed); without it they stay off. */
-export async function nativeGateway({req,res,path,body,control,serving,fetcher=fetch,mcpAllowed=()=>false}){
+export async function nativeGateway({req,res,path,body,control,serving,fetcher=fetch,mcpAllowed=()=>false,via=req?._strataVia??'app'}){
+ const remote=isRemoteRequest(req,via);
+ if(remote&&hasDisallowedImageSource(body)){
+  res.writeHead(400,{'content-type':'application/json'});
+  const payload=path==='/v1/messages'?{type:'error',error:{type:'invalid_request_error',message:LOCAL_IMAGE_REFUSED}}:{error:{message:LOCAL_IMAGE_REFUSED,type:'invalid_request_error',param:path==='/v1/responses'?'input':null,code:null}};
+  res.end(JSON.stringify(payload));
+  return;
+ }
  let instance;try{instance=control.resolveInstance(body.model);}catch(e){/* #5312: an Anthropic client sends a model name of its own (Claude Desktop: claude-5-5-sonnet) and cannot change it: with exactly one model loaded the route answers with it.
    FIX-APP A4 (0.2.16 test round): the same for chat completions and responses, as `strata serve` has always done ("Other names are still served"): an app that sends "gpt-4o" or "x" to the one
    loaded model got HTTP 400 here but works against the Terminal's server. With two or more loaded, an unknown name stays a 400, and it names the loaded IDs. */
@@ -29,7 +85,10 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
  let tokensIn=null,tokensOut=null,tps=null,promptTps=null;
  const observe=value=>{/* Anthropic's stream carries the prompt count in message_start (message.usage) and only the output count in message_delta (usage): both are read (#4678). */for(const usage of [value.message?.usage,value.usage??value.response?.usage])if(usage){tokensIn=usage.prompt_tokens??usage.input_tokens??tokensIn;tokensOut=usage.completion_tokens??usage.output_tokens??tokensOut;}if(value.timings){tps=value.timings.predicted_per_second??tps;promptTps=value.timings.prompt_per_second??promptTps;}};
  try{
-  const response=await fetcher(`http://127.0.0.1:${instance.port}${path}`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:abort.signal,body:JSON.stringify({...body,model:instance.apiModelId,strata_mcp:body.strata_mcp===true&&mcpAllowed(instance.apiModelId)===true})});
+  const headers={'content-type':'application/json',authorization:`Bearer ${instance.key}`};
+  if(typeof req?.headers?.origin==='string')headers.origin=req.headers.origin;
+  if(remote)headers['x-strata-remote']='1';
+  const response=await fetcher(`http://127.0.0.1:${instance.port}${path}`,{method:'POST',headers,signal:abort.signal,body:JSON.stringify({...body,model:instance.apiModelId,strata_mcp:body.strata_mcp===true&&mcpAllowed(instance.apiModelId)===true})});
   if(!response.ok){const content=await response.text();serving.finish(entry.id,{durationMs:Date.now()-started,error:`Engine returned ${response.status}`});res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json'});res.end(content);return;}
   serving.mark(entry.id,{state:'generating'});
   res.writeHead(response.status,{'content-type':response.headers.get('content-type')??'application/json','cache-control':'no-cache','x-strata-request-id':entry.id,'x-accel-buffering':'no'});

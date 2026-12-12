@@ -533,11 +533,11 @@ class OverHttp(Server):
             with self.subTest(src=src):
                 code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
                 self.assertEqual(code, 400, r)
-                self.assertIn("another origin", r["error"]["message"])
+                self.assertIn("local image file paths are not allowed", r["error"]["message"])
         # data: and http(s) are the page's own to send: not refused by this check (no vision here, so a 400 of another kind)
         for src in ("data:image/png;base64,iVBORw0KGgo=", "https://example.com/x.png"):
             code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
-            self.assertNotIn("another origin", json.dumps(r))
+            self.assertNotIn("local image file paths are not allowed", json.dumps(r))
 
     def test_json_schema_text_format(self):
         self.engine.scripts = [self.tok.encode("</think>\n\n{\"n\": 3}<|im_end|>", parse_special=True)]

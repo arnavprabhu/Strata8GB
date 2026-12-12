@@ -421,5 +421,117 @@ class NoApiKey(unittest.TestCase):
         self.assertIn("public internet", open_server_warning(8080, public=True))
 
 
+class LocalImagePaths(unittest.TestCase):
+    """Local filesystem image paths are refused by default across /v1/chat/completions, /v1/messages and /v1/responses,
+    with identical generic 400 errors for existing, unreadable and missing paths."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.canary_png = self.tmp / "canary.png"
+        self.canary_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.canary_txt = self.tmp / "canary.txt"
+        self.canary_txt.write_text("not an image", encoding="utf-8")
+        self.missing_png = self.tmp / "missing.png"
+
+        class FakeVision:
+            def __init__(self, d):
+                self.dir = Path(d)
+                self.seen = []
+
+            def encode(self, source):
+                self.seen.append(source)
+                p = self.dir / "img.sve"
+                p.write_bytes(b"rows")
+                return p, 1
+
+        self.vision = FakeVision(self.tmp)
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "</think>\n\nok", max_context=4096), tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=self.vision)
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self._tmp.cleanup()
+
+    def post(self, path, body, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = {"Content-Type": "application/json", **(headers or {})}
+        try:
+            c.request("POST", path, body=json.dumps(body).encode(), headers=h)
+            r = c.getresponse()
+            raw = r.read()
+            return r.status, json.loads(raw)
+        finally:
+            c.close()
+
+    def payload(self, path, src):
+        if path == "/v1/chat/completions":
+            return {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe"}, {"type": "image_url", "image_url": {"url": src}}]}]}
+        if path == "/v1/messages":
+            return {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe"}, {"type": "image", "source": {"type": "url", "url": src}}]}]}
+        return {"model": "m", "input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "describe"}, {"type": "input_image", "image_url": src}]}]}
+
+    def test_local_paths_and_file_urls_rejected_without_origin_by_default(self):
+        from serve.server import LOCAL_IMAGE_REFUSED
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            for src in (str(self.canary_png), "file://" + str(self.canary_png)):
+                with self.subTest(path=path, src=src):
+                    status, body = self.post(path, self.payload(path, src))
+                    self.assertEqual(status, 400, body)
+                    self.assertEqual(body["error"]["message"], LOCAL_IMAGE_REFUSED)
+        self.assertEqual(self.vision.seen, [])
+
+    def test_existing_non_image_and_missing_paths_produce_identical_400(self):
+        def strip_req_id(d):
+            return {k: v for k, v in d.items() if k != "request_id"}
+
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            with self.subTest(path=path):
+                st_txt, body_txt = self.post(path, self.payload(path, str(self.canary_txt)))
+                st_png, body_png = self.post(path, self.payload(path, str(self.canary_png)))
+                st_miss, body_miss = self.post(path, self.payload(path, str(self.missing_png)))
+                self.assertEqual((st_txt, st_png, st_miss), (400, 400, 400))
+                self.assertEqual(strip_req_id(body_txt), strip_req_id(body_miss))
+                self.assertEqual(strip_req_id(body_png), strip_req_id(body_miss))
+
+    def test_data_url_and_valid_tool_media_pass_while_malformed_tool_media_fails(self):
+        data_url = "data:image/png;base64,iVBORw0KGgo="
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", data_url))
+        self.assertEqual(st, 200, body)
+
+        valid_ref = "strata-tool-media:" + ("a" * 64) + ".png"
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", valid_ref))
+        self.assertEqual(st, 200, body)
+
+        bad_ref = "strata-tool-media:../../etc/passwd"
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", bad_ref))
+        self.assertEqual(st, 400, body)
+
+    def test_opt_in_allow_local_images_requires_direct_loopback_without_foreign_origin_or_proxy_headers(self):
+        self.svc.allow_local_images = True
+        self.svc.cors_origins = ["*"]
+        # Direct loopback without Origin succeeds
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", str(self.canary_png)))
+        self.assertEqual(st, 200, body)
+        # Foreign Origin still rejected
+        st, body = self.post("/v1/chat/completions", self.payload("/v1/chat/completions", str(self.canary_png)),
+                             {"Origin": "https://untrusted.example"})
+        self.assertEqual(st, 400, body)
+        # Proxy / remote forwarding headers still rejected
+        for hdr in ({"X-Strata-Remote": "1"}, {"X-Forwarded-For": "203.0.113.5"}, {"CF-Ray": "abc123"}):
+            with self.subTest(hdr=hdr):
+                st, body = self.post("/v1/chat/completions",
+                                     self.payload("/v1/chat/completions", str(self.canary_png)), hdr)
+                self.assertEqual(st, 400, body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import ipaddress
 import codecs
 import json
 import math
@@ -3314,6 +3315,19 @@ class StrataEngine:
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+LOCAL_IMAGE_REFUSED = "local image file paths are not allowed: send a data: or http(s):// image URL"
+TOOL_MEDIA_RE = re.compile(r"^strata-tool-media:[0-9a-f]{64}\.(?:png|jpg|webp)$")
+_PROXY_FORWARD_HEADERS = (
+    "X-Strata-Remote",
+    "Forwarded",
+    "X-Forwarded-For",
+    "X-Forwarded-Host",
+    "X-Forwarded-Proto",
+    "CF-Connecting-IP",
+    "CF-Ray",
+    "True-Client-IP",
+    "X-Real-IP",
+)
 
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
@@ -3674,9 +3688,9 @@ class Vision:
         if path and os.path.isfile(path):
             try:
                 return Path(path).read_bytes()
-            except OSError as e:
-                raise ValueError(f"the image could not be read from {path} ({e})") from None
-        raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+            except OSError:
+                raise ValueError(LOCAL_IMAGE_REFUSED) from None
+        raise ValueError(LOCAL_IMAGE_REFUSED)
 
     @staticmethod
     def download(url: str) -> bytes:
@@ -4636,6 +4650,9 @@ class Service:
         # #321: origins that count as Strata's own page for /settings and MCP tools, e.g. the web app reached through a
         # reverse proxy or tunnel whose Host differs ("https://strata.example.com"); never a wildcard
         self.trusted_origins: list[str] = []
+        # Opt-in (--allow-local-images / "allow_local_images": true): allow direct loopback requests without a
+        # foreign Origin or proxy forwarding headers to pass local filesystem image paths. Off by default.
+        self.allow_local_images: bool = False
         # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $STRATA_ALLOWED_HOSTS;
         # "*" = any), and every name it answers to, which serve() works out from the address it listens on
         self.allowed_hosts: list[str] = []
@@ -8734,17 +8751,41 @@ def make_handler(svc: Service):
             return bool(origin) and origin.split("://", 1)[-1] != self.headers.get("Host", "") and \
                 origin not in svc.trusted_origins
 
+        def _is_loopback_client(self) -> bool:
+            addr = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
+            try:
+                ip = ipaddress.ip_address(addr.split("%", 1)[0])
+            except ValueError:
+                return False
+            if getattr(ip, "ipv4_mapped", None) is not None:
+                ip = ip.ipv4_mapped
+            return ip.is_loopback
+
+        def _has_proxy_header(self) -> bool:
+            return any(self.headers.get(h) is not None for h in _PROXY_FORWARD_HEADERS)
+
         def _no_local_images(self, messages):
-            """A web page of another origin must not have a file on this computer read as an image.  Without an
-            api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
-            in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
-            and http(s) images are the page's own to send; files come from Strata's own page, a trusted origin or a
-            client that is no browser.  ValueError (a 400)."""
-            if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
-                                              for src in images_of(messages)):
-                raise ValueError("a web page of another origin cannot have a file on this computer read as an "
-                                 "image: send it as a data: URL (or add the page's origin to the config's "
-                                 "trusted_origins)")
+            """Local filesystem image paths are refused by default so remote and cross-origin callers cannot read
+            host files or probe path existence.  data: URLs, http(s):// URLs, and valid strata-tool-media: cache
+            references are always allowed.  Local file paths are accepted only when allow_local_images is explicitly
+            enabled and the request is a direct loopback request with no foreign Origin and no proxy forwarding
+            header.  ValueError (a 400)."""
+            sources = images_of(messages)
+            if not sources:
+                return
+            allow_local = (bool(getattr(svc, "allow_local_images", False))
+                           and self._is_loopback_client()
+                           and not self._foreign_origin()
+                           and not self._has_proxy_header())
+            for src in sources:
+                if isinstance(src, str) and src.startswith("strata-tool-media:"):
+                    if not TOOL_MEDIA_RE.fullmatch(src):
+                        raise ValueError("invalid tool image reference")
+                    continue
+                if isinstance(src, str) and src.startswith(("data:", "http://", "https://")):
+                    continue
+                if not allow_local:
+                    raise ValueError(LOCAL_IMAGE_REFUSED)
 
         def _settings(self):
             # They change what every client gets, so only the app's own page may set them
@@ -9974,6 +10015,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="looped adapter (opt-in): automatically run non-thinking requests (enable_thinking=false) with "
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
+    ap.add_argument("--allow-local-images", action="store_true",
+                    help="opt in to reading local image file paths on direct loopback requests without a foreign "
+                         "Origin or proxy headers (also \"allow_local_images\": true in the config; off by default)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10380,6 +10424,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
+    svc.allow_local_images = a.allow_local_images or cfg.get("allow_local_images") is True
     try:
         svc.allowed_hosts = allowed_hosts_of(cfg.get("allowed_hosts"), os.environ.get("STRATA_ALLOWED_HOSTS", ""))
     except ValueError as e:

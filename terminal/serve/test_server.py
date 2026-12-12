@@ -6578,8 +6578,12 @@ class ImageSources(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "x.png"
             f.write_bytes(b"x")
-            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")),                     self.assertRaisesRegex(ValueError, "could not be read from"):
-                Vision.load(str(f))
+            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+                with self.assertRaises(ValueError) as e_unreadable:
+                    Vision.load(str(f))
+            with self.assertRaises(ValueError) as e_missing:
+                Vision.load(str(Path(d) / "missing.png"))
+            self.assertEqual(str(e_unreadable.exception), str(e_missing.exception))
 
     def test_a_url_is_read_up_to_the_cap(self):
         import http.server
@@ -6677,12 +6681,16 @@ class ImageSources(unittest.TestCase):
                         with self.subTest(path=path, src=src):
                             status, b = post(path, src, page)
                             self.assertEqual(status, 400, b)
-                            self.assertIn("another origin", b["error"]["message"])
+                            self.assertIn("local image file paths are not allowed", b["error"]["message"])
+                # by default, even direct requests without Origin cannot read local image paths
+                status, b = post("/v1/chat/completions", f, {"Content-Type": "application/json"})
+                self.assertEqual(status, 400, b)
                 self.assertEqual(vision.got, [])                    # nothing was read
                 svc.trusted_origins = ["https://app.example"]
+                svc.allow_local_images = True
                 data = "data:image/png;base64,iVBORw0KGgo="
                 for src, headers in ((data, page),                  # the page's own picture
-                                     (f, {"Content-Type": "application/json"}),           # curl, SDKs, agents
+                                     (f, {"Content-Type": "application/json"}),           # opt-in local loopback
                                      (f, {"Content-Type": "application/json", "Origin": "http://" + host}),
                                      (f, {"Content-Type": "application/json", "Origin": "https://app.example"})):
                     with self.subTest(src=src[:20], headers=headers):
