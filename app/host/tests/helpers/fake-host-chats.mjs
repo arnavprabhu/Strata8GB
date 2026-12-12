@@ -13,8 +13,9 @@ export function storeTransport(store, TransportError, state = { offline: false }
     list: () => guard(async () => store.list()),
     get: (id) => guard(async () => { const text = await store.read(id); if (text === null) return null; const d = JSON.parse(text); return { rev: d.rev, session: d.session }; }),
     put: (id, text, baseRev) => guard(() => store.save(id, text, { baseRev })),
-    remove: (id) => guard(async () => { await store.remove(id); }),
+    remove: (id, baseRev = null) => guard(async () => { await store.remove(id, { baseRev }); }),
     importMany: (sessions) => guard(() => store.importMany(sessions)),
+    search: (q, signal) => guard(() => store.search(q, { signal })),
   };
 }
 
@@ -34,10 +35,19 @@ export function installFakeHostFetch(store, { events = [] } = {}) {
     const id = m[1] ? decodeURIComponent(m[1]) : null;
     try {
       if (!id && method === 'GET') return reply(200, store.list());
+      if (id === 'search' && method === 'GET') {
+        const q = new URL(path, 'http://localhost').searchParams.get('q') ?? '';
+        return reply(200, await store.search(q, { signal: init.signal }));
+      }
       if (id === 'import' && method === 'POST') { const r = await store.importMany(JSON.parse(init.body).sessions); return reply(200, r); }
       if (id && method === 'GET') { const t = await store.read(id); return t === null ? reply(404, { error: 'No such chat.', code: 'not-found' }) : reply(200, t); }
       if (id && method === 'PUT') { const base = headers['x-strata-base-rev']; const r = await store.save(id, init.body, { baseRev: base !== undefined ? Number(base) : null }); events.push({ id, rev: r.rev, from: headers['x-strata-window'] }); return reply(200, r); }
-      if (id && method === 'DELETE') { const r = await store.remove(id); events.push({ id, deleted: true, from: headers['x-strata-window'] }); return reply(200, r); }
+      if (id && method === 'DELETE') {
+        const base = headers['x-strata-base-rev'];
+        const r = await store.remove(id, { baseRev: base !== undefined ? Number(base) : null });
+        events.push({ id, deleted: true, from: headers['x-strata-window'] });
+        return reply(200, r);
+      }
     } catch (e) { const f = e instanceof ChatStoreError ? e : storeFailure(e); return reply(f.status, { error: f.message, code: f.code }); }
     return reply(405, { error: 'Method not allowed.' });
   };

@@ -36,18 +36,25 @@ namespace strata::core {
 
 enum class MemorySource { meminfo, cgroup, flag };
 
+enum class HostMemoryPolicy { Guard, Startup };
+
 const char* memory_source_name(MemorySource source);
 
 /// One sample.  `available` is the smallest term; `source`, `limit` and `current` describe the term that was the
 /// smallest (meminfo: MemTotal and MemTotal - MemAvailable; cgroup: that group's limit and memory.current; flag: the
 /// operator's cap and the usage it was measured against).  `mem_available` is MemAvailable by itself (0 if unknown).
+/// `commit` is the available Windows commit capacity (~0 when not reported); `cgroup_limit` is the tightest finite
+/// hard cgroup or operator memory limit (~0 when none); `why` carries a static diagnostic reason when sampling fails.
 struct HostMemoryReading {
     uint64_t available = 0;
     MemorySource source = MemorySource::meminfo;
     uint64_t limit = 0;
-    uint64_t current = 0;        ///< memory.current (meminfo: MemTotal - MemAvailable), before the credit
-    uint64_t credit = 0;         ///< the clean inactive file cache counted as reclaimable (0 for meminfo)
+    uint64_t current = 0;                  ///< memory.current (meminfo: MemTotal - MemAvailable), before the credit
+    uint64_t credit = 0;                   ///< the clean file cache counted as reclaimable (0 for meminfo)
     uint64_t mem_available = 0;
+    uint64_t commit = ~uint64_t{0};        ///< available Windows commit capacity; ~0 when not reported
+    uint64_t cgroup_limit = ~uint64_t{0};  ///< tightest finite hard cgroup/operator limit; ~0 when none
+    const char* why = nullptr;             ///< when sampling fails: static text naming what could not be read
 };
 
 /// The files the sampler reads; the defaults are the real ones (tests point them at a fixture directory).
@@ -116,6 +123,13 @@ ArenaCgroupRoom arena_cgroup_room_v1(uint64_t limit, uint64_t usage, const std::
 /// The operator's cap in bytes for the container/cgroup this engine runs in (0 = none).  Set once at start.
 void set_memory_limit_bytes(uint64_t bytes);
 uint64_t memory_limit_bytes();
+
+/// Linux: reads `paths`.  `explicit_limit` 0 = no operator cap.  Returns false and sets `out.why` on failure.
+bool sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit, HostMemoryReading& out,
+                        HostMemoryPolicy policy = HostMemoryPolicy::Guard);
+
+/// The real files (Windows: GlobalMemoryStatusEx, macOS: host_statistics64) and the cap set by set_memory_limit_bytes().
+bool sample_host_memory(HostMemoryReading& out, HostMemoryPolicy policy = HostMemoryPolicy::Guard);
 
 /// Linux: reads `paths`.  `explicit_limit` 0 = no operator cap.  nullopt when the RAM cannot be determined.
 std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& paths, uint64_t explicit_limit);
