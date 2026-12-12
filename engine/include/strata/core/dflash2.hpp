@@ -84,6 +84,8 @@ public:
     /// fills them (and waits for the copy) before the next catch_up.
     float* defer_rows(int64_t pos0, int n, std::string& err);
     bool has_deferred() const { return dpend_hi_ > dpend_lo_; }
+    bool has_mapped_deferred() const { return dpend_dev_ != nullptr; }
+    bool has_ctx_batch() const { return ctx_batch_ != nullptr; }
     int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
     const float* deferred_row(int64_t pos) const { return dpend_ + (size_t) (pos % kRing2048) * (size_t) (taps_.size() * (size_t) N_); }
@@ -198,6 +200,7 @@ private:
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
+    float* dpend_dev_ = nullptr;    ///< device alias of dpend_ (mapped pinned host memory), null if mapping unavailable
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
