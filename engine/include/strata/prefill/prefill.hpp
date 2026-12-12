@@ -337,9 +337,15 @@ public:
     /// BW-H: a layer split (before arm_cpu_share): arms the default share with the link rule when `floor_ms` (the stages' stream floors summed, share_rules.hpp link_rule_floor) raises the limit above 3,072;
     /// STRATA_PREFILL_CPU_SHARE_AUTO=0 or an explicit STRATA_PREFILL_CPU_SHARE leave it as it was.  `all_cc120`: every stage's card is compute capability 12.0 (the class measured; =1 asks for any).
     static bool arm_cpu_share_split(bool applies, double floor_ms, int pool_workers, bool all_cc120);
-    /// Disarms a default-armed CPU share when the post-complement host-memory check refuses it (an explicit
-    /// STRATA_PREFILL_CPU_SHARE set by the user is kept).
+    /// Disarms a default-armed or explicit `STRATA_PREFILL_CPU_SHARE=auto` CPU share when the host-memory gate refuses it
+    /// (an explicit numeric `STRATA_PREFILL_CPU_SHARE` in `(0, 1]` is kept armed).
     static void disarm_default_cpu_share();
+    /// Active staged-chunk token limit (`cpu_share_max()`), expert token width (`cpu_share_nt()`), per-layer row cap
+    /// (`share_rows_max()`), and armed status (`cpu_share_on()`) for CPU prefill sharing.
+    static int64_t cpu_share_max_tokens();
+    static int cpu_share_expert_width();
+    static int64_t cpu_share_rows_max();
+    static bool cpu_share_on();
     /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
     /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
     static void set_share_blocked(bool blocked);

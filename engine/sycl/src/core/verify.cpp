@@ -569,56 +569,19 @@ void Verifier::diag(std::FILE* f) const {
     trace_dump(f);   // #649: STRATA_VERIFY_TRACE=1 only
 }
 
-Verifier::~Verifier() try {
-    // SYCL port: at process exit the Level Zero context can already be gone (serve mode's end), and a destructor
-    // that throws aborts the process (exit 139); the waits and frees below are best-effort then.
+Verifier::~Verifier() {
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     for (auto& slot : g_live) {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
-    if (cs_) cs_->wait();
-    if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
-    if (sh_cs_) sh_cs_->wait();
-    for (auto& e : exec_)
-        if (e) delete (e);
-    for (auto& e : exec_nr_)
-        if (e) delete (e);
-    for (auto& v : seg_)
-        for (auto* e : v)
-            if (e) delete e;
-    if (commit_exec_) delete (commit_exec_);
+    owned_.cs.sync();
+    owned_.sh_cs.sync();
+    owned_.copy.sync();
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
     routing_audits.erase(this);
 #endif
-    if (expert_usage_counts_d_) sycl::free(expert_usage_counts_d_, *cs_);
-    for (auto& kv : exec_bm_)
-        if (kv.second) delete (kv.second);
-    for (auto& kv : commit_bm_)
-        if (kv.second) delete (kv.second);
-    if (arena_b_) sycl::free(arena_b_, dpct::get_in_order_queue());
-    if (h_commitb_) sycl::free(h_commitb_, dpct::get_in_order_queue());
-    if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
-    // (a verifier whose init stopped before it made its own queues still holds the process's default queue in all three (cs_, sh_cs_, copy_): that one is never ours to destroy -
-    // destroying it took the next verifier's wait down with a SIGSEGV in urQueueFinish when a start was refused for lack of VRAM)
-    if (cs_ && cs_ != ext_stream_ && cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(
-        cs_); // set_stream: the stage's stream, shared, not ours
-    if (sh_cs_ && sh_cs_ != cs_ && sh_cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(sh_cs_);
-    if (copy_) { copy_->wait(); if (copy_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(copy_); }   // (the default one when init never made the copy stream)
-    if (commit_done_) dpct::destroy_event(commit_done_);
-    if (ev_done_) dpct::destroy_event(ev_done_);
-    if (ev_commit_) dpct::destroy_event(ev_commit_);
-    if (prof_pin_) sycl::free(prof_pin_, dpct::get_in_order_queue());
-    if (ev_fork_) dpct::destroy_event(ev_fork_);
-    if (ev_join_) dpct::destroy_event(ev_join_);
-    if (tap_dev_) sycl::free(tap_dev_, dpct::get_in_order_queue());
-    if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_};
-    for (void* h : hosts)
-        if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
-} catch (...) {
 }
 
 
@@ -706,6 +669,23 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_wrec_, (void**) &m_wrec_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    dpct::queue_ptr def_q = &dpct::get_in_order_queue();
+    owned_.h_tok.adopt(h_tok_, device_, def_q);
+    owned_.h_step.adopt(h_step_, device_, def_q);
+    owned_.h_pos.adopt(h_pos_, device_, def_q);
+    owned_.h_commit.adopt(h_commit_, device_, def_q);
+    owned_.h_ple.adopt(h_ple_, device_, def_q);
+    owned_.h_out.adopt(h_out_, device_, def_q);
+    owned_.h_x.adopt(h_x_, device_, def_q);
+    owned_.h_ids.adopt(h_ids_, device_, def_q);
+    owned_.h_w.adopt(h_w_, device_, def_q);
+    owned_.h_seq.adopt(h_seq_, device_, def_q);
+    owned_.h_flag.adopt(h_flag_, device_, def_q);
+    owned_.h_flagA.adopt(h_flagA_, device_, def_q);
+    owned_.h_flagB.adopt(h_flagB_, device_, def_q);
+    owned_.h_plan_err.adopt(h_plan_err_, device_, def_q);
+    owned_.h_wrec.adopt(h_wrec_, device_, def_q);
+    owned_.h_ymiss.adopt(h_ymiss_, device_, def_q);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // DFlash2 taps (set_taps): off, and nothing is allocated or recorded, otherwise
     if (!tap_req_.empty() && lb_ == 0 && le_ == g.n_layers) {
@@ -718,6 +698,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
             err = "verify: the DFlash2 tap buffers could not be allocated";
             return false;
         }
+        owned_.tap_dev.adopt(tap_dev_, device_, def_q);
         tap_on_ = true;
     }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
@@ -730,6 +711,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
             err = "verify: mapped plan allocation failed";
             return false;
         }
+        owned_.h_plan.adopt(h_plan_, device_, def_q);
         sink_.counts = h_plan_;
         sink_.start = h_plan_ + 4;
         sink_.dst = sink_.start + cap + 1;
@@ -793,16 +775,20 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     Bump count;
     carve(count);
     if (DPCT_CHECK_ERROR(arena_ = (void *)strata::malloc_device_guarded(
-                             count.used, dpct::get_in_order_queue())) != 0) {
+                             count.used, dpct::get_in_order_queue())) != 0 ||
+        arena_ == nullptr) {
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
+    adopt_guarded(owned_.arena, arena_, device_, def_q);
     strata::big_fill_zero(dpct::get_in_order_queue(), arena_, count.used);
     if (g_trace && trace_h_ == nullptr) {   // #649: the breadcrumbs, mapped so they read while the GPU hangs
         trace_n_ = (size_t) (g.n_layers + 1) * kProfPer * 2;
         if (!mapped(trace_n_ * 8, (void**) &trace_h_, (void**) &trace_m_)) {
             trace_h_ = trace_m_ = nullptr;
             trace_n_ = 0;
+        } else {
+            owned_.trace_h.adopt(trace_h_, device_, def_q);
         }
 #if defined(STRATA_USE_HIP)
         std::fprintf(stderr, "strata verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
@@ -822,9 +808,11 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         functionality is redundant in SYCL.
         */
         if (DPCT_CHECK_ERROR(prof_ = (unsigned long long *)sycl::malloc_device(
-                                 np * 8, dpct::get_in_order_queue())) != 0) {
+                                 np * 8, dpct::get_in_order_queue())) != 0 ||
+            prof_ == nullptr) {
             prof_on_ = false; prof_ = nullptr;
         } else {
+            owned_.prof.adopt(prof_, device_, def_q);
             dpct::get_in_order_queue().memset(prof_, 0, np * 8).wait();
             prof_h_.assign(np, 0);
         }
@@ -853,30 +841,33 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     options.
     */
     if (DPCT_CHECK_ERROR(
-            copy_ = dpct::get_current_device().create_queue(true)) != 0) {
+            copy_ = dpct::get_current_device().create_queue(true)) != 0 ||
+        copy_ == nullptr) {
         err = "verify: copy stream create failed";
         return false;
     }
-    if (ext_stream_ != nullptr) cs_ =
-        ext_stream_; // set_stream (pipelined windows): the stage's shared
-                     // stream
+    owned_.copy.adopt(copy_, device_);
+    if (ext_stream_ != nullptr) {
+        cs_ = ext_stream_; // set_stream (pipelined windows): the stage's shared stream
+        owned_.cs.borrow(cs_, device_);
+    } else if (DPCT_CHECK_ERROR(
+                 cs_ = dpct::get_current_device().create_queue(true)) != 0) {
+        cs_ = nullptr;
+    } else {
+        owned_.cs.adopt(cs_, device_);
+    }
     /*
     DPCT1025: The SYCL queue is created ignoring the flag and priority
     options.
     */
-    else if (DPCT_CHECK_ERROR(
-                 cs_ = dpct::get_current_device().create_queue(true)) != 0)
-        cs_ = &dpct::get_in_order_queue();
-    /*
-    DPCT1025: The SYCL queue is created ignoring the flag and priority
-    options.
-    */
-    if (cs_ == &dpct::get_in_order_queue() ||
+    if (cs_ == nullptr ||
         DPCT_CHECK_ERROR(
-            sh_cs_ = dpct::get_current_device().create_queue(true)) != 0) {
+            sh_cs_ = dpct::get_current_device().create_queue(true)) != 0 ||
+        sh_cs_ == nullptr) {
         err = "verify: stream create failed";
         return false;
     }
+    owned_.sh_cs.adopt(sh_cs_, device_);
     if (std::getenv("STRATA_VERIFY_DEBUG") != nullptr) {
         // SYCL: a queue belongs to one context, so ev_fork_/ev_join_ (recorded on cs_) can only be waited on by
         // sh_cs_ when the two streams are the same card.  Print both, and whether the streams are the shared ones.
@@ -892,9 +883,15 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     if (DPCT_CHECK_ERROR(commit_done_ = new sycl::event()) != 0 ||
         DPCT_CHECK_ERROR(ev_fork_ = new sycl::event()) != 0 ||
         DPCT_CHECK_ERROR(ev_join_ = new sycl::event()) != 0) {
+        owned_.commit_done.adopt(commit_done_, device_);
+        owned_.ev_fork.adopt(ev_fork_, device_);
+        owned_.ev_join.adopt(ev_join_, device_);
         err = "verify: event create failed";
         return false;
     }
+    owned_.commit_done.adopt(commit_done_, device_);
+    owned_.ev_fork.adopt(ev_fork_, device_);
+    owned_.ev_join.adopt(ev_join_, device_);
     // Check whether 100% of experts across [lb_, le_) are resident in this stage's VRAM cache.
     // When true, every layer plans on device and writes directly into parts_ without any CPU doorbells,
     // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
@@ -937,6 +934,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         if (DPCT_CHECK_ERROR(qcnt_ = sycl::malloc_device<unsigned int>(
                                  (size_t)(g.n_embd / 32),
                                  dpct::get_in_order_queue())) != 0 ||
+            qcnt_ == nullptr ||
             DPCT_CHECK_ERROR(
                 dpct::get_in_order_queue()
                     .memset(qcnt_, 0,
@@ -946,23 +944,33 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
             DPCT1026: The call to cudaGetLastError was removed because this
             functionality is redundant in SYCL.
             */
-            if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
+            owned_.qcnt.adopt(qcnt_, device_, def_q);
+            owned_.qcnt.reset();
             qcnt_ = nullptr;
+        } else {
+            owned_.qcnt.adopt(qcnt_, device_, def_q);
         }
     }
     if (all_resident_ || device_plan_) {
         bool ok2 = true;
-        if (device_plan_)
+        if (device_plan_) {
             ok2 = DPCT_CHECK_ERROR(skip_ = (uint32_t *)sycl::malloc_device(
                                        64, dpct::get_in_order_queue())) == 0 &&
+                  skip_ != nullptr;
+            owned_.skip.adopt(skip_, device_, def_q);
+            ok2 = ok2 &&
                   DPCT_CHECK_ERROR(
                       dpct::get_in_order_queue().memset(skip_, 0, 64).wait()) ==
                       0;
+        }
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = DPCT_CHECK_ERROR(
                       slot_off_d_ = sycl::malloc_device<unsigned long long>(
                           (size_t)hits.n_slots, dpct::get_in_order_queue())) ==
                       0 &&
+                  slot_off_d_ != nullptr;
+            owned_.slot_off_d.adopt(slot_off_d_, device_, def_q);
+            ok2 = ok2 &&
                   DPCT_CHECK_ERROR(dpct::get_in_order_queue()
                                        .memcpy(slot_off_d_, hits.slot_off,
                                                (size_t)hits.n_slots *
@@ -981,6 +989,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
         expert_usage_counts_h_.assign((size_t)g.n_layers * (size_t)g.n_expert, 0);
         expert_usage_counts_d_ = sycl::malloc_device<uint32_t>(expert_usage_counts_h_.size(), *cs_);
         if (!expert_usage_counts_d_) throw std::bad_alloc();
+        owned_.expert_usage_counts_d.adopt(expert_usage_counts_d_, device_, cs_);
         cs_->memset(expert_usage_counts_d_, 0, expert_usage_counts_h_.size() * sizeof(uint32_t)).wait_and_throw();
     }
 #ifdef STRATA_SYCL_WORKLOAD_TRACE
@@ -991,7 +1000,9 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
 #endif
     if (std::getenv("STRATA_VERIFY_DEBUG") != nullptr) {   // SYCL port: the per-layer residual ladder (token 0)
         dbgR_ = (float*) sycl::malloc_device((size_t) g.n_layers * g.n_embd * 4, dpct::get_in_order_queue());
+        owned_.dbgR.adopt(dbgR_, device_, def_q);
         dbgM_ = (float*) sycl::malloc_device((size_t) g.n_layers * g.n_embd * 4, dpct::get_in_order_queue());
+        owned_.dbgM.adopt(dbgM_, device_, def_q);
     }
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -2063,7 +2074,11 @@ bool Verifier::capture_segments(int T, std::string& err) try {
         dpct::experimental::command_graph_ptr gph = nullptr;
         dpct::experimental::end_recording(cs_, &gph);
         if (gph == nullptr) { err = "verify: segment capture produced no graph"; return false; }
-        seg_[T].push_back(new sx::command_graph<sx::graph_state::executable>(gph->finalize()));
+        auto* seg_exec = new sx::command_graph<sx::graph_state::executable>(gph->finalize());
+        GpuGraphExec seg_h;
+        seg_h.adopt(seg_exec, device_);
+        owned_.seg[T].push_back(std::move(seg_h));
+        seg_[T].push_back(seg_exec);
         delete gph;
         return true;
     };
@@ -2084,7 +2099,8 @@ bool Verifier::capture_segments(int T, std::string& err) try {
     step_hook2_ = nullptr;
     const bool closed = close_segment();
     if (!ok || !closed) {
-        for (auto* e : seg_[T]) delete e;
+        // seg_[T] entries are owned by owned_.seg[T] (adopted in close_segment): destroy them there once.
+        owned_.seg[T].clear();
         seg_[T].clear(); seg_at_[T].clear(); seg_kind_[T].clear();
         if (err.empty()) err = "verify: segment capture: " + rerr;
         return false;
@@ -2166,6 +2182,7 @@ bool Verifier::capture(int T, std::string &err) try {
             sycl::ext::oneapi::experimental::graph_state::executable>(
             graph->finalize()));
     delete (graph);
+    if (ie == 0) (ar_off_ ? owned_.exec_nr[T] : owned_.exec[T]).adopt(exec_t, device_);
     /*
     DPCT1000: Error handling if-stmt was detected but could not be rewritten.
     */
@@ -2291,6 +2308,7 @@ bool Verifier::capture_commit(std::string &err) try {
         return false;
     }
     delete (graph);
+    owned_.commit_exec.adopt(commit_exec_, device_);
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -3305,15 +3323,18 @@ bool Verifier::init_slots(const std::vector<SessionState *> &slots,
         err = "verify: the batch commit staging failed";
         return false;
     }
+    owned_.h_commitb.adopt(h_commitb_, device_, &dpct::get_in_order_queue());
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     if (DPCT_CHECK_ERROR(
             d = (void *)sycl::malloc_device(
                 a + (uint64_t)S * std::max<int64_t>(nQ, 1) * TS * 4,
-                dpct::get_in_order_queue())) != 0) {
+                dpct::get_in_order_queue())) != 0 ||
+        d == nullptr) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
     arena_b_ = d;
+    owned_.arena_b.adopt(arena_b_, device_, &dpct::get_in_order_queue());
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
@@ -3365,6 +3386,7 @@ bool Verifier::capture_batch(const int *rows, int S, int hbase,
             sycl::ext::oneapi::experimental::graph_state::executable>(
             graph->finalize()));
     delete (graph);
+    if (ie == 0) owned_.exec_bm[bkey(rows, S, hbase)].adopt(ex, device_);
     /*
     DPCT1009: SYCL reports errors using exceptions and does not use error
     codes. Please replace the "get_error_string_dummy(...)" with a real
@@ -3518,6 +3540,7 @@ bool Verifier::capture_commit_batch(const int *rows, int S, int hbase,
         return false;
     }
     delete (graph);
+    owned_.commit_bm[bkey(rows, S, hbase)].adopt(cex, device_);
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -3579,14 +3602,11 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
                 if (t < oldest) { oldest = t; old = it; }
             }
             const auto old_key = old->first;
-            if (old->second) delete (old->second);
+            owned_.exec_bm.erase(old_key);
             exec_bm_.erase(old);
             bm_used_.erase(old_key);
-            auto commit_old = commit_bm_.find(old_key);
-            if (commit_old != commit_bm_.end()) {
-                if (commit_old->second) delete (commit_old->second);
-                commit_bm_.erase(commit_old);
-            }
+            owned_.commit_bm.erase(old_key);
+            commit_bm_.erase(old_key);
         }
         bm_used_[key] = ++bm_tick_;
     }
@@ -3922,8 +3942,9 @@ bool Verifier::sample_rows(int S, std::string &err) try {
             strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
             const OnDevice on_hist(device_);
             if (slot_hist_cap_ < need) {
-                if (slot_hist_d_ != nullptr) sycl::free(slot_hist_d_, *cs_);
+                owned_.slot_hist_d.reset();
                 slot_hist_d_ = sycl::malloc_device<int32_t>(need, *cs_);
+                owned_.slot_hist_d.adopt(slot_hist_d_, device_, cs_);
                 if (slot_hist_d_ == nullptr) { slot_hist_cap_ = 0; err = "verify batch: the penalty-history allocation failed"; return false; }
                 slot_hist_cap_ = need;
             }
@@ -4167,23 +4188,21 @@ bool Verifier::capture_all(std::string &err) try {
          DPCT_CHECK_ERROR(ev_done_ = new sycl::event()) != 0) ||
         (ev_commit_ == nullptr &&
          DPCT_CHECK_ERROR(ev_commit_ = new sycl::event()) != 0)) {
+        if (ev_done_ != nullptr && !owned_.ev_done) owned_.ev_done.adopt(ev_done_, device_);
+        if (ev_commit_ != nullptr && !owned_.ev_commit) owned_.ev_commit.adopt(ev_commit_, device_);
         err = "verify: event create failed";
         return false;
     }
-    if (prof_on_ && prof_pin_ == nullptr &&
-        /*
-        DPCT1048: The original value cudaHostAllocDefault is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
-        DPCT_CHECK_ERROR(prof_pin_ = (unsigned long long *)sycl::malloc_host(
-                             prof_h_.size() * 8, dpct::get_in_order_queue())) !=
-            0) {
-        prof_pin_ = nullptr;   // the pipelined windows go unprofiled
-                               /*
-                               DPCT1026: The call to cudaGetLastError was removed because this
-                               functionality is redundant in SYCL.
-                               */
+    if (ev_done_ != nullptr && !owned_.ev_done) owned_.ev_done.adopt(ev_done_, device_);
+    if (ev_commit_ != nullptr && !owned_.ev_commit) owned_.ev_commit.adopt(ev_commit_, device_);
+    if (prof_on_ && prof_pin_ == nullptr) {
+        if (DPCT_CHECK_ERROR(prof_pin_ = (unsigned long long *)sycl::malloc_host(
+                                 prof_h_.size() * 8, dpct::get_in_order_queue())) != 0 ||
+            prof_pin_ == nullptr) {
+            prof_pin_ = nullptr;   // the pipelined windows go unprofiled
+        } else {
+            owned_.prof_pin.adopt(prof_pin_, device_, &dpct::get_in_order_queue());
+        }
     }
     pl_ple_rows_.assign((size_t) strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS, 0u);
     return true;

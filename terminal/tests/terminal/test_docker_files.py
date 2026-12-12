@@ -373,7 +373,8 @@ class Document(unittest.TestCase):
 
 
 class Publishing(unittest.TestCase):
-    """The scripts and the workflow that publish the images (docker/publish.sh, docker/fetch-engines.py, .github/workflows/docker-images.yml)."""
+    """The scripts that publish the images (docker/publish.sh, docker/fetch-engines.py). Strata8GB runs them by hand; upstream's
+    .github/workflows/docker-images.yml is not in the fork, and no fork workflow may publish."""
     WORKFLOW = ROOT.parent / ".github" / "workflows" / "docker-images.yml"
 
     @unittest.skipIf(SH is None, "needs sh")
@@ -420,19 +421,34 @@ class Publishing(unittest.TestCase):
         self.assertEqual(doc.count("docker build -t strata:src"), doc.count("--build-arg STRATA_COMMIT=$(git rev-parse HEAD)"))
         self.assertIn("/data/install/", (ROOT.parent / "tools" / "docker" / "Dockerfile.src.dockerignore").read_text(encoding="utf-8"))
 
-    def test_workflow_is_manual_and_pushes_only_on_request(self):
-        data = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
-        triggers = data.get("on", data.get(True))            # YAML 1.1 reads a bare `on` as True
-        self.assertEqual(set(triggers), {"workflow_dispatch"})
-        inputs = triggers["workflow_dispatch"]["inputs"]
-        self.assertIn("release_tag", inputs)
-        self.assertFalse(inputs["push"]["default"])
-        self.assertEqual(data["permissions"], {"contents": "read"})
-        self.assertEqual(data["jobs"]["image"]["permissions"], {"contents": "read", "packages": "write"})
-        text = self.WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("ghcr.io/niko1221/strata", text)
-        self.assertIn("docker/publish.sh", text)
-        self.assertNotIn("${{ secrets.GITHUB_TOKEN }}\" |", text)   # the token goes through an env variable, not into the command line
+    def test_no_workflow_publishes_images(self):
+        """Strata8GB has no image-publishing workflow (upstream's docker-images.yml pushes to ghcr.io/niko1221 with packages: write).
+        Publishing is by hand with docker/publish.sh, so no CI workflow may log in to a registry, push, run publish.sh or ask for
+        packages: write."""
+        self.assertFalse(self.WORKFLOW.exists(), "docker-images.yml is upstream-only; the fork publishes images by hand")
+        workflows = sorted(self.WORKFLOW.parent.glob("*.y*ml"))
+        self.assertTrue(workflows, "no CI workflow found under .github/workflows")
+        for path in workflows:
+            text = path.read_text(encoding="utf-8")
+            data = yaml.safe_load(text)
+            perms = [data.get("permissions")] + [job.get("permissions") for job in (data.get("jobs") or {}).values()]
+            for p in perms:
+                if isinstance(p, dict):
+                    self.assertNotEqual(p.get("packages"), "write", f"{path.name} asks for packages: write")
+                else:
+                    self.assertNotIn(p, ("write-all",), f"{path.name} asks for write-all")
+            for needle in ("docker push", "docker login", "docker/login-action", "docker/build-push-action", "publish.sh", "ghcr.io"):
+                self.assertNotIn(needle, text, f"{path.name} publishes images ({needle})")
+
+    def test_the_user_doc_publishes_by_hand_with_the_script(self):
+        """docs/DOCKER.md's maintainer section points at docker/publish.sh, with a dry run (no --push) before the push, and not at a workflow."""
+        doc = (ROOT.parent / "docs" / "DOCKER.md").read_text(encoding="utf-8")
+        section = doc.split("## Publishing the images (for maintainers)", 1)[1].split("\n## ", 1)[0]
+        self.assertNotIn("docker-images.yml", doc)
+        self.assertIn("tools/docker/publish.sh", section)
+        self.assertIn("without `--push`", section)
+        self.assertIn("with `--push`", section)
+        self.assertLess(section.index("without `--push`"), section.index("with `--push`"))
 
 
 if __name__ == "__main__":

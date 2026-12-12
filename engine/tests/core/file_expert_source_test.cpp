@@ -1,3 +1,4 @@
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -815,6 +816,11 @@ void test_host_memory() {
     require(probe("4:memory:/docker/abc\n0::/box\n") && m.cgroup_limit == 48 * GiB, "v2 root: the 0:: line wins over a v1 line");
     // (#5196: a 0:: path that is not in the mount reads the mount's own group; this root has no memory.max, so MemAvailable alone)
     require(probe("0::/nowhere\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 root: a 0:: path that is not a directory: the mount's own group");
+    // --memory-limit-mib (strata::core::memory_limit_bytes) is enforced through host_available_memory()
+    strata::core::set_memory_limit_bytes(40 * GiB);   // MemTotal 128 GiB, MemAvailable 100 GiB -> used 28 GiB -> room 12 GiB
+    require(probe("0::/nowhere\n") && m.available == 12 * GiB && m.cgroup_limit == 40 * GiB,
+            "host_available_memory enforces memory_limit_bytes()");
+    strata::core::set_memory_limit_bytes(0);
 #else
     require(host_available_memory(m) && m.available > 0 && m.cgroup_limit == ~0ull, "this PC's RAM");
 #if defined(_WIN32)

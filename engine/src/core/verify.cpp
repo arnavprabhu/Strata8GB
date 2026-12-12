@@ -821,92 +821,17 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
-    if (cs_) cudaStreamSynchronize(cs_);
-    if (sh_cs_) cudaStreamSynchronize(sh_cs_);
-#ifdef STRATA_WITH_LOOP
-    if (bypass_loaded_) select_loop_bypass(false);
-#endif
-    for (auto& row : exec_)
-        for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    for (auto& row : exec_nr_)
-        for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    for (auto& row : exec_tree_)
-        for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    for (auto& row : exec_tree_nr_)
-        for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    if (commit_tree_exec_) cudaGraphExecDestroy(commit_tree_exec_);
-#ifdef STRATA_WITH_LOOP
-    for (size_t v = 0; v < cyc_graphs_.size(); ++v) {   // (the loaded visit's graphs are exec_ / exec_nr_ above)
-        if ((int) v == cyc_loaded_) continue;
-        for (auto* tab : {&cyc_graphs_[v].exec, &cyc_graphs_[v].exec_nr})
-            for (auto& row : *tab)
-                for (auto& e : row)
-                    if (e) cudaGraphExecDestroy(e);
+    owned_.cs.sync();
+    owned_.sh_cs.sync();
+    owned_.copy.sync();
+    owned_.side.sync();
+    owned_.side2.sync();
+    for (auto& s : owned_.df_side) s.sync();
+    owned_.tap_cs.sync();
+    if (tap_file_) {
+        std::fclose(tap_file_);
+        tap_file_ = nullptr;
     }
-    for (auto* tab : {&bypass_graphs_.exec, &bypass_graphs_.exec_nr})
-        for (auto& row : *tab)
-            for (auto& e : row)
-                if (e) cudaGraphExecDestroy(e);
-#endif
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
-#ifdef STRATA_WITH_LOOP
-    if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
-#endif
-    for (auto& kv : exec_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
-    for (auto& kv : commit_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
-    if (arena_b_) cudaFree(arena_b_);
-    if (h_commitb_) cudaFreeHost(h_commitb_);
-    for (auto* m : {&save_bm_, &dcommit_bm_})
-        for (auto& kv : *m)
-            if (kv.second) cudaGraphExecDestroy(kv.second);
-    if (dc_arena_) cudaFree(dc_arena_);
-    if (h_commitd_) cudaFreeHost(h_commitd_);
-    if (qcnt_) cudaFree(qcnt_);
-    if (d_spec_) cudaFree(d_spec_);
-    if (tap_file_) std::fclose(tap_file_);
-#if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
-    if (tap_dev_) cudaFree(tap_dev_);
-#endif
-    if (tap_scratch_) cudaFree(tap_scratch_);
-    if (h_tap_) cudaFreeHost(h_tap_);
-    if (logit_bias_device_) cudaFree(logit_bias_device_);
-    for (float* b : slot_bias_dev_) if (b) cudaFree(b);
-    if (slot_hist_d_) cudaFree(slot_hist_d_);
-    if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
-    if (sh_cs_) cudaStreamDestroy(sh_cs_);
-    if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
-    if (side_) cudaStreamDestroy(side_);
-    if (side2_) cudaStreamDestroy(side2_);
-    for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
-        if (e) cudaEventDestroy(e);
-    if (commit_done_) cudaEventDestroy(commit_done_);
-    if (ev_done_) cudaEventDestroy(ev_done_);
-    if (ev_commit_) cudaEventDestroy(ev_commit_);
-    if (prof_pin_) cudaFreeHost(prof_pin_);
-    if (ev_fork_) cudaEventDestroy(ev_fork_);
-    if (ev_join_) cudaEventDestroy(ev_join_);
-    for (cudaStream_t s : df_side_)
-        if (s) cudaStreamDestroy(s);
-    if (df_fork_) cudaEventDestroy(df_fork_);
-    for (cudaEvent_t e : df_join_)
-        if (e) cudaEventDestroy(e);
-    if (arena_) cudaFree(arena_);
-    if (mk_counters_) cudaFree(mk_counters_);
-    if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-#ifdef STRATA_WITH_LOOP
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
-#else
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
-#endif
-    for (void* h : hosts)
-        if (h) cudaFreeHost(h);
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -919,6 +844,7 @@ void Verifier::set_peer(PeerExperts* peer, int parity) {
             if (skip_ == nullptr && device_ >= 0) {
                 const OnDevice on_dev(device_);
                 if (cudaMalloc((void**) &skip_, 64) == cudaSuccess) {
+                    owned_.skip.adopt(skip_, device_);
                     cudaMemset(skip_, 0, 64);
                 }
             }
@@ -950,11 +876,16 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (!v->tap_layers_.empty() && v->tap_on_) {
             const OnDevice on_stage(v->device_);
-            if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-                 cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
-                err = "verify: the tap gather stream could not be created";
-                return false;
+            if (v->tap_cs_ == nullptr) {
+                const bool ok_tap =
+                    cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) == cudaSuccess;
+                v->owned_.tap_cs.adopt(v->tap_cs_, v->device_);
+                v->owned_.tap_ev.adopt(v->tap_ev_, v->device_);
+                if (!ok_tap) {
+                    err = "verify: the tap gather stream could not be created";
+                    return false;
+                }
             }
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                       (int) v->lb_, (int) g_->n_layers);
@@ -978,11 +909,16 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (!v->tap_layers_.empty() && v->tap_on_) {
             const OnDevice on_stage(v->device_);
-            if (v->tap_cs_ == nullptr &&
-                (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-                 cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
-                err = "verify: the tap gather stream could not be created";
-                return false;
+            if (v->tap_cs_ == nullptr) {
+                const bool ok_tap =
+                    cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&v->tap_ev_, cudaEventDisableTiming) == cudaSuccess;
+                v->owned_.tap_cs.adopt(v->tap_cs_, v->device_);
+                v->owned_.tap_ev.adopt(v->tap_ev_, v->device_);
+                if (!ok_tap) {
+                    err = "verify: the tap gather stream could not be created";
+                    return false;
+                }
             }
             // this stage's first tap among all of them: the requested layers below its first layer (core/tap_plan.hpp maps both styles)
             int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
@@ -1033,8 +969,13 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     }
     if (bias != logit_bias_host_ && !bias.empty()) {
         const size_t bytes = bias.size() * sizeof(float);
-        if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
-            cudaMemcpy(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!logit_bias_device_) {
+            if (cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) {
+                err = "cannot upload logit_bias"; return false;
+            }
+            owned_.logit_bias_device.adopt(logit_bias_device_, device_);
+        }
+        if (cudaMemcpy(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "cannot upload logit_bias"; return false;
         }
     }
@@ -1077,6 +1018,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err)) return false;
         tap_layers_ = tap_req_;
         tap_dev_ = const_cast<float*>(tp);
+        owned_.tap_dev.borrow(tap_dev_, device_);
         tap_on_ = true;
     }
     return true;
@@ -1166,16 +1108,40 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    owned_.h_tok.adopt(h_tok_, device_);
+    owned_.h_step.adopt(h_step_, device_);
+    owned_.h_pos.adopt(h_pos_, device_);
+    owned_.h_commit.adopt(h_commit_, device_);
+    owned_.h_tree_parent.adopt(h_tree_parent_, device_);
+    owned_.h_tree_anc.adopt(h_tree_anc_, device_);
+    owned_.h_tree_commit.adopt(h_tree_commit_, device_);
+    owned_.h_ple.adopt(h_ple_, device_);
+    owned_.h_out.adopt(h_out_, device_);
+    owned_.h_nf.adopt(h_nf_, device_);
+    owned_.h_x.adopt(h_x_, device_);
+    owned_.h_ids.adopt(h_ids_, device_);
+    owned_.h_w.adopt(h_w_, device_);
+    owned_.h_seq.adopt(h_seq_, device_);
+    owned_.h_flag.adopt(h_flag_, device_);
+    owned_.h_flagA.adopt(h_flagA_, device_);
+    owned_.h_flagB.adopt(h_flagB_, device_);
+    owned_.h_plan_err.adopt(h_plan_err_, device_);
+    owned_.h_mk_stall.adopt(h_mk_stall_, device_);
+    owned_.h_ymiss.adopt(h_ymiss_, device_);
 #ifdef STRATA_WITH_LOOP
     if (ok && strata::kernels::loop_adapter().loaded()) {
         const size_t cd_cap = ((size_t) T + 3u) & ~3u;   // copy_from_mapped copies multiples of 4 floats
         ok = mapped(cd_cap * 4, (void**) &h_cd_omega_, (void**) &m_cd_omega_);
+        owned_.h_cd_omega.adopt(h_cd_omega_, device_);
         if (ok && h_cd_omega_ != nullptr) std::memset(h_cd_omega_, 0, cd_cap * 4);
     }
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
-    if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
+    if (g_megakernel() && mk_counters_ == nullptr) {
+        mk_counters_ = strata::kernels::mk_counters_alloc();
+        owned_.mk_counters.adopt(mk_counters_, device_);
+    }
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
@@ -1228,12 +1194,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const size_t nt = tap_layers_.size();
         if (nt == 0 && tap_path == nullptr) {
             // a stage that holds none of the tapped layers: nothing to keep, nothing captured
-        } else
-        if (nt == 0 || cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) != cudaSuccess ||
-            (tap_path != nullptr && (cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) != cudaSuccess ||
-                                     !mapped((size_t) T * nt * N * 4, (void**) &h_tap_, (void**) &m_tap_)))) {
-            err = "verify: the DFlash2 tap buffers could not be allocated";
-            return false;
+        } else {
+            const bool ok_taps =
+                nt != 0 &&
+                cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) == cudaSuccess &&
+                (tap_path == nullptr || (cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) == cudaSuccess &&
+                                         mapped((size_t) T * nt * N * 4, (void**) &h_tap_, (void**) &m_tap_)));
+            owned_.tap_dev.adopt(tap_dev_, device_);
+            owned_.tap_scratch.adopt(tap_scratch_, device_);
+            owned_.h_tap.adopt(h_tap_, device_);
+            if (!ok_taps) {
+                err = "verify: the DFlash2 tap buffers could not be allocated";
+                return false;
+            }
         }
         if (tap_path != nullptr) {
             tap_file_ = std::fopen(tap_path, "wb");
@@ -1268,6 +1241,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             err = "verify: mapped balance stamps allocation failed";
             return false;
         }
+        owned_.h_bal.adopt(h_bal_, device_);
 #ifdef STRATA_WITH_LOOP
         bal_p_.assign(bal_n * 2, 0.0);
         bal_nc_.assign(bal_n * 2, 0);
@@ -1293,6 +1267,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
             return false;
         }
+        owned_.h_plan.adopt(h_plan_, device_);
         sink_.counts = h_plan_;
         sink_.start = h_plan_ + 4;
         sink_.dst = sink_.start + cap + 1;
@@ -1379,20 +1354,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
+    owned_.arena.adopt(arena_, device_);
     cudaMemset(arena_, 0, count.used);
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
+        owned_.hcount_d.adopt(hcount_d_, device_);
         cudaMemset(hcount_d_, 0, 64);
         if (!mapped(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) { err = "verify: hand-off test word allocation failed"; return false; }
+        owned_.hdrop_h.adopt(hdrop_h_, device_);
     }
-    if (hflag_in_d_ != nullptr && herr_h_ == nullptr &&
-        !mapped(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
+    if (hflag_in_d_ != nullptr && herr_h_ == nullptr) {
+        if (!mapped(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
+        owned_.herr_h.adopt(herr_h_, device_);
+    }
     if (g_trace && trace_h_ == nullptr) {   // #649: the breadcrumbs, mapped so they read while the GPU hangs
         trace_n_ = (size_t) (g.n_layers + 1) * kProfPer * 2;
         if (!mapped(trace_n_ * 8, (void**) &trace_h_, (void**) &trace_m_)) {
             (void) cudaGetLastError();
             trace_h_ = trace_m_ = nullptr;
             trace_n_ = 0;
+        } else {
+            owned_.trace_h.adopt(trace_h_, device_);
         }
 #if defined(STRATA_USE_HIP)
         std::fprintf(stderr, "strata verify trace (#649): on; coherent words %s, doorbell %s, HIP_HOST_COHERENT=%s "
@@ -1408,6 +1390,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
         const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
+            owned_.rs_dev.adopt(rs_dev_, device_);
             cudaMemset(rs_dev_, 0, nrs * 8);
             rs_on_ = true;
         } else {
@@ -1418,7 +1401,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (prof_on_) {
         const size_t np = (size_t) g.n_layers * kProfPer + 4;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
-        else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
+        else { owned_.prof.adopt(prof_, device_); cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
     Bump real;
     real.base = (uint8_t*) arena_;
@@ -1494,18 +1477,32 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: copy stream create failed";
         return false;
     }
-    if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
-    else if (make_stream(&cs_, gp_mid) != cudaSuccess) cs_ = nullptr;
+    owned_.copy.adopt(copy_, device_);
+    if (ext_stream_ != nullptr) {
+        cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
+        owned_.cs.borrow(cs_, device_);
+    } else if (make_stream(&cs_, gp_mid) != cudaSuccess) {
+        cs_ = nullptr;
+    } else {
+        owned_.cs.adopt(cs_, device_);
+    }
     if (cs_ == nullptr || make_stream(&sh_cs_, gp_lo) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
     }
+    owned_.sh_cs.adopt(sh_cs_, device_);
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        owned_.commit_done.adopt(commit_done_, device_);
+        owned_.ev_fork.adopt(ev_fork_, device_);
+        owned_.ev_join.adopt(ev_join_, device_);
         err = "verify: event create failed";
         return false;
     }
+    owned_.commit_done.adopt(commit_done_, device_);
+    owned_.ev_fork.adopt(ev_fork_, device_);
+    owned_.ev_join.adopt(ev_join_, device_);
     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
         // requests (2x RTX 3090 and 2x RTX 2080 Ti, #905); never seen on Windows.  0 / unset: one stream, as before
@@ -1513,9 +1510,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         df_branch_ = v != nullptr && std::atoi(v) != 0;
         if (df_branch_ && df_fork_ == nullptr) {
             bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
-            for (int i = 0; i < 2 && okb; ++i)
+            owned_.df_fork.adopt(df_fork_, device_);
+            for (int i = 0; i < 2 && okb; ++i) {
                 okb = cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking) == cudaSuccess &&
                       cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
+                owned_.df_side[i].adopt(df_side_[i], device_);
+                owned_.df_join[i].adopt(df_join_[i], device_);
+            }
             if (!okb) { cudaGetLastError(); df_branch_ = false; }
         }
     }
@@ -1546,15 +1547,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         } else
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
-    if (g_side_mixer() > 0 &&
-        ((gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) != cudaSuccess ||
-        cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess ||
-        (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
-        err = "verify: the mixer branch's stream / events could not be created";
-        return false;
+    if (g_side_mixer() > 0) {
+        const bool ok_side =
+            (gprio ? make_stream(&side_, gp_hi) : cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking)) == cudaSuccess &&
+            cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) == cudaSuccess &&
+            (gprio ? make_stream(&side2_, gp_mid) : cudaStreamCreateWithFlags(&side2_, cudaStreamNonBlocking)) == cudaSuccess &&
+            cudaEventCreateWithFlags(&pfork_, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) == cudaSuccess;
+        owned_.side.adopt(side_, device_);
+        owned_.mfork.adopt(mfork_, device_);
+        owned_.mjoin.adopt(mjoin_, device_);
+        owned_.side2.adopt(side2_, device_);
+        owned_.pfork.adopt(pfork_, device_);
+        owned_.pjoin.adopt(pjoin_, device_);
+        if (!ok_side) {
+            err = "verify: the mixer branch's stream / events could not be created";
+            return false;
+        }
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
     // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
@@ -1577,16 +1587,24 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMalloc((void**) &qcnt_, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != cudaSuccess ||
             cudaMemset(qcnt_, 0, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != cudaSuccess) {
             cudaGetLastError();
-            if (qcnt_) cudaFree(qcnt_);
+            owned_.qcnt.adopt(qcnt_, device_);
+            owned_.qcnt.reset();
             qcnt_ = nullptr;
+        } else {
+            owned_.qcnt.adopt(qcnt_, device_);
         }
     }
     if (all_resident_ || device_plan_ || device_hits_) {
         bool ok2 = true;
-        if (device_plan_)
-            ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
+        if (device_plan_) {
+            ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess;
+            owned_.skip.adopt(skip_, device_);
+            ok2 = ok2 && cudaMemset(skip_, 0, 64) == cudaSuccess;
+        }
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
-            ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
+            ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess;
+            owned_.slot_off_d.adopt(slot_off_d_, device_);
+            ok2 = ok2 &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
@@ -5348,11 +5366,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
         if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
-            if (d_spec_ == nullptr &&
-                cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
+            if (d_spec_ == nullptr) {
+                if (cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
                     cudaSuccess) {
-                (void) cudaGetLastError();
-                d_spec_ = nullptr;
+                    (void) cudaGetLastError();
+                    d_spec_ = nullptr;
+                } else {
+                    owned_.d_spec.adopt(d_spec_, device_);
+                }
             }
             if (d_spec_ != nullptr) {
                 const int nq = measure ? spec_nq_ : std::min(spec_nq_, T - 1);
@@ -5480,22 +5501,22 @@ void Verifier::megakernel_off() {
 #endif
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+            if (e != nullptr) { owned_.graphs.erase(e); e = nullptr; }
     for (auto& row : exec_nr_)
         for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+            if (e != nullptr) { owned_.graphs.erase(e); e = nullptr; }
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {
         if ((int) v == cyc_loaded_) { cyc_graphs_[v] = CycGraphs{}; continue; }
         for (auto* tab : {&cyc_graphs_[v].exec, &cyc_graphs_[v].exec_nr})
             for (auto& row : *tab)
                 for (auto& e : row)
-                    if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+                    if (e != nullptr) { owned_.graphs.erase(e); e = nullptr; }
     }
     for (auto* tab : {&bypass_graphs_.exec, &bypass_graphs_.exec_nr})
         for (auto& row : *tab)
             for (auto& e : row)
-                if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+                if (e != nullptr) { owned_.graphs.erase(e); e = nullptr; }
     if (was_bypass) select_loop_bypass(true);
 #endif
 }
@@ -6043,17 +6064,21 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: the batch commit staging failed";
         return false;
     }
+    owned_.h_commitb.adopt(h_commitb_, device_);
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
     arena_b_ = d;
+    owned_.arena_b.adopt(arena_b_, device_);
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
+    owned_.slot_bias_dev.clear();
+    owned_.slot_bias_dev.resize(slots.size());
     slot_tail_.assign(slots.size(), {});
     std::fprintf(stderr, "strata verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
@@ -6243,6 +6268,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
         err = "verify: the saved commit rows (" + std::to_string(bytes >> 20) + " MiB) do not fit";
         return false;
     }
+    owned_.dc_arena.adopt(dc_arena_, device_);
     uint8_t* p = (uint8_t*) dc_arena_;
     commitd_ = (int32_t*) p;
     p += (nS * CB * 4 + 255) & ~255ull;
@@ -6255,6 +6281,7 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
         err = "verify: the deferred commit staging failed";
         return false;
     }
+    owned_.h_commitd.adopt(h_commitd_, device_);
     dc_rows_ = rows;
     std::fprintf(stderr, "strata verify: pipelined batch windows commit after the verdict (layers [%lld, %lld), %d rows, "
                          "%.1f MiB saved rows)\n", (long long) lb_, (long long) le_, rows, (double) bytes / 1048576.0);
@@ -6469,12 +6496,12 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         return false;
     }
     const auto old_key = old->first;
-    if (old->second) cudaGraphExecDestroy(old->second);
+    if (old->second) owned_.graphs.erase(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
-        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
+        if (commit_old->second) owned_.graphs.erase(commit_old->second);
         commit_bm_.erase(commit_old);
     }
     evicted = true;
@@ -6500,7 +6527,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 if (destroy) {
                     for (cudaGraphExec_t* e : {&bank.exec[s][t], &bank.exec_nr[s][t]})
                         if (*e != nullptr) {
-                            (void) cudaGraphExecDestroy(*e);
+                            owned_.graphs.erase(*e);
                             *e = nullptr;
                             ++dropped;
                         }
@@ -6515,7 +6542,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
                 if (*e != nullptr) {
-                    (void) cudaGraphExecDestroy(*e);
+                    owned_.graphs.erase(*e);
                     *e = nullptr;
                     ++dropped;
                 }
@@ -6542,7 +6569,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
         return false;
     }
     cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
-    cudaGraphExecDestroy(e);
+    owned_.graphs.erase(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
     evicted = true;
@@ -6690,6 +6717,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         return false;
     }
     ex = got;
+    owned_.graphs[got].adopt(got, device_);
     return true;
 }
 
@@ -7054,7 +7082,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     if (slot < 0 || slot >= (int) slot_bias_dev_.size()) return true;
     const OnDevice on_device(device_);
     if (bias.empty()) {
-        if (slot_bias_dev_[(size_t) slot]) cudaFree(slot_bias_dev_[(size_t) slot]);
+        owned_.slot_bias_dev[(size_t) slot].reset();
         slot_bias_dev_[(size_t) slot] = nullptr;
         slot_sp_[(size_t) slot].logit_bias = nullptr;
         return true;
@@ -7064,6 +7092,7 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     if (slot_bias_dev_[(size_t) slot] == nullptr) {
         float* d = nullptr;
         if (cudaMalloc((void**) &d, bytes) != cudaSuccess) { err = "cannot allocate the slot's logit_bias"; return false; }
+        owned_.slot_bias_dev[(size_t) slot].adopt(d, device_);
         slot_bias_dev_[(size_t) slot] = d;
     }
     if (cudaMemcpy(slot_bias_dev_[(size_t) slot], bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "cannot upload the slot's logit_bias"; return false; }
@@ -7094,9 +7123,10 @@ int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, co
     strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
     const OnDevice on_hist(device_);
     if (slot_hist_cap_ < need) {
-        if (slot_hist_d_ != nullptr) cudaFree(slot_hist_d_);
+        owned_.slot_hist_d.reset();
         slot_hist_d_ = nullptr;
         if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
+        owned_.slot_hist_d.adopt(slot_hist_d_, device_);
         slot_hist_cap_ = need;
     }
 #if defined(STRATA_GPU_METAL)
@@ -7144,11 +7174,12 @@ bool Verifier::sample_rows(int S, std::string& err) {
         hrows.assign(need, -1);
         strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, hrows.data());
         if (slot_hist_cap_ < need) {
-            if (slot_hist_d_) cudaFree(slot_hist_d_);
+            owned_.slot_hist_d.reset();
             slot_hist_d_ = nullptr; slot_hist_cap_ = 0;
             if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
                 err = "verify batch: the penalty-history allocation failed"; return false;
             }
+            owned_.slot_hist_d.adopt(slot_hist_d_, device_);
             slot_hist_cap_ = need;
         }
         if (cudaMemcpyAsync(slot_hist_d_, hrows.data(), need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
@@ -7465,13 +7496,20 @@ bool Verifier::capture_all(std::string& err) {
     if (!capture_commit(err)) return false;
     if ((ev_done_ == nullptr && cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) ||
         (ev_commit_ == nullptr && cudaEventCreateWithFlags(&ev_commit_, cudaEventDisableTiming) != cudaSuccess)) {
+        if (ev_done_ != nullptr && !owned_.ev_done) owned_.ev_done.adopt(ev_done_, device_);
+        if (ev_commit_ != nullptr && !owned_.ev_commit) owned_.ev_commit.adopt(ev_commit_, device_);
         err = "verify: event create failed";
         return false;
     }
-    if (prof_on_ && prof_pin_ == nullptr &&
-        cudaHostAlloc((void**) &prof_pin_, prof_h_.size() * 8, cudaHostAllocDefault) != cudaSuccess) {
-        prof_pin_ = nullptr;   // the pipelined windows go unprofiled
-        cudaGetLastError();
+    if (ev_done_ != nullptr && !owned_.ev_done) owned_.ev_done.adopt(ev_done_, device_);
+    if (ev_commit_ != nullptr && !owned_.ev_commit) owned_.ev_commit.adopt(ev_commit_, device_);
+    if (prof_on_ && prof_pin_ == nullptr) {
+        if (cudaHostAlloc((void**) &prof_pin_, prof_h_.size() * 8, cudaHostAllocDefault) != cudaSuccess) {
+            prof_pin_ = nullptr;   // the pipelined windows go unprofiled
+            cudaGetLastError();
+        } else {
+            owned_.prof_pin.adopt(prof_pin_, device_);
+        }
     }
     pl_ple_rows_.assign((size_t) strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS, 0u);
     return true;

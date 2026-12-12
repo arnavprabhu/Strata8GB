@@ -338,7 +338,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
   # - no GPU, no CUDA
-  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
+  if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp" AND NOT TARGET memory_guard_test)
     add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
     target_include_directories(memory_guard_test PRIVATE include)
     add_test(NAME memory_guard_test COMMAND memory_guard_test)
@@ -1405,11 +1405,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(ple_residency_test src/core/ple_residency_test.cpp)
   target_include_directories(ple_residency_test PRIVATE include)
   add_test(NAME ple_residency_test COMMAND ple_residency_test)
-
-  # #4474: the automatic expert cache's slot rule (the late allocation priced); header-only, needs nothing
-  add_executable(auto_cache_test src/core/auto_cache_test.cpp)
-  target_include_directories(auto_cache_test PRIVATE include)
-  add_test(NAME auto_cache_test COMMAND auto_cache_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -

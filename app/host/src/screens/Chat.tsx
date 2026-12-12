@@ -52,7 +52,7 @@ import { Btn, Dialog, Icon, IconBtn, ErrorNotice, type IconName } from '../compo
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
-import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useLiveMessage, useStore, } from '../lib/store';
+import { addQuote, clearQuotes, removeQuote, createSubagentExample, ensureSessionHydrated, getState, go, isSessionHydrated, noticeChatNotLoaded, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useLiveMessage, useStore, } from '../lib/store';
 import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
@@ -78,12 +78,17 @@ export function ChatScreen() {
         const wanted = location.param ?? activeId;
         return sessions.find((s) => s.id === wanted) ?? sessions[0] ?? null;
     }, [sessions, activeId, location.param]);
+    useEffect(() => {
+        const id = session?.id;
+        if (id && !isSessionHydrated(id))
+            void ensureSessionHydrated(id).then(loaded => { if (!loaded && getState().activeSession === id) noticeChatNotLoaded(id); });
+    }, [session?.id]);
     /* A conversation you are watching is read by definition — including while a
        reply streams into it. Without this, switching away from a session that
        answered you would mark it unread. */
     const messageCount = session?.messages.length ?? 0;
     useEffect(() => {
-        if (session && session.id === activeId && !streaming)
+        if (session && session.id === activeId && !streaming && isSessionHydrated(session.id))
             markRead(session.id);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [session?.id, messageCount, streaming]);
@@ -626,6 +631,16 @@ export function ChatScreen() {
         if (text === '/resume-agents') { actions.setDraft(''); actions.clearAttachments(); void resumeAfterUpdate(); return; }
         if (!text && !queuedPhotos.length)
             return;
+        if (session && !isSessionHydrated(session.id)) {
+            // This chat's messages are still loading (or did not load). Keep the draft, the pictures and the quotes, and send once it is
+            // here; if it does not load, nothing is cleared or sent and the next send asks the host again.
+            const id = session.id;
+            void ensureSessionHydrated(id).then(loaded => {
+                if (!loaded || !isSessionHydrated(id)) { noticeChatNotLoaded(id); return; }
+                if (getState().activeSession === id && actions.getDraft() === rawDraft) submitRef.current?.(rawDraft, actions, attachments);
+            });
+            return;
+        }
         if (streaming) {
             // Typed while a goal runs: it waits in the queue, shown under the conversation. With no goal running there is nothing to queue behind.
             if (!text || !session)
@@ -671,6 +686,8 @@ export function ChatScreen() {
         if (session) clearQuotes(session.id);
         void sendMessage(session ? quotedMessage(quotes, text, numberQuotes) : text);
     }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, loaded]);
+    const submitRef = useRef<typeof submit | null>(null);
+    submitRef.current = submit;
     const onComposerKey = useCallback((_e: React.KeyboardEvent) => { }, []);
     if (!session) {
         return (<>
