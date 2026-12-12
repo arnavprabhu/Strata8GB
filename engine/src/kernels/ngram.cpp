@@ -366,6 +366,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 }
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     close();
     try {
         impl_->file = new GgufFile(gguf_path);
@@ -586,8 +587,14 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 }
 
 void PleTable::close() {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     wait_prefetches();
+    if (impl_->pending && impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+        std::string ignored;
+        (void) impl_->reader.collect(impl_->ticket, ignored);
+    }
     impl_->reader.close();
+    impl_->ticket = {};
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
@@ -600,10 +607,19 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+    impl_->path.clear();
+    impl_->table_offset = 0;
+    impl_->check_reports = 0;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
-bool PleTable::locked() const { return impl_->locked; }
+bool PleTable::is_open() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->data != nullptr || impl_->reader.is_open();
+}
+bool PleTable::locked() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->locked;
+}
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
@@ -611,11 +627,26 @@ bool PleTable::unlock() {
     impl_->locked = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
-PleIo PleTable::mode() const { return impl_->mode; }
-uint64_t PleTable::rows() const { return impl_->n_rows; }
-uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
-uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
+const char* PleTable::format() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->fmt->name;
+}
+PleIo PleTable::mode() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->mode;
+}
+uint64_t PleTable::rows() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->n_rows;
+}
+uint64_t PleTable::table_bytes() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->n_rows * (uint64_t) impl_->rb;
+}
+uint64_t PleTable::bytes_read() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->bytes_read;
+}
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
@@ -971,9 +1002,13 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     return true;
 }
 
-void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
+void PleTable::set_injected_delay_us(double us) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    impl_->reader.set_injected_delay_us(us);
+}
 
 std::string PleTable::io_report() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
     const strata::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];

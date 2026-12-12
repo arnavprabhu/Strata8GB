@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -138,11 +139,11 @@ int main() {
 '''
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1] / 'engine/src/core/expert_source.cpp')
-    args = parser.parse_args()
-    code = method(args.source.read_text())
+DEFAULT_SOURCE = Path(__file__).resolve().parents[1] / 'engine/src/core/expert_source.cpp'
+
+
+def run_prefetch_gate(source: Path = DEFAULT_SOURCE) -> int:
+    code = method(source.read_text())
     print('decision SHA-256:', hashlib.sha256(code.encode()).hexdigest(), flush=True)
     with tempfile.TemporaryDirectory(prefix='strata-prefetch-gate-') as temporary:
         root = Path(temporary)
@@ -151,6 +152,21 @@ def main():
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra',
                         str(cpp), '-o', str(binary)], check=True)
         return subprocess.run([str(binary)]).returncode
+
+
+def test_prefetch_gate():
+    import pytest
+    compiler = os.environ.get('CXX', 'c++')
+    if shutil.which(compiler) is None:
+        pytest.skip(f'{compiler} not found; the prefetch gate test compiles a helper')
+    assert run_prefetch_gate(DEFAULT_SOURCE) == 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, default=DEFAULT_SOURCE)
+    args = parser.parse_args()
+    return run_prefetch_gate(args.source)
 
 
 if __name__ == '__main__':

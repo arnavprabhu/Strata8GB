@@ -5,7 +5,7 @@ import { contextTokens } from '../lib/experience';
 import { ContextRing } from './ContextRing';
 import { Popover } from './Popover';
 import { chatMetrics, compactTokens, elapsed } from '../lib/chat-metrics';
-import { useStore } from '../lib/store';
+import { getSessionStreamingOverlay, useStore } from '../lib/store';
 import { Num } from './Num';
 import { refreshNative, useNative } from '../lib/native';
 import type { Session } from '../lib/types';
@@ -42,7 +42,8 @@ export function ChatTelemetry({ session }: {
     const [now, setNow] = useState(() => Date.now());
     const working = !!session?.messages.some(x => x.streaming);
     useEffect(() => { if (!working) return; setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [working]);
-    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
+    const overlay = working && session ? getSessionStreamingOverlay(session.id) : null;
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, overlay);
     // #5091: where the assistant starts summarising older messages by itself, from the host (the figure the agent decides on), shown beside the room left.
     const [compaction, setCompaction] = useState<CompactionModel | null>(null);
     useEffect(() => {
@@ -114,7 +115,8 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
         }, 700);
         return () => clearInterval(t);
     }, [open, working]);
-    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now);
+    const overlay = working && session ? getSessionStreamingOverlay(session.id) : null;
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, overlay);
     if (m.max === null && !m.hasReplies)
         return null;
     const int = (n: number) => String(Math.round(n));

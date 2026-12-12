@@ -21,7 +21,7 @@ import { join } from 'node:path';
 
 export const CHAT_FORMAT = 1;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d|index|import|conflicts)(\.|$)/i;
+const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d|index|import|conflicts|search)(\.|$)/i;
 const KEEP_CONFLICTS = 5;
 
 export class ChatStoreError extends Error {
@@ -62,7 +62,42 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
 
   const fileOf = id => join(root, `${id}.json`);
   const bytesOf = text => Buffer.byteLength(text, 'utf8');
-  const entryOf = (id, rev, session, bytes) => ({ id, rev, createdAt: session?.createdAt ?? null, updatedAt: session?.updatedAt ?? null, bytes, title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '' });
+  const previewOf = session => {
+    const messages = Array.isArray(session?.messages) ? session.messages.filter(m => m && typeof m === 'object') : [];
+    const message = messages.filter(m => m.role === 'user').at(-1) ?? messages.at(-1);
+    const text = (typeof message?.content === 'string' ? message.content : '').replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    return text.length > 160 ? `${text.slice(0, 157).trimEnd()}…` : text;
+  };
+  const entryOf = (id, rev, session, bytes) => {
+    const preview = previewOf(session);
+    const messages = Array.isArray(session?.messages) ? session.messages : [];
+    const lastMsg = messages[messages.length - 1];
+    const hasPendingReply = lastMsg?.role === 'assistant'
+      && typeof lastMsg.requestId === 'string'
+      && lastMsg.requestId.length > 0
+      && lastMsg.usageSource === undefined
+      && !lastMsg.local;
+    return {
+      id,
+      rev,
+      createdAt: session?.createdAt ?? null,
+      updatedAt: session?.updatedAt ?? null,
+      bytes,
+      title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '',
+      ...(typeof session?.defaultTitle === 'boolean' ? { defaultTitle: session.defaultTitle } : {}),
+      workspace: typeof session?.workspace === 'string' ? session.workspace : '',
+      ...(session?.pinned === true ? { pinned: true } : {}),
+      ...(session?.archived === true ? { archived: true } : {}),
+      ...(typeof session?.archivedAt === 'string' ? { archivedAt: session.archivedAt } : {}),
+      ...(typeof session?.lastReadAt === 'string' ? { lastReadAt: session.lastReadAt } : {}),
+      messageCount: messages.length,
+      ...(preview ? { lastMessagePreview: preview } : {}),
+      ...(session?.loop?.state === 'running' ? { hasRunningLoop: true } : {}),
+      ...(Array.isArray(session?.timeSkips) && session.timeSkips.some(r => r && !r.completedAt) ? { hasActiveTimeSkip: true } : {}),
+      ...(hasPendingReply ? { hasPendingReply: true } : {}),
+    };
+  };
 
   // A chain, so saves of one host never overlap: the file, the index and the conflicts folder change one save at a time.
   let chain = Promise.resolve();
@@ -85,9 +120,13 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
       if (parsed?.v === CHAT_FORMAT && Array.isArray(parsed.chats)) { saved = new Map(parsed.chats.filter(e => e && validChatId(e.id)).map(e => [e.id, e])); indexMs = statSync(path).mtimeMs; }
     } catch { /* every chat is read below */ }
+    let backfilled = false;
     for (const id of files) {
       const known = saved?.get(id);
-      if (known && Number.isFinite(known.rev)) {
+      const enriched = known && Number.isFinite(known.rev)
+        && typeof known.messageCount === 'number'
+        && typeof known.workspace === 'string';
+      if (enriched) {
         try { const st = statSync(fileOf(id)); if (st.mtimeMs < indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
       }
       try {
@@ -96,9 +135,14 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
         if (Number.isInteger(parsed?.v) && parsed.v > CHAT_FORMAT) { newer.add(id); continue; }
         if (parsed?.v !== CHAT_FORMAT || !parsed.session || parsed.session.id !== id) throw new Error('not a chat file');
         map.set(id, entryOf(id, Number(parsed.rev) || 1, parsed.session, statSync(fileOf(id)).size));
+        if (known && !enriched) backfilled = true;
       } catch { damaged.add(id); }
     }
     index = map;
+    if (backfilled) {
+      indexDirty = true;
+      void queue(() => writeIndex());
+    }
   }
   loadSync();
 
@@ -177,11 +221,19 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
         return { id, rev, bytes, conflict };
       });
     },
-    /** Delete a chat (the person deleted it). A chat that is not there is already gone. */
-    remove(id) {
+    /**
+     * Delete a chat (the person deleted it). A chat that is not there is already gone.
+     * `baseRev` is the revision this window saw: a removal is refused once another window has saved a newer copy, so a delete
+     * that was already on its way can never destroy work done after it. Without `baseRev` the delete is unconditional.
+     */
+    remove(id, { baseRev = null } = {}) {
       if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
       return queue(async () => {
+        const current = index.get(id);
+        if (current && baseRev !== null && Number(baseRev) !== current.rev) {
+          throw new ChatStoreError('This chat changed in another window.', 409, 'stale-rev');
+        }
         try { await io.unlink(fileOf(id)); } catch (e) { if (e?.code !== 'ENOENT') throw storeFailure(e); }
         try {
           const prefix = `${id}.rev`;
@@ -213,6 +265,46 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
         catch (e) { failed.push({ id, error: e.message, code: e.code }); if (e.code === 'disk-full') break; }
       }
       return { imported, skipped, failed };
+    },
+    /** Search chat titles and message bodies with bounded disk concurrency and cancellation support. */
+    async search(query, { signal, concurrency = 4 } = {}) {
+      const q = String(query ?? '').trim().toLowerCase();
+      if (!q || signal?.aborted) return { ids: [] };
+      const entries = [...index.values()].sort((a, b) => String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? '')) || a.id.localeCompare(b.id));
+      const matched = new Set();
+      const toScan = [];
+      for (const entry of entries) {
+        if ((entry.title ?? '').toLowerCase().includes(q) || (entry.lastMessagePreview ?? '').toLowerCase().includes(q)) {
+          matched.add(entry.id);
+        } else if (entry.messageCount === undefined || entry.messageCount > 0) {
+          toScan.push(entry.id);
+        }
+      }
+      const canPreFilter = !/["\\\n\r\t]/.test(q);
+      let next = 0;
+      const limit = Math.max(1, Math.min(concurrency, toScan.length));
+      const worker = async () => {
+        for (;;) {
+          if (signal?.aborted) return;
+          const id = toScan[next++];
+          if (!id) return;
+          let text;
+          try { text = await io.readFile(fileOf(id), 'utf8'); } catch { continue; }
+          if (signal?.aborted) return;
+          if (canPreFilter && !text.toLowerCase().includes(q)) continue;
+          try {
+            const session = JSON.parse(text)?.session;
+            if (!session || typeof session !== 'object') continue;
+            if (typeof session.title === 'string' && session.title.toLowerCase().includes(q)) { matched.add(id); continue; }
+            const messages = Array.isArray(session.messages) ? session.messages : [];
+            for (const m of messages) {
+              if (typeof m?.content === 'string' && m.content.toLowerCase().includes(q)) { matched.add(id); break; }
+            }
+          } catch { /* ignore unreadable chat */ }
+        }
+      };
+      if (toScan.length) await Promise.all(Array.from({ length: limit }, worker));
+      return { ids: entries.filter(e => matched.has(e.id)).map(e => e.id) };
     },
     /** Persist any deferred index metadata updates before shutdown. */
     flushIndex: () => queue(async () => { if (indexDirty) await writeIndex(); }),

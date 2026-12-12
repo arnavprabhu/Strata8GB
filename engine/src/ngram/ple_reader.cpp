@@ -621,7 +621,20 @@ void PleReader::reset_stats() {
     m.stats = ReaderStats{};
     m.ring_pos = 0;
 }
-uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
-uint64_t PleReader::cache_size() const { return impl_->cache.used; }
+// The I/O worker inserts rows into the cache under `mu` (`finish`), so a reader of the fill - `PleTable::io_report`
+// while a prefetch is in flight - must hold it too. Lock order is the table's lock, then this one; the worker never
+// takes the table's.
+uint64_t PleReader::cache_capacity() const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    return m.cache.sets * WAYS;
+}
+uint64_t PleReader::cache_size() const {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    return m.cache.used;
+}
 
 }  // namespace strata::ngram

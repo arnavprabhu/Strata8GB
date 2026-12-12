@@ -1,7 +1,24 @@
-import type { MonitorState, Session } from './types';
+import type { ChatMessage, MonitorState, Session } from './types';
 
-export function chatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now()) {
-  const messages=session?.messages??[];
+export interface LiveMessageOverlay {
+  messageId: string;
+  tokens?: number;
+  inputTokens?: number;
+  reasoningStartedAt?: number;
+  reasoningMs?: number;
+  usageSource?: ChatMessage['usageSource'];
+}
+
+function computeChatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now(), overlay?:LiveMessageOverlay|null) {
+  const rawMessages=session?.messages??[];
+  const messages=overlay?rawMessages.map(m=>m.id===overlay.messageId?{
+    ...m,
+    ...(overlay.tokens!==undefined?{tokens:overlay.tokens}:{}),
+    ...(overlay.inputTokens!==undefined?{inputTokens:overlay.inputTokens}:{}),
+    ...(overlay.reasoningStartedAt!==undefined?{reasoningStartedAt:overlay.reasoningStartedAt}:{}),
+    ...(overlay.reasoningMs!==undefined?{reasoningMs:overlay.reasoningMs}:{}),
+    ...(overlay.usageSource!==undefined?{usageSource:overlay.usageSource}:{}),
+  }:m):rawMessages;
   const replies=messages.filter(m=>m.role==='assistant'&&!m.timeSkipId);
   const latest=[...replies].reverse().find(m=>m.inputTokens!==undefined);
   const remote=replies.at(-1)?.remoteModel===true;
@@ -37,6 +54,35 @@ export function chatMetrics(session:Session|null, monitor:MonitorState|null, con
     used,max,pct:used!==null&&max?Math.min(100,100*used/max):null,
     turns:messages.filter(m=>m.role==='user').length,
     steps:messages.reduce((n,m)=>n+(m.tools?.length??0),0)};
+}
+
+type ChatMetricsResult = ReturnType<typeof computeChatMetrics>;
+interface MetricsCacheEntry {
+  monitor: MonitorState | null;
+  configuredContext: number | undefined;
+  now: number;
+  overlay: LiveMessageOverlay | null | undefined;
+  result: ChatMetricsResult;
+}
+const metricsCache = new WeakMap<Session, MetricsCacheEntry>();
+
+export function chatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now(), overlay?:LiveMessageOverlay|null): ChatMetricsResult {
+  if (session) {
+    const cached = metricsCache.get(session);
+    if (
+      cached &&
+      cached.monitor === monitor &&
+      cached.configuredContext === configuredContext &&
+      cached.overlay === overlay &&
+      (!cached.result.streaming || cached.now === now)
+    ) {
+      return cached.result;
+    }
+    const result = computeChatMetrics(session, monitor, configuredContext, now, overlay);
+    metricsCache.set(session, { monitor, configuredContext, now, overlay, result });
+    return result;
+  }
+  return computeChatMetrics(session, monitor, configuredContext, now, overlay);
 }
 export const compactTokens=(n:number|null)=>n===null?'—':new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(n);
 export function elapsed(ms:number){if(ms<1000)return `${Math.round(ms)} ms`;const sec=Math.round(ms/1000);return sec<60?`${sec}s`:`${Math.floor(sec/60)}m ${sec%60}s`;}

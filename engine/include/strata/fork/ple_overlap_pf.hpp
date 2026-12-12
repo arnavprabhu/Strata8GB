@@ -1,9 +1,9 @@
 // include/strata/fork/ple_overlap_pf.hpp - Strata8GB opt-in anchor-PLE prefetch overlap for DFlash2.
 #pragma once
 
+#include "strata/core/dflash2_ple_prefetch.hpp"
 #include "strata/kernels/ngram.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -44,17 +44,7 @@ inline bool draft_df2_overlap_pf(bool ple_ready, strata::kernels::PleTable* ple_
         dprob[i] = pp[i];
     }
     if (ple_pf_on) {
-        int n_pf = 0;
-        const int cap = std::min<int>(s_mtp, (int) n_drafts + 1);
-        double chain = 1.0;
-        for (int t = 1; t < cap; ++t) {
-            if (draft_conf > 0.0) {
-                if ((chain *= (double) dprob[(size_t) t - 1]) < draft_conf) break;
-            } else if (spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) spec_min_p) {
-                break;
-            }
-            ++n_pf;
-        }
+        const int n_pf = strata::core::dflash2_ple_prefetch_count(dprob, n_drafts, s_mtp, draft_conf, spec_min_p);
         for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
     }
     return true;
