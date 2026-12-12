@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
             }
             // Decoupled L3 prefetch stress (STRATA_POOL_SPIN_US=0, static_slices() == false): alternate
             // run_split_multi_native (mode 7) with prefetch_next (mode 9) while workers sleep between batches
-            // so late-waking workers exercise epoch-tagged claim gating.
+            // so late-waking workers exercise the per-worker epoch tag (a stale worker never runs a newer batch's task).
             if (n == 7) {
                 ScopedEnv saved_dep("STRATA_POOL_DEP");
                 ScopedEnv saved_spin("STRATA_POOL_SPIN_US");

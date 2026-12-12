@@ -7011,13 +7011,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1177,
+     "line": 1140,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1319,
+     "line": 1282,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7155,7 +7155,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 797,
+     "line": 793,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7400,7 +7400,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 715,
+     "line": 711,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7435,7 +7435,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1058,
+     "line": 1021,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7517,67 +7517,6 @@
    "status": "research",
    "owner": "spec",
    "note": "[auto] not documented for users; code default not readable from the call",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_DF2_MAPPED_RING",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/core/dflash2.cpp",
-     "line": 868,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
-   "owner": "",
-   "note": "opt-in: map the DFlash2 deferred-rows ring and replay it in contiguous batched runs in catch_up(); falls back to the default 8-row replay if mapping fails (engine/src/core/dflash2.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_DF2_MAX_DRAFTS",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/core/dflash2.cpp",
-     "line": 701,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "abfd740697",
-   "first_date": "2026-12-07",
-   "since": null,
-   "last_commit": "abfd740697",
-   "last_date": "2026-12-07",
-   "status": "opt-in",
-   "owner": "",
-   "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/src/core/dflash2.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7829,13 +7768,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1136,
+     "line": 1099,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1288,
+     "line": 1251,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -55656,39 +55595,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_PLE_TOKEN_MADVISE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/kernels/ngram.cpp",
-     "line": 331,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "c376c45c0",
-   "first_date": "2026-12-12",
-   "since": null,
-   "last_commit": "c376c45c0",
-   "last_date": "2026-12-12",
-   "status": "opt-in",
-   "owner": "",
-   "note": "opt-in: MADV_WILLNEED for a single token's 16 PLE rows (prefetch_rows/issue/gather, mmap/ram table) on POSIX; unmeasured, off by default (engine/src/kernels/ngram.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_PLE_TRACE",
    "backends": [
     "sycl"
@@ -78342,6 +78248,5 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ],
- "count": 1963
+ ]
 }

@@ -1,0 +1,63 @@
+name: Sanitizers
+
+# Fork-scoped sanitizer CI: only the opt-in CMake presets that `python tools/check` does not run by default.
+# The primary fork workflow for cmake-cpu, Python, host, and docs checks lives in check.yml (#34); this one adds
+# the unique TSan and ASan+UBSan coverage, so the two workflows do not run the same checks twice.
+# No GPU, no model files, and no large container images required.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sanitizers:
+    name: Sanitizers / ${{ matrix.step }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [cmake-tsan, cmake-asan-ubsan]
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build ccache
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ matrix.step }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.step }}-
+            ccache-
+      - name: Run ${{ matrix.step }}
+        run: |
+          ccache -z
+          python3 tools/check --strict --only "${{ matrix.step }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+          ccache -s
+      - name: Upload logs and JUnit artifacts on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.step }}
+          path: |
+            ${{ runner.temp }}/check/*.log
+            ${{ runner.temp }}/check/*.xml
+            ${{ runner.temp }}/check/result.json
+          retention-days: 7
