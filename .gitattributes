@@ -37,3 +37,10 @@ engine/third_party/strata-gguf-py/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# Strata8GB fork sync merge drivers (registered locally via `python3 tools/fork_sync.py init-upstream`)
+.github/workflows/** merge=fork-delete
+docs/QWEN4_8GB.md merge=fork-ours
+FORK_PATCHES.md merge=fork-ours
+tools/fork_sync.py merge=fork-ours
+tools/test_fork_sync.py merge=fork-ours

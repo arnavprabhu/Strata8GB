@@ -29,10 +29,12 @@
 
 **Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`0.1.76`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
 
-| Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
+| Model / Ref | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **108.1–111.1 tok/s** *(max 137.2)* | **93.2 tok/s** *(205.6K)* | **1,970 / 2,084 tok/s** *(239K)* | **2,028 slots** (19.8%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
-| **Qwen3.6-35B-A3B `UD-Q4_K_XL`** ([`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb), MTP-3) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
+| **Qwen3.6-35B-A3B `UD-Q4_K_XL`** (archived tag [`archive/qwen36-8gb-2026-10-23`](https://github.com/arnavprabhu/Strata8GB/tree/archive/qwen36-8gb-2026-10-23), MTP-3) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/archive/qwen36-8gb-2026-10-23/docs/QWEN36_8GB.md) |
+
+> **Archived snapshot:** Qwen3.6-35B-A3B 8 GB support is frozen at commit `f0e53873c` under the immutable tag [`archive/qwen36-8gb-2026-10-23`](https://github.com/arnavprabhu/Strata8GB/tree/archive/qwen36-8gb-2026-10-23) on the pre-`0.2.16` repository layout and no longer receives upstream updates. Use `main` for active development and upstream syncs.
 
 **What's added on `main` (over upstream `7f7dda380`):**
 - **AVX2 in-register scale broadcasts** (`dot_avx2.cpp`) — eliminates store-forwarding stalls on `IQ4_XS`/`Q4_K`/`Q5_K` CPU experts (bit-exact).

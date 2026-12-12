@@ -2,7 +2,7 @@
 
 `Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, engine `0.1.76`) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
 
-For the earlier Qwen3.6-35B-A3B 200K work on the same machine, see the [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) branch.
+> **Archived snapshot:** For the earlier Qwen3.6-35B-A3B 200K work on the same machine, see the immutable archive tag [`archive/qwen36-8gb-2026-10-23`](https://github.com/arnavprabhu/Strata8GB/blob/archive/qwen36-8gb-2026-10-23/docs/QWEN36_8GB.md) (commit `f0e53873c`). Qwen3.6 8 GB is frozen on the pre-`0.2.16` layout and no longer receives upstream updates; use `main` for active updates.
 
 ---
 
@@ -10,7 +10,7 @@ For the earlier Qwen3.6-35B-A3B 200K work on the same machine, see the [`qwen36-
 
 Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/Qwen4-35B-A3B-Dflash2` (Q4_0 selector codebooks, 213 MiB, `block-input` taps) on the custom `q4_lite` `sm_89` build (`STRATA_ADAPT_FETCH=0`, deterministic, 8-prompt 2K decode panel + cold salted prefill probes + 205.6K dual-needle retrieval):
 
-| Metric | 256K Stock Baseline | **Strata8GB (`iq4-256k`)** | Prev Best: Qwen3.6 (`qwen36-speed-int`) | Gain vs. Qwen3.6 |
+| Metric | 256K Stock Baseline | **Strata8GB (`iq4-256k`)** | Prev Best: Qwen3.6 ([`archive/qwen36-8gb-2026-10-23`](https://github.com/arnavprabhu/Strata8GB/tree/archive/qwen36-8gb-2026-10-23)) | Gain vs. Qwen3.6 |
 | --- | ---: | ---: | ---: | ---: |
 | **Short-context decode (2K, greedy)** | 66.0 tok/s | **108.1–111.1 tok/s** *(max 137.2)* | 81.4 tok/s | **+35% (1.35×)** |
 | **Deep-context decode (~200K)** | — | **93.2 tok/s** *(205.6K; 89.2–98.8)* | 42.4 tok/s *(189K, sampled mean)* | **+120% (2.20×)** |
