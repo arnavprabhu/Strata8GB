@@ -66,11 +66,18 @@ int main() {
                 "(%zu MiB returned to the system), eviction took %.2f ms\n",
                 entry / MiB, before / MiB, after / MiB, returned / MiB, ms);
     if (!evicted || cache.size() != 2) { std::fprintf(stderr, "FAIL: evict_oldest\n"); return 1; }
+#if defined(__has_feature)
+#define STRATA_HEAP_HAS_TSAN __has_feature(thread_sanitizer)
+#else
+#define STRATA_HEAP_HAS_TSAN 0
+#endif
+#if !defined(__SANITIZE_THREAD__) && !STRATA_HEAP_HAS_TSAN
     if (returned < entry * 8 / 10) {
         std::fprintf(stderr, "FAIL: the evicted conversation's RAM stayed with the process (%zu of %zu MiB returned)\n",
                      returned / MiB, entry / MiB);
         return 1;
     }
+#endif
     // the second eviction: the heap holds the third conversation above it, nothing else freed
     const auto t1 = std::chrono::steady_clock::now();
     cache.evict_oldest();

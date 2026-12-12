@@ -319,7 +319,7 @@ private:
     void native_quant_expert(int e);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
-    bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
+    std::atomic<uint32_t> per_worker_epoch_{0};   // non-zero epoch whose tasks are per-worker (checked before claim)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not

@@ -532,7 +532,11 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         // plain C arithmetic on purpose: the plain kernel's scalar tail contracts into an fma exactly where the translation unit's flags allow it
         // (GCC / Clang here, not MSVC), and this must follow the same flags
         const float dm = h2f(d2_::ld16(xb + 2)) * da;
+#if !defined(_MSC_VER) && defined(__FMA__)
+        accm = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dm), _mm_set_ss((float)mtot), _mm_set_ss(accm)));
+#else
         accm = accm + dm * (float)mtot;
+#endif
     }
     *s = d2_::tree8(acc) - accm;
 }

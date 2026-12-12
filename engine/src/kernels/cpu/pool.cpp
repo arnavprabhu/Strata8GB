@@ -1409,7 +1409,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+    if (per_worker_epoch_.load(std::memory_order_acquire) == epoch) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
@@ -1555,7 +1555,8 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     const int64_t dg_b = dg ? now_ns() : 0;
     mode_ = mode;
     njobs_ = n_tasks;
-    per_worker_ = per_worker;
+    const uint32_t next_e = epoch_.load(std::memory_order_relaxed) + 1;
+    per_worker_epoch_.store(per_worker ? next_e : 0u, std::memory_order_release);
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks);
     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
@@ -1708,7 +1709,7 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_arrive_.store(0, std::memory_order_relaxed);
     mode_ = 9;
     njobs_ = n_;
-    per_worker_ = true;
+    per_worker_epoch_.store(epoch_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     pf_inflight_ = true;
     pf_epoch_ = begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
 }
@@ -1836,7 +1837,7 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     // slow at the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
     const auto t_a = std::chrono::steady_clock::now();
     wait_parked("before a batch");
-    per_worker_ = false;
+    per_worker_epoch_.store(0u, std::memory_order_release);
     const auto t_b = std::chrono::steady_clock::now();
     jobs_ = jobs;
     njobs_ = n;

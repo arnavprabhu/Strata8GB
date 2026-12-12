@@ -4,6 +4,8 @@
 Runs, each in its own step with its own timeout, in a scratch folder (build trees, temp files, logs):
 
   cmake-cpu       CMake preset `cpu-check` (engine/CMakePresets.json): configure, build, CTest. No GPU, no model, no network.
+  cmake-tsan      (opt-in, via --only) CMake preset `cpu-tsan`: ThreadSanitizer build and CTest (Linux/macOS).
+  cmake-asan-ubsan (opt-in, via --only) CMake preset `cpu-asan-ubsan`: ASan + UBSan build and CTest (Linux/macOS).
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
   py-serve        pytest terminal/serve/
   py-tools        pytest terminal/tools/test_*.py
@@ -47,9 +49,12 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-tsan": 2400, "cmake-asan-ubsan": 2400,
+            "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
             "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
+OPT_IN_STEPS = {"cmake-tsan", "cmake-asan-ubsan"}
 STEPS = list(TIMEOUTS)
+DEFAULT_STEPS = [s for s in STEPS if s not in OPT_IN_STEPS]
 
 
 class Result:
@@ -200,13 +205,14 @@ def parse_junit(path, res, prefix=""):
     for case in tree.iter("testcase"):
         name = (case.get("classname") or "") + "::" + (case.get("name") or "")
         kids = {c.tag for c in case}
-        if "skipped" in kids:
+        status = (case.get("status") or "").lower()
+        if "skipped" in kids or status == "notrun":
             sk = case.find("skipped")
-            msg = (sk.get("message") or "").strip()
-            if msg.lower().startswith("collection skipped") and (sk.text or "").strip():   # a module-level skip: the reason is in the text
+            msg = (sk.get("message") or "").strip() if sk is not None else ""
+            if sk is not None and msg.lower().startswith("collection skipped") and (sk.text or "").strip():   # a module-level skip: the reason is in the text
                 msg = (sk.text or "").strip().splitlines()[-1].replace("Skipped: ", "").strip()
-            reason = (msg or (sk.text or "")).strip().splitlines()
-            reason = reason[0][:140] if reason else "no reason given"
+            reason = (msg or (sk.text or "" if sk is not None else "")).strip().splitlines()
+            reason = reason[0][:140] if reason else "skipped by runner"
             if reason.lower() in ("true", "skipped", "skip"):
                 reason = "(skipped in the test file without a reason: " + (case.get("name") or "?")[:80] + ")"
             res.skipped += 1
@@ -237,51 +243,59 @@ def finish(res, rc, timed_out, log):
 
 # ---------------------------------------------------------------------------------------------------------- steps
 
-def step_cmake(ctx):
-    r = Result("cmake-cpu")
-    cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
-    if not cmake:
-        r.reason = "cmake is not installed"
-        return r
-    if not ninja:
-        r.reason = "ninja is not installed (the cpu-check preset uses the Ninja generator)"
-        return r
-    env = ctx.scratch.env()
-    if WIN:
-        env, why = msvc_env(env)
-        if why:
-            r.reason = why
+def make_cmake_step(name, preset, ctest_timeout=120, extra_env=None, unix_only=False):
+    def run(ctx):
+        r = Result(name)
+        if unix_only and WIN:
+            r.reason = "%s preset uses GCC/Clang sanitizer flags and is only supported on Linux/macOS" % preset
             return r
-    elif not any(shutil.which(c) for c in ("c++", "g++", "clang++")):
-        r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
-        return r
-    build = ctx.scratch.path("build-cpu-check")
-    log = ctx.scratch.path("cmake-cpu.log")
-    t = ctx.timeout("cmake-cpu")
-    t0 = time.time()
-    for label, cmd in (("configure", [cmake, "--preset", "cpu-check", "-B", build]),
-                       ("build", [cmake, "--build", build, "--parallel", str(ctx.jobs)])):
-        rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
-        if rc is None or rc != 0:
-            r.seconds = time.time() - t0
-            r.failures.append("cmake " + label + (" (timed out)" if rc is None else ""))
-            r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
-            return finish(r, rc if rc is not None else 1, rc is None, log)
-    junit = ctx.scratch.path("ctest.xml")
-    rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
-                     "--timeout", "120", "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
-    r.seconds = time.time() - t0
-    if rc is None:
-        return finish(r, 1, True, log)
-    if not parse_junit(junit, r):
-        r.failures.append("ctest wrote no result file")
-        return finish(r, 1, False, log)
-    # the one-line summary the CMakeLists prints at configure time (which kinds of test were registered)
-    for line in open(log, "rb").read().decode("utf-8", "replace").splitlines():
-        if "strata tests:" in line:
-            r.reason = line.split("-- ", 1)[-1].strip()
-            break
-    return finish(r, rc, False, log)
+        cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
+        if not cmake:
+            r.reason = "cmake is not installed"
+            return r
+        if not ninja:
+            r.reason = "ninja is not installed (the %s preset uses the Ninja generator)" % preset
+            return r
+        env = ctx.scratch.env()
+        if extra_env:
+            for k, v in extra_env.items():
+                env.setdefault(k, v)
+        if WIN:
+            env, why = msvc_env(env)
+            if why:
+                r.reason = why
+                return r
+        elif not any(shutil.which(c) for c in ("c++", "g++", "clang++")):
+            r.reason = "no C++ compiler (c++, g++ or clang++) on PATH"
+            return r
+        build = ctx.scratch.path("build-" + preset)
+        log = ctx.scratch.path(name + ".log")
+        t = ctx.timeout(name)
+        t0 = time.time()
+        for label, cmd in (("configure", [cmake, "--preset", preset, "-B", build]),
+                           ("build", [cmake, "--build", build, "--parallel", str(ctx.jobs)])):
+            rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
+            if rc is None or rc != 0:
+                r.seconds = time.time() - t0
+                r.failures.append("cmake " + label + (" (timed out)" if rc is None else ""))
+                r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
+                return finish(r, rc if rc is not None else 1, rc is None, log)
+        junit = ctx.scratch.path(name + ".xml")
+        rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
+                         "--timeout", str(ctest_timeout), "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
+        r.seconds = time.time() - t0
+        if rc is None:
+            return finish(r, 1, True, log)
+        if not parse_junit(junit, r):
+            r.failures.append("ctest wrote no result file")
+            return finish(r, 1, False, log)
+        # the one-line summary the CMakeLists prints at configure time (which kinds of test were registered)
+        for line in open(log, "rb").read().decode("utf-8", "replace").splitlines():
+            if "strata tests:" in line:
+                r.reason = line.split("-- ", 1)[-1].strip()
+                break
+        return finish(r, rc, False, log)
+    return run
 
 
 def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
@@ -449,7 +463,12 @@ def step_app_gate(ctx):
 
 STEP_FUNCS = {
     "app-gate": step_app_gate,
-    "cmake-cpu": step_cmake,
+    "cmake-cpu": make_cmake_step("cmake-cpu", "cpu-check", ctest_timeout=120),
+    "cmake-tsan": make_cmake_step("cmake-tsan", "cpu-tsan", ctest_timeout=360,
+                                  extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True),
+    "cmake-asan-ubsan": make_cmake_step("cmake-asan-ubsan", "cpu-asan-ubsan", ctest_timeout=360,
+                                        extra_env={"ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:abort_on_error=1:quarantine_size_mb=16",
+                                                   "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True),
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),
     "py-tools": step_pytest("py-tools", ["terminal/tools/test_*.py", "tools/test_*.py"], cwd=TERMINAL),
@@ -498,9 +517,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.list:
         for s in STEPS:
-            print("%-15s timeout %ds" % (s, TIMEOUTS[s]))
+            tag = "  (opt-in)" if s in OPT_IN_STEPS else ""
+            print("%-17s timeout %ds%s" % (s, TIMEOUTS[s], tag))
         return 0
-    want = [s.strip() for s in a.only.split(",")] if a.only else list(STEPS)
+    want = [s.strip() for s in a.only.split(",")] if a.only else list(DEFAULT_STEPS)
     for s in want + [x.strip() for x in (a.skip or "").split(",") if x.strip()]:
         if s not in STEPS:
             ap.error("unknown step %r (try --list)" % s)
