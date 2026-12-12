@@ -31,8 +31,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-#[cfg(not(target_os = "linux"))]
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -249,16 +248,26 @@ fn contain_app() -> bool {
     }
 }
 
+/// Lock a mutex, recovering its inner value if a prior panic poisoned it so shutdown and logging never abort.
+fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|e| {
+        if let Some(log) = desktoplog::run_log() {
+            log.line("shell", &format!("recovered poisoned {name} lock"));
+        }
+        e.into_inner()
+    })
+}
+
 /// The running App Host, kept so it can be stopped on exit.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 struct HostProcess(Mutex<Option<Child>>);
 
 /// The port the App Host bound, so the window (and the frontend) can be pointed at it.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 struct HostPort(Mutex<Option<u16>>);
 
 /// The secret that lets this shell (and nothing else) ask the host for a clean stop.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 struct ShutdownToken(Mutex<Option<String>>);
 
 /// 256 random bits as hex, from the standard library's per-process random hasher keys (no extra crate).
@@ -339,7 +348,7 @@ fn port_conflict_notice(wanted: u16, used: u16, bind_kind: std::io::ErrorKind) -
 fn pick_stable_port() -> Result<u16, String> {
     // The person may have chosen a port in Settings (shell-prefs.json); otherwise the app's usual one.
     let wanted = shell::wanted_port(&shell::read_prefs(), PREFERRED_PORT);
-    *PORT_NOTICE.lock().unwrap() = None;
+    *lock_or_recover(&PORT_NOTICE, "PORT_NOTICE") = None;
     match TcpListener::bind(("127.0.0.1", wanted)) {
         Ok(listener) => {
             drop(listener);
@@ -358,7 +367,7 @@ fn pick_stable_port() -> Result<u16, String> {
                 }
             };
             let notice = port_conflict_notice(wanted, used, bind_err.kind());
-            *PORT_NOTICE.lock().unwrap() = Some(notice);
+            *lock_or_recover(&PORT_NOTICE, "PORT_NOTICE") = Some(notice);
             Ok(used)
         }
     }
@@ -606,7 +615,7 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         .stderr(Stdio::inherit());
     apply_runtime_policy(&mut cmd, res);
     hide_console(&mut cmd);
-    if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
+    if let Some(notice) = lock_or_recover(&PORT_NOTICE, "PORT_NOTICE").clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
     }
     // A user with the Strata API worker on a different port sets this; unset means the worker's
@@ -631,7 +640,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge.
     let bridge = updater::start(app, random_token(), port);
     updater::apply_env(&mut cmd, app, bridge.as_ref());
-    *app.state::<ShutdownToken>().0.lock().unwrap() = Some(token);
+    *lock_or_recover(&app.state::<ShutdownToken>().0, "ShutdownToken") = Some(token);
 
     let node = node_binary(&res)?;
     // The host's lines go to the run log (a packaged Windows app has no console, so they were lost before).
@@ -654,8 +663,8 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     } else {
         None
     };
-    *app.state::<HostProcess>().0.lock().unwrap() = Some(child);
-    *app.state::<HostPort>().0.lock().unwrap() = Some(port);
+    *lock_or_recover(&app.state::<HostProcess>().0, "HostProcess") = Some(child);
+    *lock_or_recover(&app.state::<HostPort>().0, "HostPort") = Some(port);
 
     // Give Node ~60 ms to initialize and bind (or wake immediately once it prints its ready line) before probing.
     match ready_rx {
@@ -668,7 +677,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let state_app = app.clone();
     wait_for_health(port, Duration::from_secs(60), move || {
         let state = state_app.state::<HostProcess>();
-        let mut guard = state.0.lock().unwrap();
+        let mut guard = lock_or_recover(&state.0, "HostProcess");
         match guard.as_mut().map(|c| c.try_wait()) {
             Some(Ok(Some(status))) => Some(format!("exit status {status}")),
             _ => None,
@@ -688,10 +697,10 @@ const HOST_STOP_SECONDS: u64 = 60;
 /// engines are ended by the job object (Windows) or by their owners following the host (`--die-with-pid`).
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn stop_host(app: &tauri::AppHandle) {
-    let port = app.try_state::<HostPort>().and_then(|s| *s.0.lock().unwrap());
-    let token = app.try_state::<ShutdownToken>().and_then(|s| s.0.lock().unwrap().clone());
+    let port = app.try_state::<HostPort>().and_then(|s| *lock_or_recover(&s.0, "HostPort"));
+    let token = app.try_state::<ShutdownToken>().and_then(|s| lock_or_recover(&s.0, "ShutdownToken").clone());
     if let Some(state) = app.try_state::<HostProcess>() {
-        if let Some(mut child) = state.0.lock().unwrap().take() {
+        if let Some(mut child) = lock_or_recover(&state.0, "HostProcess").take() {
             stop_host_child(&mut child, port, token.as_deref());
         }
     }
@@ -701,11 +710,9 @@ pub(crate) fn stop_host(app: &tauri::AppHandle) {
 #[cfg(not(target_os = "linux"))]
 fn kill_host(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<HostProcess>() {
-        if let Ok(mut guard) = state.0.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        if let Some(mut child) = lock_or_recover(&state.0, "HostProcess").take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -1656,5 +1663,51 @@ mod tests {
         assert!(port_is_bound(port));
         drop(held);
         assert!(!port_is_bound(port));
+    }
+
+    #[test]
+    fn lock_or_recover_retrieves_poisoned_host_mutexes_without_panicking() {
+        let host_port = std::sync::Arc::new(HostPort(Mutex::new(Some(47831))));
+        let shutdown_token = std::sync::Arc::new(ShutdownToken(Mutex::new(Some("tok-123".to_string()))));
+        let child = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "exit", "0"]).spawn().expect("spawn child")
+        } else {
+            Command::new("true").spawn().expect("spawn child")
+        };
+        let expected_pid = child.id();
+        let host_process = std::sync::Arc::new(HostProcess(Mutex::new(Some(child))));
+
+        let p = host_port.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = p.0.lock().expect("lock HostPort");
+            panic!("poison HostPort");
+        })
+        .join();
+
+        let t = shutdown_token.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = t.0.lock().expect("lock ShutdownToken");
+            panic!("poison ShutdownToken");
+        })
+        .join();
+
+        let h = host_process.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = h.0.lock().expect("lock HostProcess");
+            panic!("poison HostProcess");
+        })
+        .join();
+
+        assert!(host_port.0.is_poisoned());
+        assert!(shutdown_token.0.is_poisoned());
+        assert!(host_process.0.is_poisoned());
+
+        assert_eq!(*lock_or_recover(&host_port.0, "HostPort"), Some(47831));
+        assert_eq!(lock_or_recover(&shutdown_token.0, "ShutdownToken").as_deref(), Some("tok-123"));
+        let mut recovered_child = lock_or_recover(&host_process.0, "HostProcess")
+            .take()
+            .expect("recovered child from poisoned HostProcess");
+        assert_eq!(recovered_child.id(), expected_pid);
+        let _ = recovered_child.wait();
     }
 }

@@ -1104,6 +1104,7 @@ ExpertPool::~ExpertPool() {
         g_numa_plan = NumaSplitPlan{};
         g_numa_owner = nullptr;
     }
+    pf_abort_.store(true, std::memory_order_release);
     stop_.store(true, std::memory_order_release);
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
@@ -1717,7 +1718,9 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
-    auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
+    auto stop = [&] {
+        return pf_abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire);
+    };
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
     if (ne > 0) {

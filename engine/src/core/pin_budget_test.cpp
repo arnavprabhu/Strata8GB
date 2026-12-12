@@ -61,6 +61,19 @@ int main() {
         CHECK(pin_detail::st().sim_used == (68u << 20));
         void* a = nullptr;
         CHECK(host_alloc_guarded(&a, 16u << 20, cudaHostAllocMapped) == cudaSuccess);   // fits beside the hard reserve
+        // 3b. optional allocation (CPU prefill share): charges and uncharges the budget, and NEVER consumes the hard reserve
+        {
+            void* opt_ok = nullptr;
+            CHECK(host_alloc_optional(&opt_ok, 8u << 20, cudaHostAllocDefault) == cudaSuccess);
+            CHECK(pin_detail::st().sim_used == (92u << 20));
+            void* opt_fail = nullptr;
+            CHECK(host_alloc_optional(&opt_fail, 16u << 20, cudaHostAllocDefault) == cudaErrorMemoryAllocation);
+            CHECK(opt_fail == nullptr);
+            CHECK(pin_detail::st().hard != nullptr);          // hard reserve untouched!
+            CHECK(pin_detail::st().hard_retries == 0);
+            host_free_tracked(opt_ok);
+            CHECK(pin_detail::st().sim_used == (84u << 20));  // cleanly uncharged
+        }
         void* b = nullptr;
         CHECK(host_alloc_guarded(&b, 40u << 20, cudaHostAllocMapped) == cudaSuccess);   // refused first, then the hard reserve goes
         CHECK(pin_detail::st().hard == nullptr);
@@ -68,6 +81,8 @@ int main() {
         void* c = nullptr;
         CHECK(host_alloc_guarded(&c, 60u << 20, cudaHostAllocMapped) != cudaSuccess);   // truly out: reported, not hidden
         (void) cudaGetLastError();
+        host_free_tracked(a);
+        host_free_tracked(b);
         CHECK(pin_exhausted_hint().find("[pinned-memory-exhausted]") != std::string::npos);
         (void) pin_unregister(arena);
         std::free(arena);
