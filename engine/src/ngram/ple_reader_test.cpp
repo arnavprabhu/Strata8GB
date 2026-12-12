@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <random>
 #include <sstream>
 #include <string>
@@ -274,6 +275,7 @@ void bad_sizes_are_refused(const std::string& dir) {
 
 // #2622 (reported by @hotschmoe): gather_batch matched the prefetched tokens by position, so a prefetch of A..F
 // gathered as D,E,F,A,B,C (or A gathered as A,A,A) issued a second ticket for rows that were already in flight.
+// Partial hits also reuse matched prefetch slots and fetch only the missed tokens.
 // Every case: the bytes equal the mapped reader's, and the requested-row counter says how many rows were re-read.
 void prefetched_keys_are_reused(const std::string& dir) {
     const k::PleFormatInfo* fmt = nullptr;
@@ -283,18 +285,26 @@ void prefetched_keys_are_reused(const std::string& dir) {
     const std::string path = write_format_table(dir, *fmt, 4096);
     if (path.empty()) { CHECK(false, "cannot write the prefetch table"); return; }
     struct Case { const char* name; std::vector<int> pre, want; uint64_t extra_rows; };
-    std::vector<int> seventeen;
+    std::vector<int> seventeen, thirtytwo;
     for (int i = 0; i < 17; ++i) seventeen.push_back(i);
+    for (int i = 0; i < 32; ++i) thirtytwo.push_back(i);
     const std::vector<Case> cases = {
         {"ordered", {0, 1}, {0, 1}, 0},
         {"permutation", {0, 1, 2, 3, 4, 5}, {3, 4, 5, 0, 1, 2}, 0},
         {"subset", {0, 1, 2, 3, 4, 5}, {4, 1}, 0},
         {"duplicates", {0}, {0, 0, 0}, 0},
         {"duplicate prefetch", {0, 0, 1}, {0, 1}, 0},
-        {"missing key", {0, 1}, {0, 2}, 32},
+        // A partial hit reuses the prefetched tokens and reads only the missing ones (abfd74069): one token of 16 rows here.
+        {"missing key", {0, 1}, {0, 2}, k::PLE_N_HEADS},
+        {"all missed", {0, 1, 2}, {3, 4}, 2u * k::PLE_N_HEADS},
+        {"partial hit, permuted", {0, 1, 2}, {3, 1, 4, 0}, 2u * k::PLE_N_HEADS},
+        {"partial hit, repeated miss", {0}, {5, 0, 5}, 2u * k::PLE_N_HEADS},
+        // No prefetched token matches: the whole batch is read again, as before the partial-hit path.
+        {"all missing", {0, 1}, {2, 3}, 2u * k::PLE_N_HEADS},
         {"extra prefetch", {0, 1, 2}, {1}, 0},
         {"none", {0}, {}, 0},
-        {"over the window", {0, 1}, seventeen, 17u * k::PLE_N_HEADS},
+        {"over the window", {0, 1}, seventeen, 15u * k::PLE_N_HEADS},
+        {"wide partial 32", {0, 5, 17, 31}, thirtytwo, 28u * k::PLE_N_HEADS},
         {"window overflow", seventeen, {16}, 0},
     };
     const auto keys = [](const std::vector<int>& ids) {
@@ -463,6 +473,336 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
     if (g_fail == 0) std::printf("ple table shared by a prompt thread, a decode window and a single gather, 9 reader configurations, vs the mapped reader: OK\n");
 }
 
+void table_close_drains_inflight_and_syncs_reopen(const std::string& dir) {
+    const int fail_before = g_fail;
+    const k::PleFormatInfo* fmt = nullptr;
+    for (int i = 0; i < k::ple_format_count(); ++i)
+        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
+    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
+    const uint32_t rows = 4096;
+    const std::string path = write_format_table(dir, *fmt, rows);
+    if (path.empty()) { CHECK(false, "cannot write the teardown test table"); return; }
+
+    const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+    uint32_t sample_rows[k::PLE_N_HEADS];
+    for (int h = 0; h < k::PLE_N_HEADS; ++h) sample_rows[h] = (uint32_t) (h * 197 + 13) % rows;
+    std::vector<float> ref_tok(tok, 0.0f);
+    {
+        k::PleTable mapped;
+        k::PleIoOptions mio;
+        mio.mode = k::PleIo::Mmap;
+        std::string err;
+        if (!mapped.open(path, err, mio)) { CHECK(false, "mapped open: %s", err.c_str()); return; }
+        mapped.gather(sample_rows, ref_tok.data());
+        mapped.close();
+    }
+
+    // 1. Closing a Direct-mode table with a delayed in-flight issue() ticket must drain the ticket before closing
+    //    PleReader and reset all table state cleanly.
+    //
+    //    The injected delay holds a completion until `kDelayUs` after the read was submitted, and the read is submitted
+    //    after `t_issue` (by issue() itself, or later by the worker). So a close() that drains the ticket cannot return
+    //    before t_issue + kDelayUs, whatever the scheduler does: that bound is checked on every run and cannot fail
+    //    spuriously. Timing close() alone could: a pause between issue() and close() lets the delay run out first, and
+    //    a draining close() then returns at once. A run proves the drain only if close() started well inside the delay:
+    //    a close() that returned with the read still queued or held would then break the bound. Runs where close()
+    //    started late are repeated until one is conclusive.
+    for (bool worker : {false, true}) {
+        constexpr double kDelayUs = 20000.0;
+        constexpr int kAttempts = 5;
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = k::PleIo::Direct;
+        io.cache_rows = 0;
+        io.max_inflight = 8;
+        io.io_thread = worker;
+        io.keepalive_ms = 0;
+        std::string err;
+        int conclusive = 0;
+        for (int attempt = 0; attempt < kAttempts && conclusive == 0; ++attempt) {
+            CHECK(t.open(path, err, io), "delayed close open (worker %d): %s", (int) worker, err.c_str());
+            if (!t.is_open()) break;
+            t.set_injected_delay_us(kDelayUs);
+            const double t_issue = now_us();
+            CHECK(t.issue(sample_rows), "delayed close issue (worker %d) failed", (int) worker);
+            const double t_close = now_us();
+            t.close();
+            const double t_done = now_us();
+            CHECK(t_done - t_issue >= kDelayUs,
+                  "close() returned %.0f us after issue(), before the %.0f us delayed in-flight ticket could complete "
+                  "(worker %d, close() started at +%.0f us)", t_done - t_issue, kDelayUs, (int) worker, t_close - t_issue);
+            if (t_close - t_issue < kDelayUs / 2) ++conclusive;
+        }
+        if (conclusive == 0)
+            std::printf("  close drain (worker %d): close() never started within %.0f us of issue() in %d runs; the bound "
+                        "held but the drain is unproven on this run\n", (int) worker, kDelayUs / 2, kAttempts);
+        CHECK(!t.is_open(), "table still open after close() (worker %d)", (int) worker);
+        CHECK(t.rows() == 0, "rows() not reset after close() (worker %d)", (int) worker);
+        CHECK(t.table_bytes() == 0, "table_bytes() not reset after close() (worker %d)", (int) worker);
+        CHECK(t.bytes_read() == 0, "bytes_read() not reset after close() (worker %d)", (int) worker);
+        CHECK(t.mode() == k::PleIo::Mmap, "mode() not reset after close() (worker %d)", (int) worker);
+        CHECK(t.io_report().empty(), "io_report() not empty after close() (worker %d)", (int) worker);
+        std::vector<float> ignored(tok, 0.0f);
+        std::string collect_err;
+        CHECK(!t.collect(ignored.data(), collect_err), "collect() succeeded after close() (worker %d)", (int) worker);
+        // Reopening after an uncollected close must work cleanly and return exact data.
+        CHECK(t.open(path, err, io), "reopen after delayed close (worker %d): %s", (int) worker, err.c_str());
+        std::vector<float> got(tok, -1.0f);
+        t.gather(sample_rows, got.data());
+        CHECK(std::memcmp(got.data(), ref_tok.data(), tok * sizeof(float)) == 0,
+              "gather after reopen differs from reference (worker %d)", (int) worker);
+        t.close();
+    }
+
+    // 2. Concurrent close()/open() against active reader threads (gather, read_row, gather_batch, prefetch_rows,
+    //    issue/collect, and state accessors) must remain synchronized with no crash or inconsistent state.
+    {
+        k::PleTable t;
+        k::PleIoOptions dio;
+        dio.mode = k::PleIo::Direct;
+        dio.cache_rows = 64;
+        dio.max_inflight = 8;
+        dio.io_thread = true;
+        dio.keepalive_ms = 0;
+        k::PleIoOptions mio;
+        mio.mode = k::PleIo::Mmap;
+        std::string err;
+        CHECK(t.open(path, err, dio), "concurrent lifecycle initial open: %s", err.c_str());
+        if (t.is_open()) {
+            std::atomic<bool> done{false};
+            std::atomic<int> bad{0};
+
+            auto check_accessors = [&] {
+                (void) t.is_open();
+                (void) t.locked();
+                const char* fn = t.format();
+                if (fn == nullptr) { ++bad; CHECK(false, "format() returned null"); return false; }
+                (void) t.mode();
+                const uint64_t r = t.rows();
+                const uint64_t tb = t.table_bytes();
+                if (r != 0 && r != rows) { ++bad; CHECK(false, "unexpected rows() %llu", (unsigned long long) r); return false; }
+                if (tb != 0 && tb != (uint64_t) rows * fmt->row_bytes) {
+                    ++bad;
+                    CHECK(false, "unexpected table_bytes() %llu", (unsigned long long) tb);
+                    return false;
+                }
+                (void) t.bytes_read();
+                (void) t.io_report();
+                return true;
+            };
+
+            // Phase A: gather + read_row + prefetch_rows + gather_batch + accessors vs close()/open().
+            std::thread reader_gather([&] { try {
+                std::mt19937 rng(101);
+                std::vector<float> out(tok);
+                while (!done.load(std::memory_order_relaxed) && bad.load(std::memory_order_relaxed) == 0) {
+                    uint32_t r16[k::PLE_N_HEADS];
+                    for (int h = 0; h < k::PLE_N_HEADS; ++h) r16[h] = rng() % rows;
+                    t.gather(r16, out.data());
+                    float row_out[k::PLE_HEAD_DIM];
+                    t.read_row(r16[0], row_out);
+                    if (!check_accessors()) break;
+                }
+            } catch (const std::exception& e) { ++bad; CHECK(false, "reader_gather exception: %s", e.what()); } });
+
+            std::thread reader_batch([&] { try {
+                std::mt19937 rng(202);
+                const size_t nt = 4;
+                std::vector<uint32_t> br(nt * k::PLE_N_HEADS);
+                std::vector<float> out(nt * tok);
+                while (!done.load(std::memory_order_relaxed) && bad.load(std::memory_order_relaxed) == 0) {
+                    for (auto& x : br) x = rng() % rows;
+                    t.prefetch_rows(br.data());
+                    std::string e;
+                    (void) t.gather_batch(br.data(), nt, out.data(), e);
+                }
+            } catch (const std::exception& e) { ++bad; CHECK(false, "reader_batch exception: %s", e.what()); } });
+
+            std::thread lifecycle_a([&] { try {
+                for (int iter = 0; iter < 30 && bad.load(std::memory_order_relaxed) == 0; ++iter) {
+                    t.close();
+                    std::string e;
+                    const k::PleIoOptions& opt = (iter % 2 == 0) ? dio : mio;
+                    if (!t.open(path, e, opt)) {
+                        ++bad;
+                        CHECK(false, "concurrent reopen iter %d failed: %s", iter, e.c_str());
+                        break;
+                    }
+                    if (opt.mode == k::PleIo::Direct) t.set_injected_delay_us(100.0);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            } catch (const std::exception& e) { ++bad; CHECK(false, "lifecycle_a exception: %s", e.what()); }
+            done.store(true, std::memory_order_relaxed); });
+
+            lifecycle_a.join();
+            reader_gather.join();
+            reader_batch.join();
+
+            // Phase B: split issue()/collect() + accessors vs close()/open() so close() races with in-flight tickets.
+            done.store(false, std::memory_order_relaxed);
+            std::thread reader_issue([&] { try {
+                std::mt19937 rng(303);
+                std::vector<float> out(tok);
+                while (!done.load(std::memory_order_relaxed) && bad.load(std::memory_order_relaxed) == 0) {
+                    uint32_t r16[k::PLE_N_HEADS];
+                    for (int h = 0; h < k::PLE_N_HEADS; ++h) r16[h] = rng() % rows;
+                    if (t.issue(r16)) {
+                        std::string e;
+                        (void) t.collect(out.data(), e);
+                    }
+                    if (!check_accessors()) break;
+                }
+            } catch (const std::exception& e) { ++bad; CHECK(false, "reader_issue exception: %s", e.what()); } });
+
+            std::thread lifecycle_b([&] { try {
+                for (int iter = 0; iter < 30 && bad.load(std::memory_order_relaxed) == 0; ++iter) {
+                    t.close();
+                    std::string e;
+                    const k::PleIoOptions& opt = (iter % 2 == 0) ? dio : mio;
+                    if (!t.open(path, e, opt)) {
+                        ++bad;
+                        CHECK(false, "concurrent issue reopen iter %d failed: %s", iter, e.c_str());
+                        break;
+                    }
+                    if (opt.mode == k::PleIo::Direct) t.set_injected_delay_us(200.0);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            } catch (const std::exception& e) { ++bad; CHECK(false, "lifecycle_b exception: %s", e.what()); }
+            done.store(true, std::memory_order_relaxed); });
+
+            lifecycle_b.join();
+            reader_issue.join();
+
+            t.close();
+            CHECK(t.open(path, err, dio), "post-concurrency reopen: %s", err.c_str());
+            std::vector<float> got(tok, -1.0f);
+            t.gather(sample_rows, got.data());
+            CHECK(std::memcmp(got.data(), ref_tok.data(), tok * sizeof(float)) == 0,
+                  "post-concurrency gather differs from reference");
+            t.close();
+        }
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+    if (g_fail == fail_before) std::printf("ple table close drains delayed in-flight ticket and syncs concurrent close/open: OK\n");
+}
+
+/// PR #24 review: `io_report()` reads the reader's row-cache fill while the I/O worker finishes a prefetch and inserts
+/// its rows into that cache. Both sides must hold the reader's lock (ThreadSanitizer flagged `cache_size()` against
+/// `RowCache::insert`). Prefetches are kept in flight (an injected delay holds each completion) while one thread
+/// reports in a loop and the issuing thread reports between issue and collect; every report must parse, the cache
+/// must stay within its bound and never shrink while the table is open, and every gathered row must match the
+/// mapped reader. Run under ThreadSanitizer to check the locking itself.
+void io_report_during_active_prefetch(const std::string& dir) {
+    const int fail_before = g_fail;
+    const k::PleFormatInfo* fmt = nullptr;
+    for (int i = 0; i < k::ple_format_count(); ++i)
+        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
+    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
+    const uint32_t rows = 4096;
+    const std::string path = write_format_table(dir, *fmt, rows);
+    if (path.empty()) { CHECK(false, "cannot write the io_report test table"); return; }
+
+    constexpr size_t kTokens = 4;            // prefetched tokens per round, all reused by one gather_batch
+    constexpr int kRounds = 60;
+    const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+    std::vector<uint32_t> keys((size_t) kRounds * kTokens * k::PLE_N_HEADS);
+    std::mt19937 rng(4242);
+    for (auto& r : keys) r = rng() % rows;
+    std::vector<float> ref(keys.size() * k::PLE_HEAD_DIM);
+    {
+        k::PleTable mapped;
+        k::PleIoOptions mio;
+        mio.mode = k::PleIo::Mmap;
+        std::string err;
+        if (!mapped.open(path, err, mio)) { CHECK(false, "mapped open: %s", err.c_str()); return; }
+        CHECK(mapped.gather_batch(keys.data(), keys.size() / k::PLE_N_HEADS, ref.data(), err), "mapped gather: %s",
+              err.c_str());
+    }
+
+    struct Report { bool ok; unsigned long long requests, used, cap; };
+    const auto parse = [](const std::string& s) {
+        Report r{false, 0, 0, 0};
+        const size_t at = s.rfind("cache ");   // the last one: "row-cache hits" comes first
+        r.ok = std::sscanf(s.c_str(), "ple io: %llu rows", &r.requests) == 1 && at != std::string::npos &&
+               std::sscanf(s.c_str() + at, "cache %llu/%llu rows", &r.used, &r.cap) == 2;
+        return r;
+    };
+
+    for (bool worker : {true, false}) {
+        k::PleTable t;
+        k::PleIoOptions io;
+        io.mode = k::PleIo::Direct;
+        io.cache_rows = 256;                 // small: rows are inserted (and evicted) on every round
+        io.max_inflight = 8;
+        io.io_thread = worker;
+        io.keepalive_ms = 0;
+        std::string err;
+        if (!t.open(path, err, io)) { CHECK(false, "direct open (worker %d): %s", (int) worker, err.c_str()); continue; }
+        t.set_injected_delay_us(300.0);
+
+        std::atomic<bool> done{false};
+        std::atomic<int> bad{0};
+        std::atomic<uint64_t> reports{0};
+        // Without the worker the reader is driven by the caller under the table's lock, so a second reporter would
+        // add nothing; it runs only against the I/O worker.
+        std::thread reporter;
+        if (worker) {
+            reporter = std::thread([&] {
+                unsigned long long last_used = 0, last_requests = 0;
+                while (!done.load(std::memory_order_acquire)) {
+                    const Report r = parse(t.io_report());
+                    reports.fetch_add(1, std::memory_order_relaxed);
+                    if (!r.ok || r.used > r.cap || r.used < last_used || r.requests < last_requests) {
+                        if (bad.fetch_add(1) == 0)
+                            CHECK(false, "io_report under prefetch: ok %d, cache %llu/%llu (last %llu), rows %llu (last %llu)",
+                                  (int) r.ok, r.used, r.cap, last_used, r.requests, last_requests);
+                        break;
+                    }
+                    last_used = r.used;
+                    last_requests = r.requests;
+                }
+            });
+        }
+
+        std::vector<float> out(kTokens * tok);
+        unsigned long long last_used = 0;
+        for (int round = 0; round < kRounds && bad.load() == 0; ++round) {
+            const uint32_t* rk = keys.data() + (size_t) round * kTokens * k::PLE_N_HEADS;
+            for (size_t i = 0; i < kTokens; ++i) t.prefetch_rows(rk + i * k::PLE_N_HEADS);
+            // The prefetches are still held by the injected delay here: this is the reviewer's interleaving.
+            const Report r = parse(t.io_report());
+            CHECK(r.ok && r.used <= r.cap && r.used >= last_used,
+                  "io_report with prefetch in flight (worker %d, round %d): ok %d, cache %llu/%llu (last %llu)", (int) worker,
+                  round, (int) r.ok, r.used, r.cap, last_used);
+            last_used = r.used;
+            if (!t.gather_batch(rk, kTokens, out.data(), err)) {
+                CHECK(false, "gather_batch after prefetch (worker %d, round %d): %s", (int) worker, round, err.c_str());
+                break;
+            }
+            if (std::memcmp(out.data(), ref.data() + (size_t) round * kTokens * tok, out.size() * sizeof(float)) != 0) {
+                CHECK(false, "prefetched rows differ from the mapped reader (worker %d, round %d)", (int) worker, round);
+                break;
+            }
+        }
+        done.store(true, std::memory_order_release);
+        if (reporter.joinable()) reporter.join();
+        // Every prefetched row was asked for exactly once: the gathers reused the prefetches.
+        const Report end = parse(t.io_report());
+        CHECK(end.ok && end.requests == (unsigned long long) keys.size(),
+              "rows requested (worker %d): %llu, want %zu (every gather should reuse its prefetches)", (int) worker,
+              end.requests, keys.size());
+        CHECK(end.used > 0 && end.used <= end.cap, "row cache (worker %d): %llu/%llu", (int) worker, end.used, end.cap);
+        if (worker) CHECK(reports.load() > 0, "the reporter thread never reported");
+        t.close();
+    }
+
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+    if (g_fail == fail_before) std::printf("ple io_report while prefetches are in flight, with and without the I/O worker: OK\n");
+}
+
 /// #6026 / #5942 / #6013: which `--ple-gguf` files are a table only (kept out of the native dense shard list) and which
 /// are a model shard.  Tiny GGUF headers, no payload beyond the table's own rows.
 struct FixtureTensor { const char* name; std::vector<uint64_t> shape; uint32_t type; uint64_t bytes; };
@@ -589,13 +929,290 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     std::filesystem::remove(path, rm_ec);
 }
 
+void priority_and_cancel_tests(const std::string& dir) {
+    const k::PleFormatInfo* fmt = nullptr;
+    for (int i = 0; i < k::ple_format_count(); ++i)
+        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
+    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
+    const uint32_t rb = fmt->row_bytes;
+    const uint32_t rows = 16384;
+    // 1. PleReader::cancel removes queued jobs, never writes u.dst after cancel() returns, and populates RowCache.
+    {
+        const std::string raw_path = dir + "/ple_cancel_raw.bin";
+        if (!make_table(raw_path, rows, rb)) { CHECK(false, "cannot write cancel raw table"); return; }
+        for (bool thr : {false, true}) {
+            ng::PleReader rd;
+            std::string err;
+            CHECK(rd.open(raw_path, HEADER, rows, 1, 4096, err, thr, rb), "cancel open (thr=%d): %s", (int) thr, err.c_str());
+            // Hold every completion until the test lets it go (a delay no run reaches), so t1's first page is still in
+            // flight when cancel() runs whatever the scheduler does; dropped to 0 below to release it.
+            rd.set_injected_delay_us(600e6);
+            // 8 rows spaced 100 rows apart (~9000 B > 4096 B) -> 8 distinct pages.
+            std::vector<uint32_t> p_rows;
+            for (uint32_t i = 0; i < 8; ++i) p_rows.push_back(i * 100u + 1u);
+            std::vector<uint8_t> p_buf(p_rows.size() * rb, 0xA5);
+            const auto t1 = rd.issue(p_rows.data(), p_rows.size(), p_buf.data(), ng::PleReader::Priority::Prefetch);
+            // max_inflight = 1: exactly one page of t1 goes out (caller-thread: inside issue; worker: once it wakes)
+            // and it cannot complete while the delay holds it, so the other 7 are still queued when cancel() runs.
+            const double wait_t0 = now_us();
+            while (rd.snapshot().reads < 1 && now_us() - wait_t0 < 20e6) std::this_thread::yield();
+            CHECK(rd.snapshot().reads == 1, "t1's first page was not submitted (thr=%d)", (int) thr);
+            rd.cancel(t1);
+            // Caller immediately reuses/overwrites buffer after cancel() returns.
+            std::fill(p_buf.begin(), p_buf.end(), (uint8_t) 0x5A);
+            // Second cancel is a safe no-op; collect on cancelled ticket must fail.
+            rd.cancel(t1);
+            std::string cerr;
+            CHECK(!rd.collect(t1, cerr), "collect on cancelled ticket succeeded (thr=%d)", (int) thr);
+            rd.set_injected_delay_us(0.0);         // release t1's in-flight page
+            // Issue and collect an Urgent ticket on a 9th distinct page; with max_inflight=1,
+            // this forces any in-flight job of t1 to complete before t2 finishes.
+            const uint32_t u_row = 1200u;
+            std::vector<uint8_t> u_buf(rb, 0xCC);
+            const auto t2 = rd.issue(&u_row, 1, u_buf.data(), ng::PleReader::Priority::Urgent);
+            CHECK(rd.collect(t2, err), "urgent collect after cancel (thr=%d): %s", (int) thr, err.c_str());
+            std::vector<uint8_t> want(rb);
+            expected_row(u_row, rb, want.data());
+            CHECK(std::memcmp(u_buf.data(), want.data(), rb) == 0, "urgent row after cancel differs (thr=%d)", (int) thr);
+            bool untouched = true;
+            for (uint8_t b : p_buf) if (b != 0x5A) { untouched = false; break; }
+            CHECK(untouched, "cancelled ticket wrote to caller buffer after cancel() returned (thr=%d)", (int) thr);
+            const ng::ReaderStats st = rd.snapshot();
+            // 1 in-flight job of t1 + 1 job of t2; the remaining 7 queued jobs of t1 were dropped.
+            CHECK(st.reads == 2, "cancel did not drop queued jobs (thr=%d): reads=%llu", (int) thr, (unsigned long long) st.reads);
+            // t1's first page was in flight when cancelled: its completion must have populated RowCache.
+            {
+                const uint64_t reads_before = st.reads;
+                const uint64_t hits_before = st.cache_hits;
+                std::vector<uint8_t> c_buf(rb, 0xEE);
+                const auto t3 = rd.issue(&p_rows[0], 1, c_buf.data(), ng::PleReader::Priority::Urgent);
+                CHECK(rd.collect(t3, err), "cache-check collect (thr=%d): %s", (int) thr, err.c_str());
+                expected_row(p_rows[0], rb, want.data());
+                CHECK(std::memcmp(c_buf.data(), want.data(), rb) == 0, "cached row from cancelled in-flight differs (thr=%d)", (int) thr);
+                const ng::ReaderStats st2 = rd.snapshot();
+                CHECK(st2.reads == reads_before && st2.cache_hits == hits_before + 1,
+                      "in-flight cancelled job did not populate RowCache (thr=%d): reads %llu->%llu, hits %llu->%llu",
+                      (int) thr, (unsigned long long) reads_before, (unsigned long long) st2.reads,
+                      (unsigned long long) hits_before, (unsigned long long) st2.cache_hits);
+            }
+            rd.close();
+        }
+        // 2. Urgent ticket completes ahead of queued Prefetch jobs under fault-injected delay.
+        {
+            ng::PleReader rd;
+            std::string err;
+            CHECK(rd.open(raw_path, HEADER, rows, 1, 0, err, true, rb), "prio open: %s", err.c_str());
+            rd.set_injected_delay_us(2500.0);
+            std::vector<uint32_t> p_rows;
+            for (uint32_t i = 0; i < 12; ++i) p_rows.push_back(i * 100u + 10u);
+            std::vector<uint8_t> p_buf(p_rows.size() * rb, 0xCC);
+            const uint32_t u_row = 5000u;
+            std::vector<uint8_t> u_buf(rb, 0xCC);
+            const auto tp = rd.issue(p_rows.data(), p_rows.size(), p_buf.data(), ng::PleReader::Priority::Prefetch);
+            const double t0 = now_us();
+            const auto tu = rd.issue(&u_row, 1, u_buf.data(), ng::PleReader::Priority::Urgent);
+            CHECK(rd.collect(tu, err), "prio urgent collect: %s", err.c_str());
+            const double dt_urgent = now_us() - t0;
+            CHECK(rd.collect(tp, err), "prio prefetch collect: %s", err.c_str());
+            const double dt_total = now_us() - t0;
+            CHECK(dt_urgent < dt_total * 0.5,
+                  "Urgent ticket did not jump ahead of queued Prefetch jobs (urgent %.0f us vs total %.0f us)",
+                  dt_urgent, dt_total);
+            std::vector<uint8_t> want(rb);
+            expected_row(u_row, rb, want.data());
+            CHECK(std::memcmp(u_buf.data(), want.data(), rb) == 0, "prio urgent row differs");
+            for (size_t i = 0; i < p_rows.size(); ++i) {
+                expected_row(p_rows[i], rb, want.data());
+                CHECK(std::memcmp(&p_buf[i * rb], want.data(), rb) == 0, "prio prefetch row %zu differs", i);
+            }
+            rd.close();
+        }
+        std::error_code ec;
+        std::filesystem::remove(raw_path, ec);
+    }
+    // 3. PleTable::gather_batch cancels discarded drafts (does not block on them) and Mmap prefetch_rows/issue/gather work.
+    {
+        const std::string path = write_format_table(dir, *fmt, rows);
+        if (path.empty()) { CHECK(false, "cannot write table for draft-cancel/mmap tests"); return; }
+        const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+        auto tok_rows = [](uint32_t tok_id) {
+            std::vector<uint32_t> r(k::PLE_N_HEADS);
+            // Space each head across distinct pages (100 rows apart = 9000 B > 4096 B).
+            for (int h = 0; h < k::PLE_N_HEADS; ++h) r[(size_t) h] = tok_id * 1600u + (uint32_t) h * 100u + 3u;
+            return r;
+        };
+        k::PleTable mapped, direct;
+        std::string err;
+        k::PleIoOptions mio, dio;
+        mio.mode = k::PleIo::Mmap;
+        dio.mode = k::PleIo::Direct;
+        dio.max_inflight = 1;
+        dio.cache_rows = 0;
+        dio.io_thread = true;
+        CHECK(mapped.open(path, err, mio), "mapped open: %s", err.c_str());
+        CHECK(direct.open(path, err, dio), "direct open: %s", err.c_str());
+        if (g_fail == 0) {
+            direct.set_injected_delay_us(1000.0);
+            // Prefetch anchor (0) + 6 discarded drafts (1..6) = 7 * 16 = 112 distinct pages.
+            for (uint32_t d = 0; d < 7; ++d) {
+                const auto r = tok_rows(d);
+                direct.prefetch_rows(r.data());
+            }
+            // Suffix override wants anchor (0) + new token (7); drafts 1..6 are discarded and must be cancelled.
+            std::vector<uint32_t> want_rows;
+            const auto r0 = tok_rows(0), r7 = tok_rows(7);
+            want_rows.insert(want_rows.end(), r0.begin(), r0.end());
+            want_rows.insert(want_rows.end(), r7.begin(), r7.end());
+            std::vector<float> got(2 * tok, -1.0f), ref(2 * tok, -2.0f);
+            CHECK(direct.gather_batch(want_rows.data(), 2, got.data(), err), "draft-cancel gather_batch: %s", err.c_str());
+            CHECK(mapped.gather_batch(want_rows.data(), 2, ref.data(), err), "draft-cancel ref gather_batch: %s", err.c_str());
+            CHECK(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0, "draft-cancel gather_batch bytes differ");
+            unsigned long long ssd_reads = 0;
+            const std::string rep = direct.io_report();
+            const size_t pos = rep.find("hits, ");
+            if (pos != std::string::npos) std::sscanf(rep.c_str() + pos, "hits, %llu SSD reads", &ssd_reads);
+            // Anchor (16) + miss (16) = 32 reads; all 6 discarded drafts (96 reads) must have been cancelled before submission.
+            CHECK(ssd_reads > 0 && ssd_reads <= 40,
+                  "discarded drafts were not cancelled before submission: %llu SSD reads (%s)", ssd_reads, rep.c_str());
+        }
+        // Mmap prefetch_rows / issue / gather with g_ple_prefetch enabled and disabled, including out-of-range rows.
+        if (g_fail == 0) {
+            std::vector<uint32_t> r_mix = tok_rows(0);
+            r_mix[3] = rows + 5;   // out of range
+            std::vector<float> ref_tok(tok, 0.0f);
+            mapped.gather(r_mix.data(), ref_tok.data());
+            for (bool pf : {true, false}) {
+                k::ple_prefetch_enable(pf);
+                mapped.prefetch_rows(r_mix.data());
+                std::vector<float> g1(tok, -1.0f), g2(tok, -2.0f);
+                mapped.gather(r_mix.data(), g1.data());
+                CHECK(mapped.issue(r_mix.data()), "mmap issue (pf=%d)", (int) pf);
+                CHECK(mapped.collect(g2.data(), err), "mmap collect (pf=%d): %s", (int) pf, err.c_str());
+                CHECK(std::memcmp(g1.data(), ref_tok.data(), tok * sizeof(float)) == 0, "mmap gather mismatch (pf=%d)", (int) pf);
+                CHECK(std::memcmp(g2.data(), ref_tok.data(), tok * sizeof(float)) == 0, "mmap issue/collect mismatch (pf=%d)", (int) pf);
+            }
+            k::ple_prefetch_enable(true);
+        }
+        direct.close();
+        mapped.close();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    if (g_fail == 0) std::printf("ple priority queue, ticket cancellation, draft cancel, and mmap prefetch: OK\n");
+}
+
+// #29 review: a cancelled ticket whose read was already in flight, under fault injection, in caller-thread mode. Its
+// completion is reaped by the next `collect` and parked in `delayed` (the delay has not run out), the collected ticket
+// returns, and `close` then waited in the OS for a completion it had already taken: for ever. Reader level and the
+// reviewer's PleTable sequence (8 slots, no cache, 150 ms delay, prefetch A, 50 ms, prefetch B, gather A, close), each in
+// both I/O modes, under a watchdog. The 50 ms gap only decides whether B is still parked when A finishes (it is, unless the
+// machine stalls longer than the delay); the check cannot fail spuriously, only miss the case.
+void cancelled_inflight_then_close_does_not_hang(const std::string& dir) {
+    const k::PleFormatInfo* fmt = nullptr;
+    for (int i = 0; i < k::ple_format_count(); ++i)
+        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
+    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
+    const uint32_t rb = fmt->row_bytes;
+    const uint32_t rows = 16384;
+    // A token's 16 rows side by side (1,440 B: one or two pages), so A and B together fit in 8 slots and B goes out at once.
+    auto tok = [](uint32_t first) {
+        std::vector<uint32_t> r(k::PLE_N_HEADS);
+        for (int h = 0; h < k::PLE_N_HEADS; ++h) r[(size_t) h] = first + (uint32_t) h;
+        return r;
+    };
+    const std::vector<uint32_t> a_rows = tok(0), b_rows = tok(8000);
+    auto spin_ms = [](double ms) {
+        const double t0 = now_us();
+        while (now_us() - t0 < ms * 1000.0) std::this_thread::yield();
+    };
+    auto watchdog = [](std::future<void>& f, const char* what) {
+        if (f.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: %s did not return within 30 s (close waits for a completion it already took)\n", what);
+            std::_Exit(3);   // the reader's destructor would wait for the same thing
+        }
+        f.get();
+    };
+    {
+        const std::string raw_path = dir + "/ple_cancel_close_raw.bin";
+        if (!make_table(raw_path, rows, rb)) { CHECK(false, "cannot write cancel-close raw table"); return; }
+        for (bool thr : {false, true}) {
+            auto go = std::async(std::launch::async, [&] {
+                ng::PleReader rd;
+                std::string err;
+                CHECK(rd.open(raw_path, HEADER, rows, 8, 0, err, thr, rb), "cancel-close open (thr=%d): %s", (int) thr, err.c_str());
+                if (!rd.is_open()) return;
+                rd.set_injected_delay_us(150e3);
+                std::vector<uint8_t> a_buf(a_rows.size() * rb, 0xCC), b_buf(b_rows.size() * rb, 0xCC);
+                const auto ta = rd.issue(a_rows.data(), a_rows.size(), a_buf.data(), ng::PleReader::Priority::Prefetch);
+                spin_ms(50.0);
+                const auto tb = rd.issue(b_rows.data(), b_rows.size(), b_buf.data(), ng::PleReader::Priority::Prefetch);
+                rd.cancel(tb);
+                CHECK(rd.collect(ta, err), "cancel-close collect A (thr=%d): %s", (int) thr, err.c_str());
+                std::vector<uint8_t> want(rb);
+                for (size_t i = 0; i < a_rows.size(); ++i) {
+                    expected_row(a_rows[i], rb, want.data());
+                    CHECK(std::memcmp(&a_buf[i * rb], want.data(), rb) == 0, "cancel-close row %zu of A differs (thr=%d)", i, (int) thr);
+                }
+                rd.close();
+            });
+            watchdog(go, thr ? "PleReader::close after a cancelled in-flight ticket (I/O worker)"
+                             : "PleReader::close after a cancelled in-flight ticket (caller thread)");
+        }
+        std::error_code ec;
+        std::filesystem::remove(raw_path, ec);
+    }
+    {
+        const std::string path = write_format_table(dir, *fmt, rows);
+        if (path.empty()) { CHECK(false, "cannot write table for the cancel-close test"); return; }
+        const size_t tok_floats = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+        k::PleTable mapped;
+        std::string err;
+        k::PleIoOptions mio;
+        mio.mode = k::PleIo::Mmap;
+        CHECK(mapped.open(path, err, mio), "cancel-close mapped open: %s", err.c_str());
+        std::vector<float> ref(tok_floats, -2.0f);
+        if (mapped.is_open()) CHECK(mapped.gather_batch(a_rows.data(), 1, ref.data(), err), "cancel-close ref gather: %s", err.c_str());
+        for (bool thr : {false, true}) {
+            auto go = std::async(std::launch::async, [&] {
+                k::PleTable direct;
+                std::string e;
+                k::PleIoOptions dio;
+                dio.mode = k::PleIo::Direct;
+                dio.max_inflight = 8;
+                dio.cache_rows = 0;
+                dio.io_thread = thr;
+                CHECK(direct.open(path, e, dio), "cancel-close direct open (thr=%d): %s", (int) thr, e.c_str());
+                if (!direct.is_open()) return;
+                direct.set_injected_delay_us(150e3);
+                direct.prefetch_rows(a_rows.data());
+                spin_ms(50.0);
+                direct.prefetch_rows(b_rows.data());
+                std::vector<float> got(tok_floats, -1.0f);
+                CHECK(direct.gather_batch(a_rows.data(), 1, got.data(), e), "cancel-close gather A (thr=%d): %s", (int) thr, e.c_str());
+                CHECK(std::memcmp(got.data(), ref.data(), tok_floats * sizeof(float)) == 0, "cancel-close gather A differs (thr=%d)", (int) thr);
+                direct.close();
+            });
+            watchdog(go, thr ? "PleTable::close after gather_batch cancelled a prefetch (I/O worker)"
+                             : "PleTable::close after gather_batch cancelled a prefetch (caller thread)");
+        }
+        mapped.close();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    if (g_fail == 0) std::printf("ple close after a cancelled in-flight ticket (both I/O modes, reader and table): OK\n");
+}
+
 void all_formats_round_trip(const std::string& dir) {
     ram_decode_batch_matches_mmap(dir);
+    priority_and_cancel_tests(dir);
+    cancelled_inflight_then_close_does_not_hang(dir);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
     prefetched_keys_are_reused(dir);
     table_is_consistent_under_concurrent_use(dir);
+    table_close_drains_inflight_and_syncs_reopen(dir);
+    io_report_during_active_prefetch(dir);
     CHECK(k::ple_format_count() > 0, "no formats");
     for (int i = 0; i < k::ple_format_count(); ++i) {
         const k::PleFormatInfo& f = k::ple_formats()[i];

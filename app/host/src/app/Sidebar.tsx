@@ -5,7 +5,7 @@ import { modelFamilyIcon } from '../lib/model-icons';
 import { chosenRemote } from '../lib/composer-model';
 import { useBoardNeed } from '../lib/use-board';
 /** Quiet navigation, with the same destinations at every window size. */
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { FloatingMenu } from '../components/FloatingMenu';
 import { measureFrame } from '../lib/overlay-place';
@@ -23,7 +23,7 @@ import { workspaceIdForSession } from '../lib/session-workspace';
 import { Brand } from '../components/Brand';
 import { SidebarUpdateCard } from '../components/SidebarUpdateCard';
 import { DownloadsDock } from '../components/DownloadsPanel';
-import { addWorkspace, deleteDamagedChat, deleteSession, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore } from '../lib/store';
+import { addWorkspace, deleteDamagedChat, deleteSession, getSessionOverlayText, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, searchChats, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore, useStreamingOverlayVersion } from '../lib/store';
 export function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
@@ -115,10 +115,32 @@ export function Sidebar({ containerRef }: {
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
     const menuSession = sessions.find(s => s.id === menuId);
     const q = query.trim().toLowerCase();
-    const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`.toLowerCase().includes(q);
+    const [hostMatches, setHostMatches] = useState<Set<string> | null>(null);
+    useEffect(() => {
+        if (!q) {
+            setHostMatches(null);
+            return;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => {
+            void searchChats(q, controller.signal).then(ids => {
+                if (!controller.signal.aborted) setHostMatches(new Set(ids));
+            });
+        }, 80);
+        return () => { clearTimeout(timer); controller.abort(); };
+    }, [q]);
+    const overlayVersion = useStreamingOverlayVersion(Boolean(q));
+    const matchesQuery = useCallback((s: Session) => {
+        if (!q || hostMatches?.has(s.id)) return true;
+        const overlayText = getSessionOverlayText(s.id);
+        const haystack = overlayText
+            ? `${sessionTitle(s)} ${s.lastMessagePreview ?? ''} ${s.messages.map(m => m.content).join(' ')} ${overlayText}`
+            : `${sessionTitle(s)} ${s.lastMessagePreview ?? ''} ${s.messages.map(m => m.content).join(' ')}`;
+        return haystack.toLowerCase().includes(q);
+    }, [q, overlayVersion, hostMatches]);
     const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
-    const matching = sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions);
-    const allMatching = sessions.filter(matchesQuery).sort(sortSessions);
+    const matching = useMemo(() => sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions), [sessions, q, matchesQuery]);
+    const allMatching = useMemo(() => (recentOpen ? sessions.filter(matchesQuery).sort(sortSessions) : []), [recentOpen, sessions, matchesQuery]);
     function openMenu(id: string, trigger: HTMLElement) { menuTrigger.current = trigger; setMenuId(id); }
     function closeMenu() { setMenuId(null); menuTrigger.current?.focus(); }
     return <>
@@ -259,7 +281,7 @@ function RecentChatLink({ session, active, slot, unread }: {
                 setOpen(false);
             }
         }}><Icon name="chat"/><span className="nav-chat-number" aria-hidden="true">{tr(slot)}</span>{unread ? <span className="nav-recent__dot" aria-hidden="true"/> : null}</a>
-    {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{session.messages.length ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
+    {open ? createPortal(<div ref={tooltip} id={id} role="tooltip" className="nav-chat-tooltip" style={position}><strong>{sessionTitle(session)}</strong><span>{(session.messages.length || session.messageCount) ? recentChatDescription(session) : tr(recentChatDescription(session))}</span>{tr(binding ? <kbd className="nav-chat-shortcut">{tr(keys.join(" "))}</kbd> : null)}</div>, document.body) : null}
   </>;
 }
 function NavLink({ route, label, icon, current, meta, badge }: {

@@ -144,7 +144,7 @@ Some engine settings depend on the PC more than on the model:
 | `--pcie-frac` | Share of the experts missing from VRAM that are copied to the GPU instead of computed by the CPU. A fast PCIe link and a slow CPU want more; a laptop's narrow link wants less. |
 | `--spec-min-p` | How sure the draft layer must be to add another guess to a check. |
 | `--pool-workers` | How many CPU threads compute experts. On CPUs with efficiency cores, fewer can be faster. |
-| `--adapt-every`, `--adapt-swaps`, `--adapt-decay` | How busily the VRAM expert cache follows the conversation. `STRATA_TINY_CACHE=1` (0.2.21; 0.1.66 had it on) brings back two rules for a cache below 15% of the experts, 16 swaps instead of 96 and the top quarter of the profile pinned; on an RTX 5080 with a 12% cache they cost 13-22% decode, so they are off. A CPU that reads missed experts slowly (DDR3 or DDR4 in few channels) gains from more swaps. `STRATA_ADAPT_MID=1` or `0` (0.2.21: on for the CUDA build, off for the HIP build; 0.1.66 had it on everywhere) sets a busier curve (`--adapt-every 2 --adapt-swaps 192 --adapt-decay 0.92`) when the VRAM cache holds 15-65% of the experts: the hit rate rises, but on an RX 7900 XT the decode speed went from -8% to +3% against the old values depending on the prompt (slower in 10 of 13 cells, worst at 15-25% coverage), so it is off by default on HIP and on by default on CUDA, where it gained 6-9% on an RTX A4000 at 30% coverage; the three flags win over it. |
+| `--adapt-every`, `--adapt-swaps`, `--adapt-decay` | How busily the VRAM expert cache follows the conversation. `STRATA_TINY_CACHE=1` (0.2.21; 0.1.66 had it on) brings back two rules for a cache below 25% of the experts: dampened swaps (16 below 12.5%, 32 for 12.5-25%, instead of 96) and the top quarter of the resident profile pinned against eviction (or `STRATA_CACHE_PIN_FRAC=<f>`, `0` disables pinning); on an RTX 5080 with a 12% cache they cost 13-22% decode, so they are off by default. A CPU that reads missed experts slowly (DDR3 or DDR4 in few channels) gains from more swaps. `STRATA_ADAPT_MID=1` or `0` (0.2.21: on for the CUDA build, off for the HIP build; 0.1.66 had it on everywhere) sets a busier curve (`--adapt-every 2 --adapt-swaps 192 --adapt-decay 0.92`) when the VRAM cache holds 15-65% of the experts: the hit rate rises, but on an RX 7900 XT the decode speed went from -8% to +3% against the old values depending on the prompt (slower in 10 of 13 cells, worst at 15-25% coverage), so it is off by default on HIP and on by default on CUDA, where it gained 6-9% on an RTX A4000 at 30% coverage. Precedence is resolved once at startup for both `strata serve` and standalone `strata generate` (including blocking/async swaps and PCIe fetch admission): the three CLI flags always win; below 25% coverage `STRATA_TINY_CACHE=1` overrides default CUDA mid-coverage unless `STRATA_ADAPT_MID=1` is also set explicitly (in which case `STRATA_ADAPT_MID=1` wins for swaps and a warning is logged). |
 | `--prefill-pipe` | On two or more cards (layer split), the prompt chunks that keep the cards reading at once. See [MULTI_GPU.md](MULTI_GPU.md). |
 
 The defaults were measured on a Ryzen 5 7600 with an RTX 5070. From a source checkout, `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`)
@@ -566,6 +566,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `api_keys`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
+| `allow_local_images` | `false` | Only `true` or `false` (anything else, `null` too, stops the start). `true` (or `--allow-local-images`) lets a request that comes straight from this computer name an image file by its path. Remote, proxied and cross-site requests are still refused. Send a `data:` URL instead where you can. See [What the server will not read](#sending-a-picture). |
 | `codex_thread_titles`, `codex_compaction_cache` | off | See [Codex CLI](#the-responses-api-and-codex-cli). |
 | `mcp_servers`, `mcp` | none | See [Tools from MCP servers](#tools-from-mcp-servers). |
 
@@ -1191,8 +1192,8 @@ On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU en
 
 ### Sending a picture
 
-Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
-`http(s)://` URL or a local file path).
+Terminal chat: type `/image <path>`, press Enter, then type your question. The chat program reads the file itself and sends
+it as a `data:` URL. OpenAI API: an `image_url` part with a `data:` URL (base64) or an `http(s)://` URL.
 
 ```python
 import base64
@@ -1205,8 +1206,49 @@ r = client.chat.completions.create(model="strata", messages=[{"role": "user", "c
 print(r.choices[0].message.content)
 ```
 
-Anthropic API: an `image` block with a `base64` (or `url`) source. JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last
-ones are converted to PNG first). Chat apps with image upload work the same way.
+Anthropic API: an `image` block with a `base64` (or `url`) source. Responses API: an `input_image` part with a `data:` or
+`http(s)://` URL. JPEG, PNG, BMP, GIF, WebP, TIFF and AVIF work (the last ones are converted to PNG first). Chat apps with
+image upload work the same way.
+
+**What the server will not read.** Two checks guard the image sources of every request, on `/v1/chat/completions`,
+`/v1/messages` and `/v1/responses`:
+
+- **Files on this computer are refused by default.** A plain path (`C:\pics\a.png`, `/home/me/a.png`) or a `file://` URL
+  gets a 400: `local image file paths are not allowed: send a data: or http(s):// image URL`. A file that exists, one that
+  cannot be read and one that is missing get the same answer, so a request cannot find out which files you have. Earlier
+  versions read a path from any request without the `Origin` of another site; a client that still sends paths needs one
+  of the ways below.
+- **An image link must point to the internet.** The server looks up the link's address before it connects, and refuses
+  this computer, your home or office network, link-local and cloud metadata addresses (`169.254.169.254`), and every
+  address of a name when one of them is such an address (`the image URL is not allowed`). It connects to the address it
+  checked, checks each redirect the same way, follows at most 3, and uses no proxy. A link that cannot be fetched gets
+  `the image URL could not be read`, without the network error. `--offline` refuses image links altogether.
+
+**Sending a file from your own computer.** In order of preference:
+
+1. **Read the file in your client and send it as a `data:` URL** (the Python example above). This works everywhere: on
+   this computer, over your network and through a tunnel. It is what the Terminal chat and the app do.
+2. **Put the picture on a web server on the internet** and send its `http(s)://` link. A link to `localhost` or to your own
+   network is refused (above).
+3. **Opt in to file paths** with `--allow-local-images`, or `"allow_local_images": true` in the config (off by default; a
+   value other than `true` or `false`, `null` included, stops the start). Only for a program on this computer that cannot send `data:` URLs.
+   Even then a path is read only when the request comes straight from this computer (the client's address is
+   `127.0.0.1` or `::1`), carries no `Origin` of another web page, and carries no proxy header (`X-Strata-Remote`,
+   `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `CF-Connecting-IP`, `CF-Ray`,
+   `True-Client-IP`, `X-Real-IP`; an empty one counts too). A browser sends an `Origin` with these requests. It is
+   another page unless its address and port are the ones the request was sent to (the server's own page) or it is
+   listed in `trusted_origins`. A page on another port of this computer, `http://localhost:5173` for example, is another
+   page. A program that is not a browser sends no `Origin`. So a request through the app's shared address, a
+   Cloudflare tunnel, a reverse proxy, another device or a page of another site is still refused. Network paths
+   (`\\host\share`, `//host/share`, `file://host/...`) are never read. The opt-in does not change the image-link check.
+
+The desktop app checks too, before the engine sees a request. It counts a request as from outside when it comes through
+its shared address or a tunnel, carries one of the proxy headers above (a reverse proxy or tunnel on this computer that
+connects to the app's own port), carries the `Origin` of a page whose address is not `localhost`, `127.0.0.1` or `[::1]`,
+or comes from another device. It refuses a non-`data:`, non-`http(s)://` image source in such a request itself. When it
+passes such a request on, it adds `X-Strata-Remote: 1`, so the engine treats it as from outside too. The app passes a
+browser's `Origin` on to the engine. The engine listens on a port of its own, so a page of the app is another page to it
+(unless the engine's `trusted_origins` lists it), and a path sent from a browser is not read through the app.
 
 **How it works inside.** The encoder turns the picture into rows of the width of the model's word embeddings. Strata puts them
 where the prompt has `<|image_pad|>` tokens and gives each its 2-D position (row and column; interleaved M-RoPE). Answers
@@ -1293,7 +1335,8 @@ them on your own card.
 | `STRATA_PCIE_BALANCE=1` | CUDA, one GPU, no `--batch`, no `--pcie-frac` | Each verify layer reads over PCIe the number of its missed experts that balances the two sides. | Helps an RTX A4000 arena (+5.6%), hurts others slightly. |
 | `STRATA_GDN_CHUNKED=1` | CUDA, 128 or more SMs by itself (`=2` forces it); HIP gfx1100-gfx1102, gfx1150, gfx1151 | The DeltaNet recurrence of the prompt in chunks of 32 tokens (CUDA) or 16-token WMMA chunks (HIP). Changes rounding. | 1.8x on the recurrence on an RTX 5090; slower on smaller cards. See [AMD_HIP.md](AMD_HIP.md#opt-in-chunked-prompt-gdn-on-gfx11). |
 | `STRATA_FS_SLOTS=N` | CUDA | Foresight swap space: N VRAM slots per layer refilled with missed and predicted experts. | The smaller cache cost more than the slots returned in every box measured. Left off. |
-| `STRATA_L3_PF=1` | CUDA, one GPU, a native pack with its experts in RAM, an AVX2 CPU; not with the NUMA split | After each layer the CPU workers run the next layer's router on this layer's input, pick its 4 most likely experts that are not in VRAM (`STRATA_L3_PF_TOP`, 1-16) and read them from RAM into their caches while the GPU works. The next batch of CPU work stops the reading. Each worker always computes the same rows of every expert (`STRATA_POOL_STATIC=1` alone), so it computes the rows it read; a native layer call then runs as two phases instead of `STRATA_POOL_DEP`'s one batch. The output does not change. The routers take 120 MiB of RAM. The startup log says when it is on or why it is off. | RTX 3090 at PCIe 4.0 x8 with a Ryzen 9 5950X and DDR4, against 0.1.64 with its defaults: decode +5.8% on short prompts and +6.0% on a 142K-174K token agent session. Top 2 to 8 gave about the same; static rows alone gave nothing. Measured on one machine only. |
+| `STRATA_L3_PF=1` | CUDA, one GPU, a native pack with its experts in RAM, an AVX2 CPU; not with the NUMA split | After each layer the CPU workers run the next layer's router on this layer's input, pick its 4 most likely experts that are not in VRAM (`STRATA_L3_PF_TOP`, 1-16) and read them from RAM into their caches while the GPU works. The next batch of CPU work stops the reading. By default each worker computes the same static row slices of every expert (`STRATA_POOL_STATIC=1` enables static slices alone), so it computes the rows it read and a native layer call runs as two phases instead of `STRATA_POOL_DEP`'s one batch; setting `STRATA_POOL_STATIC=0` decouples shared-L3 prefetch from static slices and keeps dynamic `STRATA_POOL_DEP` scheduling. The output does not change. The routers take 120 MiB of RAM. The startup log says when it is on or why it is off. | RTX 3090 at PCIe 4.0 x8 with a Ryzen 9 5950X and DDR4, against 0.1.64 with its defaults: decode +5.8% on short prompts and +6.0% on a 142K-174K token agent session. Top 2 to 8 gave about the same; static rows alone gave nothing. Measured on one machine only. |
+| `STRATA_DF2_MAX_DRAFTS=N` | CUDA, HIP (`--draft dflash2`, non-tree runs) | Caps the number of DFlash2 draft rows run through the draft head, top-k, and candidate selector to `N` when `1 <= N < ndraft` on non-tree runs. Tree mode ignores it and keeps the full draft count. | Opt-in for trimming unused DFlash2 draft rows on tight-VRAM or short-window setups. |
 | `--prefill-head-alias` | `--serve`, one GPU | The output head's VRAM holds the prompt buffers while a prompt is read ([PREFILL_HEAD_ALIAS.md](PREFILL_HEAD_ALIAS.md)). | For 8 GB cards. |
 | `STRATA_EMB_REUSE_ACCOUNT=1` | CUDA | The planner counts the VRAM saved because the half-output buffer `bo` reuses the embedding buffer `emb`, so the auto chunk can grow. Changes prompt rounding. | Prompt about +3.9% on an RTX 3060, no KL measurement yet. |
 | `STRATA_VERIFY_ASYNC_LAUNCH=1` | CUDA, single-request verifier; Windows HIP (on by default on gfx1151 and gfx12) | Runs the CUDA graph launch of a verify window on a separate host thread so the caller keeps serving CPU expert doorbells. A diagnostic for Compute Sanitizer runs. | |

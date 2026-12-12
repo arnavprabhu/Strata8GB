@@ -14,7 +14,12 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__has_feature)
+#  define STRATA_HAS_ASAN_OR_TSAN (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
+#else
+#  define STRATA_HAS_ASAN_OR_TSAN 0
+#endif
+#if defined(__linux__) && defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && !STRATA_HAS_ASAN_OR_TSAN
 #include <unistd.h>
 
 using namespace strata::core;

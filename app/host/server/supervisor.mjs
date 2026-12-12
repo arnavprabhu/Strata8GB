@@ -214,10 +214,10 @@ export function parseEngineMetrics(text) {
   return {source:'engine',promptTokens:p('prompt_tokens_total'),predictedTokens:p('tokens_predicted_total'),promptTps:p('prompt_tokens_seconds'),outputTps:p('predicted_tokens_seconds'),kvUsage:p('kv_cache_usage_ratio'),kvTokens:p('kv_cache_tokens'),requestsProcessing:p('requests_processing'),requestsDeferred:p('requests_deferred')};
 }
 
-export async function pollMetrics() {
-  if (state.status !== 'running') return state.metrics;
+export async function pollMetrics({ force = false, fetcher = fetch } = {}) {
+  if (!force && state.status !== 'running') return state.metrics;
   try {
-    const res = await fetch(`http://127.0.0.1:${state.port}/metrics${state.metrics.dashboard?'?requests=all':''}`, {
+    const res = await fetcher(`http://127.0.0.1:${state.port}/metrics${state.metrics.dashboard?'?requests=all':''}`, {
       signal: AbortSignal.timeout(1500),
       headers: state.apiKey ? { authorization: `Bearer ${state.apiKey}` } : undefined,
     });
@@ -227,12 +227,13 @@ export async function pollMetrics() {
       state.metrics.dashboard.mcp=mcpStatus;
       if(!mcpPending&&Date.now()-mcpAt>10000) {
         mcpPending=true;mcpAt=Date.now();
-        void fetch(`http://127.0.0.1:${state.port}/mcp`,{signal:AbortSignal.timeout(1500),headers:state.apiKey?{authorization:`Bearer ${state.apiKey}`}:undefined})
+        void fetcher(`http://127.0.0.1:${state.port}/mcp`,{signal:AbortSignal.timeout(1500),headers:state.apiKey?{authorization:`Bearer ${state.apiKey}`}:undefined})
           .then(async response=>{mcpStatus=response.ok?await response.json():null;})
-          .catch(()=>{mcpStatus=null;}).finally(()=>{mcpPending=false;});
+          .catch((err)=>{mcpStatus=null;console.error('[strata supervisor] pollMetrics mcp fetch failed:',err?.message??err);}).finally(()=>{mcpPending=false;});
       }
     }
-  } catch {
+  } catch (err) {
+    console.error('[strata supervisor] pollMetrics failed:', err?.message ?? err);
     state.metrics = { ...state.metrics, source: 'unavailable', sampledAt: new Date().toISOString() };
   }
   return state.metrics;

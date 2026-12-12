@@ -268,6 +268,7 @@ public:
     /// Publishes the prefetch and returns at once: every worker computes its share of the router's logits on `x`
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
+    /// Ignored on NUMA-split or single-worker pools (`numa_slices() != 0 || workers() <= 1`).
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
@@ -319,7 +320,14 @@ private:
     void native_quant_expert(int e);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
-    bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
+    // The epoch of the current per-worker batch, or kNoPerWorker.  The epoch is 32 bits and wraps, so after 2^32 batches 0 is a
+    // real epoch: the tag is 64 bits wide and "no per-worker batch" is a value no epoch can take.  Atomic so a late-waking worker
+    // never races with the next batch's setup (stored before the publish, read after it).
+    static constexpr uint64_t kNoPerWorker = ~uint64_t{0};
+    static constexpr uint64_t per_worker_tag(uint32_t epoch, bool per_worker) { return per_worker ? uint64_t{epoch} : kNoPerWorker; }
+    static constexpr bool is_per_worker(uint64_t tag, uint32_t epoch) { return tag == uint64_t{epoch}; }
+    std::atomic<uint64_t> per_worker_epoch_{kNoPerWorker};
+    friend struct ExpertPoolTestAccess;   // pool_range_test: seeds the epoch near the wrap (tests only)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
@@ -335,7 +343,7 @@ private:
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    uint32_t begin_batch(int n, bool per_worker = false);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);

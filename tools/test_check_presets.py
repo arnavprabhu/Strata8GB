@@ -103,38 +103,47 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
             rc = self.check.main(argv + ["--scratch", os.path.join(self.tmp.name, "main")])
         return rc, called
 
-    def fake_gpu_run(self, devices_text=None, probe_rc=0):
+    def fake_gpu_run(self, devices_text=None, probe_rc=0, target_rc=0, write_junit=True, summary="ON - cpu, cuda"):
         """A run_cmd stand-in: cmake succeeds (and leaves a strata-device in the build tree), ctest writes a passing
-        junit file, strata-device prints devices_text.  Records every command."""
+        junit file, strata-device prints devices_text, or "(no GPU device)" when the runtime's mask in env hides every
+        device.  target_rc is the exit code of `cmake --build --target strata-device`.  Records every command."""
         seen = []
 
         def fake_run_cmd(cmd, cwd, env, timeout, logfile, shell=False):
             seen.append(list(cmd))
-            out = b"-- strata tests: ON - cpu, cuda\n"
-            if "--build" in cmd and devices_text is not None:
+            out = ("-- strata tests: %s\n" % summary).encode()
+            rc = 0
+            if "--build" in cmd and "--target" in cmd:
+                rc = target_rc
+            elif "--build" in cmd and devices_text is not None:
                 build = cmd[cmd.index("--build") + 1]
                 os.makedirs(build, exist_ok=True)
                 open(os.path.join(build, "strata-device" + (".exe" if self.check.WIN else "")), "w").close()
-            if "--output-junit" in cmd:
+            if "--output-junit" in cmd and write_junit:
                 with open(cmd[cmd.index("--output-junit") + 1], "w", encoding="utf-8") as f:
                     f.write(JUNIT_XML)
             if os.path.basename(cmd[0]).startswith("strata-device"):
-                out = (devices_text or "").encode()
+                hidden = any(env.get(k) in ("", "-1") for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"))
+                out = ("(no GPU device)\n" if hidden else (devices_text or "")).encode()
                 rc = probe_rc
-            else:
-                rc = 0
             with open(logfile, "ab") as log:
                 log.write(out)
             return rc, 0.1
         return seen, fake_run_cmd
 
-    def run_gpu_step(self, device_tests, devices_text=None, probe_rc=0, env=None, step="cmake-cuda"):
-        seen, fake = self.fake_gpu_run(devices_text, probe_rc)
+    def run_gpu_step(self, device_tests, devices_text=None, probe_rc=0, env=None, step="cmake-cuda", **fake_kw):
+        seen, fake = self.fake_gpu_run(devices_text, probe_rc, **fake_kw)
         with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
              mock.patch.object(self.check, "run_cmd", side_effect=fake), \
              mock.patch.dict(os.environ, env or {}):
             res = self.check.STEP_FUNCS[step](self.ctx(device_tests))
         return res, seen
+
+    def probed(self, seen):
+        return any(os.path.basename(c[0]).startswith("strata-device") for c in seen)
+
+    def ctest_ran(self, seen):
+        return any("--output-junit" in c for c in seen)
 
     # ---- selection: opt-in GPU steps
 
@@ -286,6 +295,146 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
             rc = self.check.main(["--strict", "--only", "cmake-cuda", "--device-tests", "--scratch", os.path.join(self.tmp.name, "m")])
             rc_plain = self.check.main(["--only", "cmake-cuda", "--device-tests", "--scratch", os.path.join(self.tmp.name, "m2")])
         self.assertEqual((rc, rc_plain), (2, 0))
+
+    # ---- a reused --scratch: nothing an earlier run left there counts for this run
+
+    GOOD = "device 0: NVIDIA GeForce RTX 4070 Laptop GPU\n  compute capability 8.9, 7.6 GiB\n"
+
+    def first_run_saw_a_device(self, step="cmake-cuda"):
+        res, _ = self.run_gpu_step(True, devices_text=self.GOOD, step=step)
+        self.assertEqual(res.status, "passed")
+        plog = self.ctx().scratch.path(step + "-devices.log")
+        with open(plog, encoding="utf-8") as f:
+            self.assertIn("RTX 4070", f.read())         # the earlier run's positive answer is still in the scratch folder
+        return plog
+
+    def test_reused_scratch_with_a_masked_device_is_not_run(self):
+        for step, env, var in (("cmake-cuda", {"CUDA_VISIBLE_DEVICES": ""}, "CUDA_VISIBLE_DEVICES"),
+                               ("cmake-hip", {"HIP_VISIBLE_DEVICES": "-1"}, "HIP_VISIBLE_DEVICES"),
+                               ("cmake-hip", {"ROCR_VISIBLE_DEVICES": ""}, "ROCR_VISIBLE_DEVICES")):
+            with self.subTest(step=step, var=var):
+                plog = self.first_run_saw_a_device(step)
+                res, seen = self.run_gpu_step(True, devices_text=self.GOOD, env=env, step=step)
+                self.assertEqual(res.status, "not run")
+                self.assertIn("no usable device", res.reason)
+                self.assertIn(var, res.reason)
+                self.assertNotIn("RTX 4070", res.reason)
+                self.assertFalse(self.ctest_ran(seen))
+                with open(plog, encoding="utf-8") as f:
+                    self.assertNotIn("RTX 4070", f.read())
+
+    def test_reused_scratch_with_a_probe_that_prints_nothing_is_not_run(self):
+        self.first_run_saw_a_device()
+        res, seen = self.run_gpu_step(True, devices_text="")
+        self.assertEqual(res.status, "not run")
+        self.assertIn("no usable device", res.reason)
+        self.assertFalse(self.ctest_ran(seen))
+
+    def test_reused_scratch_with_a_failed_or_hung_probe_is_not_run(self):
+        for rc, why in ((1, "exited 1"), (None, "timed out")):
+            with self.subTest(rc=rc):
+                self.first_run_saw_a_device()
+                res, seen = self.run_gpu_step(True, devices_text=self.GOOD, probe_rc=rc)
+                self.assertEqual(res.status, "not run")
+                self.assertIn(why, res.reason)
+                self.assertFalse(self.ctest_ran(seen))
+
+    def test_reused_scratch_with_a_stale_probe_program_is_not_run(self):
+        """The earlier build left strata-device in the tree, but the build configured now has no such target: the old
+        program is never run and the device tests do not run."""
+        self.first_run_saw_a_device()
+        res, seen = self.run_gpu_step(True, devices_text=self.GOOD, target_rc=1)
+        self.assertEqual(res.status, "not run")
+        self.assertIn("strata-device", res.reason)
+        self.assertFalse(self.probed(seen))
+        self.assertFalse(self.ctest_ran(seen))
+
+    def test_reused_scratch_with_the_toolkit_gone_is_not_run_and_strict_exits_2(self):
+        self.first_run_saw_a_device()
+        scratch = os.path.join(self.tmp.name, "scratch")
+        with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: None if tool == "nvcc" else "/usr/bin/" + tool), \
+             mock.patch.object(self.check, "run_cmd", side_effect=AssertionError("nothing may run without nvcc")), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            out = os.path.join(self.tmp.name, "r.json")
+            rc = self.check.main(["--strict", "--only", "cmake-cuda", "--device-tests", "--scratch", scratch, "--json", out])
+        self.assertEqual(rc, 2)
+        with open(out, encoding="utf-8") as f:
+            row = json.load(f)[0]
+        self.assertEqual(row["status"], "not run")
+        self.assertEqual(row["passed"], 0)
+        self.assertIn("nvcc", row["reason"])
+
+    def test_reused_scratch_never_counts_an_old_junit_file_or_summary(self):
+        for step, device_tests, text in (("cmake-cuda", False, None), ("cmake-cuda", True, self.GOOD), ("cmake-cpu", False, None)):
+            with self.subTest(step=step, device_tests=device_tests):
+                res, _ = self.run_gpu_step(device_tests, devices_text=text, step=step, summary="OLD RUN")
+                self.assertEqual((res.status, res.passed), ("passed", 1))
+                res, seen = self.run_gpu_step(device_tests, devices_text=text, step=step, write_junit=False, summary="NEW RUN")
+                self.assertTrue(self.ctest_ran(seen))
+                self.assertEqual(res.status, "failed")
+                self.assertEqual(res.passed, 0)
+                self.assertIn("ctest wrote no result file", res.failures)
+                res, _ = self.run_gpu_step(device_tests, devices_text=text, step=step, summary="NEW RUN")
+                self.assertIn("NEW RUN", res.reason)
+                self.assertNotIn("OLD RUN", res.reason)
+
+    def test_an_old_file_that_cannot_be_removed_fails_closed(self):
+        with mock.patch.object(self.check, "fresh", side_effect=lambda p: "cannot remove " + p if p.endswith("-devices.log") else ""):
+            res, seen = self.run_gpu_step(True, devices_text=self.GOOD)
+        self.assertEqual(res.status, "not run")
+        self.assertIn("cannot remove", res.reason)
+        self.assertFalse(self.probed(seen))
+        self.assertFalse(self.ctest_ran(seen))
+        with mock.patch.object(self.check, "fresh", side_effect=lambda p: "cannot remove " + p if p.endswith(".xml") else ""):
+            res, seen = self.run_gpu_step(False, devices_text=self.GOOD)
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(seen, [])
+
+    def test_pytest_step_never_counts_an_old_junit_file(self):
+        scratch = self.ctx().scratch
+        with open(scratch.path("py-tools.xml"), "w", encoding="utf-8") as f:
+            f.write(JUNIT_XML)
+
+        def fake(cmd, cwd, env, timeout, logfile, shell=False):
+            with open(logfile, "ab") as log:
+                log.write(b"INTERNALERROR\n")
+            return 3, 0.1
+        with mock.patch.object(self.check, "have_module", return_value=True), \
+             mock.patch.object(self.check, "run_cmd", side_effect=fake):
+            res = self.check.STEP_FUNCS["py-tools"](self.ctx())
+        self.assertEqual(res.status, "failed")
+        self.assertEqual(res.passed, 0)
+
+    # ---- selection with both kinds of opt-in step (#33's sanitizers, #37's GPU steps)
+
+    def test_sanitizer_and_gpu_steps_are_both_opt_in(self):
+        self.assertEqual(self.check.SANITIZER_STEPS, {"cmake-tsan", "cmake-asan-ubsan"})
+        self.assertEqual(self.check.GPU_STEPS, {"cmake-cuda", "cmake-hip"})
+        self.assertEqual(self.check.OPT_IN_STEPS, self.check.SANITIZER_STEPS | self.check.GPU_STEPS)
+        rc, called = self.run_main(["--strict"], {s: "not run" for s in self.check.OPT_IN_STEPS})
+        self.assertEqual((rc, called), (0, self.check.DEFAULT_STEPS))
+        for only in ("cmake-tsan", "cmake-asan-ubsan", "cmake-tsan,cmake-cuda"):
+            rc, called = self.run_main(["--strict", "--only", only], {})
+            self.assertEqual((rc, called), (0, only.split(",")), only)
+            rc, _ = self.run_main(["--strict", "--only", only], {only.split(",")[0]: "not run"})
+            self.assertEqual(rc, 2, only)
+        with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            self.check.main(["--device-tests", "--only", "cmake-tsan", "--scratch", os.path.join(self.tmp.name, "m")])
+
+    def test_sanitizer_steps_keep_their_presets_and_options(self):
+        seen, fake = self.fake_gpu_run(None)
+        with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
+             mock.patch.object(self.check, "run_cmd", side_effect=fake), \
+             mock.patch.object(self.check, "WIN", False):
+            for step, preset in (("cmake-tsan", "cpu-tsan"), ("cmake-asan-ubsan", "cpu-asan-ubsan")):
+                res = self.check.STEP_FUNCS[step](self.ctx(device_tests=True))
+                self.assertEqual(res.status, "passed", step)
+                self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
+        self.assertFalse(self.probed(seen))
+        self.assertFalse(any("-L" in c for c in seen if "--output-junit" in c))
+        presets = {p["name"]: p for p in json.load(open(PRESETS_PATH, encoding="utf-8"))["configurePresets"]}
+        self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
+        self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
 
     def test_parse_device_list(self):
         usable, unusable = self.check.parse_device_list(

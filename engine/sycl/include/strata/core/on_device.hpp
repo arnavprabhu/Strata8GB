@@ -10,27 +10,26 @@ namespace strata::core {
 
 struct OnDevice {
     int previous = -1;
-    explicit OnDevice(int device) try {
-        int cur = 0;
-        /*
-        DPCT1093: The "device" device may be not the one intended for use.
-        Adjust the selected device if needed.
-        */
-        if (device >= 0 &&
-            DPCT_CHECK_ERROR(cur = dpct::get_current_device_id()) == 0 &&
-            cur != device && DPCT_CHECK_ERROR(dpct::select_device(device)) == 0)
-            previous = cur;
+    explicit OnDevice(int device) noexcept {
+        if (device < 0) return;
+        try {
+            const int cur = static_cast<int>(dpct::get_current_device_id());
+            if (cur != device) {
+                dpct::select_device(static_cast<unsigned int>(device));
+                previous = cur;
+            }
+        } catch (...) {
+            previous = -1;
+        }
     }
-    catch (sycl::exception const &exc) {
-      std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-                << ", line:" << __LINE__ << std::endl;
-      std::exit(1);
+    ~OnDevice() noexcept {
+        if (previous >= 0) {
+            try {
+                dpct::select_device(static_cast<unsigned int>(previous));
+            } catch (...) {
+            }
+        }
     }
-    /*
-    DPCT1093: The "previous" device may be not the one intended for use.
-    Adjust the selected device if needed.
-    */
-    ~OnDevice() { if (previous >= 0) dpct::select_device(previous); }
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };

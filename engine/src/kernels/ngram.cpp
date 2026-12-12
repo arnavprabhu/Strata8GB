@@ -2,6 +2,7 @@
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -20,6 +21,7 @@
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -296,7 +298,7 @@ struct PleTable::Impl {
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
-    static constexpr size_t kMaxPrefetch = 16;
+    static constexpr size_t kMaxPrefetch = std::max<size_t>(16, (size_t) kWindowMaxT);
     size_t n_prefetch = 0;
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
@@ -304,6 +306,45 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    /// `one_token`: a single token's 16 rows (`prefetch_rows`, `issue`, `gather`). On POSIX those get no
+    /// MADV_WILLNEED unless STRATA_PLE_TOKEN_MADVISE=1 (opt-in, unmeasured: sixteen syscalls a token on the decode
+    /// path, where the release only hinted on Windows); the prompt-window hint of `gather_batch` keeps its madvise.
+    void prefetch_mmap_rows(const uint32_t* row_ids, size_t count, bool one_token) const {
+        if (data == nullptr || !g_ple_prefetch || locked || faulted || count == 0) return;
+#if defined(_WIN32)
+        (void) one_token;
+        constexpr size_t kChunk = 4096;
+        WIN32_MEMORY_RANGE_ENTRY ranges[kChunk];
+        for (size_t off = 0; off < count; off += kChunk) {
+            const size_t end = std::min(count, off + kChunk);
+            ULONG_PTR n = 0;
+            for (size_t i = off; i < end; ++i) {
+                if (row_ids[i] >= n_rows) continue;
+                ranges[n].VirtualAddress = (PVOID) (data + (size_t) row_ids[i] * rb);
+                ranges[n].NumberOfBytes = rb;
+                ++n;
+            }
+            if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
+        }
+#else
+        static const bool token_madvise = [] {
+            const char* v = std::getenv("STRATA_PLE_TOKEN_MADVISE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (one_token && !token_madvise) return;
+        static const uintptr_t page_size = []() -> uintptr_t {
+            const long ps = sysconf(_SC_PAGESIZE);
+            return ps > 0 ? (uintptr_t) ps : (uintptr_t) 4096;
+        }();
+        const uintptr_t page_mask = ~(page_size - 1);
+        for (size_t i = 0; i < count; ++i) {
+            if (row_ids[i] >= n_rows) continue;
+            const uintptr_t r0 = (uintptr_t) (data + (size_t) row_ids[i] * rb);
+            const uintptr_t p0 = r0 & page_mask;
+            (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+        }
+#endif
+    }
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -363,6 +404,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err) {
 }
 
 bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoOptions& io) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     close();
     try {
         impl_->file = new GgufFile(gguf_path);
@@ -564,27 +606,23 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         if (impl_->n_prefetch >= Impl::kMaxPrefetch) wait_prefetches();
         const size_t slot = impl_->n_prefetch++;
         std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
-        impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot]);
+        impl_->prefetch_tickets[slot] = impl_->reader.issue(
+            impl_->prefetch_keys[slot], PLE_N_HEADS, impl_->prefetch_raw[slot],
+            strata::ngram::PleReader::Priority::Prefetch);
         return;
     }
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
+    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS, true);
 }
 
 void PleTable::close() {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     wait_prefetches();
+    if (impl_->pending && impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+        std::string ignored;
+        (void) impl_->reader.collect(impl_->ticket, ignored);
+    }
     impl_->reader.close();
+    impl_->ticket = {};
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
@@ -597,10 +635,19 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+    impl_->path.clear();
+    impl_->table_offset = 0;
+    impl_->check_reports = 0;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
-bool PleTable::locked() const { return impl_->locked; }
+bool PleTable::is_open() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->data != nullptr || impl_->reader.is_open();
+}
+bool PleTable::locked() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->locked;
+}
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
@@ -608,11 +655,26 @@ bool PleTable::unlock() {
     impl_->locked = false;
     return true;
 }
-const char* PleTable::format() const { return impl_->fmt->name; }
-PleIo PleTable::mode() const { return impl_->mode; }
-uint64_t PleTable::rows() const { return impl_->n_rows; }
-uint64_t PleTable::table_bytes() const { return impl_->n_rows * (uint64_t) impl_->rb; }
-uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
+const char* PleTable::format() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->fmt->name;
+}
+PleIo PleTable::mode() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->mode;
+}
+uint64_t PleTable::rows() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->n_rows;
+}
+uint64_t PleTable::table_bytes() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->n_rows * (uint64_t) impl_->rb;
+}
+uint64_t PleTable::bytes_read() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->bytes_read;
+}
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
@@ -647,19 +709,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         impl_->pending = true;
         return true;
     }
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
+    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS, true);
     impl_->pending = true;
     return true;
 }
@@ -688,12 +738,12 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // Fast path: match each requested token to any in-flight/completed prefetch slot; reuse matched slots even on partial hits
-        // (e.g. suffix drafts overriding DFlash2) and only issue a reader ticket for the un-prefetched tokens.
-        if (n_tokens <= Impl::kMaxPrefetch && impl_->n_prefetch > 0) {
-            int matched[Impl::kMaxPrefetch];
-            size_t n_miss_tok = 0;
-            uint32_t miss_rows[Impl::kMaxPrefetch * PLE_N_HEADS];
-            size_t miss_pos[Impl::kMaxPrefetch];
+        // (e.g. suffix drafts overriding DFlash2) and cancel unmatched prefetch tickets immediately so miss reads never stall behind them.
+        if (impl_->n_prefetch > 0) {
+            std::vector<int> matched(n_tokens, -1);
+            std::vector<uint32_t> miss_rows;
+            std::vector<size_t> miss_pos;
+            bool slot_used[Impl::kMaxPrefetch] = {};
             for (size_t t = 0; t < n_tokens; ++t) {
                 size_t i = 0;
                 while (i < impl_->n_prefetch &&
@@ -701,22 +751,29 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                                    sizeof(uint32_t) * PLE_N_HEADS) != 0) ++i;
                 if (i < impl_->n_prefetch) {
                     matched[t] = (int) i;
+                    slot_used[i] = true;
                 } else {
-                    matched[t] = -1;
-                    std::memcpy(miss_rows + n_miss_tok * PLE_N_HEADS, rows + t * PLE_N_HEADS,
-                                sizeof(uint32_t) * PLE_N_HEADS);
-                    miss_pos[n_miss_tok++] = t;
+                    const uint32_t* tok_rows = rows + t * PLE_N_HEADS;
+                    miss_rows.insert(miss_rows.end(), tok_rows, tok_rows + PLE_N_HEADS);
+                    miss_pos.push_back(t);
                 }
             }
+            for (size_t i = 0; i < impl_->n_prefetch; ++i) {
+                if (!slot_used[i]) impl_->reader.cancel(impl_->prefetch_tickets[i]);
+            }
+            const size_t n_miss_tok = miss_pos.size();
             if (n_miss_tok < n_tokens) {
                 std::vector<uint8_t> miss_raw;
                 strata::ngram::PleReader::Ticket miss_ticket{};
                 if (n_miss_tok > 0) {
                     miss_raw.resize(n_miss_tok * (size_t) PLE_N_HEADS * impl_->rb);
-                    miss_ticket = impl_->reader.issue(miss_rows, n_miss_tok * (size_t) PLE_N_HEADS, miss_raw.data());
+                    miss_ticket = impl_->reader.issue(
+                        miss_rows.data(), miss_rows.size(), miss_raw.data(),
+                        strata::ngram::PleReader::Priority::Urgent);
                 }
                 bool collect_ok = true;
                 for (size_t i = 0; i < impl_->n_prefetch; ++i) {
+                    if (!slot_used[i]) continue;
                     std::string ignored;
                     if (!impl_->reader.collect(impl_->prefetch_tickets[i], collect_ok ? err : ignored))
                         collect_ok = false;
@@ -752,8 +809,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 impl_->bytes_read += (uint64_t) n * impl_->rb;
                 return true;
             }
+            impl_->n_prefetch = 0;
+            if (n_tokens == 0) return true;
         }
-        wait_prefetches();
         if (strata::core::rdna23_cpu_active() && n >= 512) {   // (false on a refused card and in a CUDA build: generate.cpp clears the gate)
             std::vector<uint32_t> unique_rows;
             unique_rows.reserve(n);
@@ -838,25 +896,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
-#if defined(_WIN32)
-        WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            ranges[k].NumberOfBytes = impl_->rb;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
-#else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
-#endif
+        impl_->prefetch_mmap_rows(rows + a, b - a, false);
     };
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
     // each row reads immutable `impl_->data` and writes disjoint `out + i * PLE_HEAD_DIM` via `impl_->decode`, so the
@@ -983,9 +1023,13 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     return true;
 }
 
-void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
+void PleTable::set_injected_delay_us(double us) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    impl_->reader.set_injected_delay_us(us);
+}
 
 std::string PleTable::io_report() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
     const strata::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
@@ -1024,23 +1068,10 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // shard is 26.8 GB against 63 GB of RAM that the 31.6 GB expert arena is also competing for, so they are
     // not in the OS cache.  Sixteen serial NVMe reads at ~150 us is 2.4 ms, which is the measurement.
     //
-    // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
-    // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
-    // so the only risk is that it does nothing.
-#if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
-        WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
-    }
-#endif
+    // `PrefetchVirtualMemory` (Windows; on POSIX `madvise(..., MADV_WILLNEED)`, only with STRATA_PLE_TOKEN_MADVISE=1)
+    // issues all sixteen hints and lets them complete in parallel.  It is a hint and cannot change the answer - a
+    // range it does not fetch is simply faulted in by the read that follows - so the only risk is that it does nothing.
+    impl_->prefetch_mmap_rows(rows16, PLE_N_HEADS, true);
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.

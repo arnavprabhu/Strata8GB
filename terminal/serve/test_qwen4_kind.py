@@ -82,6 +82,19 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "off"}), EXE, announce=False)
         self.assertNotIn(F.ENGINE_FILE_FLAGS["mtp"], args)
 
+    def test_a_stale_mtp_key_does_not_add_the_mtp_beside_the_chosen_dflash2(self):
+        cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", F.MTP_SPEC_CONFIG_KEY: 3, "drafting": "dflash2",
+                          "dflash2": {"pack": "/p/qwen4-35b-a3b.df2p", "tap": "block-input", "family": "qwen4"}})
+        cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "6", "--draft", "dflash2", "--draft-model", "/p/qwen4-35b-a3b.df2p",
+                       "--draft-tap", "block-input", "--draft-conf", "0.25"]
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args = server.engine_args(cfg, EXE, announce=False)
+        self.assertNotIn("--mtp", args)                                             # one drafter: DFlash2, not the stale MTP key
+        self.assertNotIn("--spec-min-p", args)
+        self.assertEqual(args.count("--spec"), 1)
+        self.assertEqual(args[args.index("--spec") + 1], "6")                       # the DFlash2 window, not the MTP's qwen4_mtp_spec 3
+        self.assertEqual(args[args.index("--draft") + 1], "dflash2")
+
     def test_the_gguf_build_swaps_its_plain_spec_for_the_drafters(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", "model_name": "qwen4-35b-a3b-ud-q4_k_xl"})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]

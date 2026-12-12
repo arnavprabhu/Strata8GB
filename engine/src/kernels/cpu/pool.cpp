@@ -1104,6 +1104,7 @@ ExpertPool::~ExpertPool() {
         g_numa_plan = NumaSplitPlan{};
         g_numa_owner = nullptr;
     }
+    pf_abort_.store(true, std::memory_order_release);
     stop_.store(true, std::memory_order_release);
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
@@ -1260,7 +1261,7 @@ int ExpertPool::numa_plan_phase(int per, int nb) {
     return base;
 }
 
-uint32_t ExpertPool::begin_batch(int n) {
+uint32_t ExpertPool::begin_batch(int n, bool per_worker) {
     if (n < 0 || n > 0xffff) {
         std::fprintf(stderr, "strata: expert pool batch of %d jobs is out of range\n", n);
         std::abort();
@@ -1268,6 +1269,7 @@ uint32_t ExpertPool::begin_batch(int n) {
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
+    per_worker_epoch_.store(per_worker_tag(e, per_worker), std::memory_order_release);   // e may be 0 after a wrap: the tag keeps it apart from "none"
     if (numa_phase()) {
         // every slice's head, even a slice with no task, and never `head_`: for this epoch only the slice heads
         // carry `e`, so a claim on `head_` fails, and every head left from an earlier batch is exhausted (pool.hpp)
@@ -1409,7 +1411,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+    if (is_per_worker(per_worker_epoch_.load(std::memory_order_acquire), epoch)) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
@@ -1555,9 +1557,8 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     const int64_t dg_b = dg ? now_ns() : 0;
     mode_ = mode;
     njobs_ = n_tasks;
-    per_worker_ = per_worker;
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
-    const uint32_t e = begin_batch(n_tasks);
+    const uint32_t e = begin_batch(n_tasks, per_worker);
     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
@@ -1699,7 +1700,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 }
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
-    if (n_ <= 0 || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+    if (numa_n_ != 0 || n_ <= 1 || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
     wait_parked("before a prefetch");
     pfq_ = q;
     pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
@@ -1708,15 +1709,16 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_arrive_.store(0, std::memory_order_relaxed);
     mode_ = 9;
     njobs_ = n_;
-    per_worker_ = true;
     pf_inflight_ = true;
-    pf_epoch_ = begin_batch(n_);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
+    pf_epoch_ = begin_batch(n_, true);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
 }
 
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
-    auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
+    auto stop = [&] {
+        return pf_abort_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire);
+    };
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
     if (ne > 0) {
@@ -1836,7 +1838,6 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     // slow at the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
     const auto t_a = std::chrono::steady_clock::now();
     wait_parked("before a batch");
-    per_worker_ = false;
     const auto t_b = std::chrono::steady_clock::now();
     jobs_ = jobs;
     njobs_ = n;

@@ -100,14 +100,14 @@ pub struct Ring(Arc<Mutex<VecDeque<String>>>);
 
 impl Ring {
     pub fn push(&self, line: String) {
-        let mut q = self.0.lock().unwrap();
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= RING_LINES {
             q.pop_front();
         }
         q.push_back(line);
     }
     pub fn tail(&self, n: usize) -> Vec<String> {
-        let q = self.0.lock().unwrap();
+        let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
         q.iter().skip(q.len().saturating_sub(n)).cloned().collect()
     }
 }
@@ -555,6 +555,21 @@ mod tests {
         let tail = ring.tail(3);
         assert_eq!(tail, vec![format!("line {}", RING_LINES + 47), format!("line {}", RING_LINES + 48), format!("line {}", RING_LINES + 49)]);
         assert_eq!(ring.tail(10_000).len(), RING_LINES);
+    }
+
+    #[test]
+    fn the_ring_recovers_from_a_poisoned_lock() {
+        let ring = Ring::default();
+        ring.push("before".into());
+        let poisoned = ring.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = poisoned.0.lock().expect("lock ring");
+            panic!("poison ring");
+        })
+        .join();
+        assert!(ring.0.is_poisoned());
+        ring.push("after".into());
+        assert_eq!(ring.tail(2), vec!["before".to_string(), "after".to_string()]);
     }
 
     #[test]

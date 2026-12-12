@@ -159,6 +159,16 @@ def draft_layer_off(cfg: dict) -> bool:
     return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
 
 
+def dflash2_in_args(args) -> bool:
+    """Did the drafter step put DFlash2 in this start (`--draft dflash2`)?  Then the MTP is not its drafter, and a `qwen4_mtp` key
+    an earlier MTP setup left in the config (setup's carry_over used to bring it back when a DFlash2 pack appeared) must not add it."""
+    items = [str(a) for a in args or []]
+    try:
+        return items[items.index("--draft") + 1] == "dflash2"
+    except (ValueError, IndexError):
+        return False
+
+
 def mmproj_gone(cfg: dict) -> bool:
     """The run config's picture file (the "vision" section's mmproj) is named but not on the disk."""
     section = (cfg or {}).get("vision")
@@ -204,6 +214,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+    if mtp and dflash2_in_args(args):                                  # ONE drafter per run: this start already chose DFlash2; a stale qwen4_mtp key must not add the MTP beside it
+        mtp = None
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None
         if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
