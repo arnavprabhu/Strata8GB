@@ -113,6 +113,76 @@ class LongValues(unittest.TestCase):
         small, big = seconds(40000), seconds(160000)
         self.assertLess(big / small, 8.0, f"4x the value took {big / small:.1f}x the time ({small:.3f} s -> {big:.3f} s)")
 
+    def test_buffer_stays_bounded_during_streaming_across_modes(self):
+        # str mode: open string value compacts while streaming
+        p_str = OutputParser(thinking=False, tools=TOOLS, stream_tools=True, recover=True)
+        evs = p_str.feed("<tool_call>\n<function=write>\n<parameter=content>\n")
+        max_buf = 0
+        for _ in range(5000):
+            evs += p_str.feed("abcd")
+            max_buf = max(max_buf, len(p_str.buf))
+        self.assertLess(max_buf, 8192)
+        self.assertTrue(p_str._scan_parts)
+        evs += p_str.feed("\n</parameter>\n</function>\n</tool_call>") + p_str.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"content": "abcd" * 5000})])
+
+        # raw mode: open raw array value compacts while streaming
+        p_raw = OutputParser(thinking=False, tools=TOOLS, stream_tools=True, recover=True)
+        evs = p_raw.feed("<tool_call>\n<function=todo>\n<parameter=items>\n[")
+        max_buf = 0
+        for _ in range(9999):
+            evs += p_raw.feed("1,")
+            max_buf = max(max_buf, len(p_raw.buf))
+        evs += p_raw.feed("1")
+        self.assertLess(max_buf, 8192)
+        self.assertTrue(p_raw._scan_parts)
+        evs += p_raw.feed("]\n</parameter>\n</function>\n</tool_call>") + p_raw.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0].arguments["items"]), 10000)
+
+        # rcall mode: reasoning call compacts while held
+        p_rcall = OutputParser(thinking=True, tools=TOOLS, stream_tools=True, recover=True)
+        evs = p_rcall.feed("Thinking...\n<tool_call>\n<function=write>\n<parameter=content>\n")
+        max_buf = 0
+        for _ in range(5000):
+            evs += p_rcall.feed("abcd")
+            max_buf = max(max_buf, len(p_rcall.buf))
+        self.assertLess(max_buf, 8192)
+        self.assertTrue(p_rcall._rcall_parts)
+        self.assertFalse(p_rcall.clean)
+        evs += p_rcall.feed("\n</parameter>\n</function>\n</tool_call>\n</think>\n") + p_rcall.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"content": "abcd" * 5000})])
+
+    def test_rcall_and_raw_parsing_time_grows_about_linearly(self):
+        def bench(thinking, tokens):
+            best = None
+            for _ in range(3):
+                p = OutputParser(thinking=thinking, tools=TOOLS, stream_tools=True, recover=True)
+                t0 = time.perf_counter()
+                for tok in tokens:
+                    p.feed(tok)
+                p.finish("stop")
+                dt = time.perf_counter() - t0
+                best = dt if best is None else min(best, dt)
+            return best
+
+        def rcall_toks(n):
+            return (["Thinking...\n<tool_call>\n<function=write>\n<parameter=content>\n"]
+                    + ["ab"] * n + ["\n</parameter>\n</function>\n</tool_call>\n</think>\n"])
+
+        def raw_toks(n):
+            return (["<tool_call>\n<function=todo>\n<parameter=items>\n["]
+                    + ["1,"] * (n - 1) + ["1", "]\n</parameter>\n</function>\n</tool_call>"])
+
+        r_small, r_big = bench(True, rcall_toks(2000)), bench(True, rcall_toks(8000))
+        self.assertLess(r_big / r_small, 8.0, f"4x rcall took {r_big / r_small:.1f}x ({r_small:.3f}s -> {r_big:.3f}s)")
+
+        w_small, w_big = bench(False, raw_toks(2000)), bench(False, raw_toks(8000))
+        self.assertLess(w_big / w_small, 8.0, f"4x raw took {w_big / w_small:.1f}x ({w_small:.3f}s -> {w_big:.3f}s)")
+
 
 if __name__ == "__main__":
     unittest.main()
