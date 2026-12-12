@@ -44,7 +44,7 @@ import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -76,7 +76,7 @@ import { selectSkills, withSkills, historyWithSkills } from './skill-selection.m
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, isInside, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
@@ -2146,12 +2146,27 @@ async function api(req, res, path, method, url) {
     const root = (rootId ? workspaces.find((w) => w.id === rootId)?.path : null) ?? WORKSPACE;
     const target = resolve(root, rel);
     // A relative path may not escape its workspace.
-    if (target !== resolve(root) && !target.startsWith(resolve(root) + '/')) {
+    if (!isInside(root, target)) {
+      return error(res, 400, 'That file is outside the workspace.');
+    }
+    let realTarget;
+    try {
+      realTarget = realpathSync(target);
+    } catch {
+      return error(res, 404, "That file doesn't exist any more.");
+    }
+    let realRoot;
+    try {
+      realRoot = realpathSync(root);
+    } catch {
+      realRoot = resolve(root);
+    }
+    if (!isInside(realRoot, realTarget)) {
       return error(res, 400, 'That file is outside the workspace.');
     }
     let st;
     try {
-      st = statSync(target);
+      st = statSync(realTarget);
     } catch {
       return error(res, 404, "That file doesn't exist any more.");
     }
@@ -2162,7 +2177,7 @@ async function api(req, res, path, method, url) {
     }
     let text = '';
     try {
-      text = readFileSync(target, 'utf8');
+      text = readFileSync(realTarget, 'utf8');
     } catch {
       return json(res, 200, { path: rel, binary: true, sizeKb: st.size / 1024, text: '' });
     }
