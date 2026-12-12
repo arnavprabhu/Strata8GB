@@ -81,6 +81,7 @@ from strata_control import engine_component
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
 from strata_control import user_args
+from strata_control import fork_profile
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT / "tools") not in sys.path:
@@ -297,12 +298,12 @@ LLAMA_CPP_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 # "https://github.com/<you>/Strata/releases/latest/download/" (or pass --prebuilt / set STRATA_PREBUILT_URL).
 # With the default, the release of this checkout's own version (PREBUILT_TAG_URL, CMakeLists.txt's version) is
 # tried first and the latest release is the fallback (#214): an older checkout keeps the engine it shipped with.
-PREBUILT_URL = "https://github.com/Niko1221/Strata/releases/latest/download/"
+PREBUILT_URL = fork_profile.PREBUILT_URL
 # The repository the release assets and their SHA-256 come from; `engine_digest` reads the API here even
 # when --prebuilt points the download somewhere else, because the hash is only worth having if it comes
 # from somewhere the download does not.
-REPO = "Niko1221/Strata"
-PREBUILT_TAG_URL = "https://github.com/Niko1221/Strata/releases/download/v{version}/"
+REPO = fork_profile.REPO
+PREBUILT_TAG_URL = fork_profile.PREBUILT_TAG_URL
 PREBUILT_ASSET = "strata-windows-x64.zip" if WIN else "strata-linux-x64.zip"
 # the CUDA libraries the ready-made engine loads (the same CUDA 13.0 it is built with), from NVIDIA's pip packages
 CUDA_WHEELS = ["nvidia-cublas==13.0.2.14", "nvidia-cuda-runtime==13.0.96"]
@@ -8042,7 +8043,7 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
         kept += [f"env {k}" for k in env]
     # a GSQ-RCO build's own env entries (qwen4_family.gguf_run_env) are written on every run, but the person's own value of one (STRATA_SPEC_COST=0) is kept over the one this run generated
     if isinstance(old.get("env"), dict) and isinstance(cfg.get("env"), dict):
-        for k in qwen4_family.RUN_ENV_KEYS:
+        for k in qwen4_family.RUN_ENV_KEYS | fork_profile.QWEN4_8GB_ENV_KEYS:
             if k in old["env"] and k in cfg["env"] and str(old["env"][k]) != str(cfg["env"][k]):
                 cfg["env"][k] = old["env"][k]
                 kept.append(f"env {k}")
@@ -9022,7 +9023,7 @@ def update_pull(argv: list) -> int | None:
     if repo is None:
         if source_download():
             say("  This copy of Strata was not made with git, so it cannot fetch new files itself. Download the newest one:")
-            say("    https://github.com/Niko1221/Strata/archive/refs/heads/main.zip")
+            say(f"    {fork_profile.ARCHIVE_URL}")
             say(f"  unzip it anywhere and run {'START-HERE.bat' if WIN else './setup.sh'} in it: it finds the model files in Strata-data")
             say("  and sets itself up the same way - nothing big is downloaded again.")
             say("  Checking this copy's engine and settings meanwhile ...")
@@ -10213,7 +10214,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, fork_profile.Q4_LITE_SHAPE):
         return None
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
@@ -10224,7 +10225,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     build_dir = src / f"build-{shape}"
     cmake = shutil.which("cmake")
     if not cmake:
-        fail("cmake is required to compile with --build", "install cmake and ninja, or run without --build to download a prebuilt engine")
+        fail("cmake is required to compile with --build", "install cmake and ninja, or run without --build (or with --use-upstream-prebuilt) to download a prebuilt engine")
     ninja = shutil.which("ninja")
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
@@ -10240,6 +10241,15 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
         target = "strata-ling32"
+    elif shape == fork_profile.Q4_LITE_SHAPE:
+        cfg_cmd += list(fork_profile.Q4_LITE_CMAKE_DEFS)
+        if hip:
+            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+        elif sys.platform == "darwin":
+            cfg_cmd += ["-DSTRATA_ENABLE_METAL=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
+        else:
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+        target = fork_profile.Q4_LITE_TARGET
     else:
         cfg_cmd += ["-DSTRATA_BUILD_INKLING=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
@@ -10277,9 +10287,19 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
-    if getattr(a, "build", False) and not CONTROL:
+    if shape == fork_profile.Q4_LITE_SHAPE and not CONTROL and fork_profile.use_upstream_prebuilt_requested(a):
+        warn("using upstream prebuilt q4_lite engine (--use-upstream-prebuilt): Strata8GB local engine patches will not be active")
+    want_local = (getattr(a, "build", False) and not CONTROL) or (
+        shape == fork_profile.Q4_LITE_SHAPE and fork_profile.should_local_build_q4_lite(a, gpu, hip=hip, control=CONTROL)
+    )
+    if want_local:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, fork_profile.Q4_LITE_SHAPE):
+            if shape == fork_profile.Q4_LITE_SHAPE and not hip and sys.platform != "darwin" and not getattr(a, "build", False):
+                missing = fork_profile.missing_cuda_build_prereqs(which=shutil.which, find_nvcc=find_nvcc)
+                if missing:
+                    fail(f"local q4_lite build requires CUDA build tools ({', '.join(missing)})",
+                         "install cmake, ninja, and the NVIDIA CUDA toolkit (nvcc), or re-run with --use-upstream-prebuilt to use upstream prebuilt binaries instead")
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
                 exe_path = eng / shape_engine.exe_name(shape)
@@ -12176,7 +12196,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(7, "writing the start script")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
-    if mac_gguf:
+    if fork_profile.uses_dflash2_8gb(model, backend=backend, vram_gib=vram_gib, unified=unified, mtp_mode=mtp_mode):
+        mtp_rt = None
+    elif mac_gguf:
         mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
     else:
         if defer_mtp and (rt_home / mtp_rt_name / "dense.bin").is_file():
@@ -12239,6 +12261,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
+    fork_profile.apply_qwen4_setup_config(cfg, model=model, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, data_dir=data, folder=folder, prep=prep, mtp_mode=mtp_mode, explicit_ctx=bool(getattr(a, "context", None)))
     cfg_path = home() / f"strata-{tag.lower()}.json"
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
@@ -14348,6 +14371,8 @@ def main() -> int:
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
+    ap.add_argument("--use-upstream-prebuilt", action="store_true",
+                    help="skip local Strata8GB q4_lite compilation and download upstream prebuilt binaries instead (without fork engine patches)")
     ap.add_argument("--source", choices=SOURCES, default=None,
                     help="where the model files come from, for this run (the Download source setting is the default): auto (Hugging Face; for the Qwen4 "
                          "files that ModelScope holds too, the faster of the two, measured at the start), huggingface, or modelscope (the same files, "

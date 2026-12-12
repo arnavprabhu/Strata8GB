@@ -1245,10 +1245,12 @@ def gguf_split_args(build=None) -> list[str]:
     return [str(a) for a in GGUF_QUANTS[_quant(build)].get("split_args") or []]
 
 
-def gguf_run_env(build=None) -> dict[str, str]:
+def gguf_run_env(build=None, *, backend=None, vram_gib=None, ram_gib=None, avail_ram_gib=None, unified: bool = False) -> dict[str, str]:
     """The run config's "env" entries setup writes for this build ({} for every Unsloth build and every .strata build): the "run_env" of the GSQ-RCO-IQ2_S and GSQ-RCO-IQ3_S rows (STRATA_SPEC_COST=1, the engine's cost-aware MTP window: it only
     changes which drafts are attempted, every draft is verified; R9700 and RTX 5090 A/Bs of lane ISTA, texts byte-identical).  An unknown build is the default build's: nothing."""
-    return {str(k): str(v) for k, v in (GGUF_QUANTS[_quant(build)].get("run_env") or {}).items()}
+    env = {str(k): str(v) for k, v in (GGUF_QUANTS[_quant(build)].get("run_env") or {}).items()}
+    from strata_control import fork_profile
+    return fork_profile.apply_qwen4_run_env(env, build, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib, avail_ram_gib=avail_ram_gib, unified=unified)
 
 
 #: every env name a row's "run_env" writes: setup run again keeps a value the person put there instead of the one it generated (setup.carry_over)

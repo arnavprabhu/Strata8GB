@@ -1262,7 +1262,9 @@ def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
             f"Ask for the {make(have)} build.")
 
 
-RELEASES_URL = "https://github.com/Niko1221/Strata/releases"
+from strata_control import fork_profile as _fork_profile
+
+RELEASES_URL = _fork_profile.RELEASES_URL
 MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel"}
 
 
