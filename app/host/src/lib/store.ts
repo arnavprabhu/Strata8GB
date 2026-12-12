@@ -445,6 +445,180 @@ const listeners = new Set<() => void>();
 /** Chats with a turn in flight: the abort handle, and whether the host is running it as an agent turn. */
 const liveTurns = new Map<string, { abort: AbortController; agent: boolean }>();
 
+/**
+ * Ephemeral streaming overlay channel: holds in-flight text/reasoning/token updates keyed by
+ * (sessionId, messageId) so 90 ms delta/reasoning flushes do not replace `state.sessions` or
+ * re-render unrelated chrome (Sidebar, useBoardNeed, ChatToolbar, Composer, ArtifactPanel).
+ */
+export interface StreamingOverlayEntry {
+  sessionId: string;
+  messageId: string;
+  content: string;
+  reasoning?: string;
+  reasoningStartedAt?: number;
+  reasoningMs?: number;
+  blocks?: ChatMessage['blocks'];
+  tokens?: number;
+  inputTokens?: number;
+  usageSource?: ChatMessage['usageSource'];
+}
+
+const streamingOverlays = new Map<string, StreamingOverlayEntry>();
+const overlayKeyListeners = new Map<string, Set<() => void>>();
+const overlayGlobalListeners = new Set<() => void>();
+const pendingTextFlushers = new Map<string, () => void>();
+let overlayVersion = 0;
+
+const overlayKey = (sessionId: string, messageId: string) => `${sessionId}\0${messageId}`;
+const noopUnsub = () => {};
+const noopSubscribe = () => noopUnsub;
+const getZero = () => 0;
+const getOverlayVersion = () => overlayVersion;
+
+function notifyOverlay(key: string) {
+  overlayVersion += 1;
+  const listenersForKey = overlayKeyListeners.get(key);
+  if (listenersForKey) {
+    for (const l of listenersForKey) l();
+  }
+  for (const l of overlayGlobalListeners) l();
+}
+
+function subscribeOverlayKey(key: string, listener: () => void) {
+  let setForKey = overlayKeyListeners.get(key);
+  if (!setForKey) {
+    setForKey = new Set();
+    overlayKeyListeners.set(key, setForKey);
+  }
+  setForKey.add(listener);
+  return () => {
+    setForKey!.delete(listener);
+    if (setForKey!.size === 0) overlayKeyListeners.delete(key);
+  };
+}
+
+function subscribeOverlayGlobal(listener: () => void) {
+  overlayGlobalListeners.add(listener);
+  return () => { overlayGlobalListeners.delete(listener); };
+}
+
+/** Focused subscription for the single active streaming message. */
+export function useLiveMessage(sessionId: string | null | undefined, messageId: string | null | undefined): StreamingOverlayEntry | null {
+  const key = sessionId && messageId ? overlayKey(sessionId, messageId) : null;
+  return useSyncExternalStore(
+    key ? (listener => subscribeOverlayKey(key, listener)) : noopSubscribe,
+    () => (key ? streamingOverlays.get(key) ?? null : null),
+    () => null,
+  );
+}
+
+/** Subscribes to overlay flushes only when enabled (e.g. when a Sidebar search query is non-empty). */
+export function useStreamingOverlayVersion(enabled: boolean): number {
+  return useSyncExternalStore(
+    enabled ? subscribeOverlayGlobal : noopSubscribe,
+    enabled ? getOverlayVersion : getZero,
+    getZero,
+  );
+}
+
+/** Non-subscribing read of a specific message's live overlay. */
+export function getStreamingOverlay(sessionId: string, messageId: string): StreamingOverlayEntry | null {
+  return streamingOverlays.get(overlayKey(sessionId, messageId)) ?? null;
+}
+
+/** Non-subscribing read of the active streaming overlay for a session (used by HeaderContextMeter on its 1 Hz timer). */
+export function getSessionStreamingOverlay(sessionId: string | null | undefined): StreamingOverlayEntry | null {
+  if (!sessionId) return null;
+  const prefix = `${sessionId}\0`;
+  for (const [k, entry] of streamingOverlays) {
+    if (k.startsWith(prefix)) return entry;
+  }
+  return null;
+}
+
+/** Non-subscribing read of live overlay text for a session (used by Sidebar search when query is non-empty). */
+export function getSessionOverlayText(sessionId: string): string {
+  const prefix = `${sessionId}\0`;
+  let out = '';
+  for (const [k, entry] of streamingOverlays) {
+    if (k.startsWith(prefix) && entry.content) out = out ? `${out} ${entry.content}` : entry.content;
+  }
+  return out;
+}
+
+function applyOverlayToMessage(m: ChatMessage, entry: StreamingOverlayEntry): ChatMessage {
+  return {
+    ...m,
+    content: entry.content,
+    ...(entry.reasoning !== undefined ? { reasoning: entry.reasoning } : {}),
+    ...(entry.reasoningStartedAt !== undefined ? { reasoningStartedAt: entry.reasoningStartedAt } : {}),
+    ...(entry.reasoningMs !== undefined ? { reasoningMs: entry.reasoningMs } : {}),
+    ...(entry.blocks !== undefined ? { blocks: entry.blocks } : {}),
+    ...(entry.tokens !== undefined ? { tokens: entry.tokens } : {}),
+    ...(entry.inputTokens !== undefined ? { inputTokens: entry.inputTokens } : {}),
+    ...(entry.usageSource !== undefined ? { usageSource: entry.usageSource } : {}),
+  };
+}
+
+/**
+ * Commit buffered streaming overlay entries into `state.sessions` via `patchSession`.
+ * Called on structural boundaries (non-text frames, turn end, error, abort, session switch, export, persistence).
+ */
+export function commitStreamingOverlay(sessionId?: string, messageId?: string, soon = true) {
+  if (sessionId) {
+    pendingTextFlushers.get(sessionId)?.();
+  } else {
+    for (const flush of pendingTextFlushers.values()) flush();
+  }
+  const toCommit: StreamingOverlayEntry[] = [];
+  if (sessionId && messageId) {
+    const key = overlayKey(sessionId, messageId);
+    const entry = streamingOverlays.get(key);
+    if (entry) {
+      streamingOverlays.delete(key);
+      toCommit.push(entry);
+    }
+  } else {
+    const prefix = sessionId ? `${sessionId}\0` : null;
+    for (const [key, entry] of [...streamingOverlays.entries()]) {
+      if (!prefix || key.startsWith(prefix)) {
+        streamingOverlays.delete(key);
+        toCommit.push(entry);
+      }
+    }
+  }
+  if (!toCommit.length) return;
+  const bySession = new Map<string, Map<string, StreamingOverlayEntry>>();
+  for (const entry of toCommit) {
+    let map = bySession.get(entry.sessionId);
+    if (!map) { map = new Map(); bySession.set(entry.sessionId, map); }
+    map.set(entry.messageId, entry);
+  }
+  for (const [sid, entries] of bySession) {
+    patchSession(sid, (s) => ({
+      ...s,
+      updatedAt: new Date().toISOString(),
+      messages: s.messages.map((m) => {
+        const entry = entries.get(m.id);
+        return entry ? applyOverlayToMessage(m, entry) : m;
+      }),
+    }), soon);
+  }
+  for (const entry of toCommit) notifyOverlay(overlayKey(entry.sessionId, entry.messageId));
+}
+
+function dropSessionOverlays(sessionId: string) {
+  const prefix = `${sessionId}\0`;
+  const removed: string[] = [];
+  for (const key of [...streamingOverlays.keys()]) {
+    if (key.startsWith(prefix)) {
+      streamingOverlays.delete(key);
+      removed.push(key);
+    }
+  }
+  for (const key of removed) notifyOverlay(key);
+}
+
 function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
   const before = state.activeSession;
   const next = typeof patch === 'function' ? patch(state) : patch;
@@ -1551,6 +1725,7 @@ const sessionWriter = createSessionWriter({
 
 /** The chats the host could not write, as one JSON text (to keep a copy by hand), or null when all are saved. */
 export function unsavedSessionsJson(): string | null {
+  commitStreamingOverlay(undefined, undefined, false);
   const unsaved = sessionWriter.unsaved();
   return unsaved.length ? exportSessions(unsaved) : null;
 }
@@ -1566,11 +1741,13 @@ function persistSessions(sessions: Session[], soon = false) {
 
 /** Send the newest chat list now: a turn ended, or the page is going away. */
 export function flushSessions(): Promise<SaveResult> {
+  commitStreamingOverlay(undefined, undefined, false);
   return sessionWriter.flush();
 }
 
 /** The page is going away: send what can still be sent, and keep a last-moment copy of what the host has not confirmed (taken back at the next start). */
 function leavingPage() {
+  commitStreamingOverlay(undefined, undefined, false);
   saveUiResumeSnapshot({
     activeSession: state.activeSession,
     remoteModel: state.remoteModel,
@@ -1747,6 +1924,7 @@ export function continueTaskInNewChat(task: Task) {
 }
 
 export function selectSession(id: string) {
+  if (state.activeSession && state.activeSession !== id) commitStreamingOverlay(state.activeSession);
   // A chat comes back in the workspace it was made in, so its next turn runs in the same folder (#3754).
   const target = state.sessions.find(s => s.id === id);
   const workspace = workspaceIdForSession(state.workspaces, target);
@@ -1778,6 +1956,7 @@ export function isUnread(s: Session, activeSession: string | null): boolean {
 }
 
 export function deleteSession(id: string) {
+  dropSessionOverlays(id);
   const removed = state.sessions.find((s) => s.id === id);
   const sessions = state.sessions.filter((s) => s.id !== id);
   persistSessions(sessions);
@@ -2024,6 +2203,7 @@ function markTurn(sessionId: string, turn: { abort: AbortController; agent: bool
 
 /** Stop a specific chat's turn (used by QuestionCard's Stop button and stopStreaming). */
 export function stopSession(sessionId: string) {
+  commitStreamingOverlay(sessionId);
   const turn = liveTurns.get(sessionId);
   if (!sessionId || !turn) {
     removeAgentAsk(sessionId);
@@ -2415,12 +2595,52 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
      apply what is waiting first, so the order the person sees is the order it was written. */
   const waiting: ['reasoning' | 'delta', string][] = [];
   let waitingTimer: ReturnType<typeof setTimeout> | null = null;
-  const applyReasoning = (text: string) => patchAssistant((m) => ({ ...m, reasoning: (m.reasoning ?? '') + text, reasoningStartedAt: m.reasoningStartedAt ?? Date.now() }));
-  const applyDelta = (text: string) => patchAssistant((m) => { const content=tidyAnswer(m.content+text); if (m.reasoningStartedAt && m.reasoningMs === undefined) m = { ...m, reasoningMs: Date.now() - m.reasoningStartedAt }; const count=Math.max(1,Math.ceil((content.length+(m.reasoning?.length??0))/4)); return {...m,content,...(m.blocks?{blocks:appendText(m.blocks,text)}:{}),tokens:m.usageSource==='estimated'&&m.tps?m.tokens:count,inputTokens:m.inputTokens??Math.ceil((body.length+prior.reduce((n,p)=>n+p.content.length,0))/4),usageSource:'estimated'}; });
+  const estInputTokens = Math.ceil((body.length + prior.reduce((n, p) => n + p.content.length, 0)) / 4);
   const flushWaiting = () => {
     if (waitingTimer !== null) { clearTimeout(waitingTimer); waitingTimer = null; }
-    for (const [kind, text] of waiting.splice(0)) if (kind === 'delta') applyDelta(text); else applyReasoning(text);
+    const batch = waiting.splice(0);
+    if (!batch.length) return;
+    const key = overlayKey(sessionId, assistantId);
+    const baseMsg = state.sessions.find((s) => s.id === sessionId)?.messages.find((m) => m.id === assistantId);
+    let m: StreamingOverlayEntry = streamingOverlays.get(key) ?? {
+      sessionId,
+      messageId: assistantId,
+      content: baseMsg?.content ?? '',
+      reasoning: baseMsg?.reasoning,
+      reasoningStartedAt: baseMsg?.reasoningStartedAt,
+      reasoningMs: baseMsg?.reasoningMs,
+      blocks: baseMsg?.blocks,
+      tokens: baseMsg?.tokens,
+      inputTokens: baseMsg?.inputTokens,
+      usageSource: baseMsg?.usageSource,
+    };
+    const baseTps = baseMsg?.tps;
+    for (const [kind, text] of batch) {
+      if (kind === 'delta') {
+        const content = tidyAnswer(m.content+text);
+        const reasoningMs = m.reasoningStartedAt && m.reasoningMs === undefined ? Date.now() - m.reasoningStartedAt : m.reasoningMs;
+        const count = Math.max(1, Math.ceil((content.length + (m.reasoning?.length ?? 0)) / 4));
+        m = {
+          ...m,
+          content,
+          reasoningMs,
+          ...(m.blocks ? { blocks: appendText(m.blocks, text) } : {}),
+          tokens: m.usageSource === 'estimated' && baseTps ? m.tokens : count,
+          inputTokens: m.inputTokens ?? estInputTokens,
+          usageSource: 'estimated',
+        };
+      } else {
+        m = {
+          ...m,
+          reasoning: (m.reasoning ?? '') + text,
+          reasoningStartedAt: m.reasoningStartedAt ?? Date.now(),
+        };
+      }
+    }
+    streamingOverlays.set(key, m);
+    notifyOverlay(key);
   };
+  pendingTextFlushers.set(sessionId, flushWaiting);
   const queueText = (kind: 'reasoning' | 'delta', text: string) => {
     const last = waiting[waiting.length - 1];
     if (last && last[0] === kind) last[1] += text; else waiting.push([kind, text]);
@@ -2460,6 +2680,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         const type = frame.type as string;
         if (type === 'delta' || type === 'reasoning') { queueText(type, String(frame.text ?? '')); return; }
         flushWaiting();
+        commitStreamingOverlay(sessionId, assistantId);
         if (type === 'start' && frame.agent === true) { const turn = liveTurns.get(sessionId); if (turn) turn.agent = true; }
         // The host has a turn to take over: the failure the page wrote when it lost the stream no longer applies.
         if (type === 'start' && frame.resumed === true) patchAssistant(m => ({ ...m, error: undefined, errorCode: undefined }));
@@ -2628,6 +2849,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     );
   } catch (err) {
     flushWaiting();
+    commitStreamingOverlay(sessionId, assistantId);
     if (reattach && (err as { status?: number } | null)?.status === 404) {
       // Nothing to take over (the turn ended and the host no longer holds it): the reply stays as the page had it.
       patchAssistant((m) => ({ ...m, streaming: false }));
@@ -2643,6 +2865,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     }
   } finally {
     flushWaiting();
+    commitStreamingOverlay(sessionId, assistantId);
+    if (pendingTextFlushers.get(sessionId) === flushWaiting) pendingTextFlushers.delete(sessionId);
     // A cancelled or failed turn is still worth keeping.
     flushSessions();
     if (turnFinished && state.autoChatTitle && shouldAutoTitle) {
