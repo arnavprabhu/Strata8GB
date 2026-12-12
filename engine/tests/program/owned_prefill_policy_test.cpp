@@ -1,8 +1,8 @@
 // Owned-prefill chunk step-down and budget policy tests: no GPU, no model.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <vector>
 
 #include "strata/program/owned_prefill_policy.hpp"
 
@@ -20,6 +20,80 @@ static uint64_t fake_owned_bytes(int64_t chunk) {
     const uint64_t raw = (uint64_t) (160 + chunk / 2) << 20;
     const uint64_t gran = 2ull << 20;
     return ((raw + gran - 1) / gran) * gran;
+}
+
+// ---- references: the exact formulas fork main 3736849f3 ran before the shared helper ----------------------------
+
+struct RefSpill {
+    int64_t chunk = 0;
+    int64_t slots = 0;
+    int64_t own_mib = 0;
+    int64_t late_mib = 0;
+    int64_t floor_mib = 100;
+};
+
+// fork main's auto-cache owned-prefill spill fallback: 1024, 512, 256 tokens; 100 MiB floor; 64-slot target.
+template <typename OwnedBytesFn>
+static RefSpill reference_spill(int64_t free_bytes, int64_t extra_reserved_bytes, int64_t blob_bytes,
+                                int64_t max_slots, int64_t late_mib, OwnedBytesFn&& owned_bytes_fn) {
+    RefSpill p;
+    for (const int64_t c : {(int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
+        const int64_t own = ((int64_t) (owned_bytes_fn(c) >> 20)) + 64;
+        const int64_t room = free_bytes - extra_reserved_bytes - ((own + late_mib + p.floor_mib) << 20);
+        const int64_t s = room > 0 ? std::min<int64_t>(room / blob_bytes, max_slots) : 0;
+        if (s >= 64 || (s >= 1 && p.slots < 64)) {
+            p.chunk = c;
+            p.slots = s;
+            p.own_mib = own;
+            p.late_mib = late_mib;
+        }
+        if (s >= 64) break;
+    }
+    return p;
+}
+
+struct RefZeroSlot {
+    int64_t chunk = 0;
+    int64_t own_mib = 0;
+    int64_t floor_mib = 96;
+};
+
+// fork main's 0-slot ExpertCache fallback: 512, 256, 128 tokens; 96 MiB floor.
+template <typename OwnedBytesFn>
+static RefZeroSlot reference_zero_slot(int64_t free_bytes, OwnedBytesFn&& owned_bytes_fn) {
+    RefZeroSlot p;
+    for (const int64_t c : {(int64_t) 512, (int64_t) 256, (int64_t) 128}) {
+        const int64_t own = ((int64_t) (owned_bytes_fn(c) >> 20)) + 64;
+        if (((own + p.floor_mib) << 20) <= free_bytes) {
+            p.chunk = c;
+            p.own_mib = own;
+            break;
+        }
+    }
+    return p;
+}
+
+// The fixed starting-chunk margin rule, written independently of select_step_down_chunk.
+template <typename NeedFn>
+static int64_t reference_fixed_margin_step_down(int64_t start_chunk, NeedFn&& need_bytes_fn, int64_t free_bytes) {
+    const int64_t headroom_bytes = serve_headroom_mib(start_chunk) << 20;
+    for (const int64_t c : kStepChunks) {
+        if (c >= start_chunk) continue;
+        if ((int64_t) need_bytes_fn(c) + headroom_bytes <= free_bytes) return c;
+    }
+    return 0;
+}
+
+// fork main's serve ladder, which stopped at 512 tokens and kept the starting chunk's margin.
+template <typename NeedFn>
+static int64_t reference_main_serve_step_down(int64_t start_chunk, NeedFn&& need_bytes_fn, int64_t free_bytes) {
+    const int64_t headroom_bytes = serve_headroom_mib(start_chunk) << 20;
+    for (const int64_t c : {(int64_t) 6144, (int64_t) 4096, (int64_t) 3072, (int64_t) 2048,
+                            (int64_t) 1536, (int64_t) 1024, (int64_t) 512}) {
+        if (c >= start_chunk) continue;
+        if ((int64_t) need_bytes_fn(c) + headroom_bytes <= free_bytes) return c;
+    }
+    return 0;
 }
 
 int main() {
@@ -44,144 +118,207 @@ int main() {
     CHECK(next_step_down(64) == 0);
     CHECK(next_step_down(768) == 512);
 
-    // 2. Per-candidate headroom boundaries
-    CHECK(headroom_mib(6144) == 512);
-    CHECK(headroom_mib(1024) == 512);
-    CHECK(headroom_mib(513) == 512);
-    CHECK(headroom_mib(512) == 128);
-    CHECK(headroom_mib(257) == 128);
-    CHECK(headroom_mib(256) == 96);
-    CHECK(headroom_mib(128) == 96);
-    CHECK(headroom_bytes(1024) == mib(512));
-    CHECK(headroom_bytes(512) == mib(128));
-    CHECK(headroom_bytes(256) == mib(96));
-    CHECK(headroom_bytes(128) == mib(96));
+    // 2. Serve keeps the headroom picked from the starting chunk, not a fresh tier per candidate
+    CHECK(kServeHeadroomTightMib == 128);
+    CHECK(kServeHeadroomNormalMib == 512);
+    CHECK(serve_headroom_mib(0) == 128);
+    CHECK(serve_headroom_mib(128) == 128);
+    CHECK(serve_headroom_mib(256) == 128);
+    CHECK(serve_headroom_mib(512) == 128);
+    CHECK(serve_headroom_mib(513) == 512);
+    CHECK(serve_headroom_mib(768) == 512);
+    CHECK(serve_headroom_mib(1024) == 512);
+    CHECK(serve_headroom_mib(6144) == 512);
+    CHECK(serve_headroom_mib(16384) == 512);
 
-    // 3. owned_stage_fits boundary & overflow safety checks
-    CHECK(owned_stage_fits(1024, (uint64_t) mib(672), mib(672 + 512)));
-    CHECK(!owned_stage_fits(1024, (uint64_t) mib(672), mib(672 + 512) - 1));
-    CHECK(owned_stage_fits(512, (uint64_t) mib(416), mib(416 + 128)));
-    CHECK(!owned_stage_fits(512, (uint64_t) mib(416), mib(416 + 128) - 1));
-    CHECK(owned_stage_fits(256, (uint64_t) mib(288), mib(288 + 96)));
-    CHECK(!owned_stage_fits(256, (uint64_t) mib(288), mib(288 + 96) - 1));
-    CHECK(owned_stage_fits(128, (uint64_t) mib(224), mib(224 + 96)));
-    CHECK(!owned_stage_fits(128, (uint64_t) mib(224), mib(224 + 96) - 1));
-    CHECK(!owned_stage_fits(128, 0, 0));
-    CHECK(!owned_stage_fits(128, 0, -1));
-    CHECK(!owned_stage_fits(128, std::numeric_limits<uint64_t>::max() - 16, mib(1024)));
+    // 900 MiB free from a 1024-token start: 512 fits its own 128 MiB tier (544 MiB) but not the starting
+    // 512 MiB margin (928 MiB); 256 fits (800 MiB).  The candidate must use the starting margin.
+    CHECK(owned_stage_fits(fake_owned_bytes(512), mib(900), 128));
+    CHECK(!owned_stage_fits(fake_owned_bytes(512), mib(900), serve_headroom_mib(1024)));
+    CHECK(select_step_down_chunk(1024, [&](int64_t c) {
+              return owned_stage_fits(fake_owned_bytes(c), mib(900), serve_headroom_mib(1024));
+          }) == 256);
 
-    // 4. Step-down selection from 1024 using per-candidate headroom:
-    //    fake_owned_bytes: 1024 -> 672 MiB (+512 = 1184), 512 -> 416 (+128 = 544), 256 -> 288 (+96 = 384), 128 -> 224 (+96 = 320).
-    auto step_from = [&](int64_t start_chunk, int64_t free_b) {
-        return select_step_down_chunk(start_chunk, [&](int64_t c) {
-            return owned_stage_fits(c, fake_owned_bytes(c), free_b);
-        });
-    };
+    // A 512-token start keeps its 128 MiB margin below 512 too: 400 MiB free fits 128 (352 MiB), not 256 (416).
+    CHECK(select_step_down_chunk(512, [&](int64_t c) {
+              return owned_stage_fits(fake_owned_bytes(c), mib(400), serve_headroom_mib(512));
+          }) == 128);
 
-    // Ample VRAM: 1024 fits directly; step-down from 2048 picks 1024 when 1536 doesn't fit.
-    CHECK(owned_stage_fits(1024, fake_owned_bytes(1024), mib(1200)));
-    CHECK(step_from(2048, mib(1200)) == 1024);
-
-    // 1024 -> 512: 600 MiB free fails 1024 (needs 1184 MiB), would also have failed 512 under frozen 512 MiB headroom (928 MiB),
-    // but succeeds at 512 with per-candidate 128 MiB headroom (needs 544 MiB).
-    CHECK(!owned_stage_fits(1024, fake_owned_bytes(1024), mib(600)));
-    CHECK(step_from(1024, mib(600)) == 512);
-
-    // 1024 -> 256 and 512 -> 256: 400 MiB free fails 512 (needs 544 MiB) and fits 256 (needs 384 MiB).
-    CHECK(!owned_stage_fits(512, fake_owned_bytes(512), mib(400)));
-    CHECK(step_from(1024, mib(400)) == 256);
-    CHECK(step_from(512, mib(400)) == 256);
-
-    // 1024 -> 128, 512 -> 128, 256 -> 128: 340 MiB free fails 256 (needs 384 MiB) and fits 128 (needs 320 MiB).
-    CHECK(!owned_stage_fits(256, fake_owned_bytes(256), mib(340)));
-    CHECK(step_from(1024, mib(340)) == 128);
-    CHECK(step_from(512, mib(340)) == 128);
-    CHECK(step_from(256, mib(340)) == 128);
-
-    // Below 128 budget (319 MiB): no step-down candidate fits.
-    CHECK(step_from(1024, mib(319)) == 0);
-    CHECK(step_from(256, mib(319)) == 0);
-    CHECK(step_from(128, mib(500)) == 0);
-
-    // Multi-stage check: stage 0 has plenty of VRAM, stage 1 is tight and forces 1024 -> 256.
-    const std::vector<int64_t> stage_free = {mib(4096), mib(400)};
-    const int64_t multi_pick = select_step_down_chunk(1024, [&](int64_t c) {
-        for (const int64_t fb : stage_free) {
-            if (!owned_stage_fits(c, fake_owned_bytes(c), fb)) return false;
+    // Whole free-memory range: the helper equals the fixed-margin reference, and every step fork main could take.
+    {
+        constexpr int64_t starts[] = {128, 256, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192};
+        for (const int64_t start : starts) {
+            for (int64_t free_b = 0; free_b <= mib(3000); free_b += mib(7)) {
+                const int64_t got = select_step_down_chunk(start, [&](int64_t c) {
+                    return owned_stage_fits(fake_owned_bytes(c), free_b, serve_headroom_mib(start));
+                });
+                CHECK(got == reference_fixed_margin_step_down(start, fake_owned_bytes, free_b));
+                const int64_t main_pick = reference_main_serve_step_down(start, fake_owned_bytes, free_b);
+                if (main_pick != 0) CHECK(got == main_pick);
+                if (got != 0) {
+                    CHECK(got < start);
+                    CHECK(owned_stage_fits(fake_owned_bytes(got), free_b, serve_headroom_mib(start)));
+                }
+            }
         }
-        return true;
-    });
-    CHECK(multi_pick == 256);
+    }
 
-    // 5. Auto-cache owned-prefill spill fallback alignment
-    constexpr int64_t blob = mib(4);   // 4 MiB per expert slot
-    constexpr int64_t max_slots = 512;
-    constexpr int64_t late_mib = 256;
-    // own_mib(c) = (fake_owned_bytes(c) >> 20) + 64:
-    //   1024 -> 736 MiB (+256 + 96 = 1088 MiB)
-    //    512 -> 480 MiB (+256 + 96 =  832 MiB)
-    //    256 -> 352 MiB (+256 + 96 =  704 MiB)
-    //    128 -> 288 MiB (+256 + 96 =  640 MiB)
+    // 3. owned_stage_fits boundary and overflow safety
+    CHECK(owned_stage_fits((uint64_t) mib(672), mib(672 + 512), 512));
+    CHECK(!owned_stage_fits((uint64_t) mib(672), mib(672 + 512) - 1, 512));
+    CHECK(owned_stage_fits((uint64_t) mib(416), mib(416 + 128), 128));
+    CHECK(!owned_stage_fits((uint64_t) mib(416), mib(416 + 128) - 1, 128));
+    CHECK(owned_stage_fits((uint64_t) mib(224), mib(224 + 96), 96));
+    CHECK(!owned_stage_fits((uint64_t) mib(224), mib(224 + 96) - 1, 96));
+    CHECK(owned_stage_fits((uint64_t) mib(512), mib(512), 0));
+    CHECK(!owned_stage_fits((uint64_t) mib(512), mib(512), 1));
+    CHECK(!owned_stage_fits(0, 0, 512));
+    CHECK(!owned_stage_fits(0, -1, 512));
+    CHECK(!owned_stage_fits(0, mib(1), -1));
+    CHECK(owned_stage_fits(0, mib(1), 0));
+    CHECK(!owned_stage_fits(std::numeric_limits<uint64_t>::max(), std::numeric_limits<int64_t>::max(), 0));
+    CHECK(!owned_stage_fits(0, std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()));
+    CHECK(owned_stage_fits(0, std::numeric_limits<int64_t>::max(), 512));
+
+    CHECK(owned_buffer_mib(0, 0) == 0);
+    CHECK(owned_buffer_mib(0) == 64);
     CHECK(owned_buffer_mib(fake_owned_bytes(1024)) == 736);
     CHECK(owned_buffer_mib(fake_owned_bytes(512)) == 480);
     CHECK(owned_buffer_mib(fake_owned_bytes(256)) == 352);
     CHECK(owned_buffer_mib(fake_owned_bytes(128)) == 288);
+    CHECK(owned_buffer_mib(std::numeric_limits<uint64_t>::max()) ==
+          (int64_t) (std::numeric_limits<uint64_t>::max() >> 20) + 64);
+    CHECK(owned_buffer_mib(std::numeric_limits<uint64_t>::max(), 0) ==
+          (int64_t) (std::numeric_limits<uint64_t>::max() >> 20));
 
-    // Enough room for 1024 + 64 slots (1088 + 256 = 1344 MiB)
+    // 4. Auto-cache owned-prefill spill fallback: defaults and reference parity over free-memory ranges
+    CHECK(kSpillMaxChunk == 1024);
+    CHECK(kSpillMinChunk == 256);
+    CHECK(kSpillTargetSlots == 64);
+    CHECK(kSpillFloorMib == 100);
     {
-        const SpillPick p = select_spill_fallback(mib(1400), 0, blob, max_slots, late_mib, fake_owned_bytes);
-        CHECK(p.chunk == 1024 && p.slots == 78 && p.own_mib == 736 && p.late_mib == late_mib && p.floor_mib == 96);
-    }
-    // 1024 leaves < 64 slots, 512 leaves >= 64 slots (832 + 256 = 1088 MiB)
-    {
-        const SpillPick p = select_spill_fallback(mib(1120), 0, blob, max_slots, late_mib, fake_owned_bytes);
-        CHECK(p.chunk == 512 && p.slots == 72 && p.own_mib == 480 && p.floor_mib == 96);
-    }
-    // 512 leaves < 64 slots, 256 leaves >= 64 slots (704 + 256 = 960 MiB)
-    {
-        const SpillPick p = select_spill_fallback(mib(980), 0, blob, max_slots, late_mib, fake_owned_bytes);
-        CHECK(p.chunk == 256 && p.slots == 69 && p.own_mib == 352 && p.floor_mib == 96);
-    }
-    // 256 leaves < 64 slots, 128 leaves >= 64 slots (640 + 256 = 896 MiB)
-    {
-        const SpillPick p = select_spill_fallback(mib(900), 0, blob, max_slots, late_mib, fake_owned_bytes);
-        CHECK(p.chunk == 128 && p.slots == 65 && p.own_mib == 288 && p.floor_mib == 96);
-    }
-    // Tight card where only 128 leaves a few slots (< 64)
-    {
-        const SpillPick p = select_spill_fallback(mib(660), 0, blob, max_slots, late_mib, fake_owned_bytes);
-        CHECK(p.chunk == 128 && p.slots == 5 && p.own_mib == 288 && p.floor_mib == 96);
-    }
-    // Too tight even for 128 + 1 slot -> returns 0 slots (falls through to host-head / 0-slot fallback)
-    {
-        const SpillPick p = select_spill_fallback(mib(640), 0, blob, max_slots, late_mib, fake_owned_bytes);
-        CHECK(p.slots == 0 && p.chunk == 0);
+        constexpr int64_t extras[] = {0, mib(37), mib(384)};
+        constexpr int64_t blobs[] = {1, mib(4), 3 * mib(1) + 12345};
+        constexpr int64_t max_slots_arr[] = {1, 8, 64, 512};
+        constexpr int64_t lates[] = {0, 256};
+        constexpr int64_t offsets[] = {0, 12345};
+        for (const int64_t extra : extras) {
+            for (const int64_t blob : blobs) {
+                for (const int64_t max_slots : max_slots_arr) {
+                    for (const int64_t late : lates) {
+                        for (int64_t free_b = 0; free_b <= mib(4096); free_b += mib(3)) {
+                            for (const int64_t off : offsets) {
+                                const int64_t free_at = free_b + off;
+                                const SpillPick got = select_spill_fallback(free_at, extra, blob, max_slots, late,
+                                                                            fake_owned_bytes);
+                                const RefSpill want = reference_spill(free_at, extra, blob, max_slots, late,
+                                                                      fake_owned_bytes);
+                                CHECK(got.chunk == want.chunk);
+                                CHECK(got.slots == want.slots);
+                                CHECK(got.own_mib == want.own_mib);
+                                CHECK(got.late_mib == want.late_mib);
+                                CHECK(got.floor_mib == 100);
+                                CHECK(got.chunk != 128);   // the default minimum is 256
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // 6. 0-slot ExpertCache fallback alignment with serve-mode owned_stage_fits
-    //    512 needs 480 + 96 = 576 MiB; 256 needs 352 + 96 = 448 MiB; 128 needs 288 + 96 = 384 MiB.
+    // Boundary at the 256-token candidate: priced at 352 + 256 + 100 = 708 MiB; one blob buys exactly one slot.
     {
-        const int64_t fb = mib(576);
-        const ZeroSlotPick z = select_zero_slot_fallback(fb, fake_owned_bytes);
-        CHECK(z.chunk == 512 && z.own_mib == 480 && z.floor_mib == 96);
-        CHECK(owned_stage_fits(z.chunk, fake_owned_bytes(z.chunk), fb));
+        constexpr int64_t blob = mib(4);
+        constexpr int64_t late = 256;
+        const int64_t threshold_256 = mib(352 + late + 100);
+        CHECK(select_spill_fallback(threshold_256, 0, blob, 512, late, fake_owned_bytes).slots == 0);
+        const SpillPick first = select_spill_fallback(threshold_256 + blob, 0, blob, 512, late, fake_owned_bytes);
+        CHECK(first.chunk == 256);
+        CHECK(first.slots == 1);
+        CHECK(first.own_mib == 352);
+        CHECK(first.floor_mib == 100);
     }
+
+    // A per-call policy may reach 128 tokens and use another floor; the defaults above stay untouched.
     {
-        const int64_t fb = mib(448);
-        const ZeroSlotPick z = select_zero_slot_fallback(fb, fake_owned_bytes);
-        CHECK(z.chunk == 256 && z.own_mib == 352 && z.floor_mib == 96);
-        CHECK(owned_stage_fits(z.chunk, fake_owned_bytes(z.chunk), fb));
+        SpillPolicy tight;
+        tight.floor_mib = 96;
+        tight.min_chunk = 128;
+        const SpillPick p = select_spill_fallback(mib(660), 0, mib(4), 512, 256, fake_owned_bytes, tight);
+        CHECK(p.chunk == 128);
+        CHECK(p.slots == 5);
+        CHECK(p.own_mib == 288);
+        CHECK(p.floor_mib == 96);
+
+        SpillPolicy small;
+        small.max_chunk = 512;
+        const SpillPick q = select_spill_fallback(mib(1400), 0, mib(4), 512, 256, fake_owned_bytes, small);
+        CHECK(q.chunk == 512);
     }
+
+    // Overflow and degenerate inputs: a policy that cannot fit returns no pick instead of wrapping.
+    CHECK(select_spill_fallback(mib(1024), std::numeric_limits<int64_t>::max(), mib(4), 512, 0,
+                                fake_owned_bytes).chunk == 0);
+    CHECK(select_spill_fallback(mib(1024), 0, 0, 512, 0, fake_owned_bytes).chunk == 0);
+    CHECK(select_spill_fallback(mib(1024), 0, mib(4), 0, 0, fake_owned_bytes).chunk == 0);
+    CHECK(select_spill_fallback(std::numeric_limits<int64_t>::max(), 0, mib(4), 512,
+                                std::numeric_limits<int64_t>::max(), fake_owned_bytes).slots == 0);
     {
-        const int64_t fb = mib(384);
-        const ZeroSlotPick z = select_zero_slot_fallback(fb, fake_owned_bytes);
-        CHECK(z.chunk == 128 && z.own_mib == 288 && z.floor_mib == 96);
-        CHECK(owned_stage_fits(z.chunk, fake_owned_bytes(z.chunk), fb));
+        const SpillPick huge = select_spill_fallback(std::numeric_limits<int64_t>::max(), 0, mib(4), 512, 0,
+                                                     fake_owned_bytes);
+        CHECK(huge.chunk == 1024);
+        CHECK(huge.slots == 512);
     }
+
+    // 5. 0-slot ExpertCache fallback: defaults and reference parity over free-memory ranges
+    CHECK(kZeroSlotMaxChunk == 512);
+    CHECK(kZeroSlotMinChunk == 128);
+    CHECK(kZeroSlotFloorMib == 96);
     {
-        const ZeroSlotPick z = select_zero_slot_fallback(mib(383), fake_owned_bytes);
-        CHECK(z.chunk == 0 && z.own_mib == 0);
+        constexpr int64_t offsets[] = {0, 12345, mib(1) - 1};
+        for (int64_t free_b = 0; free_b <= mib(2048); free_b += mib(1)) {
+            for (const int64_t off : offsets) {
+                const int64_t free_at = free_b + off;
+                const ZeroSlotPick got = select_zero_slot_fallback(free_at, fake_owned_bytes);
+                const RefZeroSlot want = reference_zero_slot(free_at, fake_owned_bytes);
+                CHECK(got.chunk == want.chunk);
+                CHECK(got.own_mib == want.own_mib);
+                CHECK(got.floor_mib == 96);
+            }
+        }
     }
+
+    // Exact MiB boundaries: 576 MiB fits 512, one byte less moves to 256; 448 -> 256, 384 -> 128.
+    {
+        const int64_t at_512 = mib(480 + 96);
+        CHECK(select_zero_slot_fallback(at_512, fake_owned_bytes).chunk == 512);
+        CHECK(select_zero_slot_fallback(at_512 - 1, fake_owned_bytes).chunk == 256);
+        const int64_t at_256 = mib(352 + 96);
+        CHECK(select_zero_slot_fallback(at_256, fake_owned_bytes).chunk == 256);
+        CHECK(select_zero_slot_fallback(at_256 - 1, fake_owned_bytes).chunk == 128);
+        const int64_t at_128 = mib(288 + 96);
+        CHECK(select_zero_slot_fallback(at_128, fake_owned_bytes).chunk == 128);
+        CHECK(select_zero_slot_fallback(at_128 - 1, fake_owned_bytes).chunk == 0);
+    }
+
+    // A per-call policy may price a larger set with another floor; the defaults stay untouched.
+    {
+        ZeroSlotPolicy wide;
+        wide.max_chunk = 1024;
+        wide.min_chunk = 256;
+        wide.floor_mib = 100;
+        const ZeroSlotPick p = select_zero_slot_fallback(mib(576), fake_owned_bytes, wide);
+        CHECK(p.chunk == 256);
+        CHECK(p.own_mib == 352);
+        CHECK(p.floor_mib == 100);
+    }
+
+    // Degenerate and overflow inputs.
+    CHECK(select_zero_slot_fallback(0, fake_owned_bytes).chunk == 0);
+    CHECK(select_zero_slot_fallback(-1, fake_owned_bytes).chunk == 0);
+    CHECK(select_zero_slot_fallback(mib(1024), fake_owned_bytes).chunk == 512);
+    CHECK(select_zero_slot_fallback(std::numeric_limits<int64_t>::max(), fake_owned_bytes).chunk == 512);
 
     std::printf("%s\n", failed ? "FAILED" : "owned_prefill_policy_test: ok");
     return failed ? 1 : 0;

@@ -10110,6 +10110,7 @@ int main(int argc, char** argv) {
         // cache, smaller prompt chunks), never a refused start.  Not with a split, a cache or chunk given on the command line, or STRATA_SPILL_OFF=1.
         if (auto_cache && pf_borrow && o.prefill_auto && !o.vram_reserve_given && o.expert_cache < min_slots && !profile.empty() &&
             std::getenv("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            // Defaults are fork main's: a 100 MiB floor beside the late allocations and 1024, 512, 256-token candidates.
             const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
             const strata::program::owned_prefill::SpillPick pick = strata::program::owned_prefill::select_spill_fallback(
                 (int64_t) free_b, mtp_bind + pipe_first, blob, (int64_t) profile.size(), late,
@@ -10160,6 +10161,7 @@ int main(int argc, char** argv) {
             std::getenv("STRATA_SPILL_OFF") == nullptr) {
             // Track 6A (#525): 4 GB VRAM cap (k_floor = 0). If dense trunk + KV fit and small owned prefill buffers
             // fit in the remaining VRAM, run cleanly with 0 VRAM expert slots (100% experts from host RAM + PCIe share).
+            // Defaults are fork main's: a 96 MiB floor beside the owned buffers and 512, 256, 128-token candidates.
             const size_t fb0 = strata::core::device_free_bytes();
             const strata::program::owned_prefill::ZeroSlotPick pick0 =
                 strata::program::owned_prefill::select_zero_slot_fallback(
@@ -13886,9 +13888,11 @@ int main(int argc, char** argv) {
         };
         {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
-            // per-candidate headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs
-            // then failed to launch on gfx1201 and the prompt hung).  `bytes_needed_owned` matches `init`'s 2 MiB-aligned
-            // owned allocations, and `owned_stage_fits` applies each candidate chunk's own headroom tier.
+            // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then failed to
+            // launch on gfx1201 and the prompt hung).  `bytes_needed_owned` matches `init`'s 2 MiB-aligned owned
+            // allocations.  The margin is picked once from the starting chunk and kept across every candidate step, as
+            // fork main does; a fresh tier per candidate would use less headroom below 512 tokens than the start did.
+            const int64_t start_headroom_mib = strata::program::owned_prefill::serve_headroom_mib(o.prefill_chunk);
             auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
                 for (size_t i = 0; i <= stages.size(); ++i) {
                     const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
@@ -13898,7 +13902,7 @@ int main(int argc, char** argv) {
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
                     const uint64_t need = strata::prefill::Prefill::bytes_needed_owned(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
-                    if (!strata::program::owned_prefill::owned_stage_fits(c, need, (int64_t) fb)) {
+                    if (!strata::program::owned_prefill::owned_stage_fits(need, (int64_t) fb, start_headroom_mib)) {
                         dev_out = dev < 0 ? 0 : dev; need_out = (int64_t) need; free_out = (int64_t) fb;
                         return false;
                     }
