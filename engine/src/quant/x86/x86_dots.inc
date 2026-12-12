@@ -1032,7 +1032,7 @@ void dot_q3_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
 
     __m256 acc = _mm256_setzero_ps();
 
-    const uint32_t *aux;
+    uint32_t aux[3];
 
     for (int i = 0; i < nb; ++i) {
 
@@ -1042,7 +1042,7 @@ void dot_q3_K_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT 
         const int8_t  * STRATA_RESTRICT q8 = y[i].qs;
 
         // Set up scales
-        aux = (const uint32_t *)x[i].scales;
+        memcpy(aux, x[i].scales, sizeof(aux));
         __m128i scales128 = _mm_set_epi32(
                 ((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4),
                 ((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4),

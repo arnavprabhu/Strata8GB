@@ -316,7 +316,7 @@ private:
     void prefetch_task(int j);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
-    bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
+    std::atomic<uint32_t> per_worker_epoch_{0};   // epoch of the current per-worker batch, or 0 (atomic so late-waking workers never race with the next batch's setup)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
@@ -332,7 +332,7 @@ private:
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    uint32_t begin_batch(int n, bool per_worker = false);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);

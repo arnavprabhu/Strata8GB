@@ -14,7 +14,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__linux__) && defined(__GLIBC__)
+#if defined(__linux__) && defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
 #include <unistd.h>
 
 using namespace strata::core;
