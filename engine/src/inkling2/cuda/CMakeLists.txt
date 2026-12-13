@@ -38,9 +38,26 @@ set(_ink_cuda_inc
 )
 
 # 1. Separate sm_120a / sm_121a Blackwell Tensor Core translation unit
+set(_ink_has_sm120 FALSE)
+set(_ink_arch_scan ${STRATA_INK_CUDA_ARCHS})
+if("native" IN_LIST _ink_arch_scan AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+  list(APPEND _ink_arch_scan ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+endif()
+foreach(_a IN LISTS _ink_arch_scan)
+  if("${_a}" STREQUAL "all" OR "${_a}" STREQUAL "all-major" OR "${_a}" MATCHES "^12[01]a?(-real|-virtual)?$")
+    set(_ink_has_sm120 TRUE)
+  endif()
+endforeach()
 add_library(strata_inkling_cuda_sm120 STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_moe_fp4_sm120.cu"
 )
+if(NOT _ink_has_sm120)
+  # host-only stand-ins: ink_moe_fp4_sm120.cu compiles no SASS outside sm_120/121, so the spill guard leaves it out
+  set_property(TARGET strata_inkling_cuda_sm120 PROPERTY STRATA_NO_SASS TRUE)
+endif()
+if(COMMAND strata_register_cuda_spill_target)
+  strata_register_cuda_spill_target(strata_inkling_cuda_sm120 inkling)
+endif()
 target_include_directories(strata_inkling_cuda_sm120 PRIVATE ${_ink_cuda_inc})
 set_target_properties(strata_inkling_cuda_sm120 PROPERTIES
   CUDA_STANDARD 20
@@ -70,6 +87,9 @@ add_library(strata_inkling_cuda STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_cuda_backend.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../core/vmm.cpp"      # #6770: the global K/V grows through CUDA virtual memory (the range the elastic K/V of the Qwen engine uses)
 )
+if(COMMAND strata_register_cuda_spill_target)
+  strata_register_cuda_spill_target(strata_inkling_cuda inkling)
+endif()
 target_include_directories(strata_inkling_cuda PRIVATE ${_ink_cuda_inc})
 set_target_properties(strata_inkling_cuda PROPERTIES
   CUDA_STANDARD 20

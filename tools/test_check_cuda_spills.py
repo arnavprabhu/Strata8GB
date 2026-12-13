@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -324,7 +325,7 @@ class SeveralLibraries(unittest.TestCase):
 
 
 class SpillGuardCMake(unittest.TestCase):
-    """The CMake side: the host-only FP4 stub is marked STRATA_NO_SASS and the guard leaves marked libraries out."""
+    """The CMake side: automatic CUDA target registration, STRATA_NO_SASS handling, and deferred spill-guard CTest checks."""
 
     def test_the_stub_is_marked_and_the_guard_skips_marked_libraries(self):
         text = (ROOT / "engine" / "cmake" / "backends" / "cuda.cmake").read_text(encoding="utf-8")
@@ -334,6 +335,128 @@ class SpillGuardCMake(unittest.TestCase):
         guard = guard[:guard.index("endmacro()")]
         self.assertIn("get_target_property(_strata_no_sass ${_t} STRATA_NO_SASS)", guard)
         self.assertIn("if(NOT _strata_no_sass)", guard)
+
+    def test_all_12_cuda_static_targets_register_and_inkling_sm120_sets_no_sass(self):
+        expected = {
+            ROOT / "engine" / "cmake" / "strata_gpu_engine.cmake": [
+                ("strata_core", "core"),
+                ("strata_kernels", "core"),
+                ("strata_engine", "core"),
+                ("strata_prefill", "core"),
+                ("strata_qwen35", "core"),
+            ],
+            ROOT / "engine" / "cmake" / "backends" / "cuda.cmake": [
+                ("strata_pf_fp4", "core"),
+                ("strata_pf_own", "core"),
+            ],
+            ROOT / "engine" / "cmake" / "hy4_flash_gguf.cmake": [
+                ("strata_hy4_flash_own", "core"),
+                ("strata_hy4_flash", "core"),
+            ],
+            ROOT / "engine" / "src" / "inkling2" / "CMakeLists.txt": [
+                ("strata_inkling_ep_cuda", "inkling"),
+            ],
+            ROOT / "engine" / "src" / "inkling2" / "cuda" / "CMakeLists.txt": [
+                ("strata_inkling_cuda_sm120", "inkling"),
+                ("strata_inkling_cuda", "inkling"),
+            ],
+        }
+        for path, pairs in expected.items():
+            text = path.read_text(encoding="utf-8")
+            for target, group in pairs:
+                self.assertIn(f"strata_register_cuda_spill_target({target} {group})", text, f"{path}: {target}")
+        ink_cuda = (ROOT / "engine" / "src" / "inkling2" / "cuda" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("set_property(TARGET strata_inkling_cuda_sm120 PROPERTY STRATA_NO_SASS TRUE)", ink_cuda)
+        engine_cm = (ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertLess(engine_cm.index("add_subdirectory(src/inkling2)"),
+                        engine_cm.index("cmake_language(DEFER CALL strata_cuda_spill_guard)"))
+        cuda_cm = (ROOT / "engine" / "cmake" / "backends" / "cuda.cmake").read_text(encoding="utf-8")
+        self.assertIn("--require-q4-lite", cuda_cm)
+        # the Inkling guard has no measured baseline yet: it stays opt-in so a default CUDA host-guard run is not red
+        self.assertIn('option(STRATA_CUDA_SPILL_GUARD_INKLING "', cuda_cm)
+        self.assertRegex(cuda_cm, r'option\(STRATA_CUDA_SPILL_GUARD_INKLING "[^"]*" OFF\)')
+        self.assertIn("if(_strata_spill_inkling_libs AND STRATA_CUDA_SPILL_GUARD_INKLING)", cuda_cm)
+
+    def test_deferred_target_registry_and_no_sass_filtering_in_cmake(self):
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("cmake is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "src")
+            sub = src / "sub"
+            bld = Path(tmp, "bld")
+            sub.mkdir(parents=True)
+            (src / "stub.cpp").write_text("int stub_fn() { return 0; }\n", encoding="utf-8")
+            (sub / "CMakeLists.txt").write_text(
+                "add_library(fake_inkling_ep STATIC ../stub.cpp)\n"
+                "strata_register_cuda_spill_target(fake_inkling_ep inkling)\n"
+                "add_library(fake_inkling_sm120 STATIC ../stub.cpp)\n"
+                "set_property(TARGET fake_inkling_sm120 PROPERTY STRATA_NO_SASS TRUE)\n"
+                "strata_register_cuda_spill_target(fake_inkling_sm120 inkling)\n"
+                "add_library(fake_inkling_main STATIC ../stub.cpp)\n"
+                "strata_register_cuda_spill_target(fake_inkling_main inkling)\n",
+                encoding="utf-8",
+            )
+            cuda_cmake = (ROOT / "engine" / "cmake" / "backends" / "cuda.cmake").as_posix()
+            (src / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.24)\n"
+                "project(spill_registry_test LANGUAGES CXX)\n"
+                "set(STRATA_ENABLE_CUDA ON)\n"
+                "set(STRATA_ENABLE_HIP OFF)\n"
+                "set(STRATA_HIP_GFX906 OFF)\n"
+                "set(STRATA_CUDA_SPILL_GUARD ON)\n"
+                "set(STRATA_CUDA_SPILL_GUARD_INKLING ON)\n"
+                "set(CUDAToolkit_BIN_DIR /fake/cuda/bin)\n"
+                f'include("{cuda_cmake}")\n'
+                "cmake_language(DEFER CALL strata_cuda_spill_guard)\n"
+                "add_library(fake_core STATIC stub.cpp)\n"
+                "strata_register_cuda_spill_target(fake_core)\n"
+                "strata_register_cuda_spill_target(fake_core core)\n"
+                "add_library(fake_fp4_stub STATIC stub.cpp)\n"
+                "set_property(TARGET fake_fp4_stub PROPERTY STRATA_NO_SASS TRUE)\n"
+                "strata_register_cuda_spill_target(fake_fp4_stub core)\n"
+                "add_library(fake_hy4 STATIC stub.cpp)\n"
+                "strata_register_cuda_spill_target(fake_hy4 core)\n"
+                "add_subdirectory(sub)\n",
+                encoding="utf-8",
+            )
+            r = subprocess.run([cmake, "-S", str(src), "-B", str(bld)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            ctest_file = (bld / "CTestTestfile.cmake").read_text(encoding="utf-8")
+            core_line = next(l for l in ctest_file.splitlines() if re.search(r"add_test\((?:\[=\[)?cuda_spill_guard(?:\]=\])?\s", l))
+            ink_line = next(l for l in ctest_file.splitlines() if re.search(r"add_test\((?:\[=\[)?cuda_spill_guard_inkling(?:\]=\])?\s", l))
+            self.assertIn("fake_core", core_line)
+            self.assertEqual(core_line.count("fake_core"), 1)
+            self.assertIn("fake_hy4", core_line)
+            self.assertNotIn("fake_fp4_stub", core_line)
+            self.assertNotIn("fake_inkling", core_line)
+            self.assertIn("fake_inkling_ep", ink_line)
+            self.assertIn("fake_inkling_main", ink_line)
+            self.assertNotIn("fake_inkling_sm120", ink_line)
+            self.assertRegex(ctest_file, r'set_tests_properties\((?:\[=\[)?cuda_spill_guard(?:\]=\])? PROPERTIES\s+LABELS "host-guard" SKIP_RETURN_CODE "77"')
+            self.assertRegex(ctest_file, r'set_tests_properties\((?:\[=\[)?cuda_spill_guard_inkling(?:\]=\])? PROPERTIES\s+LABELS "host-guard" SKIP_RETURN_CODE "77"')
+
+    def test_register_rejects_non_static_target(self):
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("cmake is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "src")
+            bld = Path(tmp, "bld")
+            src.mkdir()
+            (src / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+            cuda_cmake = (ROOT / "engine" / "cmake" / "backends" / "cuda.cmake").as_posix()
+            (src / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.24)\n"
+                "project(spill_registry_bad LANGUAGES CXX)\n"
+                f'include("{cuda_cmake}")\n'
+                "add_executable(not_static main.cpp)\n"
+                "strata_register_cuda_spill_target(not_static core)\n",
+                encoding="utf-8",
+            )
+            r = subprocess.run([cmake, "-S", str(src), "-B", str(bld)], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("expected STATIC_LIBRARY", " ".join(r.stderr.split()))
 
 
 @unittest.skipIf(os.name == "nt", "the stand-in demangler is a #!/bin/sh script; Windows cannot run it as a program (needs a POSIX shell and exec of a shebang file)")
