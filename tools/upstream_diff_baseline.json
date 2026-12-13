@@ -2,16 +2,16 @@
   "version": 1,
   "upstream_base": "7f7dda380ce302f21439c5ad7f94d854f6048afd",
   "path_prefix": "engine/",
-  "max_modified_files": 87,
+  "max_modified_files": 92,
   "max_deleted_files": 0,
-  "max_total_diff_lines": 10197,
-  "max_total_hunks": 1214,
+  "max_total_diff_lines": 10305,
+  "max_total_hunks": 1241,
   "files": {
     "engine/CMakeLists.txt": {
-      "hunks": 21,
-      "lines": 116,
-      "added": 107,
-      "deleted": 9
+      "hunks": 23,
+      "lines": 119,
+      "added": 109,
+      "deleted": 10
     },
     "engine/CMakePresets.json": {
       "hunks": 8,
@@ -20,10 +20,10 @@
       "deleted": 4
     },
     "engine/cmake/backends/cpu.cmake": {
-      "hunks": 6,
-      "lines": 48,
-      "added": 45,
-      "deleted": 3
+      "hunks": 8,
+      "lines": 55,
+      "added": 51,
+      "deleted": 4
     },
     "engine/cmake/backends/cuda.cmake": {
       "hunks": 38,
@@ -283,11 +283,35 @@
       "added": 98,
       "deleted": 13
     },
+    "engine/src/inkling2/CMakeLists.txt": {
+      "hunks": 1,
+      "lines": 6,
+      "added": 6,
+      "deleted": 0
+    },
     "engine/src/kernels/cpu/bwg_pool_bench.cpp": {
       "hunks": 2,
       "lines": 3,
       "added": 2,
       "deleted": 1
+    },
+    "engine/src/kernels/cpu/expert_multi_test.cpp": {
+      "hunks": 2,
+      "lines": 7,
+      "added": 2,
+      "deleted": 5
+    },
+    "engine/src/kernels/cpu/expert_parity.cpp": {
+      "hunks": 9,
+      "lines": 49,
+      "added": 31,
+      "deleted": 18
+    },
+    "engine/src/kernels/cpu/native_hadamard_test.cpp": {
+      "hunks": 4,
+      "lines": 11,
+      "added": 9,
+      "deleted": 2
     },
     "engine/src/kernels/cpu/pool.cpp": {
       "hunks": 40,
@@ -320,10 +344,10 @@
       "deleted": 6
     },
     "engine/src/kernels/cpu/pool_test.cpp": {
-      "hunks": 1,
-      "lines": 2,
-      "added": 1,
-      "deleted": 1
+      "hunks": 7,
+      "lines": 25,
+      "added": 17,
+      "deleted": 8
     },
     "engine/src/kernels/ngram.cpp": {
       "hunks": 29,
@@ -516,6 +540,12 @@
       "lines": 68,
       "added": 68,
       "deleted": 0
+    },
+    "engine/tests/quant/ink_gguf_transcode_test.cpp": {
+      "hunks": 1,
+      "lines": 2,
+      "added": 1,
+      "deleted": 1
     },
     "engine/tests/quant/quant_parity.cpp": {
       "hunks": 13,
