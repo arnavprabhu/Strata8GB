@@ -171,4 +171,31 @@ inline int64_t auto_cache_short_mib(const AutoCacheBudget& b, int64_t free_b, in
     return s > 1 ? s : 1;
 }
 
+/// Bytes kept free when sizing a per-layer or profiled cache (`xcache.open_sized`): `--vram-reserve-mib`,
+/// `--pipeline-windows`'s second verifier (`pipe_first_b`), and (under `--expert-cache auto`) the post-cache
+/// figures recorded by the first sizing (`post_cache_extra_b`).
+inline uint64_t sized_cache_keep_free_bytes(int64_t vram_reserve_mib, int64_t pipe_first_b,
+                                            int64_t post_cache_extra_b, bool auto_cache) noexcept {
+    uint64_t keep_free = vram_reserve_mib > 0 ? (uint64_t) vram_reserve_mib << 20 : 0;
+    if (pipe_first_b > 0) keep_free += (uint64_t) pipe_first_b;
+    if (auto_cache && post_cache_extra_b > 0) keep_free += (uint64_t) post_cache_extra_b;
+    return keep_free;
+}
+
+/// Free VRAM room (bytes) available for a sized cache after subtracting `keep_free`, clamped to 0 without underflow.
+inline uint64_t sized_cache_free_room_bytes(uint64_t free_b, int64_t vram_reserve_mib, int64_t pipe_first_b,
+                                            int64_t post_cache_extra_b, bool auto_cache) noexcept {
+    const uint64_t keep_free = sized_cache_keep_free_bytes(vram_reserve_mib, pipe_first_b, post_cache_extra_b, auto_cache);
+    return free_b > keep_free ? free_b - keep_free : 0;
+}
+
+/// Byte cap for a sized cache: under `--expert-cache auto` the cache may use all `free_room`;
+/// with an explicit `--expert-cache N`, it is capped by both the requested `budget_b` and `free_room`.
+inline uint64_t sized_cache_cap_bytes(uint64_t free_b, uint64_t budget_b, int64_t vram_reserve_mib, int64_t pipe_first_b,
+                                      int64_t post_cache_extra_b, bool auto_cache) noexcept {
+    const uint64_t free_room = sized_cache_free_room_bytes(free_b, vram_reserve_mib, pipe_first_b, post_cache_extra_b, auto_cache);
+    if (auto_cache) return free_room;
+    return budget_b < free_room ? budget_b : free_room;
+}
+
 }  // namespace strata::core
