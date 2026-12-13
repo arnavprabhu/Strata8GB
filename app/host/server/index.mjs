@@ -235,6 +235,7 @@ const visualBrowser = createVisualBrowserManager({
     ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
     ...(shellBridgePort ? [shellBridgePort] : []),
   ],
+  blockedFolders: () => agentTools.profileView().blockedFolders ?? [],
   publish: view => hub.send('browser-view', view),
 });
 const activeVisualTurns = new Map();
