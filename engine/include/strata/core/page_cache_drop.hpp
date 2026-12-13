@@ -61,6 +61,13 @@ inline bool enabled() {
 #endif
 }
 
+/// STRATA_ARENA_CACHE_DROP_HEADROOM=1: opt in to enable_for_headroom at the expert arena's start (off by default, so the
+/// default load path of a device class that does not set the flag is unchanged).
+inline bool headroom_on_by_env() {
+    const char* e = std::getenv("STRATA_ARENA_CACHE_DROP_HEADROOM");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+}
+
 /// Enable arena page-cache drop on Linux when available host RAM cannot hold both the arena and the file cache
 /// (or is unknown / zero), or when unbuffered reads were requested, unless STRATA_NO_ARENA_CACHE_DROP is set.
 /// Returns whether enabled() is true afterward.

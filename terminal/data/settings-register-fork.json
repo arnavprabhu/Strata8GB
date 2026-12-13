@@ -2,6 +2,39 @@
  "version": 1,
  "settings": [
   {
+   "name": "STRATA_ARENA_CACHE_DROP_HEADROOM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/page_cache_drop.hpp",
+     "line": 67,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in: on Linux, turn on the expert arena's file-cache give-back (drop-behind during the read and the call after it) when available RAM cannot hold both the arena and the file cache (platform::file_cache_keeps) or is unknown; off by default (engine/include/strata/core/page_cache_drop.hpp, engine/src/core/expert_source.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_MAPPED_RING",
    "backends": [
     "cuda-hip"

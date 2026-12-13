@@ -75,7 +75,14 @@ int main() {
         ::setenv("STRATA_NO_ARENA_CACHE_DROP", "", 1);
         CHECK(pcd::enabled() && !pcd::off_by_env());
         ::unsetenv("STRATA_NO_ARENA_CACHE_DROP");
-        // Headroom-based cache drop activation on Linux
+        // Headroom-based cache drop activation on Linux: opt-in only (STRATA_ARENA_CACHE_DROP_HEADROOM)
+        ::unsetenv("STRATA_ARENA_CACHE_DROP_HEADROOM");
+        CHECK(!pcd::headroom_on_by_env());
+        ::setenv("STRATA_ARENA_CACHE_DROP_HEADROOM", "0", 1);
+        CHECK(!pcd::headroom_on_by_env());
+        ::setenv("STRATA_ARENA_CACHE_DROP_HEADROOM", "1", 1);
+        CHECK(pcd::headroom_on_by_env());
+        ::unsetenv("STRATA_ARENA_CACHE_DROP_HEADROOM");
         constexpr uint64_t GiB = 1ull << 30;
         // High RAM (128 GiB avail, 32 GiB arena, 32 GiB read): file_cache_keeps is true -> stays disabled
         arena_cache_drop_flag().store(false);

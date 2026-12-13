@@ -6684,10 +6684,15 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const bool deferred = false;
 #endif
 #if defined(__linux__)
-    // Sample available host RAM before reserving/pinning the arena so file_cache_keeps checks whether host RAM can
-    // hold both the arena and the file cache without double-counting the arena allocation.
-    const auto host_mem = strata::core::sample_host_memory();
-    const uint64_t host_avail = host_mem ? host_mem->available : 0;
+    // Opt-in (STRATA_ARENA_CACHE_DROP_HEADROOM=1): sample available host RAM before reserving/pinning the arena so
+    // file_cache_keeps checks whether host RAM can hold both the arena and the file cache without double-counting the
+    // arena allocation.  Off by default: the default path does not read /proc/meminfo here.
+    const bool headroom_drop = strata::core::page_cache_drop::headroom_on_by_env();
+    uint64_t host_avail = 0;
+    if (headroom_drop) {
+        const auto host_mem = strata::core::sample_host_memory();
+        host_avail = host_mem ? host_mem->available : 0;
+    }
 #endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
@@ -6715,7 +6720,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         files.push_back(path);
     }
 #if defined(__linux__)
-    strata::core::page_cache_drop::enable_for_headroom(host_avail, arena_bytes + (uint64_t) blob, want, false);
+    if (headroom_drop)
+        strata::core::page_cache_drop::enable_for_headroom(host_avail, arena_bytes + (uint64_t) blob, want, false);
 #endif
     std::string why;
     const bool unbuffered = experts_unbuffered(files, want + (uint64_t) blob, why);
