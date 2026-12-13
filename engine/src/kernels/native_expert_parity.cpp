@@ -193,6 +193,37 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             // guarded: the binary runs on AVX-2 CPUs too, and IQ4_XS has no AVX-512 kernel (an empty switch)
             if (cpu::cpu_vnni_ok() && cpu::iq512_supported(f.gu_type)) check("avx512", true);
             if (cpu::cpu_avx2_ok() && cpu::iq256_supported(f.gu_type)) check("avx2", false);   // no AVX2: ggml-cpu only
+            if (f.gu_type == 29 && cpu::cpu_avx2_ok()) {
+                constexpr int kWideT = 16;
+                std::vector<std::vector<uint8_t>> wact(kWideT, std::vector<uint8_t>(cpu::kNativeActBytes));
+                const void* wap[kWideT];
+                std::mt19937 wrng(2916 + seed);
+                std::normal_distribution<float> wnd(0.f, 1.f);
+                std::vector<float> wx((size_t) H);
+                for (int t = 0; t < kWideT; ++t) {
+                    for (auto& v : wx) v = wnd(wrng);
+                    cpu::native_quant_act(f, wx.data(), wact[(size_t) t].data());
+                    wap[t] = wact[(size_t) t].data();
+                }
+                std::vector<float> wref((size_t) kWideT * FF), wgot((size_t) kWideT * FF);
+                for (int t = 0; t < kWideT; ++t)
+                    for (int64_t r = 0; r < FF; ++r)
+                        tc->vec_dot((int) H, &wref[(size_t) t * FF + r], 0, blob.data() + r * f.gu_row, 0, wap[t], 0, 1);
+                size_t mt_diff = 0;
+                for (int nt = 1; nt <= 8; ++nt) {
+                    float* gp[8];
+                    for (int t = 0; t < nt; ++t) gp[t] = wgot.data() + (size_t) t * FF;
+                    cpu::iq256_rows(29, blob.data(), f.gu_row, (int) H, wap, nt, gp, 0, (int) FF);
+                    for (int t = 0; t < nt; ++t)
+                        mt_diff += std::memcmp(gp[t], wref.data() + (size_t) t * FF, (size_t) FF * sizeof(float)) != 0;
+                }
+                float* wp[kWideT];
+                for (int t = 0; t < kWideT; ++t) wp[t] = wgot.data() + (size_t) t * FF;
+                cpu::iq256x_rows(29, blob.data(), f.gu_row, (int) H, wap, kWideT, wp, 0, (int) FF);
+                const double rw = rel(wgot, wref);
+                std::printf("          iq1_m avx2 nt=1..8 diff %zu, wide (%d tok) rel %.2e\n", mt_diff, kWideT, rw);
+                if (mt_diff || !(rw <= 1e-5)) ++failures;
+            }
         }
         for (int k = 0; k < NT; ++k) {
             cpu::native_quant_h(f, ff[k].data(), hq[k].data());

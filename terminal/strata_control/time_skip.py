@@ -29,14 +29,16 @@ both import it, and neither may depend on the agent runtime or a web framework.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Sequence
 
 from strata_control import atomic
@@ -62,6 +64,168 @@ class TimeSkipError(RuntimeError):
     """A refusal the caller should surface verbatim."""
 
 
+class UntrustedChecksError(TimeSkipError):
+    """Raised when `.strata/checks.json` declares command checks that have not been approved."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        workspace: Path,
+        path: Path,
+        digest: str,
+        commands: Sequence[tuple[str, Any]],
+        modified: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.workspace = Path(workspace)
+        self.path = Path(path)
+        self.digest = digest
+        self.commands = list(commands)
+        self.modified = modified
+
+
+_SHELL_METACHARS = frozenset(";|&<>()`\n\r")
+_SHA256_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_sha256_hex(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in _SHA256_HEX_CHARS for c in value)
+
+
+def _format_command_preview(command: str | Sequence[str]) -> str:
+    if isinstance(command, str):
+        return command
+    return shlex.join(str(arg) for arg in command)
+
+
+def _tokenize_command(command: str | Sequence[str], check_id: str = "") -> list[str]:
+    """Convert a check command into an explicit argv list for ``shell=False`` execution.
+
+    Accepts either an explicit list/tuple of argument strings or a command string without shell
+    metacharacters (pipelines, redirects, chaining, or command substitution).
+    """
+    prefix = f"check {check_id}: " if check_id else ""
+    if isinstance(command, (list, tuple)):
+        if not command:
+            raise TimeSkipError(f"{prefix}command list must not be empty")
+        argv: list[str] = []
+        for idx, item in enumerate(command):
+            if not isinstance(item, str):
+                raise TimeSkipError(f"{prefix}command argument {idx} must be a string")
+            if "\x00" in item:
+                raise TimeSkipError(f"{prefix}command argument contains a NUL byte")
+            argv.append(item)
+        if not argv[0].strip():
+            raise TimeSkipError(f"{prefix}command executable must not be empty")
+        return argv
+
+    if not isinstance(command, str):
+        raise TimeSkipError(f"{prefix}command must be a string or list of strings")
+    if "\x00" in command:
+        raise TimeSkipError(f"{prefix}command contains a NUL byte")
+
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(command)
+    for i, ch in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if in_double:
+            if ch == "\\":
+                if os.name != "nt" or (i + 1 < n and command[i + 1] == '"'):
+                    escaped = True
+            elif ch == '"':
+                in_double = False
+            elif ch == "`":
+                raise TimeSkipError(
+                    f"{prefix}command contains disallowed shell command substitution '`'; "
+                    "pass an argv list without shell syntax"
+                )
+            elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+                raise TimeSkipError(
+                    f"{prefix}command contains disallowed shell command substitution '$('; "
+                    "pass an argv list without shell syntax"
+                )
+            elif ch in ("\n", "\r"):
+                raise TimeSkipError(f"{prefix}command must not contain newlines")
+            continue
+
+        if ch == "\\" and os.name != "nt":
+            escaped = True
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch in _SHELL_METACHARS:
+            raise TimeSkipError(
+                f"{prefix}command contains disallowed shell metacharacter {ch!r}; "
+                "pass an argv list without shell operators"
+            )
+        elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+            raise TimeSkipError(
+                f"{prefix}command contains disallowed shell command substitution '$('; "
+                "pass an argv list without shell operators"
+            )
+
+    try:
+        tokens = shlex.split(command, posix=(os.name != "nt"))
+    except ValueError as e:
+        raise TimeSkipError(f"{prefix}invalid command syntax: {e}") from e
+    if os.name == "nt":
+        unquoted: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                unquoted.append(tok[1:-1])
+            else:
+                unquoted.append(tok)
+        tokens = unquoted
+    if not tokens or not tokens[0].strip():
+        raise TimeSkipError(f"{prefix}command must not be empty")
+    return tokens
+
+
+def _validate_relative_file_spec(file_spec: str, check_id: str = "") -> None:
+    """Reject absolute paths, Windows drive/UNC prefixes, and parent-directory traversal."""
+    prefix = f"check {check_id}: " if check_id else ""
+    if not isinstance(file_spec, str) or not file_spec.strip():
+        raise TimeSkipError(f"{prefix}file path must be a non-empty relative path")
+    if "\x00" in file_spec:
+        raise TimeSkipError(f"{prefix}file path contains a NUL byte")
+    if (
+        Path(file_spec).is_absolute()
+        or PurePosixPath(file_spec).is_absolute()
+        or PureWindowsPath(file_spec).is_absolute()
+        or bool(PureWindowsPath(file_spec).drive)
+    ):
+        raise TimeSkipError(f"{prefix}file path must be relative to the workspace: {file_spec!r}")
+    normalized = file_spec.replace("\\", "/")
+    if any(part == ".." for part in PurePosixPath(normalized).parts):
+        raise TimeSkipError(f"{prefix}file path must not escape the workspace: {file_spec!r}")
+
+
+def _resolve_confined_file(workdir: Path, file_spec: str, check_id: str = "") -> Path:
+    """Resolve ``workdir / file_spec`` and ensure it stays strictly inside ``workdir``."""
+    _validate_relative_file_spec(file_spec, check_id)
+    prefix = f"check {check_id}: " if check_id else ""
+    try:
+        base = workdir.resolve()
+        target = (base / file_spec).resolve()
+    except (OSError, RuntimeError) as e:
+        raise TimeSkipError(f"{prefix}could not resolve file path {file_spec!r}: {e}") from e
+    if not target.is_relative_to(base):
+        raise TimeSkipError(f"{prefix}file path resolves outside the workspace: {file_spec!r}")
+    if target == base:
+        raise TimeSkipError(f"{prefix}file path must refer to a file inside the workspace: {file_spec!r}")
+    return target
+
+
 # --------------------------------------------------------------------------- checks
 
 @dataclass(frozen=True)
@@ -73,7 +237,7 @@ class CheckSpec:
     """
 
     id: str
-    command: str | None = None
+    command: str | tuple[str, ...] | None = None
     #: A path whose existence and digest is the check (used when no command is declared).
     file: str | None = None
     #: Expected content digest of `file`, if the check is a content assertion.
@@ -86,15 +250,26 @@ class CheckSpec:
     def from_dict(raw: dict[str, Any]) -> "CheckSpec":
         if not isinstance(raw, dict) or not raw.get("id"):
             raise TimeSkipError("each check needs an id")
+        check_id = str(raw["id"])
         kind = raw.get("kind", "deterministic")
         if kind not in ("deterministic", "advice"):
-            raise TimeSkipError(f"check {raw['id']}: kind must be 'deterministic' or 'advice'")
-        if not raw.get("command") and not raw.get("file"):
-            raise TimeSkipError(f"check {raw['id']}: needs a command or a file")
+            raise TimeSkipError(f"check {check_id}: kind must be 'deterministic' or 'advice'")
+        raw_command = raw.get("command")
+        raw_file = raw.get("file")
+        if not raw_command and not raw_file:
+            raise TimeSkipError(f"check {check_id}: needs a command or a file")
+        command: str | tuple[str, ...] | None = None
+        if raw_command is not None:
+            argv = _tokenize_command(raw_command, check_id)
+            command = tuple(argv) if isinstance(raw_command, (list, tuple)) else raw_command
+        file_spec: str | None = None
+        if raw_file is not None:
+            _validate_relative_file_spec(raw_file, check_id)
+            file_spec = raw_file
         return CheckSpec(
-            id=str(raw["id"]),
-            command=raw.get("command"),
-            file=raw.get("file"),
+            id=check_id,
+            command=command,
+            file=file_spec,
             sha256=raw.get("sha256"),
             kind=kind,
             description=str(raw.get("description") or ""),
@@ -153,16 +328,17 @@ def _shell_could_not_run(command: str, returncode: int, env: dict[str, str]) -> 
     return shutil.which(program, path=env.get("PATH") or env.get("Path")) is None
 
 
-def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
-    """``subprocess.run(shell=True)`` that also stops what the shell started when the check times out.
+def _run_shell(argv: Sequence[str], cwd: str, timeout: float, env: dict[str, str]) -> "subprocess.CompletedProcess[str]":
+    """Run an explicit ``argv`` with ``shell=False`` and stop the process tree on timeout.
 
-    ``cmd.exe /c`` is a parent process: killing it leaves the real program holding the output pipes,
-    so a hung check would block here until it ended on its own. On Windows the whole tree is killed.
+    On Windows a timed-out check's child tree is killed with ``taskkill /F /T`` so grandchildren
+    do not hold the output pipes open.
     """
+    cmd = list(argv)
     if os.name != "nt":
-        return subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, errors="replace",
+        return subprocess.run(cmd, shell=False, cwd=cwd, capture_output=True, text=True, errors="replace",
                               timeout=timeout, env=env)
-    with subprocess.Popen(command, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    with subprocess.Popen(cmd, shell=False, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, errors="replace", env=env) as process:
         try:
             out, err = process.communicate(timeout=timeout)
@@ -170,7 +346,7 @@ def _run_shell(command: str, cwd: str, timeout: float, env: dict[str, str]) -> "
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
             process.communicate()
             raise
-        return subprocess.CompletedProcess(command, process.returncode, out, err)
+        return subprocess.CompletedProcess(cmd, process.returncode, out, err)
 
 
 def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None) -> CheckResult:
@@ -181,33 +357,29 @@ def run_check(spec: CheckSpec, workdir: Path, env: dict[str, str] | None = None)
     """
     started = time.time()
     if spec.command:
+        argv = _tokenize_command(spec.command, spec.id)
         try:
-            proc = _run_shell(spec.command, str(workdir), spec.timeout_s, {**os.environ, **(env or {})})
+            proc = _run_shell(argv, str(workdir), spec.timeout_s, {**os.environ, **(env or {})})
         except subprocess.TimeoutExpired:
             return CheckResult(spec.id, spec.kind, "unknown",
                                detail=f"timed out after {spec.timeout_s:.0f}s",
                                duration_ms=int((time.time() - started) * 1000))
         except OSError as e:
-            return CheckResult(spec.id, spec.kind, "unknown", detail=f"could not run: {e}")
-        tail = lambda s: (s or "")[-2000:]  # noqa: E731 - a local shorthand
-        if _shell_could_not_run(spec.command, proc.returncode, {**os.environ, **(env or {})}):
-            # The shell's own "not executable" / "command not found" (126/127 on sh, 9009 on cmd).
-            # The check never ran, so this is `unknown`: reporting it as `failed` would blame the
-            # candidate for a declaration mistake, and reporting it as `passed` would be worse.
             return CheckResult(spec.id, spec.kind, "unknown",
-                               detail=f"the check's command could not be run (shell exit "
-                                      f"{proc.returncode}): {spec.command}",
-                               exit_code=proc.returncode, stderr_tail=tail(proc.stderr),
+                               detail=f"the check's command could not be run: {e}",
                                duration_ms=int((time.time() - started) * 1000))
+        tail = lambda s: (s or "")[-2000:]  # noqa: E731 - a local shorthand
         outcome = "passed" if proc.returncode == 0 else "failed"
         return CheckResult(spec.id, spec.kind, outcome, exit_code=proc.returncode,
                            stdout_tail=tail(proc.stdout), stderr_tail=tail(proc.stderr),
                            duration_ms=int((time.time() - started) * 1000))
 
-    # file assertion
-    target = workdir / spec.file  # type: ignore[operator]
+    # file assertion (strictly confined inside workdir)
+    target = _resolve_confined_file(workdir, spec.file or "", spec.id)
     if not target.exists():
         return CheckResult(spec.id, spec.kind, "failed", detail=f"{spec.file} is missing")
+    if target.is_dir():
+        return CheckResult(spec.id, spec.kind, "failed", detail=f"{spec.file} is a directory, not a file")
     digest = sha256_file(target)
     if spec.sha256 and digest != spec.sha256:
         return CheckResult(spec.id, spec.kind, "failed",
@@ -692,6 +864,10 @@ def _first_difference(before: Sequence[dict[str, Any]], after: Sequence[dict[str
 
 # --------------------------------------------------------------------------- job store
 
+def _canonical_workspace_key(workspace: Path) -> str:
+    return os.path.normcase(str(Path(workspace).resolve()))
+
+
 class TimeSkipStore:
     """The runs on disk, so the UI and the CLI read the same durable truth."""
 
@@ -699,9 +875,67 @@ class TimeSkipStore:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
 
+    @property
+    def trust_file(self) -> Path:
+        return self.root / "trusted_checks.json"
+
+    def _load_trust_registry(self) -> dict[str, dict[str, Any]]:
+        if not self.trust_file.is_file():
+            return {}
+        try:
+            data = json.loads(self.trust_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        workspaces = data.get("workspaces") if isinstance(data, dict) else None
+        return dict(workspaces) if isinstance(workspaces, dict) else {}
+
+    def _record_trust(self, workspace: Path, digest: str) -> None:
+        workspaces = self._load_trust_registry()
+        workspaces[_canonical_workspace_key(workspace)] = {
+            "sha256": digest.lower(),
+            "approved_at": time.time(),
+        }
+        payload = {"schema_version": SCHEMA_VERSION, "workspaces": workspaces}
+        tmp = self.trust_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic.replace(tmp, self.trust_file)
+
+    def checks_digest(self, workspace: Path) -> str | None:
+        path = Path(workspace) / ".strata" / "checks.json"
+        if not path.exists():
+            return None
+        return sha256_file(path)
+
+    def is_checks_trusted(self, workspace: Path, digest: str | None = None) -> bool:
+        expected = digest or self.checks_digest(workspace)
+        if not expected:
+            return False
+        entry = self._load_trust_registry().get(_canonical_workspace_key(workspace))
+        if not isinstance(entry, dict):
+            return False
+        saved = entry.get("sha256")
+        return isinstance(saved, str) and hmac.compare_digest(saved.lower(), expected.lower())
+
+    def trust_checks(self, workspace: Path, digest: str | None = None) -> str:
+        """Explicitly approve the current `.strata/checks.json` digest for a workspace."""
+        actual = self.checks_digest(workspace)
+        if actual is None:
+            raise TimeSkipError(f"no .strata/checks.json found in {workspace}")
+        if digest is not None:
+            if not _is_sha256_hex(digest.strip()):
+                raise TimeSkipError("approved digest must be a 64-character SHA-256 hex string")
+            if not hmac.compare_digest(digest.strip().lower(), actual.lower()):
+                raise TimeSkipError(
+                    f".strata/checks.json digest {actual} does not match expected {digest.strip().lower()}"
+                )
+        self._record_trust(workspace, actual)
+        return actual
+
     def list(self) -> list[dict[str, Any]]:
         out = []
         for d in sorted(self.root.iterdir()):
+            if not d.is_dir():
+                continue
             f = d / "run.json"
             if f.is_file():
                 try:
@@ -715,17 +949,86 @@ class TimeSkipStore:
     def get(self, run_id: str) -> dict[str, Any]:
         return TimeSkipRun.load(self.root, run_id)
 
-    def load_checks(self, workspace: Path) -> list[CheckSpec]:
+    def load_checks(
+        self,
+        workspace: Path,
+        *,
+        trusted: bool = False,
+        approved_digest: str | None = None,
+        persist_trust: bool = False,
+    ) -> list[CheckSpec]:
         """Read the declared checks for a workspace.
 
         `.strata/checks.json` holds ``{"checks": [...]}``. Absent file means no checks, which makes
         every run inconclusive by construction rather than accidentally successful.
+
+        Command checks are refused unless the workspace and `.strata/checks.json` SHA-256 digest
+        have been explicitly approved in Strata's user-owned state directory, or opted in via
+        ``trusted=True`` or a matching ``approved_digest``.
         """
-        path = Path(workspace) / ".strata" / "checks.json"
+        ws = Path(workspace)
+        path = ws / ".strata" / "checks.json"
         if not path.exists():
             return []
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw_bytes = path.read_bytes()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        raw = json.loads(raw_bytes.decode("utf-8"))
         items = raw.get("checks") if isinstance(raw, dict) else raw
         if not isinstance(items, list):
             raise TimeSkipError(f"{path}: expected a list of checks")
-        return [CheckSpec.from_dict(i) for i in items]
+
+        command_items: list[tuple[str, Any]] = []
+        for idx, item in enumerate(items):
+            if isinstance(item, dict) and item.get("command") is not None:
+                cid = str(item.get("id") or f"#{idx + 1}")
+                command_items.append((cid, item.get("command")))
+
+        if command_items:
+            approved = False
+            digest_mismatch = False
+            if approved_digest is not None:
+                cand = approved_digest.strip()
+                if not _is_sha256_hex(cand):
+                    raise TimeSkipError("approved checks digest must be a 64-character SHA-256 hex string")
+                if hmac.compare_digest(cand.lower(), digest):
+                    approved = True
+                else:
+                    digest_mismatch = True
+            elif trusted or self.is_checks_trusted(ws, digest):
+                approved = True
+
+            if not approved:
+                prior = self._load_trust_registry().get(_canonical_workspace_key(ws))
+                modified = bool(isinstance(prior, dict) and prior.get("sha256") and prior.get("sha256") != digest)
+                listing = "; ".join(
+                    f"{cid}: {_format_command_preview(cmd)}" for cid, cmd in command_items
+                )
+                if digest_mismatch:
+                    reason = (
+                        f"refusing to run command checks from {path}: manifest SHA-256 {digest} "
+                        f"does not match approved digest {approved_digest.strip().lower()}"
+                    )
+                elif modified:
+                    reason = (
+                        f"refusing to run command checks from {path}: manifest was modified since "
+                        f"last approval (SHA-256 {digest})"
+                    )
+                else:
+                    reason = (
+                        f"refusing to run unapproved command checks from {path} "
+                        f"(SHA-256 {digest})"
+                    )
+                raise UntrustedChecksError(
+                    f"{reason}. Unapproved command check(s): {listing}. "
+                    f"Re-run with --trust-checks or --trust-checks-digest {digest} after reviewing them.",
+                    workspace=ws,
+                    path=path,
+                    digest=digest,
+                    commands=command_items,
+                    modified=modified,
+                )
+
+        specs = [CheckSpec.from_dict(i) for i in items]
+        if command_items and persist_trust and (trusted or approved_digest is not None):
+            self._record_trust(ws, digest)
+        return specs

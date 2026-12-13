@@ -234,8 +234,7 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
     const __m256i mone = _mm256_set1_epi16(1);
     const __m256i mtwo8 = _mm256_set1_epi8(2);
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
-    const __m256i nib_shift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
-    const __m256i m7 = _mm256_set1_epi32(7), m8 = _mm256_set1_epi32(8);
+    const __m256i sgn_shift = _mm256_setr_epi32(28, 24, 20, 16, 12, 8, 4, 0);
     const int pf = prefetch_distance();
     __m256 acc1[NT], acc2[NT];
     for (int t = 0; t < NT; ++t) acc1[t] = acc2[t] = _mm256_setzero_ps();
@@ -257,16 +256,21 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
         struct Dec { __m256i a1, g1, a2, g2, sa, sb, ssa, ssb; };
         Dec dec[4];
         for (int it = 0; it < 4; ++it) {
-            const __m256i v8 = _mm256_srlv_epi32(_mm256_set1_epi32((int) u32(qh + 4 * it)), nib_shift);   // group k's qh nibble
-            const __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8 * it))),
-                                                _mm256_slli_epi32(_mm256_and_si256(v8, m7), 8));
-            alignas(32) int32_t ix[8];
-            _mm256_store_si256((__m256i*) ix, idx);
-            const __m256i g1 = _mm256_set_epi64x((long long) iq1s_grid[ix[3]], (long long) iq1s_grid[ix[2]],
-                                                 (long long) iq1s_grid[ix[1]], (long long) iq1s_grid[ix[0]]);
-            const __m256i g2 = _mm256_set_epi64x((long long) iq1s_grid[ix[7]], (long long) iq1s_grid[ix[6]],
-                                                 (long long) iq1s_grid[ix[5]], (long long) iq1s_grid[ix[4]]);
-            const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(v8, m8), m8);   // delta -1: all ones a group
+            const uint64_t qs64 = u64(qs + 8 * it);
+            const uint32_t qh32 = u32(qh + 4 * it);
+            const uint32_t i0 = (uint32_t) (qs64 & 0xffu) | ((qh32 << 8) & 0x700u);
+            const uint32_t i1 = (uint32_t) ((qs64 >> 8) & 0xffu) | ((qh32 << 4) & 0x700u);
+            const uint32_t i2 = (uint32_t) ((qs64 >> 16) & 0xffu) | (qh32 & 0x700u);
+            const uint32_t i3 = (uint32_t) ((qs64 >> 24) & 0xffu) | ((qh32 >> 4) & 0x700u);
+            const uint32_t i4 = (uint32_t) ((qs64 >> 32) & 0xffu) | ((qh32 >> 8) & 0x700u);
+            const uint32_t i5 = (uint32_t) ((qs64 >> 40) & 0xffu) | ((qh32 >> 12) & 0x700u);
+            const uint32_t i6 = (uint32_t) ((qs64 >> 48) & 0xffu) | ((qh32 >> 16) & 0x700u);
+            const uint32_t i7 = (uint32_t) (qs64 >> 56) | ((qh32 >> 20) & 0x700u);
+            const __m256i g1 = _mm256_set_epi64x((long long) iq1s_grid[i3], (long long) iq1s_grid[i2],
+                                                 (long long) iq1s_grid[i1], (long long) iq1s_grid[i0]);
+            const __m256i g2 = _mm256_set_epi64x((long long) iq1s_grid[i7], (long long) iq1s_grid[i6],
+                                                 (long long) iq1s_grid[i5], (long long) iq1s_grid[i4]);
+            const __m256i neg = _mm256_srai_epi32(_mm256_sllv_epi32(_mm256_set1_epi32((int) qh32), sgn_shift), 31);   // delta -1: all ones a group
             const __m256i n1 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(neg));   // 4 int16 lanes a group of 8 values
             const __m256i n2 = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(neg, 1));
             const __m256i sc_a = _mm256_shuffle_epi8(scales, sidx1);
@@ -449,8 +453,7 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
     const __m256i mone = _mm256_set1_epi16(1);
     const __m256i mtwo8 = _mm256_set1_epi8(2);
     const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
-    const __m256i nib_shift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
-    const __m256i m7 = _mm256_set1_epi32(7), m8 = _mm256_set1_epi32(8);
+    const __m256i sgn_shift = _mm256_setr_epi32(28, 24, 20, 16, 12, 8, 4, 0);
     const int pf = prefetch_distance();
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
@@ -480,16 +483,21 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
                     __m256i g1[4], g2[4], sa[4], sb[4], ssa[4], ssb[4];
                     __m256i corr = _mm256_setzero_si256();
                     for (int it = 0; it < 4; ++it) {
-                        const __m256i v8 = _mm256_srlv_epi32(_mm256_set1_epi32((int) u32(qh + 4 * it)), nib_shift);
-                        const __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8 * it))),
-                                                            _mm256_slli_epi32(_mm256_and_si256(v8, m7), 8));
-                        alignas(32) int32_t ix[8];
-                        _mm256_store_si256((__m256i*) ix, idx);
-                        g1[it] = _mm256_set_epi64x((long long) iq1s_grid[ix[3]], (long long) iq1s_grid[ix[2]],
-                                                   (long long) iq1s_grid[ix[1]], (long long) iq1s_grid[ix[0]]);
-                        g2[it] = _mm256_set_epi64x((long long) iq1s_grid[ix[7]], (long long) iq1s_grid[ix[6]],
-                                                   (long long) iq1s_grid[ix[5]], (long long) iq1s_grid[ix[4]]);
-                        const __m256i neg = _mm256_cmpeq_epi32(_mm256_and_si256(v8, m8), m8);
+                        const uint64_t qs64 = u64(qs + 8 * it);
+                        const uint32_t qh32 = u32(qh + 4 * it);
+                        const uint32_t i0 = (uint32_t) (qs64 & 0xffu) | ((qh32 << 8) & 0x700u);
+                        const uint32_t i1 = (uint32_t) ((qs64 >> 8) & 0xffu) | ((qh32 << 4) & 0x700u);
+                        const uint32_t i2 = (uint32_t) ((qs64 >> 16) & 0xffu) | (qh32 & 0x700u);
+                        const uint32_t i3 = (uint32_t) ((qs64 >> 24) & 0xffu) | ((qh32 >> 4) & 0x700u);
+                        const uint32_t i4 = (uint32_t) ((qs64 >> 32) & 0xffu) | ((qh32 >> 8) & 0x700u);
+                        const uint32_t i5 = (uint32_t) ((qs64 >> 40) & 0xffu) | ((qh32 >> 12) & 0x700u);
+                        const uint32_t i6 = (uint32_t) ((qs64 >> 48) & 0xffu) | ((qh32 >> 16) & 0x700u);
+                        const uint32_t i7 = (uint32_t) (qs64 >> 56) | ((qh32 >> 20) & 0x700u);
+                        g1[it] = _mm256_set_epi64x((long long) iq1s_grid[i3], (long long) iq1s_grid[i2],
+                                                   (long long) iq1s_grid[i1], (long long) iq1s_grid[i0]);
+                        g2[it] = _mm256_set_epi64x((long long) iq1s_grid[i7], (long long) iq1s_grid[i6],
+                                                   (long long) iq1s_grid[i5], (long long) iq1s_grid[i4]);
+                        const __m256i neg = _mm256_srai_epi32(_mm256_sllv_epi32(_mm256_set1_epi32((int) qh32), sgn_shift), 31);
                         const __m256i n1 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(neg));
                         const __m256i n2 = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(neg, 1));
                         sa[it] = _mm256_shuffle_epi8(scales, sidx1);

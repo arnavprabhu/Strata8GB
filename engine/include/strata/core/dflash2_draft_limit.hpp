@@ -1,6 +1,7 @@
 // Compute DFlash2 effective draft count and mask trimmed output slots independently of the device backend.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 
@@ -8,6 +9,14 @@ namespace strata::core {
 
 inline constexpr int dflash2_effective_drafts(int ndraft, bool tree_mode, int env_cap) {
     return (!tree_mode && env_cap >= 1 && env_cap < ndraft) ? env_cap : ndraft;
+}
+
+inline constexpr int dflash2_batch_snap_extra(int extra, int max_extra, int eff_draft, bool snap_on) {
+    const int cap = std::min(max_extra, eff_draft);
+    if (extra <= 0 || cap <= 0) return std::max(0, std::min(extra, cap));
+    if (!snap_on) return std::min(extra, cap);
+    const int target = extra <= 3 ? 3 : 7;
+    return std::min(target, cap);
 }
 
 inline int dflash2_env_max_drafts() {
