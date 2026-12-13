@@ -19,8 +19,10 @@ Verifies (standard library only, no GPU, no network):
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -106,6 +108,201 @@ def documented_preset_commands_ok(doc: str) -> list[str]:
         block = doc.rfind("```", 0, at)
         if "cd engine" not in doc[block if block >= 0 else 0:at]:
             problems.append(f"docs/QWEN4_8GB.md: `{cmd}` must run in engine/ (a `cd engine` before it in the same block)")
+    return problems
+
+
+def _flags_list_to_map(tokens: list[str]) -> tuple[dict[str, str], list[str]]:
+    out: dict[str, str] = {}
+    problems: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok.startswith("--"):
+            problems.append(f"unexpected positional token {tok!r} in engine flags")
+            i += 1
+            continue
+        if i + 1 >= len(tokens) or tokens[i + 1].startswith("--"):
+            problems.append(f"engine flag {tok} is missing a value")
+            i += 1
+            continue
+        out[tok] = tokens[i + 1]
+        i += 2
+    return out, problems
+
+
+def parse_production_launch_settings(doc: str) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Parse the `Production Launch Settings` flags and env fenced blocks from docs/QWEN4_8GB.md."""
+    problems: list[str] = []
+    m_sec = re.search(r"^###[^\n]*Production Launch Settings[^\n]*\n(.*?)(?=^#{2,3}\s|\Z)", doc, re.M | re.S)
+    if not m_sec:
+        return {}, {}, ["docs/QWEN4_8GB.md: missing `Production Launch Settings` section"]
+    section = m_sec.group(1)
+
+    flags: dict[str, str] = {}
+    m_flags = re.search(r"Key engine flags:\s*\n```[^\n]*\n(.*?)```", section, re.S)
+    if not m_flags:
+        problems.append("docs/QWEN4_8GB.md: missing `Key engine flags:` code block in Production Launch Settings")
+    else:
+        tokens = shlex.split(m_flags.group(1))
+        flags, fprobs = _flags_list_to_map(tokens)
+        problems.extend(f"docs/QWEN4_8GB.md: {p}" for p in fprobs)
+
+    env: dict[str, str] = {}
+    m_env = re.search(r"Key environment variables:\s*\n```[^\n]*\n(.*?)```", section, re.S)
+    if not m_env:
+        problems.append("docs/QWEN4_8GB.md: missing `Key environment variables:` code block in Production Launch Settings")
+    else:
+        for raw in m_env.group(1).splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                problems.append(f"docs/QWEN4_8GB.md: malformed env line {line!r} in Production Launch Settings")
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+
+    return flags, env, problems
+
+
+def check_noop_df2_max_drafts(env: dict[str, str], spec_val: str | int | None, source: str) -> list[str]:
+    """Reject no-op STRATA_DF2_MAX_DRAFTS values (<= 0 or >= spec - 1) when --spec is active."""
+    if "STRATA_DF2_MAX_DRAFTS" not in env or spec_val is None:
+        return []
+    try:
+        cap = int(str(env["STRATA_DF2_MAX_DRAFTS"]).strip())
+        spec = int(str(spec_val).strip())
+    except ValueError:
+        return [f"{source}: invalid integer for STRATA_DF2_MAX_DRAFTS ({env['STRATA_DF2_MAX_DRAFTS']!r}) or --spec ({spec_val!r})"]
+    if cap <= 0 or cap >= spec - 1:
+        return [f"{source}: STRATA_DF2_MAX_DRAFTS={cap} is a no-op with --spec {spec} (only trims when 1 <= cap < spec - 1)"]
+    return []
+
+
+def documented_sm89_spill_counts_ok(doc: str, baseline: dict) -> list[str]:
+    """Verify documented sm_89 spill kernel counts in docs/QWEN4_8GB.md match tools/cuda_spill_baseline.json."""
+    problems: list[str] = []
+    sm89 = baseline.get("sm_89")
+    if not isinstance(sm89, dict):
+        return []
+    toolkits = sm89.get("toolkits")
+    if not isinstance(toolkits, dict) or not toolkits:
+        return []
+    for ver, info in sorted(toolkits.items()):
+        instances = info.get("instances") if isinstance(info, dict) else None
+        if not isinstance(instances, list):
+            continue
+        expected = len(instances)
+        patterns = (
+            rf"CUDA\s+{re.escape(ver)}\s+builds\s+(\d+)\s+`sm_89`\s+kernels",
+            r"has the same\s+(\d+)\s+at the same bytes",
+            r"one of the\s+(\d+)\s+with more bytes",
+            r"The\s+(\d+)\s+were measured only with this preset",
+            rf"The\s+(\d+)\s+kernels listed for\s+{re.escape(ver)}\b",
+            r"all\s+(\d+)\s+were measured on\s+`main`",
+        )
+        found: list[int] = []
+        for pat in patterns:
+            for m in re.finditer(pat, doc):
+                found.append(int(m.group(1)))
+        if not found:
+            problems.append(f"docs/QWEN4_8GB.md: missing documented sm_89 spill kernel count for CUDA {ver} (baseline has {expected})")
+            continue
+        for got in found:
+            if got != expected:
+                problems.append(f"docs/QWEN4_8GB.md: documents {got} sm_89 spill kernels for CUDA {ver}, but tools/cuda_spill_baseline.json lists {expected}")
+    return problems
+
+
+def _load_python_module(path: Path, mod_name: str):
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_profile_parity(root: Path, doc: str) -> list[str]:
+    """Verify exact iq4-256k profile parity between docs/QWEN4_8GB.md, fork_profile.py, and exp_runner.py."""
+    problems: list[str] = []
+    doc_flags, doc_env, parse_probs = parse_production_launch_settings(doc)
+    problems.extend(parse_probs)
+
+    fp_path = root / "terminal" / "strata_control" / "fork_profile.py"
+    if not fp_path.exists():
+        problems.append("terminal/strata_control/fork_profile.py: missing")
+        return problems
+    try:
+        fp = _load_python_module(fp_path, "_check_8gb_fork_profile")
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"terminal/strata_control/fork_profile.py: failed to load ({e})")
+        return problems
+
+    fp_env = dict(getattr(fp, "QWEN4_8GB_ENV", {}))
+    fp_spec = getattr(fp, "DFLASH2_SPEC", None)
+    problems.extend(check_noop_df2_max_drafts(fp_env, fp_spec, "terminal/strata_control/fork_profile.py"))
+    problems.extend(check_noop_df2_max_drafts(doc_env, doc_flags.get("--spec"), "docs/QWEN4_8GB.md"))
+
+    if hasattr(fp, "iq4_256k_flags"):
+        fp_flags_list = list(fp.iq4_256k_flags())
+    else:
+        fp_flags_list = []
+        problems.append("terminal/strata_control/fork_profile.py: missing iq4_256k_flags()")
+
+    if fp_flags_list and doc_flags:
+        fp_flags, fp_fprobs = _flags_list_to_map(fp_flags_list)
+        problems.extend(f"terminal/strata_control/fork_profile.py: {p}" for p in fp_fprobs)
+        if "--pool-cores" not in doc_flags or not doc_flags["--pool-cores"].strip():
+            problems.append("docs/QWEN4_8GB.md: Production Launch Settings missing --pool-cores")
+        doc_flags_cmp = {k: v for k, v in doc_flags.items() if k != "--pool-cores"}
+        fp_flags_cmp = {k: v for k, v in fp_flags.items() if k != "--pool-cores"}
+        for k in sorted(set(doc_flags_cmp) | set(fp_flags_cmp)):
+            if k not in fp_flags_cmp:
+                problems.append(f"profile flag drift: docs/QWEN4_8GB.md sets {k}={doc_flags_cmp[k]!r} not in fork_profile.py")
+            elif k not in doc_flags_cmp:
+                problems.append(f"profile flag drift: fork_profile.py sets {k}={fp_flags_cmp[k]!r} missing from docs/QWEN4_8GB.md")
+            elif doc_flags_cmp[k] != fp_flags_cmp[k]:
+                problems.append(f"profile flag drift: {k} is {doc_flags_cmp[k]!r} in docs/QWEN4_8GB.md vs {fp_flags_cmp[k]!r} in fork_profile.py")
+
+    if doc_env:
+        for k in sorted(set(doc_env) | set(fp_env)):
+            if k not in fp_env:
+                problems.append(f"profile env drift: docs/QWEN4_8GB.md sets {k}={doc_env[k]!r} not in fork_profile.py")
+            elif k not in doc_env:
+                problems.append(f"profile env drift: fork_profile.py sets {k}={fp_env[k]!r} missing from docs/QWEN4_8GB.md")
+            elif doc_env[k] != fp_env[k]:
+                problems.append(f"profile env drift: {k} is {doc_env[k]!r} in docs/QWEN4_8GB.md vs {fp_env[k]!r} in fork_profile.py")
+
+    runner_path = root / "tools" / "exp_runner.py"
+    if runner_path.exists():
+        runner_text = runner_path.read_text(encoding="utf-8")
+        if "IQ4_256K_FLAGS" in runner_text or "IQ4_256K_ENV" in runner_text:
+            orig_sys_path = list(sys.path)
+            saved_mods = {k: v for k, v in sys.modules.items() if k == "strata_control" or k.startswith("strata_control.")}
+            try:
+                for k in list(saved_mods):
+                    sys.modules.pop(k, None)
+                sys.path.insert(0, str(root / "terminal"))
+                er = _load_python_module(runner_path, "_check_8gb_exp_runner")
+                er_env = dict(getattr(er, "IQ4_256K_ENV", {}))
+                er_flags_list = list(getattr(er, "IQ4_256K_FLAGS", ()))
+                er_flags, _ = _flags_list_to_map(er_flags_list)
+                problems.extend(check_noop_df2_max_drafts(er_env, er_flags.get("--spec"), "tools/exp_runner.py"))
+                if er_env != fp_env:
+                    problems.append("profile env drift: tools/exp_runner.py IQ4_256K_ENV differs from fork_profile.QWEN4_8GB_ENV")
+                er_flags_cmp = {k: v for k, v in er_flags.items() if k != "--pool-cores"}
+                fp_flags_cmp = {k: v for k, v in _flags_list_to_map(fp_flags_list)[0].items() if k != "--pool-cores"}
+                if er_flags_cmp != fp_flags_cmp:
+                    problems.append("profile flag drift: tools/exp_runner.py IQ4_256K_FLAGS differs from fork_profile.iq4_256k_flags()")
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"tools/exp_runner.py: failed to load ({e})")
+            finally:
+                for k in [k for k in sys.modules if k == "strata_control" or k.startswith("strata_control.")]:
+                    sys.modules.pop(k, None)
+                sys.modules.update(saved_mods)
+                sys.path[:] = orig_sys_path
+
     return problems
 
 
@@ -199,12 +396,16 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
     if doc_path.exists():
         problems += documented_preset_commands_ok(doc_path.read_text(encoding="utf-8"))
 
-    # 4. the spill baseline and the hardware runner
+    # 4. the spill baseline, documented spill counts, profile parity, and the hardware runner
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     if "sm_89" not in baseline or not isinstance(baseline["sm_89"], dict) or not isinstance(baseline["sm_89"].get("instances"), list):
         problems.append("tools/cuda_spill_baseline.json: missing valid 'sm_89' baseline block")
     if not runner_path.exists():
         problems.append("tools/exp_runner.py: missing 8 GB hardware regression runner")
+    if doc_path.exists():
+        doc_text = doc_path.read_text(encoding="utf-8")
+        problems += documented_sm89_spill_counts_ok(doc_text, baseline)
+        problems += check_profile_parity(root, doc_text)
 
     check_repo.notes = notes  # type: ignore[attr-defined]
     return problems
