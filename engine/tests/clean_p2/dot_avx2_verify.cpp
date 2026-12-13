@@ -22,11 +22,15 @@
 #else
 #define STRATA_RESTRICT __restrict__
 #endif
+namespace strata::quant::generic {
+void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
+}  // namespace strata::quant::generic
 namespace strata::quant::avx2 {
 #define DECL(N)                                                                                                         \
     void dot_##N(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);                                                        \
     void dot_##N##_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 DECL(q8_0_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq3_xxs_q8_K) DECL(iq4_xs_q8_K)
+void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 void dot_q2_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
@@ -55,6 +59,7 @@ int main(int argc, char** argv) {
     const long rows = argc > 1 ? atol(argv[1]) : 100000;
     using namespace strata::quant::avx2;
     const T types[] = {
+        {"q2_0", Type::Q2_0, PQ8_0, 18, 68, 64, strata::quant::generic::dot_q2_0_q8_0_generic, dot_q2_0_q8_0, dot_q2_0_q8_0_x4_avx2},
         {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2},
         {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2},
         {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr},
@@ -64,13 +69,6 @@ int main(int argc, char** argv) {
     };
     std::mt19937_64 rng(424242);
     int fail = 0;
-    {
-        const DotX4Kernel* q2_k4 = dot_x4_kernel(Type::Q2_0, Arith::Avx2, Isa::Avx2);
-        if (q2_k4 == nullptr || q2_k4->fn != dot_q2_0_q8_0_x4_avx2 || q2_k4->isa != Isa::Avx2 || q2_k4->arith != Arith::Avx2) {
-            printf("FAIL q2_0     dispatch: dot_x4_kernel(Type::Q2_0, Arith::Avx2, Isa::Avx2) did not return expected kX4Table kernel\n");
-            ++fail;
-        }
-    }
     for (const T& t : types) {
         const DotX4Kernel* dk4 = dot_x4_kernel(t.st, Arith::Avx2, Isa::Avx2);
         if (t.x4) {
@@ -101,7 +99,7 @@ int main(int argc, char** argv) {
                     if (t.pt == PQ4_K || t.pt == PQ5_K) put_half(p + 2, special_half(rng));
                 }
             // activation
-            const bool real = (it & 1) == 0 && t.pt != PQ8_0;
+            const bool real = (it & 1) == 0 && t.pt != PQ8_0 && t.st != Type::Q2_0;
             if (real) {
                 std::vector<float> x(n);
                 std::normal_distribution<float> nd(0.f, (rng() % 4 == 0) ? 1e-3f : 1.f);
@@ -110,7 +108,13 @@ int main(int argc, char** argv) {
             } else {
                 for (int b = 0; b < nb; ++b) {
                     uint8_t* p = &a[(size_t)b * t.ab];
-                    if (t.pt == PQ8_0) {
+                    if (t.st == Type::Q2_0) {
+                        for (int k = 0; k < 2; ++k) {
+                            uint8_t* pk = p + k * 34;
+                            put_half(pk, special_half(rng));
+                            for (int i = 0; i < 32; ++i) pk[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
+                        }
+                    } else if (t.pt == PQ8_0) {
                         put_half(p, special_half(rng));
                         for (int i = 0; i < 32; ++i) p[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
                     } else {
@@ -181,6 +185,34 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {   // outside the subnormal / overflow ranges the relative bound is meaningful
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::Q2_0) {
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 18];
+                    const double d0 = (double)fp16_to_fp32(get_half(xb));
+                    for (int k = 0; k < 2; ++k) {
+                        const uint8_t* yb = &a[(size_t)(2 * b + k) * 34];
+                        const double d1 = (double)fp16_to_fp32(get_half(yb));
+                        const uint8_t* qs = xb + 2 + k * 8;
+                        const int8_t* qy = (const int8_t*)(yb + 2);
+                        int sumi = 0;
+                        for (int j = 0; j < 8; ++j) {
+                            const uint8_t byte = qs[j];
+                            sumi += ((int)((byte >> 0) & 3) - 1) * (int)qy[j * 4 + 0];
+                            sumi += ((int)((byte >> 2) & 3) - 1) * (int)qy[j * 4 + 1];
+                            sumi += ((int)((byte >> 4) & 3) - 1) * (int)qy[j * 4 + 2];
+                            sumi += ((int)((byte >> 6) & 3) - 1) * (int)qy[j * 4 + 3];
+                        }
+                        const double term = d0 * d1 * (double)sumi;
+                        V += term;
+                        S += std::fabs(term);
+                    }
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;

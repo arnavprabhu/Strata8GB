@@ -5084,12 +5084,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::atomic<bool> a_stop{false};
         double iss_ms = 0;
         int64_t iss_streamed = 0, iss_dma = 0;
-        std::thread issuer;
-        struct IssuerJoin {
-            std::atomic<bool>* stop;
-            std::thread* t;
-            ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
-        } issuer_join{&a_stop, &issuer};
         const bool threaded_issue = stream_all && issuer_on;
         // Opt-in, the threaded issuer only: under WDDM every cudaEventRecord and cross-stream wait is a
         // submission of its own (~80 / ~45 us each on a 6900 XT under Windows 11, ~3 / ~0 us on Linux), and the
@@ -5113,6 +5107,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (auto& r : rec_of) r.store(-1, std::memory_order_relaxed);
         std::atomic<size_t> a_rec{0};   // 1 + the last entry whose copied event is recorded
         int64_t iss_waits = 0, iss_dedup = 0;
+        std::thread issuer;
+        // Every local captured by `issuer` must be declared above `issuer_join` so reverse destruction joins first.
+        struct IssuerJoin {
+            std::atomic<bool>* stop;
+            std::thread* t;
+            ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
+        } issuer_join{&a_stop, &issuer};
         if (threaded_issue) {
             issuer = std::thread([&] {
                 strata::platform::name_this_thread("strata-issue");
@@ -5157,9 +5158,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 // before the issuer waits: what it issued is covered, so no consumer waits on an entry with no event
                 auto cover = [&](size_t idx) { if (sparse_copied && idx > 0 && last_rec < (int64_t) idx - 1) record(idx - 1); };
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
+                    if (a_stop.load(std::memory_order_acquire)) return;
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
-                        cover(idx);
                         if (a_stop.load(std::memory_order_acquire)) return;
+                        cover(idx);
                         std::this_thread::yield();
                     }
                     const StreamEntry& en = seq[idx];

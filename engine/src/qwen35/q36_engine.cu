@@ -5331,7 +5331,12 @@ struct Serve {
         static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
-            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits() || mtp_sampled) { cand[(size_t) i] = 1; ++nc; }
+            const int b = act[(size_t) i];
+            if (strata::qwen35::mtp_window_slot_eligible(slots[(size_t) b].smp.needs_logits(), mtp_sampled,
+                                                         E.sess[(size_t) b].pos, E.ctx)) {
+                cand[(size_t) i] = 1;
+                ++nc;
+            }
         }
         ++mtp_turn;
         // a candidate without a proposal gets its first one from the state its last row left
@@ -5430,6 +5435,7 @@ struct Serve {
             sl.draft_ready = false;
             if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
             const int64_t p_new = ss.pos;   // commit_rows moved it: the cell of the token the next window feeds
+            if (!strata::qwen35::mtp_has_room(p_new, 1, E.ctx)) continue;
             if (keep[(size_t) i] == 2) {
                 nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N});
                 nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * N});
@@ -5463,8 +5469,14 @@ struct Serve {
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and an eligible slot
             static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
             int act = 0, elig = 0;
-            for (const Slot& sl : slots)
-                if (sl.active) { ++act; elig += (!sl.smp.needs_logits() || mtp_sampled); }
+            for (int b = 0; b < E.n_sess; ++b) {
+                const Slot& sl = slots[(size_t) b];
+                if (sl.active) {
+                    ++act;
+                    elig += strata::qwen35::mtp_window_slot_eligible(sl.smp.needs_logits(), mtp_sampled,
+                                                                     E.sess[(size_t) b].pos, E.ctx);
+                }
+            }
             if (elig > 0 && Engine::kVerify - act > 0) { window_mtp(); return; }
         }
         window_plain();
@@ -5799,7 +5811,7 @@ struct Serve {
             if (n_active > 0) window();
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, repicker.pick_for_request());
-                offered += E.mtp_d;
+                offered += (int64_t) drafts.size();
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
