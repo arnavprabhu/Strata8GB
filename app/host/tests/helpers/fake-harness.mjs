@@ -35,32 +35,79 @@ function snapshot(s) {
 }
 
 /** One model reply: the stream frames, then the committed message. */
-async function reply(s, text, pauseMs = 0) {
+async function reply(s, text, pauseMs = 0, { reasoning = '' } = {}) {
   const attemptId = `att-${randomUUID()}`;
   stream(s, { type: 'start', attemptId, turn: s.turn, step: 1 });
+  let chunkIndex = 0;
+  if (reasoning) {
+    for (const w of reasoning.split(/(?<= )/)) {
+      if (s.cancelled) break;
+      stream(s, { type: 'chunk', attemptId, index: chunkIndex++, chunk: { type: 'reasoning-delta', index: 0, text: w } });
+      if (pauseMs) await sleep(pauseMs);
+    }
+  }
   const words = text.split(/(?<= )/);
-  for (const [i, w] of words.entries()) {
-    stream(s, { type: 'chunk', attemptId, index: i, chunk: { type: 'text-delta', index: 0, text: w } });
+  let sent = '';
+  for (const w of words) {
+    if (s.cancelled) break;
+    sent += w;
+    stream(s, { type: 'chunk', attemptId, index: chunkIndex++, chunk: { type: 'text-delta', index: 0, text: w } });
     if (pauseMs) await sleep(pauseMs);   // `SCRIPT:slow`: a reply that takes a while, so a second page can take the turn over while it runs
   }
   stream(s, { type: 'end', attemptId });
-  append(s, 'assistant/message', { turn: s.turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  if (!s.cancelled) {
+    append(s, 'assistant/message', { turn: s.turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: sent }] } });
+    s.contextTokens += 6000;
+  }
 }
 
-async function turn(s, message, body) {
+async function turn(s, message, body, { endReason } = {}) {
   s.turn++;
+  s.cancelled = false;
+  s.activeTurn = true;
   append(s, 'turn/start', { turn: s.turn });
   append(s, 'user/message', message);
   append(s, 'step/start', { turn: s.turn, step: 1 });
-  await body();
+  let reason = endReason ?? { kind: 'completed' };
+  try {
+    const customReason = await body();
+    if (customReason) reason = customReason;
+  } finally {
+    s.activeTurn = false;
+  }
+  if (s.cancelled) reason = { kind: 'cancelled' };
   append(s, 'step/end', { turn: s.turn, step: 1 });
-  append(s, 'turn/end', { turn: s.turn, reason: { kind: 'completed' } });
+  append(s, 'turn/end', { turn: s.turn, reason });
 }
 
 async function play(s, requestId, text) {
   const bg = /^SCRIPT:bg2?\b/.test(text), jobs = /^SCRIPT:bg2\b/.test(text) ? 2 : 1;   // `SCRIPT:bg2`: two background jobs, each finishing with its own turn
   const slow = /^SCRIPT:slow\b/.test(text);   // `SCRIPT:slow`: eight words, one every FAKE_HARNESS_SLOW_MS (default 200)
-  await turn(s, { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text }] }, () => slow ? reply(s, 'alpha bravo charlie delta echo foxtrot golf hotel ', Number(process.env.FAKE_HARNESS_SLOW_MS ?? 200)) : reply(s, bg ? 'Started the job in the background. ' : `Echo: ${text}`));
+  const tool = /^SCRIPT:tool\b/.test(text);
+  const thinking = /^SCRIPT:thinking\b/.test(text);
+  const err = /^SCRIPT:error\b/.test(text);
+  const msg = { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text }] };
+
+  if (tool) {
+    await turn(s, msg, async () => {
+      const callId = `call-${randomUUID().slice(0, 8)}`;
+      append(s, 'tool/call', { turn: s.turn, step: 1, callId, name: 'read_file', arguments: JSON.stringify({ path: 'README.md' }) });
+      await sleep(20);
+      append(s, 'tool/result', { turn: s.turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'Strata README contents' }] } });
+      await reply(s, 'Read README.md successfully. ');
+    });
+    return;
+  }
+  if (thinking) {
+    await turn(s, msg, () => reply(s, 'Here is the reasoned answer. ', 0, { reasoning: 'Analyzing the workspace state. ' }));
+    return;
+  }
+  if (err) {
+    await turn(s, msg, async () => ({ kind: 'error', message: 'Simulated gateway turn error' }));
+    return;
+  }
+
+  await turn(s, msg, () => slow ? reply(s, 'alpha bravo charlie delta echo foxtrot golf hotel ', Number(process.env.FAKE_HARNESS_SLOW_MS ?? 200)) : reply(s, bg ? 'Started the job in the background. ' : `Echo: ${text}`));
   if (!bg) return;
   for (let job = 1; job <= jobs; job++) {
     await sleep(wakeMs);
@@ -74,14 +121,99 @@ function rpc(method, args) {
   switch (method) {
     case 'session/create': {
       const sessionId = randomUUID();
-      sessions.set(sessionId, { events: [], followers: new Set(), permission: null, turn: 0 });
+      sessions.set(sessionId, {
+        events: [], followers: new Set(), permission: null, turn: 0,
+        cancelled: false, activeTurn: false, goal: null,
+        model: null, provider: null, reasoningEffort: null,
+        contextTokens: 2000, contextWindow: 32768,
+      });
       return { sessionId };
+    }
+    case 'session/selectModel': {
+      const s = session(r.sessionId);
+      if (!s) throw Object.assign(new Error('no such session'), { code: 'session/not-found' });
+      s.model = r.model ?? null;
+      s.provider = r.provider ?? null;
+      s.reasoningEffort = r.reasoningEffort ?? null;
+      return {};
+    }
+    case 'session/cancel': {
+      const s = session(r.sessionId);
+      if (s) s.cancelled = true;
+      return { cancelled: !!s?.activeTurn };
     }
     case 'session/projections': return { values: { permissions: { currentValue: session(r.sessionId)?.permission ?? null } } };
     case 'commands/execute': {
-      const m = /^\/permission\s+(\S+)/.exec(args.line ?? '');
-      if (m && session(args.agentId)) session(args.agentId).permission = m[1];
-      return { result: { kind: 'success', text: /strata-gate/.test(args.line ?? '') ? 'strata-gate active' : '' } };
+      const line = String(args.line ?? '');
+      const s = session(args.agentId);
+      const m = /^\/permission\s+(\S+)/.exec(line);
+      if (m && s) s.permission = m[1];
+      if (/^\/strata-context\b/.test(line)) {
+        const tokens = s?.contextTokens ?? 2000;
+        const window = s?.contextWindow ?? 32768;
+        return { result: { kind: 'success', text: JSON.stringify({ tokens, window }) } };
+      }
+      if (/^\/compact\b/.test(line)) {
+        if (!s) throw Object.assign(new Error('no such session'), { code: 'session/not-found' });
+        if (s.activeTurn) return { result: { kind: 'error', text: 'Session is not idle' } };
+        if (s.contextTokens <= 4000) return { result: { kind: 'success', text: 'Nothing to compact.' } };
+        s.contextTokens = Math.max(2000, Math.round(s.contextTokens * 0.35));
+        return { result: { kind: 'success', text: 'Compacted conversation history.' } };
+      }
+      return { result: { kind: 'success', text: /strata-gate/.test(line) ? 'strata-gate active' : '' } };
+    }
+    case 'goals/create': {
+      const s = session(args.agentId);
+      if (!s) throw Object.assign(new Error('no such session'), { code: 'session/not-found' });
+      s.goal = {
+        id: `goal-${randomUUID().slice(0, 8)}`,
+        revision: 1,
+        objective: String(r.objective ?? ''),
+        phase: 'active',
+        roundsStarted: 1,
+        maxGoalRounds: r.maxGoalRounds ?? null,
+      };
+      void turn(s, { source: { kind: 'goal' }, content: [{ type: 'text', text: s.goal.objective }] }, () => reply(s, `Working on goal: ${s.goal.objective} `));
+      return s.goal;
+    }
+    case 'goals/get': {
+      const s = session(args.agentId);
+      return s?.goal ?? null;
+    }
+    case 'goals/pause': {
+      const s = session(args.agentId);
+      if (!s?.goal) throw Object.assign(new Error('no goal'), { code: 'goal/not-found' });
+      s.goal.phase = 'paused';
+      s.goal.revision++;
+      return s.goal;
+    }
+    case 'goals/resume': {
+      const s = session(args.agentId);
+      if (!s?.goal) throw Object.assign(new Error('no goal'), { code: 'goal/not-found' });
+      s.goal.phase = 'active';
+      s.goal.revision++;
+      s.goal.roundsStarted++;
+      void turn(s, { source: { kind: 'goal' }, content: [{ type: 'text', text: s.goal.objective }] }, () => reply(s, `Resumed goal: ${s.goal.objective} `));
+      return s.goal;
+    }
+    case 'goals/edit': {
+      const s = session(args.agentId);
+      if (!s?.goal) throw Object.assign(new Error('no goal'), { code: 'goal/not-found' });
+      s.goal.objective = String(r.objective ?? s.goal.objective);
+      s.goal.revision++;
+      return s.goal;
+    }
+    case 'goals/complete': {
+      const s = session(args.agentId);
+      if (!s?.goal) throw Object.assign(new Error('no goal'), { code: 'goal/not-found' });
+      s.goal.phase = 'complete';
+      s.goal.revision++;
+      return s.goal;
+    }
+    case 'goals/clear': {
+      const s = session(args.agentId);
+      if (s) s.goal = null;
+      return {};
     }
     case 'session/prompt': {
       const s = session(r.sessionId);
@@ -89,7 +221,7 @@ function rpc(method, args) {
       void play(s, r.requestId, (r.content ?? []).map(p => p.text ?? '').join(''));
       return {};
     }
-    default: return null;   // session/selectModel, session/cancel, goals/get, $events/result: nothing to do
+    default: return null;   // $events/result and other optional endpoints
   }
 }
 

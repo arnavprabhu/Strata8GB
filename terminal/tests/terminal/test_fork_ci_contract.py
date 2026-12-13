@@ -164,8 +164,8 @@ class CheckWorkflow(unittest.TestCase):
         for tool in ("cmake", "ninja"):
             self.assertRegex((REPO / "terminal" / "requirements-build.txt").read_text(encoding="utf-8"), rf"(?m)^{tool}==")
         self.assertRegex((REPO / "terminal" / "requirements-dev.txt").read_text(encoding="utf-8"), r"(?m)^pytest==")
-        # the docs and upstream-diff steps are standard library only; every other step needs the packages
-        self.assertEqual(pip.get("if"), "${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' }}")
+        # the docs, upstream-diff, and rust-test steps use stdlib Python only; every other step needs the Python packages
+        self.assertEqual(pip.get("if"), "${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' && matrix.only != 'rust-test' }}")
 
     def test_upstream_diff_step_gets_full_git_history(self):
         self.assertTrue(any(e["only"] == "upstream-diff" for e in self.matrix), "upstream-diff missing from check.yml matrix")
@@ -173,6 +173,27 @@ class CheckWorkflow(unittest.TestCase):
         fetch_depth = str((checkout.get("with") or {}).get("fetch-depth", ""))
         self.assertIn("upstream-diff", fetch_depth)
         self.assertIn("0", fetch_depth)
+
+    def test_rust_toolchain_cache_and_gtk_libs_are_set_up_for_rust_test(self):
+        rust_entries = [e for e in self.matrix if "rust-test" in e["only"].split(",")]
+        self.assertEqual(len(rust_entries), 1, "rust-test must have a dedicated matrix entry")
+        job_steps = steps(self.job)
+        toolchain = next((s for s in job_steps if str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")), None)
+        self.assertIsNotNone(toolchain, "check.yml must set up the Rust toolchain for rust-test")
+        self.assertEqual(toolchain.get("if"), "${{ matrix.only == 'rust-test' }}")
+        cache = next((s for s in job_steps if str(s.get("uses", "")).startswith("actions/cache@") and "cargo" in str((s.get("with") or {}).get("key", "")).lower()), None)
+        self.assertIsNotNone(cache, "check.yml must cache Cargo dependencies for rust-test")
+        self.assertEqual(cache.get("if"), "${{ matrix.only == 'rust-test' }}")
+        gtk_step = next((s for s in job_steps if "libwebkit2gtk-4.1-dev" in str(s.get("run", ""))), None)
+        self.assertIsNotNone(gtk_step, "check.yml must install Linux GTK and WebKit2GTK dev packages for app/desktop/src-tauri")
+        self.assertEqual(gtk_step.get("if"), "${{ matrix.only == 'rust-test' }}")
+        self.assertIn("libgtk-3-dev", str(gtk_step.get("run", "")))
+
+    def test_chromium_is_set_up_for_host_tests(self):
+        job_steps = steps(self.job)
+        chrome = next((s for s in job_steps if str(s.get("uses", "")).startswith("browser-actions/setup-chrome@")), None)
+        self.assertIsNotNone(chrome, "check.yml must provision Chrome/Chromium for host headless CDP tests")
+        self.assertEqual(chrome.get("if"), "${{ startsWith(matrix.only, 'host') }}")
 
     def test_node_is_set_up_for_every_entry_that_needs_it(self):
         node = next(s for s in steps(self.job) if str(s.get("uses", "")).startswith("actions/setup-node@"))

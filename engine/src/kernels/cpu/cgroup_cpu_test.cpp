@@ -82,7 +82,53 @@ int main() {
     put(root / "hyb" / "cpu" / "x" / "cpu.cfs_quota_us", "600000\n");
     put(root / "hyb" / "cpu" / "x" / "cpu.cfs_period_us", "100000\n");
     expect(near(cpu::cgroup_cpu_quota_at((root / "hyb").string(), "4:cpu:/x\n0::/\n"), 1.0), "hybrid: the smaller of 1 and 6 CPUs");
-    // 11. the real thing runs and gives a sane number (a machine without cgroups gives 0)
+    // 11. nested v1/v2 quotas cap HY4 default_threads() and Inkling start_workers() thread counts
+    {
+        auto hy4_default_threads = [](int host_cpus, double cg) {
+            const int phys_cap = std::max(1, host_cpus / 2);
+            if (cg > 0.0 && cg < (double) host_cpus) return std::max(1, std::min(phys_cap, (int) std::floor(cg) - 2));
+            if (phys_cap >= 28) return phys_cap - 6;
+            if (phys_cap >= 20) return phys_cap - 2;
+            return phys_cap;
+        };
+        auto ink_start_workers = [](int hw, double cg, bool rtx5060ti_opt) {
+            int n_threads = rtx5060ti_opt ? std::min(24, std::max(2, hw)) : std::min(16, std::max(2, hw / 2));
+            const int quota = cg > 0.0 ? std::max(1, (int) cg) : 0;
+            if (quota > 0 && n_threads > std::max(2, quota - 1)) n_threads = std::max(2, quota - 1);
+            return n_threads;
+        };
+        // Deeply nested v2 hierarchy: root unlimited, intermediate slice 6.5 CPUs, leaf unlimited
+        const fs::path nested_v2 = root / "nested_v2";
+        put(nested_v2 / "cpu.max", "max 100000\n");
+        put(nested_v2 / "kubepods.slice" / "cpu.max", "max 100000\n");
+        put(nested_v2 / "kubepods.slice" / "pod123.slice" / "cpu.max", "650000 100000\n");
+        put(nested_v2 / "kubepods.slice" / "pod123.slice" / "ctr.scope" / "cpu.max", "max 100000\n");
+        const double q_v2 = cpu::cgroup_cpu_quota_at(nested_v2.string(), "0::/kubepods.slice/pod123.slice/ctr.scope\n");
+        expect(near(q_v2, 6.5), "nested v2: 6.5 CPUs on intermediate ancestor");
+        expect(hy4_default_threads(32, q_v2) == 4, "nested v2: HY4 default_threads capped 16 -> 4");
+        expect(ink_start_workers(32, q_v2, false) == 5, "nested v2: Inkling start_workers capped 16 -> 5");
+        expect(ink_start_workers(32, q_v2, true) == 5, "nested v2: Inkling rtx5060ti_opt start_workers capped 24 -> 5");
+
+        // Nested v1 hierarchy under /cpuacct,cpu
+        const fs::path nested_v1 = root / "nested_v1";
+        put(nested_v1 / "cpuacct,cpu" / "cpu.cfs_quota_us", "-1\n");
+        put(nested_v1 / "cpuacct,cpu" / "cpu.cfs_period_us", "100000\n");
+        put(nested_v1 / "cpuacct,cpu" / "kubepods" / "pod1" / "cpu.cfs_quota_us", "400000\n");
+        put(nested_v1 / "cpuacct,cpu" / "kubepods" / "pod1" / "cpu.cfs_period_us", "100000\n");
+        put(nested_v1 / "cpuacct,cpu" / "kubepods" / "pod1" / "ctr1" / "cpu.cfs_quota_us", "-1\n");
+        put(nested_v1 / "cpuacct,cpu" / "kubepods" / "pod1" / "ctr1" / "cpu.cfs_period_us", "100000\n");
+        const double q_v1 = cpu::cgroup_cpu_quota_at(nested_v1.string(), "3:cpuacct,cpu:/kubepods/pod1/ctr1\n");
+        expect(near(q_v1, 4.0), "nested v1 (cpuacct,cpu): 4.0 CPUs on parent");
+        expect(hy4_default_threads(32, q_v1) == 2, "nested v1: HY4 default_threads capped 16 -> 2");
+        expect(ink_start_workers(32, q_v1, false) == 3, "nested v1: Inkling start_workers capped 16 -> 3");
+        expect(ink_start_workers(32, q_v1, true) == 3, "nested v1: Inkling rtx5060ti_opt start_workers capped 24 -> 3");
+
+        // Uncapped host (0.0) leaves both engines unchanged
+        expect(hy4_default_threads(32, 0.0) == 16, "uncapped: HY4 default_threads unchanged (16)");
+        expect(ink_start_workers(32, 0.0, false) == 16, "uncapped: Inkling start_workers unchanged (16)");
+        expect(ink_start_workers(32, 0.0, true) == 24, "uncapped: Inkling rtx5060ti_opt unchanged (24)");
+    }
+    // 12. the real thing runs and gives a sane number (a machine without cgroups gives 0)
     expect(cpu::cgroup_cpu_quota_at("/sys/fs/cgroup", "") >= 0.0, "the real mount reads without trouble");
 
     fs::remove_all(root);

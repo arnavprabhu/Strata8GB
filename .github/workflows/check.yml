@@ -35,6 +35,7 @@ jobs:
           - { name: Python tests/, only: py-tests }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }
+          - { name: Rust crates, only: rust-test }
           - { name: app-mode install gate, only: app-gate }
           # snapshot (terminal/tests/snapshot) runs the app's Load in Node from app/host/node_modules, which the host steps install first
           - { name: host typecheck + test + build + config snapshot, only: "host-typecheck,host-test,host-build,snapshot" }
@@ -46,16 +47,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: ${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' && 'pip' || '' }}
+          cache: ${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' && matrix.only != 'rust-test' && 'pip' || '' }}
           cache-dependency-path: terminal/requirements*.txt
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ matrix.only == 'rust-test' }}
+      - name: Cache Cargo dependencies
+        if: ${{ matrix.only == 'rust-test' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            terminal/crates/strata-gguf-preflight/target
+            app/desktop/src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('terminal/crates/strata-gguf-preflight/Cargo.toml', 'app/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Linux GTK and WebKit2GTK libraries
+        if: ${{ matrix.only == 'rust-test' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
       - uses: actions/setup-node@v4
         if: ${{ startsWith(matrix.only, 'host') }}
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: app/host/package-lock.json
+      - name: Setup headless Chromium
+        id: setup-chrome
+        if: ${{ startsWith(matrix.only, 'host') }}
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+      - name: Expose Chromium on PATH
+        if: ${{ startsWith(matrix.only, 'host') }}
+        run: |
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null; then
+            sudo ln -sf "${{ steps.setup-chrome.outputs.chrome-path }}" /usr/local/bin/chromium
+          fi
       - name: Python packages
-        if: ${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' }}
+        if: ${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' && matrix.only != 'rust-test' }}
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
         run: python tools/check --strict --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"

@@ -210,6 +210,8 @@ public:
             q_demand_.clear();
             q_prefetch_.clear();
             inflight_.clear();
+            slot_cancel_seq_ = 0;
+            slot_last_cancel_seq_.assign(static_cast<size_t>(n_slots_), 0);
         }
         const int nt = std::max(1, n_threads);
         workers_.reserve(static_cast<size_t>(nt));
@@ -415,6 +417,7 @@ public:
     void cancel_slot(int slot) {
         if (slot < 0 || slot >= n_slots_) return;
         std::unique_lock<std::mutex> lk(mu_);
+        slot_last_cancel_seq_[static_cast<size_t>(slot)] = ++slot_cancel_seq_;
         slots_[slot].cancelled.store(true, std::memory_order_release);
         for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ) {
             if (it->req.slot == slot) {
@@ -431,6 +434,7 @@ public:
         done_cv_.wait(lk, [&]() {
             for (const auto& kv : inflight_) {
                 if (kv.second.slot == slot) return false;
+                if (kv.second.is_prefetch && kv.second.slot < 0) return false;
             }
             return true;
         });
@@ -472,6 +476,7 @@ private:
         bool     is_prefetch        = false;
         bool     promoted_to_demand = false;
         bool     cancelled          = false;
+        uint64_t bind_cancel_seq    = 0;
     };
 
     void publish_span_ready(int slot, int span_idx, int n_spans, bool ok) noexcept {
@@ -507,12 +512,12 @@ private:
                     dreq = std::move(q_demand_.front());
                     q_demand_.pop_front();
                     demand_waiting_.fetch_sub(1, std::memory_order_relaxed);
-                    inflight_[dreq.key] = {dreq.slot, dreq.layer, dreq.gen, false, true, false};
+                    inflight_[dreq.key] = {dreq.slot, dreq.layer, dreq.gen, false, true, false, 0};
                 } else {
                     is_demand = false;
                     pitem = std::move(q_prefetch_.front());
                     q_prefetch_.pop_front();
-                    inflight_[pitem.req.key] = {pitem.req.slot, pitem.req.layer, pitem.req.gen, true, false, false};
+                    inflight_[pitem.req.key] = {pitem.req.slot, pitem.req.layer, pitem.req.gen, true, false, false, slot_cancel_seq_};
                 }
             }
 
@@ -567,15 +572,31 @@ private:
             item.req.slot = bound_slot;
             item.req.dst  = bound_dst;
             item.bound    = true;
-            if (bound_slot < n_slots_ &&
-                slots_[bound_slot].active_key.load(std::memory_order_acquire) != item.req.key) {
-                slots_[bound_slot].reset_for_load(item.req.key);
-            }
+            bool abort_bind = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = inflight_.find(item.req.key);
-                if (it != inflight_.end()) it->second.slot = bound_slot;
+                if (stopping_ || it == inflight_.end() || it->second.cancelled ||
+                    (bound_slot < n_slots_ &&
+                     slot_last_cancel_seq_[static_cast<size_t>(bound_slot)] > it->second.bind_cancel_seq)) {
+                    abort_bind = true;
+                } else {
+                    it->second.slot = bound_slot;
+                    if (bound_slot < n_slots_ &&
+                        slots_[bound_slot].active_key.load(std::memory_order_acquire) != item.req.key) {
+                        slots_[bound_slot].reset_for_load(item.req.key);
+                    }
+                }
             }
+            if (abort_bind) {
+                const int ns = std::max(1, item.req.n_spans);
+                for (int s = 0; s < ns; ++s) {
+                    publish_span_ready(item.req.slot, s, ns, false);
+                }
+                finish_prefetch(item.req, false, 0, true);
+                return;
+            }
+            done_cv_.notify_all();
         } else {
             item.bound = true;
         }
@@ -677,6 +698,8 @@ private:
     std::deque<StreamExpertReq> q_demand_;
     std::deque<PrefetchItem>    q_prefetch_;
     std::unordered_map<int64_t, InflightMeta> inflight_;
+    uint64_t slot_cancel_seq_ = 0;
+    std::vector<uint64_t> slot_last_cancel_seq_;
     std::atomic<int> demand_waiting_{0};
     std::atomic<int> pending_demand_{0};
     std::atomic<int> pending_prefetch_{0};

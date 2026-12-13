@@ -17,6 +17,7 @@
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
+#include "strata/kernels/cpu/cgroup_cpu.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -1560,6 +1561,8 @@ struct CpuExperts::Impl {
     // ---- next-layer L3 prefetch (STRATA_L3_PF, preempted immediately when gen != seen)
     bool l3_pf_enabled = true;
     std::atomic<uint64_t> pf_gen{0};
+    std::atomic<bool> pf_abort{false};
+    std::atomic<int> pf_active{0};
     std::atomic<int> pf_cursor{0};
     int pf_layer = -1;
     int pf_n = 0;
@@ -2029,32 +2032,17 @@ std::vector<CpuTarget> pin_list(int want) {
 }
 // Linux cgroup CPU quota in cores (> 0 when limited, else 0.0)
 static double cgroup_cpu_limit() {
-#ifdef _WIN32
-    return 0.0;
-#else
-    double lim = 0.0;
-    if (std::FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
-        char qbuf[64] = {0};
-        long long period = 0;
-        if (std::fscanf(f, "%63s %lld", qbuf, &period) == 2 && std::strcmp(qbuf, "max") != 0 && period > 0) {
-            const long long quota = std::atoll(qbuf);
-            if (quota > 0) lim = (double)quota / (double)period;
-        }
+#if defined(__linux__)
+    std::string self;
+    if (std::FILE* f = std::fopen("/proc/self/cgroup", "r")) {
+        char buf[512];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) self.append(buf, n);
         std::fclose(f);
     }
-    if (lim <= 0.0) {
-        long long quota = -1, period = 0;
-        if (std::FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
-            if (std::fscanf(fq, "%lld", &quota) != 1) quota = -1;
-            std::fclose(fq);
-        }
-        if (std::FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
-            if (std::fscanf(fp, "%lld", &period) != 1) period = 0;
-            std::fclose(fp);
-        }
-        if (quota > 0 && period > 0) lim = (double)quota / (double)period;
-    }
-    return lim;
+    return strata::kernels::cpu::cgroup_cpu_quota_at("/sys/fs/cgroup", self);
+#else
+    return 0.0;
 #endif
 }
 }  // namespace
@@ -2111,7 +2099,9 @@ void CpuExperts::Impl::do_l3_prefetch(int, uint64_t seen) {
     // checking gen != seen every stripe so a real compute job preempts immediately (<1 us).
     constexpr size_t STRIPE = 16384;
     for (;;) {
-        if (gen.load(std::memory_order_acquire) != seen || stop.load(std::memory_order_relaxed)) return;
+        if (gen.load(std::memory_order_acquire) != seen ||
+            stop.load(std::memory_order_relaxed) ||
+            pf_abort.load(std::memory_order_acquire)) return;
         const int u = pf_cursor.fetch_add(1, std::memory_order_relaxed);
         int rem = u;
         const uint8_t* ptr = nullptr;
@@ -2146,10 +2136,16 @@ void CpuExperts::Impl::worker(int tid) {
         while (gen.load(std::memory_order_acquire) == seen && !stop.load(std::memory_order_relaxed)) {
             if (l3_pf_enabled) {
                 const uint64_t pg = pf_gen.load(std::memory_order_acquire);
-                if (pg != pf_seen) {
-                    pf_seen = pg;
-                    do_l3_prefetch(tid, seen);
-                    continue;
+                if (pg != pf_seen && !pf_abort.load(std::memory_order_acquire)) {
+                    pf_active.fetch_add(1, std::memory_order_seq_cst);
+                    if (pf_abort.load(std::memory_order_seq_cst)) {
+                        pf_active.fetch_sub(1, std::memory_order_acq_rel);
+                    } else {
+                        pf_seen = pf_gen.load(std::memory_order_acquire);
+                        do_l3_prefetch(tid, seen);
+                        pf_active.fetch_sub(1, std::memory_order_acq_rel);
+                        continue;
+                    }
                 }
             }
             HY4_RELAX();
@@ -3155,19 +3151,28 @@ void CpuExperts::prefetch_experts(int layer, const int32_t* experts, int n_exper
     if (!I.l3_pf_enabled || !experts || n_experts <= 0 || layer < 0 || layer >= I.nlayers) return;
     if (!done()) return;  // never contend with an active compute job
     const Rec* lr = &I.recs[(size_t)layer * E];
+    int32_t local_experts[64];
     int n = 0;
     for (int i = 0; i < n_experts && n < 64; ++i) {
         const int32_t e = experts[i];
         if (e < 0 || e >= E || !lr[e].body) continue;
         bool dup = false;
-        for (int j = 0; j < n; ++j) if (I.pf_experts[j] == e) { dup = true; break; }
-        if (!dup) I.pf_experts[n++] = e;
+        for (int j = 0; j < n; ++j) if (local_experts[j] == e) { dup = true; break; }
+        if (!dup) local_experts[n++] = e;
     }
     if (n == 0) return;
+    I.pf_abort.store(true, std::memory_order_seq_cst);
+    uint32_t spins = 0;
+    while (I.pf_active.load(std::memory_order_seq_cst) != 0) {
+        if ((++spins & 255u) == 0) std::this_thread::yield();
+        else HY4_RELAX();
+    }
     I.pf_layer = layer;
     I.pf_n = n;
+    std::memcpy(I.pf_experts, local_experts, (size_t)n * sizeof(int32_t));
     I.pf_cursor.store(0, std::memory_order_relaxed);
     I.pf_gen.fetch_add(1, std::memory_order_release);
+    I.pf_abort.store(false, std::memory_order_release);
 }
 
 void CpuExperts::set_hi_activations(bool on) {
