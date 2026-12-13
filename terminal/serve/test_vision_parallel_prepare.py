@@ -136,7 +136,11 @@ class DelayedImageServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 64     # the default backlog of 5 drops some of 8+ concurrent SYNs: a 1 s retransmit, not the code under test
+
+        self._httpd = _Server(("127.0.0.1", 0), Handler)
         self.port = self._httpd.server_address[1]
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
