@@ -348,6 +348,10 @@ test('obfuscated shell commands (globs, POSIX backslashes, inline quotes) are de
     [call('glob', { pattern: 'public/*.txt' }), wsDir],
     [call('glob', { pattern: '*.txt' }), wsDir],
     [call('bash', { command: 'cat ./public/ok.txt', description: 'Read * files' }), wsDir],
+    [call('glob', { pattern: '**/*.ts' }), publicDir],
+    [call('grep', { pattern: 'TODO', glob: '**/*.js' }), publicDir],
+    [call('bash', { command: "rg TODO -g '**/*.ts'" }), publicDir],
+    [call('glob', { pattern: '**/*.ts' }), null],
   ]) {
     assert.equal(blockedFolderIn(exec, blocked, cwd), null, `must allow: ${JSON.stringify(exec.arguments)} @ ${cwd}`);
   }

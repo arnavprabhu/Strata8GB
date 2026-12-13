@@ -444,7 +444,8 @@ const addResolved = (out, cwd, candidate) => {
 const addGlobCandidate = (out, cwds, candidate) => {
   const s = candidate.trim();
   if (!s || s.length > 1024 || s.startsWith('-') || /[\0\r\n]/.test(s) || !HAS_GLOB.test(s)) return;
-  out.add(pathForm(s));
+  // A relative pattern means nothing without a base: kept raw, a leading "**" would match every blocked folder.
+  if (s.startsWith('/') || isWinPath(s)) out.add(pathForm(s));
   for (const base of cwds) {
     const full = resolveFrom(base, s);
     out.add(pathForm(full));
