@@ -50,9 +50,22 @@ Q4_LITE_CMAKE_DEFS: tuple[str, ...] = (
 
 #: Model quant targeted by the 8 GB NVIDIA tuning profile (docs/QWEN4_8GB.md).
 QWEN4_8GB_MODEL = "UD-IQ4_XS"
-#: The GGUF builds compiled locally WITHOUT --build: only the one the 8 GB profile was measured on.  Any other GGUF build
+#: Qwen3.6 family and quant compiled locally into engine/ WITHOUT --build on 8 GB NVIDIA cards.
+QWEN36_8GB_FAMILY = "qwen36"
+QWEN36_8GB_MODEL = "UD-Q4_K_XL"
+#: The Qwen4 GGUF builds compiled locally into engine-q4_lite/ WITHOUT --build.  Any other Qwen4 GGUF build
 #: is compiled only with --build; a .strata build never is (its program, strata-q4-lite, is not in this source).
 FORK_AUTO_BUILDS: tuple[str, ...] = (QWEN4_8GB_MODEL,)
+#: Non-shape families whose engine/ binary is compiled locally WITHOUT --build on 8 GB NVIDIA cards.
+FORK_ENGINE_AUTO_BUILDS: dict[str, tuple[str, ...]] = {
+    QWEN36_8GB_FAMILY: (QWEN36_8GB_MODEL,),
+}
+#: Run config key recording whether the model starts a locally compiled fork engine or an upstream prebuilt binary.
+ENGINE_ORIGIN_KEY = "engine_origin"
+ENGINE_ORIGIN_FORK_LOCAL = "fork_local"
+ENGINE_ORIGIN_UPSTREAM_PREBUILT = "upstream_prebuilt"
+#: Upstream repository whose signed release feed and binaries omit Strata8GB's 8 GB engine patches.
+UPSTREAM_REPO = "Niko1221/Strata"
 #: Discrete VRAM window (GiB) treated as an 8 GB class NVIDIA GPU (real cards report ~7.6-8.5 GiB).
 VRAM_8GB_MIN_GIB = 6.0
 VRAM_8GB_MAX_GIB = 9.5
@@ -201,6 +214,136 @@ def local_build_mode(a: Any, gpu: dict[str, Any] | None, *, build: str | None, p
     if build in FORK_AUTO_BUILDS and is_8gb_cuda_gpu(gpu, hip=hip, platform_name=platform_name):
         return "auto"
     return None
+
+
+def engine_local_build_mode(a: Any, gpu: dict[str, Any] | None, *, family: str | None, build: str | None,
+                            hip: bool = False, control: bool = False, platform_name: str | None = None) -> str | None:
+    """How setup gets the main `engine/` binary for a non-shape model (such as Qwen3.6 `UD-Q4_K_XL`):
+    "explicit" (`--build`), "auto" (compile locally because this family/build is in FORK_ENGINE_AUTO_BUILDS on an
+    8 GB NVIDIA card), or None (upstream ready-made engine).
+
+    Never compiles locally in the app's Control or with `--use-upstream-prebuilt`."""
+    if control or use_upstream_prebuilt_requested(a):
+        return None
+    if getattr(a, "build", False):
+        return "explicit"
+    fam = str(family or "").strip().lower()
+    if fam in FORK_ENGINE_AUTO_BUILDS and str(build or "").strip() in FORK_ENGINE_AUTO_BUILDS[fam]:
+        if is_8gb_cuda_gpu(gpu, hip=hip, platform_name=platform_name):
+            return "auto"
+    return None
+
+
+def engine_origin_for(exe: str | Path | None, meta: dict[str, Any] | None = None) -> str:
+    """Classify a run config's engine as `fork_local` (compiled locally from this checkout) or `upstream_prebuilt`."""
+    ref = str(exe or "").strip()
+    if ref.startswith("component:"):
+        return ENGINE_ORIGIN_UPSTREAM_PREBUILT
+    if isinstance(meta, dict):
+        src = str(meta.get("source") or "").strip().lower()
+        if src == "local":
+            return ENGINE_ORIGIN_FORK_LOCAL
+        if src == "prebuilt":
+            return ENGINE_ORIGIN_UPSTREAM_PREBUILT
+    return ENGINE_ORIGIN_UPSTREAM_PREBUILT
+
+
+def _setup_cmd(*, is_windows: bool | None = None) -> str:
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    return "START-HERE.bat" if win else "./setup.sh"
+
+
+def _update_cmd(*, is_windows: bool | None = None) -> str:
+    win = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    return "UPDATE.bat" if win else "./setup.sh --update"
+
+
+def missing_tools_fallback_prompt(missing: Iterable[str], *, engine_label: str = "Strata8GB engine",
+                                  is_windows: bool | None = None) -> tuple[str, list[str], str]:
+    """Warning, numbered choices, and prompt text when automatic local compilation lacks build tools."""
+    tools = ", ".join(str(m) for m in missing)
+    cmd = _setup_cmd(is_windows=is_windows)
+    header = (
+        f"the {engine_label} is compiled locally on an 8 GB NVIDIA card, but this PC lacks: {tools}. "
+        f"Continuing without compiling uses an unoptimized upstream {UPSTREAM_REPO} prebuilt binary without Strata8GB's 8 GB engine patches."
+    )
+    options = [
+        f"1) Install missing build tools and compile the {engine_label} now ({cmd} --build)",
+        "2) Exit now so you can install the missing tools manually",
+        "3) Continue with the unoptimized upstream prebuilt binary (--use-upstream-prebuilt)",
+    ]
+    return header, options, "Choose 1, 2, or 3"
+
+
+def missing_tools_noninteractive_error(missing: Iterable[str], *, engine_label: str = "Strata8GB engine",
+                                       is_windows: bool | None = None) -> tuple[str, str]:
+    """Error message and hint when automatic local compilation lacks build tools in non-interactive mode."""
+    tools = ", ".join(str(m) for m in missing)
+    cmd = _setup_cmd(is_windows=is_windows)
+    return (
+        f"cannot compile the {engine_label} locally because this PC lacks: {tools}",
+        f"Install the missing tools and run {cmd} again, pass --build to have setup install them and compile locally, "
+        f"or pass --use-upstream-prebuilt to explicitly continue with the unoptimized upstream {UPSTREAM_REPO} binary",
+    )
+
+
+def compile_failed_fallback_prompt(why: str, *, engine_label: str = "Strata8GB engine",
+                                   is_windows: bool | None = None) -> tuple[str, list[str], str]:
+    """Warning, numbered choices, and prompt text when an automatic local compile fails."""
+    cmd = _setup_cmd(is_windows=is_windows)
+    header = (
+        f"the {engine_label} could not be compiled automatically ({why}). "
+        f"Continuing uses an unoptimized upstream {UPSTREAM_REPO} prebuilt binary without Strata8GB's 8 GB engine patches."
+    )
+    options = [
+        f"1) Exit now to fix the compile error (run {cmd} --build to see full compiler output)",
+        "2) Continue with the unoptimized upstream prebuilt binary (--use-upstream-prebuilt)",
+    ]
+    return header, options, "Choose 1 or 2"
+
+
+def compile_failed_noninteractive_error(why: str, *, engine_label: str = "Strata8GB engine",
+                                        is_windows: bool | None = None) -> tuple[str, str]:
+    """Error message and hint when an automatic local compile fails in non-interactive mode."""
+    cmd = _setup_cmd(is_windows=is_windows)
+    return (
+        f"the {engine_label} could not be compiled automatically ({why})",
+        f"Fix the build error and run {cmd} again (or pass --build to see full compiler output), "
+        f"or pass --use-upstream-prebuilt to explicitly continue with the unoptimized upstream {UPSTREAM_REPO} binary",
+    )
+
+
+def is_fork_checkout(checkout: str | Path | None = None) -> bool:
+    """True when running from a Strata8GB source checkout (as opposed to an installed upstream Control package)."""
+    root = Path(checkout) if checkout is not None else Path(__file__).resolve().parents[2]
+    try:
+        return (root / "docs" / "QWEN4_8GB.md").is_file()
+    except OSError:
+        return False
+
+
+def upstream_feed_notice(source: str | None, *, checkout: str | Path | None = None,
+                         is_windows: bool | None = None) -> str | None:
+    """Notice when `strata update` / `strata update --check` reads upstream Niko1221/Strata's feed from a Strata8GB checkout."""
+    src = str(source or "").strip()
+    if UPSTREAM_REPO.lower() not in src.lower():
+        return None
+    if not is_fork_checkout(checkout):
+        return None
+    upd = _update_cmd(is_windows=is_windows)
+    return (
+        f"note: DEFAULT_FEED ({src}) serves upstream {UPSTREAM_REPO} binaries and omits Strata8GB's 8 GB engine patches. "
+        f"To update this Strata8GB checkout, run `{upd}`, or register a local build for `strata launch` with `strata components add-build <folder>`."
+    )
+
+
+def fork_source_build_note(*, is_windows: bool | None = None) -> str:
+    """Short note appended to wrong-make / missing-engine notices pointing to the Strata8GB source build path."""
+    cmd = _setup_cmd(is_windows=is_windows)
+    return (
+        f"For Strata8GB's 8 GB engine patches, build from source with `{cmd} --build` "
+        f"or register a local build with `strata components add-build <folder>` (see docs/FORK_INSTALL.md)."
+    )
 
 
 def missing_cuda_build_prereqs(*, which: Callable[[str], str | None] = shutil.which,

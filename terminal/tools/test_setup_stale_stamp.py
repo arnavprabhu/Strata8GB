@@ -65,7 +65,7 @@ class BuildEngineStamp(unittest.TestCase):
         patches = [mock.patch.object(setup, "ROOT", self.root),
                    mock.patch.object(setup, "source_hash", lambda parts: "newhash"),
                    mock.patch.object(setup, "source_version", lambda: "0.1.43"),
-                   mock.patch.object(setup, "install_build_tools", lambda gpu, yes: ("nvcc", None)),
+                   mock.patch.object(setup, "install_build_tools", lambda gpu, yes, **_: ("nvcc", None)),
                    mock.patch.object(setup, "toolkit_root_defs", lambda nvcc: []),
                    mock.patch.object(setup, "host_compiler_defs", lambda cuda: []),
                    mock.patch.object(setup, "engine_defs", lambda archs, tk=13: []),

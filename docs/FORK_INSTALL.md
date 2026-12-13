@@ -1,0 +1,105 @@
+# Install and Update Strata8GB (Fork Guide)
+
+Strata8GB publishes its 8 GB VRAM engine patches as source code in [arnavprabhu/Strata8GB](https://github.com/arnavprabhu/Strata8GB). It does not publish signed binary releases.
+
+> **Important:** The upstream desktop app installers (`Niko1221/Strata/releases`), one-line installers (`install.sh` / `install.ps1`), and `strata update` feed serve unoptimized upstream `Niko1221/Strata` binaries that **omit Strata8GB's 8 GB engine patches**. To get Strata8GB's optimizations, install and update from a source checkout using the steps below.
+
+---
+
+## First-time install (Linux & Windows)
+
+### Linux
+
+```bash
+git clone https://github.com/arnavprabhu/Strata8GB.git
+cd Strata8GB
+./setup.sh
+```
+
+To target an 8 GB model directly:
+
+```bash
+# Qwen4-35B-A3B UD-IQ4_XS (auto-compiles engine-q4_lite/ on 8 GB NVIDIA GPUs)
+./setup.sh --family qwen4-35b-a3b --model UD-IQ4_XS
+
+# Qwen3.6-35B-A3B UD-Q4_K_XL (auto-compiles engine/ on 8 GB NVIDIA GPUs)
+./setup.sh --family qwen36 --model UD-Q4_K_XL
+```
+
+### Windows
+
+```bat
+git clone https://github.com/arnavprabhu/Strata8GB.git
+cd Strata8GB
+START-HERE.bat
+```
+
+To target an 8 GB model directly from Command Prompt (in PowerShell, prefix with `.\`):
+
+```bat
+START-HERE.bat --family qwen4-35b-a3b --model UD-IQ4_XS
+START-HERE.bat --family qwen36 --model UD-Q4_K_XL
+```
+
+---
+
+## Automatic local builds, `--build`, and `--use-upstream-prebuilt`
+
+On an 8 GB class discrete NVIDIA CUDA GPU (6.0–9.5 GiB VRAM), source setup compiles the local fork engine automatically when `cmake`, a C++ compiler, and a compatible `nvcc` CUDA toolkit are already installed:
+
+- **Qwen4 `UD-IQ4_XS`** compiles into `terminal/engine-q4_lite/` and applies the 8 GB tuning profile ([docs/QWEN4_8GB.md](QWEN4_8GB.md)).
+- **Qwen3.6 `UD-Q4_K_XL`** compiles into `terminal/engine/` (or `terminal/engine-cuda12/` for CUDA 12 builds).
+- **`.strata` builds** (`Compact`, `Balanced`, `Ultra`) always use the signed upstream `strata-q4-lite` component because this source tree does not build `strata-q4-lite`.
+
+Setup records `engine_origin` (`"fork_local"` or `"upstream_prebuilt"`) in the generated `strata-<model>.json` run config so you can always see which engine a model starts.
+
+### When build tools are missing
+
+Setup never installs 8–10 GB of build tools automatically without your consent, and it never silently falls back to an unoptimized upstream binary:
+
+- **Interactive terminal:** Setup lists the exact missing tools (`cmake`, C++ compiler, or `nvcc` version) and asks you to choose:
+  1. Install missing build tools and compile locally (`--build`).
+  2. Exit so you can install the tools manually.
+  3. Continue with the unoptimized upstream prebuilt binary (`--use-upstream-prebuilt`).
+- **Non-interactive / `--yes`:** Setup stops with the list of missing tools. Pass `--build` to install build tools and compile locally, or pass `--use-upstream-prebuilt` to explicitly opt into the upstream prebuilt binary.
+
+`--build` and `--use-upstream-prebuilt` cannot be combined.
+
+---
+
+## Updating Strata8GB
+
+Stop any running model first, then pull fork commits and rebuild stale local engines:
+
+- **Linux:** `./setup.sh --update`
+- **Windows:** `UPDATE.bat`
+
+`--update` pulls from `arnavprabhu/Strata8GB` and automatically recompiles `engine-q4_lite/` (Qwen4) and `engine/` (Qwen3.6) whenever engine sources changed (or when `--build` is passed).
+
+> **Note about `strata update`:** Running `strata update` or `strata update --check` reads the upstream `Niko1221/Strata` signed release feed (`DEFAULT_FEED`), which does **not** include Strata8GB's engine patches. Use `./setup.sh --update` or `UPDATE.bat` to update a Strata8GB checkout.
+
+---
+
+## Using your local Strata8GB build with `strata launch`
+
+`strata launch` runs engines from Strata's component directory rather than your checkout folder. To use a locally compiled Strata8GB engine with `strata launch` (and the terminal monitor), register your build folder with `strata components add-build`:
+
+```bash
+# Register the main engine build (e.g. Qwen3.6 UD-Q4_K_XL)
+strata components add-build terminal/engine
+
+# Or register a custom/q4_lite build folder containing strata and BUILD.json
+strata components add-build terminal/engine-q4_lite
+```
+
+`strata components add-build` verifies that the binary runs on this machine (`strata --version`), copies it into your components folder as an unsigned local build, and sets it as the active engine.
+
+- Check active engines: `strata components engines`
+- Switch back to signed upstream engines: `strata components use newest`
+- Remove a local build (after switching away): `strata components remove <folder>`
+
+---
+
+## Reporting Strata8GB issues
+
+Please report bugs or regressions in Strata8GB at [arnavprabhu/Strata8GB/issues](https://github.com/arnavprabhu/Strata8GB/issues) (rather than upstream `Niko1221/Strata`). Include your `engine_origin` value from `strata-<model>.json` and your GPU/RAM specs.

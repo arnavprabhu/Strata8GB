@@ -41,7 +41,16 @@
 - **DFlash2 draft-head trim & mapped deferred-rows ring** (opt-in `STRATA_DF2_MAX_DRAFTS` and `STRATA_DF2_MAPPED_RING=1` in `dflash2.cpp`/`dflash2_draft_limit.hpp`) — trims unused draft rows on non-tree DFlash2 passes when set below `spec - 1`, and optionally replays a mapped pinned deferred-rows ring in batched runs.
 - **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
 
-See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
+### Install & Update Strata8GB (Required for 8 GB Optimizations)
+
+> **Note:** The upstream desktop app installers and one-line `install.sh` / `install.ps1` commands in the [Install](#install) section below download unoptimized `Niko1221/Strata` binaries and **omit Strata8GB's 8 GB engine patches**. Clone this fork and run its source setup scripts instead:
+
+- **Install (Linux):** `git clone https://github.com/arnavprabhu/Strata8GB.git && cd Strata8GB && ./setup.sh`
+- **Install (Windows):** `git clone https://github.com/arnavprabhu/Strata8GB.git && cd Strata8GB && START-HERE.bat`
+- **Update:** `./setup.sh --update` (Linux) or `UPDATE.bat` (Windows) — pulls from `arnavprabhu/Strata8GB` and rebuilds stale local fork engines.
+- **Fork guide & `strata launch`:** See **[docs/FORK_INSTALL.md](docs/FORK_INSTALL.md)** for Qwen4 `UD-IQ4_XS` & Qwen3.6 `UD-Q4_K_XL` auto-builds, `--build`, `--use-upstream-prebuilt`, and `strata components add-build`.
+- **Benchmarks & 8 GB tuning:** See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
+- **Report Strata8GB issues:** [arnavprabhu/Strata8GB/issues](https://github.com/arnavprabhu/Strata8GB/issues).
 
 ---
 

@@ -44,6 +44,14 @@ def default_feed() -> str:
     return DEFAULT_FEED.rsplit("/", 1)[0] + "/" + feedmod.feed_name()
 
 
+def _fork_feed_notice(source: str) -> str | None:
+    try:
+        from strata_control import fork_profile
+        return fork_profile.upstream_feed_notice(source)
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--feed", default=None, help=f"where the signed update feed is (URL or folder). Default: ${ENV_FEED}, the feed used last, or the project's")
     p.add_argument("--components-dir", default=None, help="the component folder (default: the per-user one, or STRATA_COMPONENTS_DIR)")
@@ -364,6 +372,10 @@ def run(a) -> int:
         trusted = signing.load_trusted_keys()
         ctx.trusted = trusted
         ctx.source = _feed_source(a, root)
+        if not machine:
+            fork_note = _fork_feed_notice(ctx.source)
+            if fork_note:
+                print(fork_note)
         if signing.extra_keys_in_effect() and not machine:
             print(f"note: trusting the extra keys in {os.environ.get(signing.ENV_EXTRA_KEYS)} (a test setup)", file=sys.stderr)
         if a.check:
