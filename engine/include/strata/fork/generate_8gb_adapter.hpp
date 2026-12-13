@@ -14,6 +14,7 @@
 #include "strata/core/dflash2_ple_prefetch.hpp"
 #include "strata/core/low_vram_rules.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/prefill/prefill.hpp"
