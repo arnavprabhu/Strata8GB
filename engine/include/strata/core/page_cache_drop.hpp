@@ -69,22 +69,30 @@ inline bool headroom_on_by_env() {
 }
 
 /// Enable arena page-cache drop on Linux when available host RAM cannot hold both the arena and the file cache
-/// (or is unknown / zero), or when unbuffered reads were requested, unless STRATA_NO_ARENA_CACHE_DROP is set.
-/// Returns whether enabled() is true afterward.
-inline bool enable_for_headroom(uint64_t avail_bytes, uint64_t arena_bytes, uint64_t read_bytes,
-                                bool unbuffered_requested) {
+/// (or is unknown / zero), unless STRATA_NO_ARENA_CACHE_DROP is set.  Returns whether enabled() is true afterward.
+inline bool enable_for_headroom(uint64_t avail_bytes, uint64_t arena_bytes, uint64_t read_bytes) {
 #if defined(__linux__)
     if (!off_by_env() &&
-        (unbuffered_requested || avail_bytes == 0 ||
-         !strata::platform::file_cache_keeps(avail_bytes, arena_bytes, read_bytes))) {
+        (avail_bytes == 0 || !strata::platform::file_cache_keeps(avail_bytes, arena_bytes, read_bytes))) {
         arena_cache_drop_flag().store(true, std::memory_order_relaxed);
     }
     return enabled();
 #else
-    (void) avail_bytes; (void) arena_bytes; (void) read_bytes; (void) unbuffered_requested;
+    (void) avail_bytes; (void) arena_bytes; (void) read_bytes;
     return false;
 #endif
 }
+
+/// The expert arena's start: enable_for_headroom only with the opt-in (STRATA_ARENA_CACHE_DROP_HEADROOM=1).  Without
+/// it the flag is left as the device class set it (STRATA_UNBUFFERED_LOAD does not touch it).  Returns enabled().
+inline bool arm_for_arena(uint64_t avail_bytes, uint64_t arena_bytes, uint64_t read_bytes) {
+    if (!headroom_on_by_env()) return enabled();
+    return enable_for_headroom(avail_bytes, arena_bytes, read_bytes);
+}
+
+/// Whether load_experts_gguf drops behind its reads: only with the opt-in (STRATA_ARENA_CACHE_DROP_HEADROOM=1) and
+/// enabled().  Off by default on every device class, so a GGUF load is unchanged unless asked for.
+inline bool gguf_drop_behind() { return headroom_on_by_env() && enabled(); }
 
 /// Bytes the engine has asked the kernel to drop behind its reads so far (drop_range's successful calls).
 inline std::atomic<uint64_t>& advised_bytes() {

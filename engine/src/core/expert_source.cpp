@@ -6720,15 +6720,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         files.push_back(path);
     }
 #if defined(__linux__)
-    if (headroom_drop)
-        strata::core::page_cache_drop::enable_for_headroom(host_avail, arena_bytes + (uint64_t) blob, want, false);
+    if (headroom_drop) strata::core::page_cache_drop::arm_for_arena(host_avail, arena_bytes + (uint64_t) blob, want);
 #endif
     std::string why;
     const bool unbuffered = experts_unbuffered(files, want + (uint64_t) blob, why);
-#if defined(__linux__)
-    if (unbuffered)
-        strata::core::page_cache_drop::enable_for_headroom(host_avail, arena_bytes + (uint64_t) blob, want, true);
-#endif
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
     // A shared arena (--shared-expert-arena, the replicas): ONE engine reads the experts into it, the others wait and skip the
@@ -6779,28 +6774,23 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         });
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
-    const bool drop_behind = strata::core::page_cache_drop::enabled();
     if (arena_skip) {
         st.ok = true;
         st.bytes = want;
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr, drop_behind);
+        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
+                               /*drop_behind=*/strata::core::page_cache_drop::gguf_drop_behind());   // opt-in only
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
             st = load_experts_ranges(path, a->data(), loff, lbytes, threads, /*chunk=*/8u << 20, rp, padded_ ? &pad_ : nullptr,
-                                     drop_behind);
+                                     /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
     }
     if (reg.joinable()) reg.join();
-#if defined(__linux__)
-    std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n",
-                 drop_behind ? "through the file cache with drop-behind" : "through the file cache", why.c_str());
-#else
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
                  why.c_str());
-#endif
     if (!st.ok) {
         if (arena_leader) arena_state->store(0, std::memory_order_release);   // (somebody else may try)
         delete a;
