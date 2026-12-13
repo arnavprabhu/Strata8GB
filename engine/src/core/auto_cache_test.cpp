@@ -248,6 +248,81 @@ int main() {
         check(z.chunk == 512 && z.own_mib == own512 && z.floor_mib == 96, "0-slot: own + 96 MiB admits 512 tokens (no late, draft head or verifier)");
         check(op::select_zero_slot_fallback((own512 + 96) * MiB - 1, owned).chunk < 512, "0-slot: a byte less steps down");
     }
+    {
+        // ---- sized-cache budget helpers (per-layer and profiled open_sized) ----
+        // 1. Automatic per-layer sizing on a heterogeneous pack: reserves vram_reserve_mib + pipe_first + post_cache_extra_b,
+        //    and returns free_room directly instead of multiplying avg-sized `asked` by max_blob.
+        const int64_t avg_blob = 1600ll * 1024;
+        const int64_t max_blob = 3200ll * 1024;
+        const int64_t pipe_first = 128 * MiB;
+        const int64_t mtp_bind = 184 * MiB;
+        const int64_t prefill_mib = 150;
+        const int64_t free_b = 4096 * MiB;
+        AutoCacheBudget b = make_auto_cache_budget(700, prefill_mib, mtp_bind, pipe_first,
+                                                   wddm_late_alloc_mib(false, false, kLateAllocMib));
+        const AutoCacheSlots s = plan_initial_slots(b, free_b, avg_blob, 64, 0);
+        check(s.late_priced && b.post_cache_extra_b == (prefill_mib + 184 + 256) * MiB,
+              "sized-cache Linux auto: post_cache_extra_b includes prefill + draft head + 256 MiB late");
+        const uint64_t expected_keep = (uint64_t) ((700 + prefill_mib + 184 + 256) * MiB + pipe_first);
+        const uint64_t expected_room = (uint64_t) free_b - expected_keep;
+        check(sized_cache_keep_free_bytes(700, pipe_first, b.post_cache_extra_b, true) == expected_keep,
+              "sized-cache auto: keep_free includes reserve, pipe_first, and post_cache_extra_b");
+        check(sized_cache_free_room_bytes((uint64_t) free_b, 700, pipe_first, b.post_cache_extra_b, true) == expected_room,
+              "sized-cache auto: free_room subtracts full keep_free");
+        // Heterogeneous asked * max_blob is ~2x free_room; auto_cache cap must stay at free_room (and also ignore an artificially tiny budget).
+        const uint64_t inflated_budget = (uint64_t) s.slots * (uint64_t) max_blob;
+        check(inflated_budget > expected_room, "heterogeneous asked * max_blob exceeds free_room");
+        check(sized_cache_cap_bytes((uint64_t) free_b, inflated_budget, 700, pipe_first, b.post_cache_extra_b, true) == expected_room,
+              "sized-cache auto: cap equals free_room when asked * max_blob exceeds room");
+        check(sized_cache_cap_bytes((uint64_t) free_b, 128 * (uint64_t) MiB, 700, pipe_first, b.post_cache_extra_b, true) == expected_room,
+              "sized-cache auto: cap returns free_room directly regardless of budget_b");
+        // The per-layer switch (generate.cpp) tests the reserve only; the sizing above keeps the rest free.
+        check(sized_cache_free_room_bytes((uint64_t) free_b, 700, 0, 0, false) == (uint64_t) (free_b - 700 * MiB),
+              "per-layer switch: reserve-only room");
+
+        // 2. Explicit --expert-cache N with pipe_first: reserves reserve + pipe_first, ignores post_cache_extra_b, caps at min(budget, free_room).
+        const uint64_t manual_keep = (uint64_t) (700 * MiB + pipe_first);
+        const uint64_t manual_room = (uint64_t) free_b - manual_keep;
+        check(sized_cache_keep_free_bytes(700, pipe_first, b.post_cache_extra_b, false) == manual_keep,
+              "sized-cache explicit: keep_free reserves vram_reserve_mib + pipe_first, ignores post_cache_extra_b");
+        check(sized_cache_free_room_bytes((uint64_t) free_b, 700, pipe_first, b.post_cache_extra_b, false) == manual_room,
+              "sized-cache explicit: free_room protects pipe_first");
+        check(sized_cache_cap_bytes((uint64_t) free_b, manual_room - 10 * (uint64_t) MiB, 700, pipe_first, b.post_cache_extra_b, false) ==
+                  manual_room - 10 * (uint64_t) MiB,
+              "sized-cache explicit: cap respects smaller explicit budget");
+        check(sized_cache_cap_bytes((uint64_t) free_b, manual_room + 500 * (uint64_t) MiB, 700, pipe_first, b.post_cache_extra_b, false) ==
+                  manual_room,
+              "sized-cache explicit: cap clamps larger explicit budget to free_room (protecting pipe_first)");
+
+        // 3. WDDM late allocations (192 MiB): recorded in post_cache_extra_b and protected by sized-cache helpers.
+        AutoCacheBudget wb = make_auto_cache_budget(640, 0, 184 * MiB, 64 * MiB,
+                                                    wddm_late_alloc_mib(true, false, kLateAllocMib));
+        const AutoCacheSlots ws = plan_initial_slots(wb, 3000 * MiB, avg_blob, 64, 0);
+        check(ws.late_priced && wb.post_cache_late_b == 192 * MiB && wb.post_cache_extra_b == (184 + 192) * MiB,
+              "sized-cache WDDM: 192 MiB late allocation recorded in post_cache_extra_b");
+        const uint64_t wddm_keep = (uint64_t) ((640 + 64 + 184 + 192) * MiB);
+        check(sized_cache_keep_free_bytes(640, 64 * MiB, wb.post_cache_extra_b, true) == wddm_keep,
+              "sized-cache WDDM: keep_free includes 640 reserve + 64 pipe_first + 184 mtp + 192 late");
+        check(sized_cache_cap_bytes((uint64_t) (3000 * MiB), 0, 640, 64 * MiB, wb.post_cache_extra_b, true) ==
+                  (uint64_t) (3000 * MiB) - wddm_keep,
+              "sized-cache WDDM: auto cap leaves full WDDM reserve and late allocation");
+
+        // 4. Zero-room underflow clamping and non-positive guards.
+        check(sized_cache_free_room_bytes(0, 700, pipe_first, b.post_cache_extra_b, true) == 0,
+              "sized-cache underflow: free_b == 0 clamps free_room to 0");
+        check(sized_cache_free_room_bytes(expected_keep - 1, 700, pipe_first, b.post_cache_extra_b, true) == 0,
+              "sized-cache underflow: free_b < keep_free clamps free_room to 0");
+        check(sized_cache_free_room_bytes(expected_keep, 700, pipe_first, b.post_cache_extra_b, true) == 0,
+              "sized-cache underflow: free_b == keep_free gives 0");
+        check(sized_cache_free_room_bytes(expected_keep + 1, 700, pipe_first, b.post_cache_extra_b, true) == 1,
+              "sized-cache boundary: free_b == keep_free + 1 gives 1");
+        check(sized_cache_cap_bytes(expected_keep - 1, 1024 * (uint64_t) MiB, 700, pipe_first, b.post_cache_extra_b, true) == 0,
+              "sized-cache underflow: auto cap clamps to 0");
+        check(sized_cache_cap_bytes(manual_keep - 1, 1024 * (uint64_t) MiB, 700, pipe_first, b.post_cache_extra_b, false) == 0,
+              "sized-cache underflow: explicit cap clamps to 0");
+        check(sized_cache_keep_free_bytes(-10, -5, -1, true) == 0,
+              "sized-cache guards: negative inputs clamp to 0 keep_free");
+    }
 
     // ---- parity grid against main ----
     where = "grid";

@@ -76,8 +76,8 @@ def _files(rel_paths, exts=None):
             yield base
             continue
         for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in ("node_modules", "__pycache__", ".git")]
-            for fn in filenames:
+            dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", "__pycache__", ".git"))
+            for fn in sorted(filenames):
                 if exts and not fn.endswith(exts):
                     continue
                 yield Path(dirpath) / fn
@@ -681,6 +681,40 @@ def settings_page_problems(entries, page_path: Path | None = None) -> list[str]:
     return []
 
 
+def fork_register_problems(fork_path: Path | None = None, *, engine_reads=None, doc_mentions=None) -> list[str]:
+    """Verify terminal/data/settings-register-fork.json reads and doc_mentions name the same files as a fresh --no-git scan,
+    and fail if any non-retired fork setting has empty doc_mentions. Upstream settings-register.json is untouched.
+
+    Line numbers are compared by file only: an edit that moves a line in README.md or dflash2.cpp must not fail the docs
+    check. A read or a mention that moves to another file (or disappears) still does."""
+    ov_path = FORK_REGISTER if fork_path is None else fork_path
+    if not ov_path.exists():
+        return []
+    entries = _load_json(ov_path).get("settings", [])
+    if not entries:
+        return []
+    label = _rel(ov_path) if ov_path.is_relative_to(ROOT) else str(ov_path)
+    reads_map = engine_reads if engine_reads is not None else scan_engine()[0]
+    names = {e["name"] for e in entries}
+    docs_map = doc_mentions if doc_mentions is not None else scan_docs(names)
+    problems = []
+    for e in entries:
+        name = e["name"]
+        if e.get("status") == "retired":
+            continue
+        expected_reads = sorted({(s["file"], s["backend"], s["fn"]) for s in reads_map.get(name, [])})
+        actual_reads = sorted({(s.get("file"), s.get("backend"), s.get("fn")) for s in (e.get("reads") or [])})
+        if actual_reads != expected_reads:
+            problems.append(f"{name}: stale reads in {label} (run: python tools/settings_register.py --fork --no-git)")
+        expected_docs = sorted({m.rsplit(":", 1)[0] for m in docs_map.get(name, [])})
+        actual_docs = sorted({m.rsplit(":", 1)[0] for m in (e.get("doc_mentions") or [])})
+        if not actual_docs:
+            problems.append(f"{name}: non-retired fork setting has empty doc_mentions in {label}")
+        if actual_docs != expected_docs:
+            problems.append(f"{name}: stale doc_mentions in {label} (run: python tools/settings_register.py --fork --no-git)")
+    return problems
+
+
 def build(with_git=True):
     reads, esets = scan_engine()
     names = set(reads)
@@ -817,10 +851,13 @@ def main(argv=None):
         bad_keys = register_key_problems()
         for line in bad_keys:
             print("register:", line)
+        bad_fork = fork_register_problems()
+        for line in bad_fork:
+            print("fork register:", line)
         bad_page = settings_page_problems(entries)
         for line in bad_page:
             print("docs:", line)
-        return 1 if (missing or extra or bad or bad_keys or bad_page) else 0
+        return 1 if (missing or extra or bad or bad_keys or bad_fork or bad_page) else 0
     if a.docs:
         entries = load_register_entries()
         (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")

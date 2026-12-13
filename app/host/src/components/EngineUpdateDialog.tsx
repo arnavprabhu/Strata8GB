@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { Bar, Btn, Dialog } from './ui';
-import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { nativeAction, selectNativeStructural, useNative, type NativeJob } from '../lib/native';
 
 /** "A", "A and B", "A, B and C" in the language of the app. */
 const listOf = (names: string[]) => {
@@ -18,7 +18,7 @@ const listOf = (names: string[]) => {
  * The dialog follows the host's state, so it also shows the offer when the update finished while Settings was closed.
  */
 export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const native = useNative();
+  const native = useNative(selectNativeStructural);
   const [jobId, setJobId] = useState('');
   const [restartId, setRestartId] = useState('');
   const [error, setError] = useState('');

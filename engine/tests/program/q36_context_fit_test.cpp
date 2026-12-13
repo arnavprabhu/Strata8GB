@@ -94,6 +94,51 @@ int main() {
         check(!one_session_fit(rtx3060ti((size_t) f.fit, true)).refuse, "3060 Ti: the size it names is not refused");
         check(!one_session_fit(rtx3060ti(7168, true)).refuse, "3060 Ti 7168: not refused (starts as before)");
     }
+    // split-K partial buffers tracked in one_session_fit() for both resident and host-streamed KV modes
+    {
+        using strata::qwen35::kKvChunkCells;
+        using strata::qwen35::OneSessionInput;
+        using strata::qwen35::splitk_attn_partial_bytes;
+        const size_t sk_chunk_32 = (size_t) splitk_attn_partial_bytes(kKvChunkCells, 32, 256);   // 258 KiB / chunk
+
+        // Resident KV mode: split-K partials count as pending VRAM and reduce the largest fitting context.
+        OneSessionInput res_no_sk = rtx5070(65536);
+        OneSessionInput res_with_sk = res_no_sk;
+        res_with_sk.splitk_chunk_bytes = sk_chunk_32;
+        const auto f_no_sk = one_session_fit(res_no_sk);
+        const auto f_with_sk = one_session_fit(res_with_sk);
+        check(f_with_sk.refuse, "resident 64K with split-K partials is refused");
+        check(f_with_sk.x_gib > f_no_sk.x_gib, "resident x_gib includes pending split-K partials");
+        check(f_with_sk.y_gib == f_no_sk.y_gib, "resident y_gib does not add pending split-K partials to fr0");
+        check(f_with_sk.fit >= 1024 && f_with_sk.fit < f_no_sk.fit && f_with_sk.fit % 1024 == 0,
+              "resident fit shrinks in 1024-token steps when split-K partials are accounted for");
+        OneSessionInput res_at_fit = rtx5070((size_t) f_with_sk.fit);
+        res_at_fit.splitk_chunk_bytes = sk_chunk_32;
+        check(!one_session_fit(res_at_fit).refuse, "resident mode: the size it names with split-K is not refused");
+
+        // Host-streamed KV mode (--kv-resident): kv_tok == 0 and shared_tok == 0, fixed VRAM KV + GDN state in `state`,
+        // while split-K partials still scale with full ctx.
+        const size_t fixed_stream_state = 140 * MiB + STATE;   // ~16K resident k8v4 ring + GDN state
+        const size_t outputs = 512 * 8 * 2048 * 4 + 512 * 8 * 4;
+        const size_t staging = 1127 * MiB;
+        const size_t floor = staging + outputs;
+        // Give enough free VRAM for floor + fixed_stream_state + 128 MiB of split-K partials (~131K ctx for n_head=32),
+        // which is NOT enough for 256K (258 MiB of split-K partials).
+        const size_t fr0_stream = floor + fixed_stream_state + 128 * MiB;
+        auto make_stream = [&](size_t ctx) {
+            return OneSessionInput{ctx, 0, 0, fixed_stream_state, fr0_stream, (size_t) (19.0 * GiB), 0, 0,
+                                   staging, outputs, 0, sk_chunk_32};
+        };
+        const auto fs_256k = one_session_fit(make_stream(262144));
+        check(fs_256k.refuse, "host-streamed 256K is refused when split-K partials exceed remaining VRAM");
+        check(fs_256k.x_gib > fs_256k.y_gib, "host-streamed x_gib > y_gib on refusal");
+        check(fs_256k.fit >= 1024 && fs_256k.fit < 262144 && fs_256k.fit % 1024 == 0,
+              "host-streamed fit is a valid 1024-token multiple below 256K");
+        check(!one_session_fit(make_stream((size_t) fs_256k.fit)).refuse,
+              "host-streamed mode: the size it names is not refused");
+        check(!one_session_fit(make_stream(65536)).refuse,
+              "host-streamed 64K (64.5 MiB split-K) fits within 128 MiB headroom");
+    }
     if (fails) return 1;
     std::printf("q36_context_fit_test: ok\n");
     return 0;

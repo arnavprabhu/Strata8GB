@@ -207,3 +207,22 @@ test('shell quote escapes fail closed in maskQuotes, isReadOnlyShell, manualDeci
     assert.equal(manualDecision({ name: 'pwsh', arguments: { command: safe } }), null, `pwsh manualDecision must allow: ${safe}`);
   }
 });
+
+test('unquoted POSIX backslash escapes fail closed in isReadOnlyShell and manualDecision', () => {
+  for (const escaped of [
+    'cat /tmp/sec\\ret/canary.txt',
+    'cat a\\ b.txt',
+    'ls \\src',
+    'head -n 5 ./sec\\ret/file.txt',
+  ]) {
+    assert.equal(isReadOnlyShell(escaped, 'bash'), false, `bash must ask: ${escaped}`);
+    assert.equal(manualDecision({ name: 'bash', arguments: { command: escaped } })?.kind, 'ask', `bash manualDecision must ask: ${escaped}`);
+    if (process.platform !== 'win32') {
+      assert.equal(isReadOnlyShell(escaped), false, `unspecified shell on POSIX must ask: ${escaped}`);
+    }
+  }
+
+  // PowerShell uses backslash as a path separator, not an escape character.
+  assert.equal(isReadOnlyShell('Get-Content C:\\Users\\ana\\notes.txt', 'pwsh'), true);
+  assert.equal(manualDecision({ name: 'pwsh', arguments: { command: 'Get-Content C:\\Users\\ana\\notes.txt' } }), null);
+});

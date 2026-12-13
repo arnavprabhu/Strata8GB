@@ -268,6 +268,8 @@ public:
     /// over the tokens' top k, and each reads its static slices of those blobs.  The next batch of any kind stops it.
     /// Ignored on NUMA-split or single-worker pools (`numa_slices() != 0 || workers() <= 1`).
     void prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row);
+    /// Abort any in-flight prefetch and block until every worker has exited it and re-parked. No-op when idle.
+    void drain_prefetch();
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;

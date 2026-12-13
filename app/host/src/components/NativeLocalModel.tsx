@@ -5,7 +5,7 @@ import { Btn, ErrorNotice, Icon } from './ui';
 import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
 import { parseLocation } from '../lib/router';
-import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { nativeAction, selectNativeStructural, useNative, type NativeJob } from '../lib/native';
 import { nativeCatalogModels, catalogVersionLabel } from '../lib/native-catalog';
 import { sizeGb } from '../lib/format';
 import { NativeProgress } from './NativeModels';
@@ -37,7 +37,7 @@ export function problem(issues: string[]): { message: string; next: string } {
 /** "Use local model files": choose the folder of a model you already have, or one .strata or .gguf file, Strata checks it, and prepares and loads it without copying
  *  or downloading the model files. The same page layout and cards as the optimized models page. */
 export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => void; initialPath?: string }) {
-    const native = useNative(), ime = useImeKeys();
+    const native = useNative(selectNativeStructural), ime = useImeKeys();
     const [typed, setTyped] = useState(''), [checked, setChecked] = useState<Preview | null>(null), [pending, setPending] = useState(false), [error, setError] = useState(''), [jobId, setJobId] = useState('');
     const job = native?.jobs.find(j => j.id === jobId);
     const active = native?.jobs.find(j => j.state === 'running');
@@ -120,7 +120,7 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
 
 /** "Use model files I have" (the picker: Control scans by content) and, from it, "Use as my own build" for files Strata has no published build of (the page above). */
 export function NativeLocalModel({ onBack }: { onBack: () => void }) {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [custom, setCustom] = useState<string | null>(null);
     if (custom !== null)
         return <CustomLocalModel onBack={() => setCustom(null)} initialPath={custom}/>;

@@ -106,6 +106,80 @@ class SettingsRegister(unittest.TestCase):
             self.assertEqual(len(problems), 1)
             self.assertIn("out of date", problems[0])
 
+    def test_fork_register_freshness_and_doc_mentions(self):
+        self.assertEqual(sr.fork_register_problems(), [])
+        base_reads = {
+            "STRATA_DEMO_FORK": [{"file": "engine/src/core/dflash2.cpp", "line": 901, "backend": "cuda-hip", "fn": "getenv"}],
+        }
+        base_docs = {
+            "STRATA_DEMO_FORK": ["docs/QWEN4_8GB.md:60"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            fork_path = Path(tmp) / "settings-register-fork.json"
+            # 1. Fresh and documented -> ok
+            fork_path.write_text(json.dumps({
+                "version": 1,
+                "settings": [{
+                    "name": "STRATA_DEMO_FORK",
+                    "status": "opt-in",
+                    "reads": base_reads["STRATA_DEMO_FORK"],
+                    "doc_mentions": base_docs["STRATA_DEMO_FORK"],
+                }],
+            }), encoding="utf-8")
+            self.assertEqual(sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs), [])
+
+            # 2. Only the line numbers moved (an unrelated edit above them) -> ok
+            fork_path.write_text(json.dumps({
+                "version": 1,
+                "settings": [{
+                    "name": "STRATA_DEMO_FORK",
+                    "status": "opt-in",
+                    "reads": [{"file": "engine/src/core/dflash2.cpp", "line": 866, "backend": "cuda-hip", "fn": "getenv"}],
+                    "doc_mentions": ["docs/QWEN4_8GB.md:124"],
+                }],
+            }), encoding="utf-8")
+            self.assertEqual(sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs), [])
+
+            # 3. A read moved to another file, a mention to another doc -> caught
+            fork_path.write_text(json.dumps({
+                "version": 1,
+                "settings": [{
+                    "name": "STRATA_DEMO_FORK",
+                    "status": "opt-in",
+                    "reads": [{"file": "engine/src/core/mtp.cpp", "line": 901, "backend": "cuda-hip", "fn": "getenv"}],
+                    "doc_mentions": ["docs/DETAILS.md:60"],
+                }],
+            }), encoding="utf-8")
+            problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs)
+            self.assertTrue(any("stale reads" in p for p in problems), problems)
+            self.assertTrue(any("stale doc_mentions" in p for p in problems), problems)
+
+            # 4. Empty doc_mentions on non-retired fork setting -> caught
+            fork_path.write_text(json.dumps({
+                "version": 1,
+                "settings": [{
+                    "name": "STRATA_DEMO_FORK",
+                    "status": "opt-in",
+                    "reads": base_reads["STRATA_DEMO_FORK"],
+                    "doc_mentions": [],
+                }],
+            }), encoding="utf-8")
+            problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions={"STRATA_DEMO_FORK": []})
+            self.assertTrue(any("empty doc_mentions" in p for p in problems), problems)
+
+            # 5. Retired fork setting may have empty doc_mentions
+            fork_path.write_text(json.dumps({
+                "version": 1,
+                "settings": [{
+                    "name": "STRATA_DEMO_RETIRED",
+                    "status": "retired",
+                    "retired_in": "0.2.29",
+                    "reads": [],
+                    "doc_mentions": [],
+                }],
+            }), encoding="utf-8")
+            self.assertEqual(sr.fork_register_problems(fork_path, engine_reads={}, doc_mentions={}), [])
+
 
 class LaunchSettings(unittest.TestCase):
     """The hand-kept launch_settings of a model family (Ling-3.2-Air): every flag and Python-side variable the family adds is in the register, and each is still defined where it says."""

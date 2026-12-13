@@ -174,11 +174,19 @@ function FocusBar() {
     // The hints are chords, not decorations: on Windows the modifier is Ctrl and
     // Alt is spelled out, because ⌘ and ⌥ are not on that keyboard.
     const mac = MOD === '⌘';
-    const native = useNative(), nativeCurrent = native?.instances.find(i => i.id === native.defaultId);
+    const focusKey = useNative(n => {
+        const cur = n?.instances.find(i => i.id === n.defaultId);
+        if (!cur) return '';
+        const p = cur.status === 'ready' ? cur.phase : cur.status;
+        const tps = p === 'generating' ? (cur.metrics?.live?.tok_s ?? 0).toFixed(1) : '';
+        return `${cur.id}|${cur.label}|${cur.status}|${p}|${tps}`;
+    });
+    const [focusId, focusLabel, focusStatus, focusPhase, focusTps] = focusKey ? focusKey.split('|') : ['', '', '', '', ''];
+    const nativeCurrent = focusId ? { id: focusId, label: focusLabel, status: focusStatus, phase: focusPhase, tok_s: Number(focusTps) || 0 } : undefined;
     const library = useStore((s) => s.library);
     const monitor = useStore((s) => s.monitor);
     const model = library?.variants.find((v) => v.id === library.loaded) ?? null;
-    const phase = nativeCurrent ? (nativeCurrent.status === 'ready' ? nativeCurrent.phase : nativeCurrent.status) : monitor?.phase ?? 'idle';
+    const phase = nativeCurrent ? nativeCurrent.phase : monitor?.phase ?? 'idle';
     const state = ['error', 'unavailable'].includes(phase) ? 'idle' : phase === 'generating' || phase === 'reading' || phase === 'thinking' ? 'busy' : model || nativeCurrent ? 'ready' : 'idle';
     return (<div className="focusbar" data-state={state}>
       <span className="focusbar__dot"/>
@@ -189,7 +197,7 @@ function FocusBar() {
         {tr(phase === 'reading'
             ? 'reading prompt'
             : phase === 'generating'
-                ? `generating · ${(nativeCurrent ? nativeCurrent.metrics?.live?.tok_s ?? 0 : monitor?.outputTps ?? 0).toFixed(1)} tok/s`
+                ? `generating · ${(nativeCurrent ? nativeCurrent.tok_s : monitor?.outputTps ?? 0).toFixed(1)} tok/s`
                 : phase === 'thinking'
                     ? 'thinking'
                     : phase === 'error' ? 'engine error' : phase === 'unavailable' ? 'status unavailable' : phase === 'loading' ? 'loading' : model || nativeCurrent ? 'ready' : 'no model loaded')}

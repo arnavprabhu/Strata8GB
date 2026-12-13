@@ -1,7 +1,7 @@
 import '../styles/engine-tab.css';
 import { useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
-import { useNative } from '../lib/native';
+import { selectNativeStructural, useNative } from '../lib/native';
 import { changeInstalledEngine, engineGroupTitle, engineMake, engineSize, modelsNeedingNewer, useEngineList, type InstalledEngine } from '../lib/engines';
 import { ApiError } from '../lib/client';
 import { Btn, Dialog, ErrorNotice, Icon } from './ui';
@@ -22,7 +22,7 @@ function unfitWords(engine: InstalledEngine): string {
 
 /** Settings > Engine: the engines installed on this computer. Switch to any of them (the newest too) or delete one. Updating is in About. */
 export function SettingsEngine() {
-  const native = useNative();
+  const native = useNative(selectNativeStructural);
   const { list, failed, reload } = useEngineList();
   const [use, setUse] = useState<InstalledEngine | null>(null);
   const [del, setDel] = useState<InstalledEngine | null>(null);

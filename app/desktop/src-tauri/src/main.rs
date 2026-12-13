@@ -249,7 +249,7 @@ fn contain_app() -> bool {
 }
 
 /// Lock a mutex, recovering its inner value if a prior panic poisoned it so shutdown and logging never abort.
-fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
+pub(crate) fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
     mutex.lock().unwrap_or_else(|e| {
         if let Some(log) = desktoplog::run_log() {
             log.line("shell", &format!("recovered poisoned {name} lock"));

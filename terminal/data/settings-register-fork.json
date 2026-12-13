@@ -42,7 +42,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 866,
+     "line": 901,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55,7 +55,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:60",
+    "README.md:41"
+   ],
    "first_commit": "5eb6212f7b",
    "first_date": "2026-12-11",
    "since": null,
@@ -91,7 +94,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1339",
     "docs/QWEN4_8GB.md:56",
-    "docs/QWEN4_8GB.md:124",
+    "docs/QWEN4_8GB.md:168",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
@@ -126,7 +129,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:62",
+    "README.md:40"
+   ],
    "first_commit": "c376c45c04",
    "first_date": "2026-12-12",
    "since": null,
@@ -152,15 +158,50 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 278
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 278
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 306
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 323
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 323
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 356
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 367
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 367
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1338"
+    "docs/DETAILS.md:1338",
+    "docs/QWEN4_8GB.md:58",
+    "README.md:39"
    ],
    "first_commit": "4d447e1e77",
    "first_date": "2026-12-12",

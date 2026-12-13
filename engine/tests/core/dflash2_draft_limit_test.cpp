@@ -89,5 +89,51 @@ int main() {
         }
     }
 
+    // Batched DFlash2 snapping must stay bounded by min(max_extra, eff_draft) for eff_draft 1..7,
+    // both with snapping on and off, and never snap 0 upward.
+    {
+        using strata::core::dflash2_batch_snap_extra;
+
+        for (int eff = 1; eff <= kDrafts; ++eff) {
+            // extra == 0 never snaps upward regardless of eff_draft or max_extra.
+            if (dflash2_batch_snap_extra(0, kDrafts, eff, true) != 0 ||
+                dflash2_batch_snap_extra(0, kDrafts, eff, false) != 0 ||
+                dflash2_batch_snap_extra(0, eff, eff, true) != 0 ||
+                dflash2_batch_snap_extra(0, 0, eff, true) != 0) {
+                return 12;
+            }
+
+            for (int max_extra = 0; max_extra <= kDrafts; ++max_extra) {
+                const int cap = max_extra < eff ? max_extra : eff;
+                for (int extra = 0; extra <= kDrafts; ++extra) {
+                    // Snapping on: positive extras ceil-snap to {3, 7}, clamped to min(max_extra, eff).
+                    const int expected_on = (extra <= 0 || cap <= 0)
+                        ? 0
+                        : ((extra <= 3 ? 3 : 7) < cap ? (extra <= 3 ? 3 : 7) : cap);
+                    if (dflash2_batch_snap_extra(extra, max_extra, eff, true) != expected_on) {
+                        return 13;
+                    }
+
+                    // Snapping off: extra is clamped to min(max_extra, eff).
+                    const int expected_off = (extra <= 0 || cap <= 0)
+                        ? 0
+                        : (extra < cap ? extra : cap);
+                    if (dflash2_batch_snap_extra(extra, max_extra, eff, false) != expected_off) {
+                        return 14;
+                    }
+                }
+            }
+        }
+
+        // Non-positive bounds or negative extras clamp cleanly to 0.
+        if (dflash2_batch_snap_extra(-1, kDrafts, kDrafts, true) != 0 ||
+            dflash2_batch_snap_extra(3, 0, 5, true) != 0 ||
+            dflash2_batch_snap_extra(3, 5, 0, true) != 0 ||
+            dflash2_batch_snap_extra(3, 5, -2, true) != 0 ||
+            dflash2_batch_snap_extra(3, -1, 5, false) != 0) {
+            return 15;
+        }
+    }
+
     return 0;
 }
