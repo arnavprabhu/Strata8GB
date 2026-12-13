@@ -2395,7 +2395,7 @@ struct Engine {
         size_t n_attn_init = m->has_mtp ? 1 : 0;
         for (const Layer& L : m->layers) if (L.attn) ++n_attn_init;
         const strata::qwen35::KvResidentPlan kvp = strata::qwen35::plan_kv_resident(
-            ctx, kv_resident, (size_t) g.n_head_kv, (size_t) g.head_dim, n_attn_init, kv_mode);
+            ctx, kv_resident, (size_t) g.n_head_kv, (size_t) g.head_dim, n_attn_init, kv_mode, (size_t) g.n_head);
         kv_stream_on = kvp.stream_on;
         kv_vram_cells = kvp.vram_cells;
         kv_tile_cells = kvp.tile_cells;
@@ -2543,11 +2543,6 @@ struct Engine {
         amv = dalloc((size_t) kArgBlocks * kVerify);
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
         host_alloc_required((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault, "hpin");
-        n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
-        pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
-        pm = dalloc((size_t) att_rows * n_chunk);
-        pl = dalloc((size_t) att_rows * n_chunk);
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -2583,15 +2578,18 @@ struct Engine {
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
                              kv_stream_on ? (" (" + std::to_string(kv_vram_cells) + " resident)").c_str() : "",
                              (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
-            if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
+            if (n_sess > 1 && per * (size_t) n_sess + (size_t) kvp.splitk_partial_bytes + ((size_t) 1 << 30) > fr0) {
                 std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
                              "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
                 std::exit(1);
             }
-            if (n_sess == 1 && !kv_stream_on) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
-                const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
-                const size_t kv_tok = kv_tok_1;
+            if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
+                const size_t shared_tok = kv_stream_on ? 0 : (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
+                const size_t kv_tok = kv_stream_on ? 0 : kv_tok_1;
+                const size_t fixed_state = per - kv_tok * (size_t) ctx;
+                const size_t splitk_chunk_bytes = (size_t) strata::qwen35::splitk_attn_partial_bytes(
+                    kChunkCells, (size_t) g.n_head, (size_t) g.head_dim, (int) std::min<int64_t>((int64_t) T, kGemmT));
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
                 for (const Layer& L : m->layers) {
@@ -2602,10 +2600,11 @@ struct Engine {
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
                 const size_t peer_headroom = peer_device >= 1 ? ((size_t) 192 << 20) : 0;
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
-                    {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
+                    {(size_t) ctx, kv_tok, shared_tok, fixed_state, fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
                      strata::qwen35::one_session_staging_counted(use_mmq, n_i8 > 0, use_pf, MMQ::built())
-                         ? 2 * (max_layer + kMmqTail) : 0, T * Kp * N * 4 + T * Kp * 4, peer_headroom});
+                         ? 2 * (max_layer + kMmqTail) : 0, T * Kp * N * 4 + T * Kp * 4, peer_headroom,
+                     splitk_chunk_bytes});
                 if (f.refuse) {   // the old ending: the bare cudaMalloc line in alloc_session, or the hybrid buffers' text in place_experts
                     std::fprintf(stderr, "strata-q36: %s\n", strata::qwen35::one_session_fit_line(ctx, f).c_str());
                     std::exit(1);
@@ -2623,6 +2622,11 @@ struct Engine {
                 }
             }
         }
+        n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
+        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));   // split-K only runs for T <= kGemmT
+        pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
+        pm = dalloc((size_t) att_rows * n_chunk);
+        pl = dalloc((size_t) att_rows * n_chunk);
         size_t host_kv_pin_b = 0, host_kv_page_b = 0;
         // --kv-resident: the host KV is optional pinned memory.  Take the headroom for the required buffers (the expert
         // staging after the arena) first, so the host KV cannot spend it; place_experts' own take is then a no-op.
@@ -2873,7 +2877,8 @@ struct Engine {
 
     /// A batch above kGemmT tokens (a prompt chunk) runs its projections as GEMMs (prefill::Gemm::native: the GGUF
     /// blocks dequantized to FP16, the activations FP16); a decode batch on the native MMVQ (q8_1 activations).
-    static constexpr int kGemmT = 8;
+    static constexpr int kGemmT = strata::qwen35::kSplitKMaxTokens;
+    static_assert(kVerify >= kGemmT, "Engine::init() enforces tmax >= kVerify so att_rows/n_head >= kGemmT");
     void prep(const float* xin, int n, int T, void* q) {
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
         else quant(xin, n, T, q);
@@ -6357,9 +6362,10 @@ int strata::qwen35::run(int argc, char** argv) {
             const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
             const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
             const auto kvp_chunk = strata::qwen35::plan_kv_resident(
-                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
+                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode,
+                (size_t) m.g.n_head);
             const double kv_vram_now = (double) kvp_chunk.vram_kv_bytes * ns + (double) kvp_chunk.scratch16_bytes +
-                                       (double) kvp_chunk.stage_bytes;
+                                       (double) kvp_chunk.stage_bytes + (double) kvp_chunk.splitk_partial_bytes;
             const double sess_extra = std::max(0.0, kv_vram_now - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})
