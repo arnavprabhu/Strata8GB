@@ -22,6 +22,27 @@
 
 namespace cpu = strata::kernels::cpu;
 
+namespace strata::kernels::cpu {
+struct ExpertPoolTestAccess {
+    static int64_t host_tasks(const ExpertPool& p) {
+        return p.dg_w_[(size_t) p.n_].tasks.load(std::memory_order_relaxed);
+    }
+    static int64_t host_busy_ns(const ExpertPool& p) {
+        return p.dg_w_[(size_t) p.n_].busy.load(std::memory_order_relaxed);
+    }
+    static int64_t worker_tasks(const ExpertPool& p) {
+        int64_t s = 0;
+        for (int i = 0; i < p.n_; ++i) s += p.dg_w_[(size_t) i].tasks.load(std::memory_order_relaxed);
+        return s;
+    }
+    static int64_t worker_busy_ns(const ExpertPool& p) {
+        int64_t s = 0;
+        for (int i = 0; i < p.n_; ++i) s += p.dg_w_[(size_t) i].busy.load(std::memory_order_relaxed);
+        return s;
+    }
+};
+}  // namespace strata::kernels::cpu
+
 static void put_env(const char* k, const char* v) {
 #if defined(_WIN32)
     _putenv_s(k, v);
@@ -411,6 +432,96 @@ int main(int argc, char** argv) {
                         ++checks;
                     }
                 }
+                if (n == 7) {
+                    // Regression: verify host participation and diagnostic counters under static slicing
+                    // (both multi-expert parallel quant and single-expert inline/per-token quant).
+                    ScopedEnv saved_diag("STRATA_DIAG_POOL");
+                    ScopedEnv saved_numa("STRATA_NUMA_POOL");
+                    ScopedEnv saved_split("STRATA_NUMA_SPLIT");
+                    put_env("STRATA_DIAG_POOL", "1");
+                    put_env("STRATA_NUMA_POOL", "0");
+                    unset_env("STRATA_NUMA_SPLIT");
+                    using A = cpu::ExpertPoolTestAccess;
+                    {
+                        cpu::ExpertPool pool(3, false, /*host_works=*/true);
+                        pool.set_static_slices(true);
+                        if (!pool.static_slices()) {
+                            std::fprintf(stderr, "static-slice diag test: static_slices not enabled\n");
+                            return 1;
+                        }
+                        std::fill(out.begin(), out.end(), 0.0f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                        pool.run_split_multi_native(f, jobs.data(), n);
+                        if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "static-slice diag host=1 mismatch\n");
+                            return 1;
+                        }
+                        const int64_t ht = A::host_tasks(pool), hb = A::host_busy_ns(pool);
+                        const int64_t wt = A::worker_tasks(pool), wb = A::worker_busy_ns(pool);
+                        // 2 static phases * (3 workers + 1 host) + 7 parallel quant tasks = 15 total tasks; host runs at least 2 static slices.
+                        if (ht < 2 || hb <= 0 || wt < 6 || wb <= 0 || ht + wt != 2 * 4 + n) {
+                            std::fprintf(stderr, "static-slice diag host=1 counters unexpected: ht=%lld hb=%lld wt=%lld wb=%lld\n",
+                                         (long long) ht, (long long) hb, (long long) wt, (long long) wb);
+                            return 1;
+                        }
+                        ++checks;
+                    }
+                    {
+                        cpu::ExpertPool pool(3, false, /*host_works=*/false);
+                        pool.set_static_slices(true);
+                        std::fill(out.begin(), out.end(), 0.0f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                        pool.run_split_multi_native(f, jobs.data(), n);
+                        if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "static-slice diag host=0 mismatch\n");
+                            return 1;
+                        }
+                        const int64_t ht = A::host_tasks(pool), hb = A::host_busy_ns(pool);
+                        const int64_t wt = A::worker_tasks(pool), wb = A::worker_busy_ns(pool);
+                        // 2 static phases * 3 workers + 7 parallel quant tasks = 13 worker tasks; host runs 0.
+                        if (ht != 0 || hb != 0 || wt != 2 * 3 + n || wb <= 0) {
+                            std::fprintf(stderr, "static-slice diag host=0 counters unexpected: ht=%lld hb=%lld wt=%lld wb=%lld\n",
+                                         (long long) ht, (long long) hb, (long long) wt, (long long) wb);
+                            return 1;
+                        }
+                        ++checks;
+                    }
+                    {   // Single-expert single-token (nb=1, nt=1) runs quant inline; single-expert multi-token (nb=1, nt=4) runs quant in parallel.
+                        for (int nt : {1, 4}) {
+                            cpu::ExpertJobMulti j1 = jobs[0];
+                            j1.nt = nt;
+                            std::vector<float> o1((size_t) nt * cpu::H, 0.0f), r1((size_t) nt * cpu::H, 0.0f);
+                            for (int t = 0; t < nt; ++t) {
+                                j1.nact[t] = act[t].data();
+                                j1.act[t] = &qact[t];
+                                j1.out[t] = r1.data() + (size_t) t * cpu::H;
+                            }
+                            {
+                                cpu::ExpertPool bp(3, false, true);
+                                bp.run_split_multi_native(f, &j1, 1);
+                            }
+                            for (int t = 0; t < nt; ++t) {
+                                j1.out[t] = o1.data() + (size_t) t * cpu::H;
+                                nan_h(j1.out[t]);
+                            }
+                            cpu::ExpertPool pool(3, false, /*host_works=*/true);
+                            pool.set_static_slices(true);
+                            pool.run_split_multi_native(f, &j1, 1);
+                            if (std::memcmp(r1.data(), o1.data(), o1.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "static-slice nb=1 nt=%d mismatch\n", nt);
+                                return 1;
+                            }
+                            const int64_t ht = A::host_tasks(pool), wt = A::worker_tasks(pool);
+                            const int64_t expected_total = nt == 1 ? 2 * 4 : 2 * 4 + nt;
+                            if (ht < 2 || ht + wt != expected_total) {
+                                std::fprintf(stderr, "static-slice nb=1 nt=%d tasks unexpected: ht=%lld wt=%lld expected_total=%lld\n",
+                                             nt, (long long) ht, (long long) wt, (long long) expected_total);
+                                return 1;
+                            }
+                            ++checks;
+                        }
+                    }
+                }
             }
         }
         // STRATA_NUMA_SPLIT=test: two slices without a real second node (thread j -> slice j % 2), every worker
@@ -589,6 +700,38 @@ int main(int argc, char** argv) {
                             ++checks;
                         }
                     }
+                // Q2_0 native parallel quantization parity in static-slice and NUMA-split modes.
+                for (bool host : {false, true}) for (int workers : {2, 3}) {
+                    cpu::ExpertPool sp(workers, false, host);
+                    sp.set_static_slices(true);
+                    std::fill(qout.begin(), qout.end(), 0.0f);
+                    for (const auto& job : qjobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                    sp.run_split_multi_native(qf, qjobs.data(), n);
+                    if (std::memcmp(qref.data(), qout.data(), qout.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "q2 static-slice mismatch (%d/%d n=%d workers=%d host=%d)\n",
+                                     gu_type, d_type, n, workers, host);
+                        return 1;
+                    }
+                    ++checks;
+                }
+                {
+                    ScopedEnv saved_numa_pool("STRATA_NUMA_POOL");
+                    ScopedEnv saved_numa_split("STRATA_NUMA_SPLIT");
+                    unset_env("STRATA_NUMA_POOL");
+                    put_env("STRATA_NUMA_SPLIT", "test");
+                    for (bool host : {false, true}) for (int workers : {2, 3}) {
+                        cpu::ExpertPool np(workers, false, host);
+                        std::fill(qout.begin(), qout.end(), 0.0f);
+                        for (const auto& job : qjobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                        np.run_split_multi_native(qf, qjobs.data(), n);
+                        if (std::memcmp(qref.data(), qout.data(), qout.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr, "q2 numa-split mismatch (%d/%d n=%d workers=%d host=%d)\n",
+                                         gu_type, d_type, n, workers, host);
+                            return 1;
+                        }
+                        ++checks;
+                    }
+                }
             }
         }
         unset_env("STRATA_NUMA_POOL");

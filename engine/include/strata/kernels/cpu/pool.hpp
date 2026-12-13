@@ -248,9 +248,9 @@ public:
                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
     static constexpr int kMaxSplitMulti = 96;
     /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases (modes 5/6) give worker j the rows
-    /// [per*j/n, per*(j+1)/n) of every expert of the phase and the host none, so the rows a worker computes are the
-    /// rows `prefetch_next` had that same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.
-    /// Not with the NUMA split.
+    /// [per*j/T, per*(j+1)/T) of every expert of the phase, where T = n_ + (host_works_ ? 1 : 0) and the host executes
+    /// slice n_ when host_works_ is true, so the rows each worker computes are the exact rows `prefetch_next` had that
+    /// same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.  Not with the NUMA split.
     /// Whether the pool can run L3 prefetch (coupled with static slices or decoupled): requires no NUMA split and > 1 worker.
     bool l3_prefetch_ready() const { return numa_n_ == 0 && n_ > 1; }
     void set_static_slices(bool on) { static_slices_ = on && l3_prefetch_ready(); }
@@ -310,11 +310,12 @@ private:
     int tasks_ = 0;
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
-    /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
+    /// per_worker: one static slice per participating thread (workers 0..n_-1, plus host as slice n_ when host_works_)
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
     void native_gu_rows_for(int e, int r0, int r1);
     void native_down_rows_for(int e, int r0, int r1);
+    void native_quant_token(int e, int t);
     void native_quant_expert(int e);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
@@ -471,6 +472,7 @@ private:
         std::atomic<int64_t> busy{0}, wake{0}, tasks{0};
     };
     std::unique_ptr<DiagW[]> dg_w_;          // n_ workers, then the host
+    bool diag_pool_ = false;                 // STRATA_DIAG_POOL=1, read once in the constructor
     std::atomic<int64_t> dg_pub_ns_{0};      // the current mode-5/6 phase's publish time, read by the workers
     int64_t dg_calls_ = 0, dg_batches_ = 0, dg_phases_ = 0, dg_experts_ = 0, dg_entries_ = 0;
     int64_t dg_run_ns_ = 0, dg_wp_before_ns_ = 0, dg_phase_ns_ = 0, dg_wp_after_ns_ = 0, dg_quant_ns_ = 0;
