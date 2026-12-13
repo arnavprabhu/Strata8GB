@@ -606,7 +606,11 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // What the turn made (files) and compact activity lines (notes-split-agent8.md): derived from the cards the turn already sends.
     const tracker = new DeliverableTracker(workspacePath, { ...trackerFolders(), claims: folderClaims, owner: chatId });
     let toolsRan = false;   // a turn that ran no tool wrote nothing, so there is nothing to look for at its end
-    try { tracker.snapshot(); } catch { /* a folder that cannot be read has no deliverables */ }
+    const setupSignal = AbortSignal.any([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
+    const snapshotAbort = new AbortController();
+    const snapshotSignal = AbortSignal.any([setupSignal, snapshotAbort.signal]);
+    const snapshotReady = tracker.snapshotAsync({ signal: snapshotSignal }).catch(() => { /* a folder that cannot be read has no deliverables */ });
+    const releaseSnapshot = () => { snapshotAbort.abort(); tracker.before.clear(); };
     const groups = new ActivityGroups({ emit: raw });
     const skills = new SkillsUsed({ emit: raw, info: skillInfoFrom(skillsDir()) });
     const emit = frame => {
@@ -635,72 +639,78 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     emit({ type: 'queued', requestId });
     reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
-    const setupSignal = AbortSignal.any([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
-    const readySignal = signal ? AbortSignal.any([setupSignal, signal]) : setupSignal;
-    const { rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, readySignal), readySignal);
-    setupSignal.throwIfAborted();
-    c.holding = true;   // this chat now works on `runtime`: a restart of the Harness waits for it (busyChats); cleared when its turn exists or the start ends (runTurn)
-    const made = await beforeAbort(() => sessionFor(c, workspacePath, runtime, {
-      vision: route.vision,
-      signal: setupSignal,
-      onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }),
-    }), setupSignal);
-    const { sessionId, fresh } = made ?? {};
-    const cancelled = () => { reporter.clear(); emit({ type: 'done', finishReason: 'aborted', cancelled: true, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0, model: route.name, contextMax: route.contextWindow }); return { cancelled: true }; };
-    if (!made) return cancelled();
+    let runtime, route, sessionId, fresh, appliedMode;
+    try {
+      const readySignal = signal ? AbortSignal.any([setupSignal, signal]) : setupSignal;
+      ({ rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, readySignal), readySignal));
+      setupSignal.throwIfAborted();
+      c.holding = true;   // this chat now works on `runtime`: a restart of the Harness waits for it (busyChats); cleared when its turn exists or the start ends (runTurn)
+      const made = await beforeAbort(() => sessionFor(c, workspacePath, runtime, {
+        vision: route.vision,
+        signal: setupSignal,
+        onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }),
+      }), setupSignal);
+      ({ sessionId, fresh } = made ?? {});
+      const cancelled = () => { releaseSnapshot(); reporter.clear(); emit({ type: 'done', finishReason: 'aborted', cancelled: true, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0, model: route.name, contextMax: route.contextWindow }); return { cancelled: true }; };
+      if (!made) return cancelled();
 
-    // The model and the chat's thinking level (the Reasoning menu) are sent to the Harness when either changed. A level the route does
-    // not have (an API model with its own vocabulary) is dropped and the model's own default stands: never an error for the person.
-    const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && route.arch === 'hy4flash');
-    const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
-    const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
-    const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
-    const rawLevel = effortOf(thinking ?? (isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
-    const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
-    // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
-    // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
-    const budget = level === 'off' ? 0 : nearestBudget(thinkingBudget);
-    const sampling = proxyBase && route.shaped ? expertSampling() : null;
-    const provider = agentProvider(route, { budget, sampling, forwardAlways });
-    const wanted = `${provider}/${route.modelId}/${level ?? ''}/${route.vision ? 'v' : ''}`;
-    if (c.route !== wanted || c.routeGeneration !== runtime.generation || c.vision !== !!route.vision) {
-      const select = effort => boundedRpc(runtime, 'session/selectModel', { request: { sessionId, provider, model: route.modelId, ...(effort ? { reasoningEffort: effort } : {}) } }, setupSignal);
-      try {
-        try { await select(level); } catch (e) { if (!level || e.code === 'session/not-found' || agentUnreachable(e)) throw e; await select(null); }
-      } catch (e) {
-        if (e.code === 'session/not-found') { delete sessionMap[c.id]; persist(); }
-        throw new AgentUnavailable(`The coding assistant could not use ${route.name}. Pick the model again and retry.`, 'model-unavailable', e.message);
+      // The model and the chat's thinking level (the Reasoning menu) are sent to the Harness when either changed. A level the route does
+      // not have (an API model with its own vocabulary) is dropped and the model's own default stands: never an error for the person.
+      const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && route.arch === 'hy4flash');
+      const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
+      const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
+      const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
+      const rawLevel = effortOf(thinking ?? (isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
+      const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
+      // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
+      // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
+      const budget = level === 'off' ? 0 : nearestBudget(thinkingBudget);
+      const sampling = proxyBase && route.shaped ? expertSampling() : null;
+      const provider = agentProvider(route, { budget, sampling, forwardAlways });
+      const wanted = `${provider}/${route.modelId}/${level ?? ''}/${route.vision ? 'v' : ''}`;
+      if (c.route !== wanted || c.routeGeneration !== runtime.generation || c.vision !== !!route.vision) {
+        const select = effort => boundedRpc(runtime, 'session/selectModel', { request: { sessionId, provider, model: route.modelId, ...(effort ? { reasoningEffort: effort } : {}) } }, setupSignal);
+        try {
+          try { await select(level); } catch (e) { if (!level || e.code === 'session/not-found' || agentUnreachable(e)) throw e; await select(null); }
+        } catch (e) {
+          if (e.code === 'session/not-found') { delete sessionMap[c.id]; persist(); }
+          throw new AgentUnavailable(`The coding assistant could not use ${route.name}. Pick the model again and retry.`, 'model-unavailable', e.message);
+        }
+        c.route = wanted; c.routeGeneration = runtime.generation; c.vision = !!route.vision;
       }
-      c.route = wanted; c.routeGeneration = runtime.generation; c.vision = !!route.vision;
+
+      // The chat's permission mode is read once, here, for this whole turn. A change the user makes while the
+      // turn runs applies to the next one, so a running turn never sees its permissions move under it.
+      appliedMode = planTask ? 'plan' : modeOf(mode);
+      if (!adopt) await applyMode(runtime, sessionId, appliedMode, setupSignal);
+      setupSignal.throwIfAborted();
+
+      // Does the message fit the model's window? Asked before anything is sent, with the model server's own count (context-fit.mjs). A message
+      // that fits once the older messages are a summary is sent after a summary; one that can never fit is not sent, and the person is told
+      // plainly and offered the two ways out. Whatever cannot be counted goes through: the Harness recovers from a refusal by itself.
+      if (!goal && !adopt && route.kind === 'local') {
+        const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, history, message }).catch(() => null), setupSignal);
+        if (fit?.action === 'too-large') {
+          releaseSnapshot();
+          reporter.clear();
+          const values = [grouped(fit.tokens), grouped(fit.window)];
+          const text = fill(FIT_TEXT.tooLarge, values);
+          emit({ type: 'error', message: text, key: FIT_TEXT.tooLarge, values, code: 'CONTEXT_MESSAGE_TOO_LARGE', tokens: fit.tokens, window: fit.window });
+          return { error: text };
+        }
+        if (fit?.action === 'summarize') {
+          reporter.set({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
+          const done = await beforeAbort(() => compactChat(runtime, sessionId), setupSignal);
+          reporter.clear();
+          if (done.ok) emit(summarizedNote(done.before, done.after, fit.window));
+        }
+      }
+
+      setupSignal.throwIfAborted();
+    } catch (err) {
+      releaseSnapshot();
+      throw err;
     }
-
-    // The chat's permission mode is read once, here, for this whole turn. A change the user makes while the
-    // turn runs applies to the next one, so a running turn never sees its permissions move under it.
-    const appliedMode = planTask ? 'plan' : modeOf(mode);
-    if (!adopt) await applyMode(runtime, sessionId, appliedMode, setupSignal);
-    setupSignal.throwIfAborted();
-
-    // Does the message fit the model's window? Asked before anything is sent, with the model server's own count (context-fit.mjs). A message
-    // that fits once the older messages are a summary is sent after a summary; one that can never fit is not sent, and the person is told
-    // plainly and offered the two ways out. Whatever cannot be counted goes through: the Harness recovers from a refusal by itself.
-    if (!goal && !adopt && route.kind === 'local') {
-      const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, history, message }).catch(() => null), setupSignal);
-      if (fit?.action === 'too-large') {
-        reporter.clear();
-        const values = [grouped(fit.tokens), grouped(fit.window)];
-        const text = fill(FIT_TEXT.tooLarge, values);
-        emit({ type: 'error', message: text, key: FIT_TEXT.tooLarge, values, code: 'CONTEXT_MESSAGE_TOO_LARGE', tokens: fit.tokens, window: fit.window });
-        return { error: text };
-      }
-      if (fit?.action === 'summarize') {
-        reporter.set({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
-        const done = await beforeAbort(() => compactChat(runtime, sessionId), setupSignal);
-        reporter.clear();
-        if (done.ok) emit(summarizedNote(done.before, done.after, fit.window));
-      }
-    }
-
-    setupSignal.throwIfAborted();
     allowWork();
     const projector = new TurnProjector({ policy: MODE_PRESETS[appliedMode].approval, window: route.contextWindow, catchUp: true });
     // #4981: a goal gets its own guard (failing calls pause it); the per-turn search and rewrite limits would stop a long goal
@@ -820,8 +830,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (turn.stopping && !failure) projector.ended = turn.guard ? { kind: 'completed' } : { kind: 'aborted', reason: { kind: 'user' } };
       reporter.clear();
+      snapshotAbort.abort();
       const extra = [];
-      try { if (toolsRan) for (const d of tracker.sweep()) { emit(d); groups.addFile(d); } } catch { /* never blocks the end of a turn */ }
+      try { if (toolsRan) for (const d of await tracker.sweepAsync()) { emit(d); groups.addFile(d); } } catch { /* never blocks the end of a turn */ }
+      tracker.before.clear();
       if (workspacePath) folderClaims.end(workspacePath, chatId);
       groups.end();
       if (researchTopic && !failure && !turn.stopping) { const sources = parseSources(written.all); if (sources.length) extra.push({ type: 'research', topic: researchTopic, sources }); }
@@ -881,6 +893,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     // A resumed child keeps its ID. Its creation is in the parent's history,
     // and the Harness emits no second catalog event when accepting a message.
     const knownChildren = new Map();
+    if (adopt) await snapshotReady;
     turn.follow = runtime.gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
       onItem: item => {
         if (item.type === 'snapshot') {
@@ -1423,6 +1436,8 @@ ${note.text}
     if (turn.stopBeforePrompt) { projector.ended = { kind: 'aborted', reason: { kind: 'user' } }; finishTurn(null); return { cancelled: true }; }
 
     if (updatePaused) { await finishTurn(null); return { cancelled: true }; }
+    if (!adopt) await snapshotReady;
+    if (turn.finished) return { error: true };
     turn.prompted = true;
     if (goal) {
       // A goal run has no prompt of its own: the Harness's goal driver starts the rounds. Everything from now on is ours.

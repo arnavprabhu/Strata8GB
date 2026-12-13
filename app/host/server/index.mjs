@@ -16,7 +16,7 @@ import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
 import { skillEdit } from './skill-edits.mjs';
-import { SKILLS_REMOVED, archiveSkillFolder, materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
+import { SKILLS_REMOVED, archiveSkillFolder, createSkillSync, materializeSkillsAsync, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
@@ -515,14 +515,21 @@ let skillState = skills().map((s) => ({
  * workspace-scoped skills work in Agent mode without leaking across projects.
  */
 let activeAgentWorkspaceId = 'root';
+let skillStateVersion = 1;
+let lastSyncedSkillKey = null;
+const agentSkillSync = createSkillSync({
+  root: AGENT_SKILLS,
+  getSkills: () => skillState,
+  getFolders: () => skillFolders,
+  getVersion: () => skillStateVersion,
+  onSynced: key => { lastSyncedSkillKey = key; },
+  materialize: materializeSkillsAsync,
+});
 function syncAgentSkills(workspaceId = activeAgentWorkspaceId) {
   if (workspaceId) activeAgentWorkspaceId = workspaceId;
-  try {
-    const scoped = skillState.map(s => (s.onlyIn && s.onlyIn !== activeAgentWorkspaceId ? { ...s, enabled: false } : s));
-    materializeSkills(AGENT_SKILLS, scoped, skillFolders);
-  } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
+  return agentSkillSync.sync(activeAgentWorkspaceId);
 }
-syncAgentSkills();
+void syncAgentSkills();
 
 /** Whether a skill applies, given where the reader is. */
 /**
@@ -725,7 +732,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`);
   };
   const cwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
-  syncAgentSkills(workspaceId || 'root');
+  await syncAgentSkills(workspaceId || 'root');
   const rawUserMessage = message;
   let choice, instance = null;
   if (body.remoteModel) {
@@ -2021,7 +2028,8 @@ async function api(req, res, path, method, url) {
         ? { ...s, enabled: before.enabled, onlyIn: before.onlyIn ?? null, useCount: before.useCount, lastUsedAt: before.lastUsedAt }
         : { ...s, onlyIn: null, useCount: 0, lastUsedAt: null };
     });
-    syncAgentSkills();
+    skillStateVersion += 1;
+    await syncAgentSkills();
     return json(res, 200, skillState);
   }
   // A skill written in the app: a name, what it is for, and the instructions. Saved as a folder the agent can read; no restart.
@@ -2051,7 +2059,8 @@ async function api(req, res, path, method, url) {
         if (existing) return { ...s, enabled: existing.enabled, onlyIn: existing.onlyIn ?? null, useCount: existing.useCount, lastUsedAt: existing.lastUsedAt };
         return { ...s, enabled: s.id === newId ? !off : s.enabled, onlyIn: s.id === newId ? onlyIn : null, useCount: 0, lastUsedAt: null };
       });
-      syncAgentSkills();
+      skillStateVersion += 1;
+      await syncAgentSkills();
       hub.send('skills', skillState);
       return json(res, 201, { id: newId, skills: skillState });
     } catch (e) { return error(res, 400, e.message); }
@@ -2079,7 +2088,8 @@ async function api(req, res, path, method, url) {
     delete nextEdits[skill.id];
     store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
     skillState = skillState.filter(s => s.id !== skill.id);
-    syncAgentSkills();
+    skillStateVersion += 1;
+    await syncAgentSkills();
     hub.send('skills', skillState);
     return json(res, 200, skillState);
   }
@@ -2103,7 +2113,8 @@ async function api(req, res, path, method, url) {
         : s,
     );
     store.update({ skillPreferences: Object.fromEntries(skillState.map(s => [s.id, { enabled: s.enabled, onlyIn: s.onlyIn }])), skillEdits: { ...store.get().skillEdits, [skillId]: { ...store.get().skillEdits?.[skillId], ...edit } } });
-    syncAgentSkills();
+    skillStateVersion += 1;
+    await syncAgentSkills();
     hub.send('skills', skillState);
     return json(res, 200, skillState);
   }
