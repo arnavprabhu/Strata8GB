@@ -24,6 +24,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import jinja2
@@ -400,47 +401,129 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
-def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
-    for tag, mark in tags.items():
-        text = text.replace(tag, mark)
-    return text
+_UNSET = object()
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+def _cc_escape(cp: int) -> str:
+    ch = chr(cp)
+    return "\\" + ch if ch in r"\-[]^&~|" else ch
+
+
+def _compile_tags_re(tags: dict[str, str]) -> re.Pattern[str] | None:
+    keys = sorted((t for t in tags if t), key=len, reverse=True)
+    if not keys:
+        return None
+    return re.compile("|".join(map(re.escape, keys)))
+
+
+def _compile_mark_re(marks: dict[str, str]) -> re.Pattern[str] | None:
+    keys = [m for m in marks if m]
+    if not keys:
+        return None
+    if all(len(m) == 1 for m in keys):
+        cps = sorted(ord(m) for m in keys)
+        parts: list[str] = []
+        start = end = cps[0]
+        for cp in cps[1:]:
+            if cp == end + 1:
+                end = cp
+            else:
+                parts.append(f"{_cc_escape(start)}-{_cc_escape(end)}" if end > start + 1
+                             else (_cc_escape(start) + _cc_escape(end) if end == start + 1 else _cc_escape(start)))
+                start = end = cp
+        parts.append(f"{_cc_escape(start)}-{_cc_escape(end)}" if end > start + 1
+                     else (_cc_escape(start) + _cc_escape(end) if end == start + 1 else _cc_escape(start)))
+        return re.compile("[" + "".join(parts) + "]")
+    keys.sort(key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, keys)))
+
+
+@dataclass(frozen=True)
+class _TagMatcher:
+    tags: dict[str, str]
+    tags_re: re.Pattern[str] | None
+    own: dict[str, str]
+    own_re: re.Pattern[str] | None
+    marks: dict[str, str]
+    mark_re: re.Pattern[str] | None
+
+
+@lru_cache(maxsize=64)
+def _build_tag_matcher(items: tuple[tuple[str, str], ...]) -> _TagMatcher:
+    tags = dict(items)
+    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}
+    marks = {v: k for k, v in tags.items()}
+    return _TagMatcher(
+        tags=tags,
+        tags_re=_compile_tags_re(tags),
+        own=own,
+        own_re=_compile_tags_re(own),
+        marks=marks,
+        mark_re=_compile_mark_re(marks),
+    )
+
+
+def _tag_matcher(tags: dict[str, str] = LITERAL_TAGS) -> _TagMatcher:
+    return _build_tag_matcher(tuple(tags.items()))
+
+
+def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS,
+          pattern: re.Pattern[str] | None | object = _UNSET) -> str:
+    if pattern is _UNSET:
+        pattern = _tag_matcher(tags).tags_re
+    if pattern is None:
+        return text
+    return pattern.sub(lambda m: tags[m.group(0)], text)
+
+
+def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS,
+               pattern: re.Pattern[str] | None | object = _UNSET):
+    if pattern is _UNSET:
+        pattern = _tag_matcher(tags).tags_re
+    if pattern is None:
+        return v
     if isinstance(v, str):
-        return _mark(v, tags)
+        return pattern.sub(lambda m: tags[m.group(0)], v)
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
+        return {k: _mark_deep(x, tags, pattern) for k, x in v.items()}
     if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
+        return [_mark_deep(x, tags, pattern) for x in v]
     return v
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS,
+             pattern: re.Pattern[str] | None | object = _UNSET) -> bool:
+    if pattern is _UNSET:
+        pattern = _tag_matcher(tags).tags_re
+    if pattern is None:
+        return False
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        return pattern.search(v) is not None
     if isinstance(v, dict):
-        return any(_has_tag(x, tags) for x in v.values())
+        return any(_has_tag(x, tags, pattern) for x in v.values())
     if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
+        return any(_has_tag(x, tags, pattern) for x in v)
     return False
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, tags: dict[str, str],
+                           pattern: re.Pattern[str] | None | object = _UNSET):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
+    if pattern is _UNSET:
+        pattern = _tag_matcher(tags).tags_re
     o, c = _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE
 
     def wrap(text: str, first: bool, last: bool) -> str:
         i = text.index(o) + len(o) if first else 0
         j = text.rindex(c) if last else len(text)
-        head = _mark(text[:i - len(o)], tags) + o if first else ""
-        tail = c + _mark(text[j + len(c):], tags) if last else ""
-        return head + _mark(text[i:j], tags) + tail
+        head = _mark(text[:i - len(o)], tags, pattern) + o if first else ""
+        tail = c + _mark(text[j + len(c):], tags, pattern) if last else ""
+        return head + _mark(text[i:j], tags, pattern) + tail
 
     if isinstance(content, str):
         body = content.strip()
@@ -460,7 +543,7 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     if len(content) == 1:
         return [{**content[0], "text": wrap(texts[0], True, True)}]
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
-            [_mark_deep(x, tags) for x in content[1:-1]] +
+            [_mark_deep(x, tags, pattern) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
@@ -470,40 +553,46 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    matcher = _tag_matcher(tags)
+    if matcher.tags_re is None or (not _has_tag(messages, matcher.tags, matcher.tags_re)
+                                   and not _has_tag(tools, matcher.tags, matcher.tags_re)):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    own = matcher.own     # what an assistant message keeps as written
     for m in messages:
         m = dict(m)
         content = m.get("content")
-        mine = own if m.get("role") == "assistant" else tags
+        is_assistant = m.get("role") == "assistant"
+        mine = own if is_assistant else matcher.tags
+        mine_re = matcher.own_re if is_assistant else matcher.tags_re
         for k, v in m.items():
             if k != "role":
-                m[k] = _mark_deep(v, mine)
+                m[k] = _mark_deep(v, mine, mine_re)
         if m.get("role") == "user":
-            kept = _keep_tool_result_wrap(content, tags)
+            kept = _keep_tool_result_wrap(content, matcher.tags, matcher.tags_re)
             if kept is not None:
                 m["content"] = kept
-        if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
+        if is_assistant and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
-                            _mark(content[j + len("</think>"):], own))
+            m["content"] = (content[:i] + _mark(content[i:j], own, matcher.own_re) + "</think>" +
+                            _mark(content[j + len("</think>"):], own, matcher.own_re))
         out.append(m)
-    return out, _mark_deep(tools, tags), True
+    return out, _mark_deep(tools, matcher.tags, matcher.tags_re), True
 
 
-_THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
+_THINK_MARK_RE = _tag_matcher(LITERAL_TAGS).mark_re
 
 
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    matcher = _tag_matcher(tags)
+    if matcher.mark_re is None:
+        return prompt, []
+    marks = matcher.marks
     out, spans, pos, n = [], [], 0, 0
-    for m in mark_re.finditer(prompt):
+    for m in matcher.mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
         n += m.start() - pos
         tag = marks[m.group(0)]

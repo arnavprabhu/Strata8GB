@@ -1,11 +1,11 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile } from '../server/visual-browser.mjs';
+import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -413,5 +413,817 @@ test('headless CDP visual browser intercepts and blocks HTTP 302 redirects to fo
     await new Promise(r => redirectServer.close(r));
     await new Promise(r => hostServer.close(r));
     await new Promise(r => canaryServer.close(r));
+  }
+});
+
+test('validateBrowserTarget and validateBrowserTargetWithDns block RFC1918, CGNAT, reserved/multicast, and IPv6 ULA ranges', async () => {
+  const opts = { hostPort: 18791, forbiddenPorts: [18500] };
+
+  for (const url of [
+    'http://10.0.0.1/status',
+    'http://10.255.255.254/internal',
+    'http://172.16.0.1/metrics',
+    'http://172.31.255.254/metrics',
+    'http://192.168.1.1/admin',
+    'http://100.64.0.1/internal',
+    'http://100.127.255.254/internal',
+    'http://192.0.0.1/ietf',
+    'http://198.18.0.1/bench',
+    'http://224.0.0.1/multicast',
+    'http://240.0.0.1/reserved',
+    'http://[fc00::1]/admin',
+    'http://[fd12:3456:789a::1]/admin',
+    'http://[fec0::1]/site-local',
+    'http://[ff02::1]/multicast',
+    'http://[::ffff:10.0.0.1]/admin',
+    'http://[::ffff:172.16.0.1]/admin',
+    'http://[::ffff:192.168.1.1]/admin',
+    'http://[::ffff:100.64.0.1]/admin',
+    'http://[64:ff9b::10.0.0.1]/admin',
+  ]) {
+    assert.throws(() => validateBrowserTarget(url, opts), /private or reserved/i, `expected private/reserved block for ${url}`);
+  }
+
+  // Cloud metadata addresses inside CGNAT/ULA still report metadata error.
+  assert.throws(() => validateBrowserTarget('http://100.100.100.200/latest/meta-data', opts), /metadata/i);
+  assert.throws(() => validateBrowserTarget('http://[fd00:ec2::254]/latest/meta-data', opts), /metadata/i);
+
+  // Public boundary IPs remain allowed.
+  assert.equal(validateBrowserTarget('http://172.15.0.1/ok', opts).url, 'http://172.15.0.1/ok');
+  assert.equal(validateBrowserTarget('http://172.32.0.1/ok', opts).url, 'http://172.32.0.1/ok');
+  assert.equal(validateBrowserTarget('http://100.63.0.1/ok', opts).url, 'http://100.63.0.1/ok');
+  assert.equal(validateBrowserTarget('http://100.128.0.1/ok', opts).url, 'http://100.128.0.1/ok');
+
+  // Dual-stack DNS responses must reject if any returned record is private or ULA.
+  await assert.rejects(
+    () => validateBrowserTargetWithDns('https://dualstack-private.example/status', {
+      ...opts,
+      lookup: async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ],
+    }),
+    /private or reserved/i,
+  );
+  await assert.rejects(
+    () => validateBrowserTargetWithDns('https://dualstack-ula.example/status', {
+      ...opts,
+      lookup: async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: 'fd00::1', family: 6 },
+      ],
+    }),
+    /private or reserved/i,
+  );
+
+  // Public-page loopback policy blocks even non-forbidden localhost ports, while explicit navigation allows them.
+  assert.throws(
+    () => validateBrowserTarget('http://127.0.0.1:3000/dev', { ...opts, loopbackPolicy: 'none' }),
+    /loopback addresses from public pages/i,
+  );
+  assert.throws(
+    () => validateBrowserTarget('http://localhost:3000/dev', { ...opts, loopbackPolicy: 'none' }),
+    /loopback addresses from public pages/i,
+  );
+  assert.equal(validateBrowserTarget('http://localhost:3000/dev', opts).isLoopback, true);
+});
+
+test('host server registers sharePort and tunnelPort in visualBrowser forbiddenPorts', () => {
+  const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const vbStart = indexSrc.indexOf('const visualBrowser = createVisualBrowserManager(');
+  assert.ok(vbStart !== -1, 'createVisualBrowserManager call exists in index.mjs');
+  const vbBlock = indexSrc.slice(vbStart, vbStart + 500);
+  assert.match(vbBlock, /sharePortRef/, 'forbiddenPorts must include sharePortRef');
+  assert.match(vbBlock, /tunnelPortRef/, 'forbiddenPorts must include tunnelPortRef');
+  assert.match(indexSrc, /sharePortRef\s*=\s*sharePort;/, 'sharePortRef is updated after sharePort is bound');
+  assert.match(indexSrc, /tunnelPortRef\s*=\s*tunnelPort;/, 'tunnelPortRef is updated after tunnelPort is bound');
+});
+
+test('headless CDP visual browser pins DNS via local proxy so DNS rebinding cannot reach forbidden loopback port', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const http = await import('node:http');
+  let canaryHits = 0;
+  let devHits = 0;
+
+  const canaryServer = http.createServer((_req, res) => {
+    canaryHits++;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('SECRET_CANARY_V6');
+  });
+
+  const devServer = http.createServer((_req, res) => {
+    devHits++;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Local Dev</title></head><body><h1>Dev Server OK</h1></body></html>');
+  });
+
+  let listenHost = '::1';
+  try {
+    await new Promise((resolve, reject) => {
+      canaryServer.once('error', reject);
+      canaryServer.listen(0, '::1', resolve);
+    });
+  } catch {
+    listenHost = '127.0.0.1';
+    await new Promise(resolve => canaryServer.listen(0, '127.0.0.1', resolve));
+  }
+  await new Promise(resolve => devServer.listen(0, '127.0.0.1', resolve));
+
+  const forbiddenPort = canaryServer.address().port;
+  const devPort = devServer.address().port;
+
+  const manager = createVisualBrowserManager({
+    hostPort: () => 18791,
+    forbiddenPorts: () => [forbiddenPort],
+    lookupImpl: async (host) => {
+      if (host === 'ip6-localhost') {
+        return [{ address: '93.184.216.34', family: 4 }];
+      }
+      return [{ address: '127.0.0.1', family: 4 }];
+    },
+    proxyConnectTimeoutMs: 1200,
+    animationDelayMs: 10,
+    sweepOnInit: false,
+  });
+
+  try {
+    // 1. DNS rebinding TOCTOU: ip6-localhost resolves to ::1 in OS/Chromium, but lookupImpl pins it to 93.184.216.34.
+    // Chromium must use the pinned proxy and never hit the canary server bound on [::1]:<forbiddenPort>.
+    try {
+      await executeVisualBrowserTool(manager, {
+        sessionId: 's_ssrf_rebind',
+        name: 'browser_open',
+        args: { url: `http://ip6-localhost:${forbiddenPort}/canary` },
+      });
+    } catch {
+      // Failing due to blocked/unreachable pinned IP is expected and acceptable.
+    }
+    assert.equal(canaryHits, 0, `canary server on ${listenHost}:${forbiddenPort} must receive 0 hits`);
+
+    // 2. Explicit user-initiated navigation to a local dev server still works through the proxy.
+    const devResult = await executeVisualBrowserTool(manager, {
+      sessionId: 's_ssrf_rebind',
+      name: 'browser_open',
+      args: { url: `http://127.0.0.1:${devPort}/` },
+    });
+    assert.match(devResult.text, /Dev Server OK/);
+    assert.ok(devHits >= 1, 'local dev server should still be reachable for explicit navigation');
+  } finally {
+    await manager.close();
+    await new Promise(r => devServer.close(r));
+    await new Promise(r => canaryServer.close(r));
+  }
+});
+
+function createMockBrowserExecutable(dir, name, mjsSource) {
+  const mjsPath = join(dir, `${name}.mjs`);
+  writeFileSync(mjsPath, mjsSource, 'utf8');
+  if (process.platform === 'win32') {
+    const cmdPath = join(dir, `${name}.cmd`);
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${mjsPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  const shPath = join(dir, `${name}.sh`);
+  writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${mjsPath}" "$@"\n`, 'utf8');
+  chmodSync(shPath, 0o755);
+  return shPath;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return !isPidAlive(pid);
+}
+
+function sendWsText(socket, text) {
+  const payload = Buffer.from(text, 'utf8');
+  let head;
+  if (payload.length < 126) {
+    head = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    head = Buffer.alloc(4);
+    head[0] = 0x81;
+    head[1] = 126;
+    head.writeUInt16BE(payload.length, 2);
+  } else {
+    head = Buffer.alloc(10);
+    head[0] = 0x81;
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  socket.write(Buffer.concat([head, payload]));
+}
+
+function attachMockCdpWebSocketServer(server, onCommand) {
+  const sockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1')
+      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    let buf = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + len) return;
+        const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+        if (masked) {
+          const mask = buf.subarray(offset, offset + 4);
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+        }
+        buf = buf.subarray(offset + maskLen + len);
+        if (opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (opcode === 0x1) {
+          let msg;
+          try { msg = JSON.parse(payload.toString('utf8')); } catch { continue; }
+          onCommand(msg, reply => sendWsText(socket, JSON.stringify(reply)), socket);
+        }
+      }
+    });
+  });
+  return () => {
+    for (const s of sockets) {
+      try { s.destroy(); } catch {}
+    }
+  };
+}
+
+test('startup failure rolls back browser process, temporary profile dir, and uninitialized session', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-rollback-'));
+  const pidLog = join(workDir, 'spawned.json');
+
+  const cdpServer = http.createServer((_req, res) => {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end('cdp unavailable');
+  });
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-fail', `
+    import { appendFileSync } from 'node:fs';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid, profileDir }) + '\\n');
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-fail\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(
+      () => manager.snapshot('s_fail_rollback'),
+      /Failed to create browser page target|page WebSocket|fetch|HTTP 500/i,
+    );
+
+    const records = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(records.length, 1);
+    const { pid, profileDir } = records[0];
+
+    assert.equal(await waitForPidExit(pid), true, `expected failed startup browser PID ${pid} to be killed`);
+    assert.equal(existsSync(profileDir), false, `expected temp profileDir ${profileDir} to be removed on rollback`);
+    assert.equal(manager.getState('s_fail_rollback'), null, 'failed uninitialized session must be evicted from sessions');
+  } finally {
+    await manager.close();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('retrying startup after failure does not orphan prior browser PIDs or profile dirs', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-retry-'));
+  const pidLog = join(workDir, 'spawned.json');
+  let failCdpSetup = true;
+
+  const cdpServer = http.createServer((req, res) => {
+    const port = cdpServer.address().port;
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/1` }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply) => {
+    if (msg.method === 'Fetch.enable' && failCdpSetup) {
+      reply({ id: msg.id, error: { message: 'simulated Fetch.enable failure' } });
+      return;
+    }
+    if (msg.method === 'Runtime.evaluate') {
+      reply({
+        id: msg.id,
+        result: {
+          result: {
+            value: {
+              title: 'Mock Page',
+              url: 'https://example.test',
+              text: 'ok',
+              viewport: { width: 1280, height: 800 },
+              elements: [],
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (msg.method === 'Page.captureScreenshot') {
+      reply({ id: msg.id, result: { data: Buffer.from('jpg').toString('base64') } });
+      return;
+    }
+    reply({ id: msg.id, result: {} });
+  });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-retry', `
+    import { appendFileSync } from 'node:fs';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid, profileDir }) + '\\n');
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-retry\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(() => manager.snapshot('s_retry'), /simulated Fetch\.enable failure/);
+
+    const afterFirst = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(afterFirst.length, 1);
+    assert.equal(await waitForPidExit(afterFirst[0].pid), true, 'first failed browser PID must exit before retry');
+    assert.equal(existsSync(afterFirst[0].profileDir), false, 'first failed profileDir must be removed');
+
+    failCdpSetup = false;
+    const snap = await manager.snapshot('s_retry');
+    assert.equal(snap.snapshot.title, 'Mock Page');
+
+    const afterSecond = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(afterSecond.length, 2);
+    assert.notEqual(afterSecond[0].pid, afterSecond[1].pid);
+    assert.equal(isPidAlive(afterSecond[0].pid), false, 'prior failed PID must not survive retry');
+
+    await manager.close('s_retry');
+    assert.equal(await waitForPidExit(afterSecond[1].pid), true, 'second browser PID must exit on close');
+    assert.equal(existsSync(afterSecond[1].profileDir), false, 'second profileDir must be removed on close');
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('manager.close() during pending target discovery aborts launch, rejects callers, and prevents post-close WebSocket/screencast', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-cancel-'));
+  const pidLog = join(workDir, 'spawned.json');
+  const published = [];
+  let wsUpgrades = 0;
+  let screencastStarts = 0;
+  let listHitResolve;
+  const listHit = new Promise(r => { listHitResolve = r; });
+
+  const cdpServer = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      listHitResolve?.();
+      listHitResolve = null;
+      // Return empty target list so spawnCdpSession stays in the polling loop until aborted.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('[]');
+      return;
+    }
+    res.writeHead(500);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply) => {
+    if (msg.method === 'Page.startScreencast') screencastStarts++;
+    reply({ id: msg.id, result: {} });
+  });
+  cdpServer.on('upgrade', () => { wsUpgrades++; });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-cancel', `
+    import { appendFileSync } from 'node:fs';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid, profileDir }) + '\\n');
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-cancel\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    publish: ev => published.push(ev),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    const pendingSnapshot = manager.snapshot('s_cancel_pending');
+    await listHit;
+
+    const closeStart = Date.now();
+    await manager.close('s_cancel_pending');
+    const closeElapsed = Date.now() - closeStart;
+    assert.ok(closeElapsed < 2000, `close() should abort pending startup promptly, took ${closeElapsed}ms`);
+
+    await assert.rejects(() => pendingSnapshot, /closed|abort/i);
+
+    // Wait briefly to confirm no delayed post-close WS connection or screencast occurs.
+    await new Promise(r => setTimeout(r, 200));
+
+    const records = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(records.length, 1);
+    assert.equal(await waitForPidExit(records[0].pid), true, 'aborted browser PID must be terminated');
+    assert.equal(existsSync(records[0].profileDir), false, 'aborted profileDir must be removed');
+    assert.equal(wsUpgrades, 0, 'closed session must not open a WebSocket after close()');
+    assert.equal(screencastStarts, 0, 'closed session must not call Page.startScreencast after close()');
+    assert.equal(published.some(ev => ev.active === true || ev.frame), false, 'closed session must not emit active/frame events');
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('handover launch (exit code 0) sends Browser.close and removes profile dir when CDP setup fails', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-handover-'));
+  const profileLog = join(workDir, 'profile.txt');
+  let browserCloseCalls = 0;
+
+  const cdpServer = http.createServer((req, res) => {
+    const port = cdpServer.address().port;
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/handover` }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply) => {
+    if (msg.method === 'Browser.close') {
+      browserCloseCalls++;
+      reply({ id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === 'DOM.enable') {
+      reply({ id: msg.id, error: { message: 'simulated DOM.enable failure' } });
+      return;
+    }
+    reply({ id: msg.id, result: {} });
+  });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-handover', `
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    writeFileSync(${JSON.stringify(profileLog)}, profileDir, 'utf8');
+    writeFileSync(join(profileDir, 'DevToolsActivePort'), '${cdpPort}\\n/devtools/browser/handover-id', 'utf8');
+    process.exit(0);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(() => manager.snapshot('s_handover_fail'), /simulated DOM\.enable failure/);
+    const profileDir = readFileSync(profileLog, 'utf8').trim();
+    assert.equal(browserCloseCalls, 1, 'rollback must send Browser.close over CDP for handover launches');
+    assert.equal(existsSync(profileDir), false, 'handover rollback must remove temporary profile directory');
+    assert.equal(manager.getState('s_handover_fail'), null);
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('writeWorkspaceHtmlFile enforces canonical containment, no-follow symlinks, HTML extensions, and blocked folders', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, 'workspace');
+  const outside = join(dir, 'outside');
+  const nested = join(workspace, 'nested');
+  const blockedDir = join(workspace, 'secret');
+  const htmlDir = join(workspace, 'subdir.html');
+  mkdirSync(nested, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(htmlDir, { recursive: true });
+
+  const outsideExisting = join(outside, 'existing.html');
+  writeFileSync(outsideExisting, 'ORIGINAL_OUTSIDE', 'utf8');
+  const insideReal = join(workspace, 'real.html');
+  writeFileSync(insideReal, 'ORIGINAL_INSIDE', 'utf8');
+
+  const dirEscapeTarget = join(outside, 'canary.html');
+  const fileEscapeTarget = join(outside, 'direct-canary.txt');
+  let symlinksCreated = true;
+  try {
+    symlinkSync(outside, join(workspace, 'link-out'));
+    symlinkSync(outsideExisting, join(workspace, 'existing-link.html'));
+    symlinkSync(fileEscapeTarget, join(workspace, 'file-link.html'));
+    symlinkSync(insideReal, join(workspace, 'inside-link.html'));
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksCreated = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const payload = '<!doctype html><html><body><h1>Updated</h1></body></html>';
+
+  // Non-HTML extensions rejected
+  for (const badName of ['notes.txt', 'script.js', 'index.html.txt', '.html', 'nested/data.json']) {
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: badName, content: payload }),
+      /Only \.html and \.htm files/,
+    );
+    assert.equal(existsSync(join(workspace, badName)), false);
+  }
+
+  // Workspace root, traversal, and directories rejected
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: '.', content: payload }), /inside the workspace/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: '../escape.html', content: payload }), /inside the workspace/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'nested/', content: payload }), /Invalid HTML file path/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'subdir.html', content: payload }), /non-regular file/);
+  assert.throws(() => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'missing-dir/page.html', content: payload }), /Parent directory does not exist/);
+
+  // Blocked folders rejected (both raw string and blockedForms object)
+  assert.throws(
+    () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'secret/page.html', content: payload, blockedFolders: [blockedDir] }),
+    /blocked folder/i,
+  );
+  assert.throws(
+    () => writeWorkspaceHtmlFile({
+      workspacePath: workspace,
+      filePath: 'secret/page.html',
+      content: payload,
+      blockedFolders: [{ shown: blockedDir, forms: [blockedDir.replace(/\\/g, '/').toLowerCase()] }],
+    }),
+    /blocked folder/i,
+  );
+  assert.equal(existsSync(join(blockedDir, 'page.html')), false);
+
+  if (symlinksCreated) {
+    // Directory symlink escaping workspace
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'link-out/canary.html', content: payload }),
+      /outside the workspace/i,
+    );
+    assert.equal(existsSync(dirEscapeTarget), false, 'directory symlink escape must not create outside file');
+
+    // Existing file symlink escaping workspace
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'existing-link.html', content: payload }),
+      /symbolic link/i,
+    );
+    assert.equal(readFileSync(outsideExisting, 'utf8'), 'ORIGINAL_OUTSIDE', 'existing file symlink target must remain unmodified');
+
+    // Dangling file symlink escaping workspace
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'file-link.html', content: payload }),
+      /symbolic link/i,
+    );
+    assert.equal(existsSync(fileEscapeTarget), false, 'dangling file symlink escape must not create outside file');
+
+    // In-workspace file symlink also rejected (no-follow)
+    assert.throws(
+      () => writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'inside-link.html', content: payload }),
+      /symbolic link/i,
+    );
+    assert.equal(readFileSync(insideReal, 'utf8'), 'ORIGINAL_INSIDE', 'in-workspace symlink target must remain unmodified');
+  }
+
+  // Normal .html and .htm writes inside workspace succeed
+  const resHtml = writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'index.html', content: payload });
+  assert.equal(resHtml.relative, 'index.html');
+  assert.equal(readFileSync(join(workspace, 'index.html'), 'utf8'), payload);
+
+  const resHtm = writeWorkspaceHtmlFile({ workspacePath: workspace, filePath: 'nested/page.htm', content: payload });
+  assert.equal(resHtm.relative, 'nested/page.htm');
+  assert.equal(readFileSync(join(nested, 'page.htm'), 'utf8'), payload);
+});
+
+test('browser_update_html rejects symlink escapes, non-HTML extensions, and blocked folders while saving normal workspace HTML', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-update-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, 'workspace');
+  const outside = join(dir, 'outside');
+  const nested = join(workspace, 'nested');
+  const blockedDir = join(workspace, 'blocked');
+  mkdirSync(nested, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const dirEscapeTarget = join(outside, 'canary.html');
+  const fileEscapeTarget = join(outside, 'direct-canary.txt');
+  const existingOutside = join(outside, 'existing.html');
+  writeFileSync(existingOutside, 'SAFE_OUTSIDE', 'utf8');
+
+  let symlinksCreated = true;
+  try {
+    symlinkSync(outside, join(workspace, 'link-out'));
+    symlinkSync(fileEscapeTarget, join(workspace, 'file-link.html'));
+    symlinkSync(existingOutside, join(workspace, 'existing-link.html'));
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksCreated = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const http = await import('node:http');
+  let manager;
+  const server = http.createServer((req, res) => {
+    const m = /^\/api\/visual-browser\/stage\/([a-f0-9]+)$/.exec(req.url.split('?')[0]);
+    if (m && manager) {
+      const page = manager.getStagePage(m[1]);
+      if (page) {
+        const htmlBuf = Buffer.from(page.html, 'utf8');
+        res.writeHead(200, stageResponseHeaders(htmlBuf.byteLength));
+        res.end(htmlBuf);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  manager = createVisualBrowserManager({
+    hostPort: () => port,
+    blockedFolders: () => [{ shown: blockedDir, forms: [blockedDir.replace(/\\/g, '/').toLowerCase()] }],
+    animationDelayMs: 10,
+    sweepOnInit: false,
+  });
+
+  const sampleHtml = '<!doctype html><html><head><title>Safe</title></head><body><h1>Hello Workspace</h1></body></html>';
+
+  try {
+    if (symlinksCreated) {
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_update_sec',
+          name: 'browser_update_html',
+          args: { html: sampleHtml, filePath: 'link-out/canary.html' },
+          workspacePath: workspace,
+        }),
+        /outside the workspace/i,
+      );
+      assert.equal(existsSync(dirEscapeTarget), false);
+
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_update_sec',
+          name: 'browser_update_html',
+          args: { html: sampleHtml, filePath: 'file-link.html' },
+          workspacePath: workspace,
+        }),
+        /symbolic link/i,
+      );
+      assert.equal(existsSync(fileEscapeTarget), false);
+
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_update_sec',
+          name: 'browser_update_html',
+          args: { html: sampleHtml, filePath: 'existing-link.html' },
+          workspacePath: workspace,
+        }),
+        /symbolic link/i,
+      );
+      assert.equal(readFileSync(existingOutside, 'utf8'), 'SAFE_OUTSIDE');
+    }
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_update_sec',
+        name: 'browser_update_html',
+        args: { html: sampleHtml, filePath: 'evil.txt' },
+        workspacePath: workspace,
+      }),
+      /Only \.html and \.htm files/,
+    );
+    assert.equal(existsSync(join(workspace, 'evil.txt')), false);
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_update_sec',
+        name: 'browser_update_html',
+        args: { html: sampleHtml, filePath: 'blocked/index.html' },
+        workspacePath: workspace,
+      }),
+      /blocked folder/i,
+    );
+    assert.equal(existsSync(join(blockedDir, 'index.html')), false);
+
+    // Normal in-workspace HTML save succeeds
+    const saved = await executeVisualBrowserTool(manager, {
+      sessionId: 's_update_sec',
+      name: 'browser_update_html',
+      args: { html: sampleHtml, title: 'Demo Page', filePath: 'nested/demo.html' },
+      workspacePath: workspace,
+    });
+    assert.equal(saved.savedFile, 'nested/demo.html');
+    assert.equal(readFileSync(join(nested, 'demo.html'), 'utf8'), sampleHtml);
+    assert.match(saved.text, /Hello Workspace/);
+
+    // Stage-only preview without filePath still works
+    const stagedOnly = await executeVisualBrowserTool(manager, {
+      sessionId: 's_update_sec',
+      name: 'browser_update_html',
+      args: { html: sampleHtml, title: 'Preview Only' },
+      workspacePath: workspace,
+    });
+    assert.equal(stagedOnly.savedFile, null);
+    assert.match(stagedOnly.text, /Preview Only/);
+  } finally {
+    await manager.close();
+    await new Promise(r => server.close(r));
   }
 });
