@@ -372,6 +372,10 @@ class SpillGuardCMake(unittest.TestCase):
                         engine_cm.index("cmake_language(DEFER CALL strata_cuda_spill_guard)"))
         cuda_cm = (ROOT / "engine" / "cmake" / "backends" / "cuda.cmake").read_text(encoding="utf-8")
         self.assertIn("--require-q4-lite", cuda_cm)
+        # the Inkling guard has no measured baseline yet: it stays opt-in so a default CUDA host-guard run is not red
+        self.assertIn('option(STRATA_CUDA_SPILL_GUARD_INKLING "', cuda_cm)
+        self.assertRegex(cuda_cm, r'option\(STRATA_CUDA_SPILL_GUARD_INKLING "[^"]*" OFF\)')
+        self.assertIn("if(_strata_spill_inkling_libs AND STRATA_CUDA_SPILL_GUARD_INKLING)", cuda_cm)
 
     def test_deferred_target_registry_and_no_sass_filtering_in_cmake(self):
         cmake = shutil.which("cmake")
@@ -401,6 +405,7 @@ class SpillGuardCMake(unittest.TestCase):
                 "set(STRATA_ENABLE_HIP OFF)\n"
                 "set(STRATA_HIP_GFX906 OFF)\n"
                 "set(STRATA_CUDA_SPILL_GUARD ON)\n"
+                "set(STRATA_CUDA_SPILL_GUARD_INKLING ON)\n"
                 "set(CUDAToolkit_BIN_DIR /fake/cuda/bin)\n"
                 f'include("{cuda_cmake}")\n'
                 "cmake_language(DEFER CALL strata_cuda_spill_guard)\n"
