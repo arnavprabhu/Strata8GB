@@ -93,6 +93,30 @@ def upstream_cmake_version(root: Path, commit: str) -> tuple[str | None, str]:
     return (v, "") if v else (None, f"{commit}:engine/CMakeLists.txt has no project(strata VERSION ...)")
 
 
+def load_presets(path: Path) -> dict[str, list[dict]]:
+    """Load a CMakePresets.json file and recursively merge any `include` preset files."""
+    merged: dict[str, list[dict]] = {"configurePresets": [], "buildPresets": [], "testPresets": []}
+    seen: set[Path] = set()
+
+    def _visit(p: Path) -> None:
+        rp = p.resolve()
+        if rp in seen:
+            return
+        seen.add(rp)
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        for inc in doc.get("include", []):
+            inc_path = Path(inc)
+            if not inc_path.is_absolute():
+                inc_path = p.parent / inc_path
+            if inc_path.exists():
+                _visit(inc_path)
+        for key in merged:
+            merged[key].extend(doc.get(key, []))
+
+    _visit(path)
+    return merged
+
+
 def documented_preset_commands_ok(doc: str) -> list[str]:
     problems = []
     if re.search(r"cmake\s+-S\s+engine\s+--preset", doc):
@@ -174,7 +198,7 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
             problems.append(f"version mismatch: the cited upstream {commit} is {up}, engine/CMakeLists.txt says {cmake_ver}")
 
     # 3. the presets and the documented commands
-    presets = json.loads(presets_path.read_text(encoding="utf-8"))
+    presets = load_presets(presets_path)
     cfg = {p["name"]: p for p in presets.get("configurePresets", [])}
     bld = {p["name"]: p for p in presets.get("buildPresets", [])}
     tst = {p["name"]: p for p in presets.get("testPresets", [])}

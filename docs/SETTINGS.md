@@ -68,8 +68,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DEQUANT_SIDE` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_DETERMINISTIC` | on / off | NVIDIA and AMD | [DETERMINISTIC.md](DETERMINISTIC.md) |
 | `STRATA_DF2_GEMM_TC` | on / off | NVIDIA and AMD | - |
-| `STRATA_DF2_MAPPED_RING` | on / off | NVIDIA and AMD | - |
-| `STRATA_DF2_MAX_DRAFTS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
+| `STRATA_DF2_MAPPED_RING` | on / off | NVIDIA and AMD, Intel Arc, Mac | - |
+| `STRATA_DF2_MAX_DRAFTS` | number | NVIDIA and AMD, Intel Arc, Mac | [DETAILS.md](DETAILS.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_DISJOINT_ADAPT` | number | NVIDIA and AMD, Intel Arc | [DISJOINT_EXPERT_CACHE.md](DISJOINT_EXPERT_CACHE.md), [README.md](bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md) |
 | `STRATA_DMA_BATCH` | number | NVIDIA and AMD | [BATCHED_DMA.md](BATCHED_DMA.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_DOWN_WS` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -322,7 +322,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_LOOKUP_MAX_T` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
-| `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD, Intel Arc, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md), [README_MAC-Metal.md](hy4-flash/README_MAC-Metal.md) |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_EXP_CACHE_GB` | number | Mac | - |
@@ -420,7 +420,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
-| `STRATA_PLE_TOKEN_MADVISE` | number | NVIDIA and AMD | - |
+| `STRATA_PLE_TOKEN_MADVISE` | number | NVIDIA and AMD, Intel Arc | - |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_HYBRID_WORKERS` | on / off | CPU | [DETAILS.md](DETAILS.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
@@ -452,7 +452,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q36_CKPT_EVERY` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_CKPT_N` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_FIXED_SLOTS` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
-| `STRATA_Q36_MTP_SAMPLED` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
+| `STRATA_Q36_MTP_SAMPLED` | on / off | NVIDIA and AMD, Intel Arc, Mac | [QWEN36.md](QWEN36.md) |
 | `STRATA_Q36_PEER_FIXED` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_PEER_SWAPS` | number | NVIDIA and AMD | - |
 | `STRATA_Q36_PEER_SWAP_MIB` | number | NVIDIA and AMD | - |

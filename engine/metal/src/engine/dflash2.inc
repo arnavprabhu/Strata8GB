@@ -1061,6 +1061,7 @@ bool Dflash2Drafter::bind(const WeightTable&, const NativeHead*, const std::stri
     if (w == nullptr) { err = "dflash2: the Metal decode window is not up"; return false; }
     if (bound_) return true;
     if (!w->df2_ensure(g_df2_pack_path, err) || !w->df2_bind(vocab_file, err)) return false;
+    w->df2_set_cap(effective_drafts());
     vram_ = w->df2_bytes();
     bound_ = true;
     return true;
@@ -1089,6 +1090,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     strata::metal_engine::Window* w = strata::metal_engine::g_window;
     if (w == nullptr || !bound_) { err = "dflash2: not bound"; return false; }
     if (taps != nullptr && taps != w->tap_dec_ptr()) { err = "dflash2: the taps are not the window's"; return false; }
+    w->df2_set_cap(effective_drafts());
     const auto t0 = std::chrono::steady_clock::now();
     if (!w->df2_draft(n_new, pos0, anchor, drafts, probs, err)) return false;
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - w->df2_last_build_ms();   // (the one-time list and pipeline build is not a round cost)
@@ -1102,17 +1104,18 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
 bool Dflash2Drafter::prepare(const float*, std::string& err) {
     strata::metal_engine::Window* w = strata::metal_engine::g_window;
     if (w == nullptr || !bound_) { err = "dflash2: not bound"; return false; }
+    w->df2_set_cap(effective_drafts());
     return w->df2_prepare(err);
 }
 
 int Dflash2Drafter::effective_drafts() const {
-    return ndraft_;
+    return dflash2_effective_drafts(ndraft_, tree_mode_, dflash2_env_max_drafts());
 }
 
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     ndraft_ = n;
-    if (strata::metal_engine::Window* w = strata::metal_engine::g_window) w->df2_set_cap(n);
+    if (strata::metal_engine::Window* w = strata::metal_engine::g_window) w->df2_set_cap(effective_drafts());
 }
 
 // Serve: the same bookkeeping as the CUDA drafter (src/core/dflash2.cpp).  The ring has no slot tags here: a lineage change moves a floor instead,

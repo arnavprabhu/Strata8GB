@@ -22,10 +22,32 @@ def load_check_module():
     return mod
 
 
+def load_presets(path=PRESETS_PATH):
+    """Load CMakePresets.json and recursively merge any `include` preset files."""
+    merged = {"configurePresets": [], "buildPresets": [], "testPresets": []}
+    seen = set()
+
+    def _visit(p):
+        rp = os.path.realpath(p)
+        if rp in seen:
+            return
+        seen.add(rp)
+        with open(p, encoding="utf-8") as f:
+            doc = json.load(f)
+        for inc in doc.get("include", []):
+            inc_path = inc if os.path.isabs(inc) else os.path.join(os.path.dirname(p), inc)
+            if os.path.isfile(inc_path):
+                _visit(inc_path)
+        for key in merged:
+            merged[key].extend(doc.get(key, []))
+
+    _visit(path)
+    return merged
+
+
 class TestCMakePresets(unittest.TestCase):
     def setUp(self):
-        with open(PRESETS_PATH, encoding="utf-8") as f:
-            self.data = json.load(f)
+        self.data = load_presets(PRESETS_PATH)
         self.configure = {p["name"]: p for p in self.data["configurePresets"]}
         self.build = {p["name"]: p for p in self.data["buildPresets"]}
         self.test = {p["name"]: p for p in self.data["testPresets"]}
@@ -37,10 +59,10 @@ class TestCMakePresets(unittest.TestCase):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_NATIVE_EXPERTS"], "ON")
         self.assertEqual(self.configure["cuda-compile"]["cacheVariables"]["STRATA_BUILD_TESTS"], "OFF")
         self.assertEqual(self.configure["hip-compile"]["cacheVariables"]["STRATA_BUILD_TESTS"], "OFF")
-        self.assertEqual(self.configure["cuda-test"]["inherits"], "cuda-compile")
-        self.assertEqual(self.configure["cuda-test"]["cacheVariables"]["STRATA_BUILD_TESTS"], "ON")
-        self.assertEqual(self.configure["hip-test"]["inherits"], "hip-compile")
-        self.assertEqual(self.configure["hip-test"]["cacheVariables"]["STRATA_BUILD_TESTS"], "ON")
+        cuda_expected = dict(self.configure["cuda-compile"]["cacheVariables"], STRATA_BUILD_TESTS="ON")
+        hip_expected = dict(self.configure["hip-compile"]["cacheVariables"], STRATA_BUILD_TESTS="ON")
+        self.assertEqual(self.configure["cuda-test"]["cacheVariables"], cuda_expected)
+        self.assertEqual(self.configure["hip-test"]["cacheVariables"], hip_expected)
 
     def test_build_presets_build_all_test_targets(self):
         self.assertEqual(self.build["cuda-compile"]["targets"], ["strata"])
@@ -67,11 +89,11 @@ class TestCMakePresets(unittest.TestCase):
 
 
 class TestCudaHostGuardRegistration(unittest.TestCase):
-    """cmake/backends/cuda.cmake: the GPU-free CUDA checks carry the host-guard label, so cuda-test-host runs them, and the spill
+    """cmake/strata_fork.cmake: the GPU-free CUDA checks carry the host-guard label, so cuda-test-host runs them, and the spill
     unit tests build their real objects with the toolkit CMake selected, not the first nvcc on PATH."""
 
     def setUp(self):
-        with open(os.path.join(ROOT, "engine", "cmake", "backends", "cuda.cmake"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "engine", "cmake", "strata_fork.cmake"), encoding="utf-8") as f:
             self.text = f.read()
 
     def test_the_budget_parity_test_is_a_host_guard(self):
@@ -458,7 +480,7 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
                 self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
         self.assertFalse(self.probed(seen))
         self.assertFalse(any("-L" in c for c in seen if "--output-junit" in c))
-        presets = {p["name"]: p for p in json.load(open(PRESETS_PATH, encoding="utf-8"))["configurePresets"]}
+        presets = {p["name"]: p for p in load_presets(PRESETS_PATH)["configurePresets"]}
         self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
         self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
 

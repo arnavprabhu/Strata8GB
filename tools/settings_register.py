@@ -777,10 +777,12 @@ def write(doc, path: Path | None = None):
     target.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
 
-def build_fork_doc(full_doc: dict) -> dict:
-    """Extract fork-only settings (entries not in REGISTER or already in FORK_REGISTER) into a fork overlay doc."""
-    base_names = {e["name"] for e in _load_json(REGISTER).get("settings", [])}
-    fork_doc_old = _load_json(FORK_REGISTER)
+def build_fork_doc(full_doc: dict, register_path: Path | None = None, fork_path: Path | None = None) -> dict:
+    """Extract fork-only settings and fork overrides of upstream settings into a fork overlay doc."""
+    reg_path = REGISTER if register_path is None else register_path
+    ov_path = FORK_REGISTER if fork_path is None else fork_path
+    base_names = {e["name"] for e in _load_json(reg_path).get("settings", [])}
+    fork_doc_old = _load_json(ov_path)
     fork_names = {e["name"] for e in fork_doc_old.get("settings", [])}
     entries = [e for e in full_doc["settings"] if e["name"] in fork_names or e["name"] not in base_names]
     doc = {"version": 1, "settings": entries}
@@ -790,12 +792,36 @@ def build_fork_doc(full_doc: dict) -> dict:
     return doc
 
 
+def split_base_and_fork(full_doc: dict, register_path: Path | None = None, fork_path: Path | None = None) -> tuple[dict, dict]:
+    """Split a full register build into (base_doc, fork_doc): fork-only entries stay only in fork_doc,
+    while fork overrides of upstream settings are updated in fork_doc and preserved untouched in base_doc."""
+    reg_path = REGISTER if register_path is None else register_path
+    ov_path = FORK_REGISTER if fork_path is None else fork_path
+    fdoc = build_fork_doc(full_doc, register_path=reg_path, fork_path=ov_path)
+    base_old_doc = _load_json(reg_path)
+    base_old = {e["name"]: e for e in base_old_doc.get("settings", [])}
+    fork_names = {e["name"] for e in fdoc["settings"]}
+    fork_only_names = fork_names - set(base_old)
+    base_doc = dict(full_doc)
+    base_doc["settings"] = [
+        base_old[e["name"]] if (e["name"] in fork_names and e["name"] in base_old) else e
+        for e in full_doc["settings"]
+        if e["name"] not in fork_only_names
+    ]
+    base_launch = list(base_old_doc.get(LAUNCH_KEY) or [])
+    if base_launch:
+        base_doc[LAUNCH_KEY] = base_launch
+    elif LAUNCH_KEY in base_doc:
+        del base_doc[LAUNCH_KEY]
+    return base_doc, fdoc
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--names", action="store_true")
     ap.add_argument("--no-git", action="store_true")
-    ap.add_argument("--fork", action="store_true", help="regenerate only terminal/data/settings-register-fork.json for fork-only entries")
+    ap.add_argument("--fork", action="store_true", help="regenerate only terminal/data/settings-register-fork.json for fork-only entries and fork overrides")
     ap.add_argument("--docs", action="store_true", help="write docs/SETTINGS.md from the register (opt-in and rollback entries)")
     a = ap.parse_args(argv)
     if a.names:
@@ -834,15 +860,7 @@ def main(argv=None):
         return 0
     doc = build(with_git=not a.no_git)
     if FORK_REGISTER.exists():
-        fdoc = build_fork_doc(doc)
-        fork_names = {e["name"] for e in fdoc["settings"]}
-        base_doc = dict(doc)
-        base_doc["settings"] = [e for e in doc["settings"] if e["name"] not in fork_names]
-        base_launch = list(_load_json(REGISTER).get(LAUNCH_KEY) or [])
-        if base_launch:
-            base_doc[LAUNCH_KEY] = base_launch
-        elif LAUNCH_KEY in base_doc:
-            del base_doc[LAUNCH_KEY]
+        base_doc, fdoc = split_base_and_fork(doc)
         write(base_doc, REGISTER)
         write(fdoc, FORK_REGISTER)
         print(f"wrote {REGISTER} with {len(base_doc['settings'])} settings and {FORK_REGISTER} with {len(fdoc['settings'])} fork settings")

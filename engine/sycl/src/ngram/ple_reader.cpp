@@ -14,6 +14,10 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace strata::ngram {
 
@@ -99,6 +103,15 @@ bool ple_trace() {
     static const bool v = std::getenv("STRATA_PLE_TRACE") != nullptr;
     return v;
 }
+#if !defined(_WIN32)
+bool ple_token_madvise() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PLE_TOKEN_MADVISE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+#endif
 
 }  // namespace
 
@@ -134,6 +147,9 @@ struct PleReader::Impl {
 
     bool threaded = false;
     bool stop = false;
+#if !defined(_WIN32)
+    int hint_fd = -1;
+#endif
     std::mutex mu;
     std::condition_variable cv_work;      // worker: there is something to submit
     std::condition_variable cv_done;      // collectors: a ticket may have completed
@@ -369,6 +385,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (!impl_->file.open(path, err)) return false;
+#if !defined(_WIN32)
+    if (ple_token_madvise()) {
+        impl_->hint_fd = ::open(path.c_str(), O_RDONLY);
+    }
+#endif
     impl_->row_bytes = row_bytes;
     if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
         err = "PleReader: the table extends past the end of " + path;
@@ -439,6 +460,12 @@ void PleReader::close() {
         }
     }
     m.file.close();
+#if !defined(_WIN32)
+    if (m.hint_fd >= 0) {
+        ::close(m.hint_fd);
+        m.hint_fd = -1;
+    }
+#endif
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
     m.urgent_queue.clear();
@@ -510,6 +537,13 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     }
     // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
+#if !defined(_WIN32)
+    if (m.hint_fd >= 0 && n <= 16 && ple_token_madvise()) {
+        for (const Job& j : jobs) {
+            (void) ::posix_fadvise(m.hint_fd, (off_t) j.offset, (off_t) j.length, POSIX_FADV_WILLNEED);
+        }
+    }
+#endif
     ts.pending = (uint32_t) jobs.size();
     ts.jobs = ts.pending;
     ts.t_issue = now_us();

@@ -29,6 +29,8 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
+#include "strata/core/backend_flag_warnings.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
@@ -828,6 +830,16 @@ bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::
 
 bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, const std::string& shard1,
                   int max_t, int64_t max_cells, std::string& err) {
+    static const bool warned_cuda_flags = [] {
+        strata::core::warn_unsupported_backend_flag(
+            "metal", "STRATA_DF2_MAPPED_RING", std::getenv("STRATA_DF2_MAPPED_RING"),
+            "CUDA mapped deferred-row ring replay does not exist on Metal");
+        strata::core::warn_unsupported_backend_flag(
+            "metal", "STRATA_Q36_MTP_SAMPLED", std::getenv("STRATA_Q36_MTP_SAMPLED"),
+            "CUDA q36_engine MTP sampled verification does not exist on Metal");
+        return true;
+    }();
+    (void) warned_cuda_flags;
     ss_ = &ss;
     main_ss_ = &ss;
     max_t_ = std::min(max_t, MAXT);

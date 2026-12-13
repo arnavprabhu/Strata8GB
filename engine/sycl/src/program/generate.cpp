@@ -43,6 +43,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/backend_flag_warnings.hpp"
 #include "strata/core/conversation_spill.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
@@ -749,6 +750,7 @@ struct Options {
     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
+    int64_t memory_limit_mib = -1;      // --memory-limit-mib N / STRATA_MEMORY_LIMIT_MIB (-1: unset -> check env)
     /// --serve (opt-in): the conversation cache's SSD tier (conversation_spill.hpp).  A parked conversation the RAM
     /// tier evicts (its byte budget, its slot count, the RAM gate) or a captured one the RAM floor refuses is written
     /// as a session file in this process's folder instead of being dropped, and a later request whose prompt it serves
@@ -2128,7 +2130,8 @@ int main(int argc, char **argv) try {
         else if (a == "--vision") o.vision = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
-                 a == "--conversation-cache-min-free-mib" || a == "--session-min-free-mib") {
+                 a == "--conversation-cache-min-free-mib" || a == "--session-min-free-mib" ||
+                 a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
@@ -2140,6 +2143,7 @@ int main(int argc, char **argv) try {
             if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
+            else if (a == "--memory-limit-mib") o.memory_limit_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
@@ -2313,6 +2317,44 @@ int main(int argc, char **argv) try {
         }
     }
     strata::core::set_peer_portable(o.peer_device >= 1);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
+        int64_t mib = o.memory_limit_mib;
+        if (mib < 0) {
+            const char* env = std::getenv("STRATA_MEMORY_LIMIT_MIB");
+            if (env != nullptr && env[0] != '\0') {
+                const size_t len = std::strlen(env);
+                const auto parsed = std::from_chars(env, env + len, mib);
+                if (parsed.ec != std::errc{} || parsed.ptr != env + len || mib < 0 || mib > INT64_MAX / (1024 * 1024)) {
+                    std::fprintf(stderr, "STRATA_MEMORY_LIMIT_MIB needs a nonnegative integer within range (got \"%s\")\n", env);
+                    return 2;
+                }
+            } else mib = 0;
+        }
+        strata::core::set_memory_limit_bytes((uint64_t) mib << 20);
+        if (o.serve || mib > 0) {
+            constexpr double GiB = 1073741824.0;
+            const auto mem = strata::core::sample_host_memory();
+            if (!mem) {
+                std::fprintf(stderr, "strata generate: memory guard: the available RAM cannot be read; parking and session "
+                                     "save/restore are refused\n");
+            } else {
+                std::fprintf(stderr, "strata generate: memory guard: limit %.1f GiB (source: %s), current %.1f GiB, "
+                                     "reclaimable cache credited %.1f GiB; available %.1f GiB (MemAvailable %.1f GiB%s), "
+                                     "floor %lld MiB\n",
+                             (double) mem->limit / GiB, strata::core::memory_source_name(mem->source),
+                             (double) mem->current / GiB, (double) mem->credit / GiB, (double) mem->available / GiB,
+                             (double) mem->mem_available / GiB,
+                             mib > 0 ? (", --memory-limit-mib " + std::to_string((long long) mib)).c_str() : "",
+                             (long long) o.conversation_cache_min_free_mib);
+            }
+        }
+    }
+    strata::core::warn_unsupported_backend_flag(
+        "sycl", "STRATA_DF2_MAPPED_RING", std::getenv("STRATA_DF2_MAPPED_RING"),
+        "CUDA mapped deferred-row ring replay does not exist on SYCL");
+    strata::core::warn_unsupported_backend_flag(
+        "sycl", "STRATA_Q36_MTP_SAMPLED", std::getenv("STRATA_Q36_MTP_SAMPLED"),
+        "CUDA q36_engine MTP sampled verification does not exist on SYCL");
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
@@ -12884,11 +12926,12 @@ int main(int argc, char **argv) try {
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
-                int T = draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
+                const int df2_cap = use_df2 ? std::min<int>(S_mtp, df2.effective_drafts() + 1) : S_mtp;
+                int T = draft_on ? df2_cap : 1;   // no drafter: one token a round unless a lookup draft fires
                 {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp)
                     strata::spec::WindowRuleIn wr;
                     wr.use_mtp = draft_on; wr.draft_on = draft_on; wr.df2_active = use_df2; wr.spec_cost = false; wr.first_window = first_window;
-                    wr.chain_rows = 1; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                    wr.chain_rows = 1; wr.cap = df2_cap; wr.start = T; wr.spec_min_p = req_spec_min_p;
                     wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                     T = strata::spec::choose_window(wr);
                 }
@@ -14255,11 +14298,12 @@ int main(int argc, char **argv) try {
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 }
             }
-            int T = S_mtp;
+            const int df2_cap = use_df2 ? std::min<int>(S_mtp, df2.effective_drafts() + 1) : S_mtp;
+            int T = df2_cap;
             {   // the window rule of the round's ACTIVE source (spec/window_rule.hpp)
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = draft_on; wr.draft_on = draft_on; wr.df2_active = use_df2; wr.spec_cost = false; wr.first_window = first_window;
-                wr.chain_rows = 1; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
+                wr.chain_rows = 1; wr.cap = df2_cap; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }

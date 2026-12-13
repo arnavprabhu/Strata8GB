@@ -96,6 +96,46 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("STRATA_DF2_MAX_DRAFTS", self.registered)
         self.assertIn("STRATA_DF2_MAPPED_RING", self.registered)
         self.assertIn("STRATA_PLE_TOKEN_MADVISE", self.registered)
+        self.assertIn("STRATA_Q36_MTP_SAMPLED", fork_names)
+        self.assertIn("STRATA_MEMORY_LIMIT_MIB", fork_names)
+        by_name = {e["name"]: e for e in self.entries}
+        self.assertEqual(by_name["STRATA_DF2_MAX_DRAFTS"]["backends"], ["cuda-hip", "metal", "sycl"])
+        self.assertEqual(by_name["STRATA_MEMORY_LIMIT_MIB"]["backends"], ["cuda-hip", "metal", "sycl"])
+        self.assertEqual(by_name["STRATA_PLE_TOKEN_MADVISE"]["backends"], ["cuda-hip", "sycl"])
+        self.assertEqual(by_name["STRATA_DF2_MAPPED_RING"]["backends"], ["cuda-hip", "metal", "sycl"])
+        self.assertEqual(by_name["STRATA_Q36_MTP_SAMPLED"]["backends"], ["cuda-hip", "metal", "sycl"])
+
+    def test_fork_override_preserves_upstream_entry_when_splitting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = Path(tmp) / "settings-register.json"
+            ov = Path(tmp) / "settings-register-fork.json"
+            reg.write_text(json.dumps({
+                "version": 1,
+                "settings": [{"name": "STRATA_UPSTREAM", "backends": ["cuda-hip"], "note": "upstream"}],
+            }), encoding="utf-8")
+            ov.write_text(json.dumps({
+                "version": 1,
+                "settings": [
+                    {"name": "STRATA_UPSTREAM", "backends": ["cuda-hip", "sycl"], "note": "fork override"},
+                    {"name": "STRATA_FORK_ONLY", "backends": ["sycl"], "note": "fork only"},
+                ],
+            }), encoding="utf-8")
+            merged = sr.load_register_entries(register_path=reg, fork_path=ov)
+            by_name = {e["name"]: e for e in merged}
+            self.assertEqual(by_name["STRATA_UPSTREAM"]["note"], "fork override")
+            self.assertEqual(by_name["STRATA_FORK_ONLY"]["note"], "fork only")
+            full_doc = {
+                "version": 1,
+                "settings": [
+                    {"name": "STRATA_UPSTREAM", "backends": ["cuda-hip", "sycl"], "note": "fork override updated"},
+                    {"name": "STRATA_FORK_ONLY", "backends": ["sycl"], "note": "fork only updated"},
+                ],
+            }
+            base_doc, fork_doc = sr.split_base_and_fork(full_doc, register_path=reg, fork_path=ov)
+            self.assertEqual([e["name"] for e in base_doc["settings"]], ["STRATA_UPSTREAM"])
+            self.assertEqual(base_doc["settings"][0]["note"], "upstream")
+            self.assertEqual([e["name"] for e in fork_doc["settings"]], ["STRATA_UPSTREAM", "STRATA_FORK_ONLY"])
+            self.assertEqual(fork_doc["settings"][0]["note"], "fork override updated")
 
     def test_settings_page_is_up_to_date(self):
         self.assertEqual(sr.settings_page_problems(self.entries), [])

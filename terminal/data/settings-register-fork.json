@@ -4,13 +4,27 @@
   {
    "name": "STRATA_DF2_MAPPED_RING",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 866,
+     "line": 901,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 832,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2345,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -30,14 +44,16 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "opt-in: map the DFlash2 deferred-rows ring and replay it in contiguous batched runs in catch_up(); falls back to the default 8-row replay if mapping fails (engine/src/core/dflash2.cpp)",
+   "note": "opt-in: map the DFlash2 deferred-rows ring and replay it in contiguous batched runs in catch_up(); falls back to the default 8-row replay if mapping fails (CUDA/HIP only; emits an explicit unsupported-backend startup warning on SYCL and Metal)",
    "retire_after": "",
    "retired_in": ""
   },
   {
    "name": "STRATA_DF2_MAX_DRAFTS",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal",
+    "sycl"
    ],
    "reads": [
     {
@@ -68,20 +84,70 @@
    "last_date": "2026-12-12",
    "status": "opt-in",
    "owner": "",
-   "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs across CUDA/HIP, Metal, and SYCL (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MEMORY_LIMIT_MIB",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5047,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2315,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:878"
+   ],
+   "first_commit": "4058aa782b",
+   "first_date": "2026-11-17",
+   "since": "v0.2.16",
+   "last_commit": "4058aa782b",
+   "last_date": "2026-11-17",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "[reviewed] User memory limit override across CUDA/HIP, Metal, and SYCL. [phaseA-tests/_issues_dump/digest-4.md:175]",
    "retire_after": "",
    "retired_in": ""
   },
   {
    "name": "STRATA_PLE_TOKEN_MADVISE",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
      "line": 331,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/ngram/ple_reader.cpp",
+     "line": 104,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -101,7 +167,7 @@
    "last_date": "2026-12-12",
    "status": "opt-in",
    "owner": "",
-   "note": "opt-in: MADV_WILLNEED for a single token's 16 PLE rows (prefetch_rows/issue/gather, mmap/ram table) on POSIX; unmeasured, off by default (engine/src/kernels/ngram.cpp)",
+   "note": "opt-in: MADV_WILLNEED / POSIX_FADV_WILLNEED for a single token's 16 PLE rows on POSIX (mmap/ram table in ngram.cpp and direct reader in sycl/src/ngram/ple_reader.cpp); unmeasured, off by default",
    "retire_after": "",
    "retired_in": ""
   },
@@ -137,6 +203,86 @@
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_MTP_SAMPLED",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4759,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4759,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4892,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4892,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5169,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5169,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/engine/window.cpp",
+     "line": 835,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 2348,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN36.md:73",
+    "docs/QWEN36.md:140"
+   ],
+   "first_commit": "43da4fda21",
+   "first_date": "2026-11-22",
+   "since": "v0.2.20",
+   "last_commit": "43da4fda21",
+   "last_date": "2026-11-22",
+   "status": "opt-in",
+   "owner": "qwen35/q36",
+   "note": "PR #6536 + exact host verification: allow MTP drafting on sampled (temperature > 0 via spec_row) and penalized greedy (temperature <= 0) strata-q36 single-request and --batch-mtp serving (CUDA/HIP only; emits an explicit unsupported-backend startup warning on SYCL and Metal)",
    "retire_after": "",
    "retired_in": ""
   }
