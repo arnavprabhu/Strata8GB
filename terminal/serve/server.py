@@ -3441,12 +3441,25 @@ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
         return None
 
 
+class PreparedImage:
+    """An image already loaded, normalized, and hashed outside Service.fifo and Vision.lock."""
+    __slots__ = ("key", "data", "error")
+
+    def __init__(self, key: str | None, data: bytes, error: Exception | None = None):
+        self.key = key
+        self.data = data
+        self.error = error
+
+
 class Vision:
     """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
     lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
     sends the same picture again (every turn, with most clients) encodes it once."""
 
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
+    _ssl_context: ssl.SSLContext | None = None
+    _ssl_context_lock = threading.Lock()
+    MAX_DOWNLOAD_WORKERS = 8
 
     @staticmethod
     def work_dir() -> Path:
@@ -3749,13 +3762,29 @@ class Vision:
             self.spawn, self.fallback, self.on_cpu = self.gpu_spawn, self.cpu_spawn, False
             self.cpu_note = None
 
+    @classmethod
+    def prepare_image(cls, source: "str | bytes | PreparedImage") -> PreparedImage:
+        """Load, normalize via Vision.normalize, and compute the 32-char SHA-256 cache key outside self.lock."""
+        if isinstance(source, PreparedImage):
+            return source
+        data = cls.normalize(source if isinstance(source, bytes) else cls.load(source))
+        return PreparedImage(hashlib.sha256(data).hexdigest()[:32], data)
+
+    def _prepare_source(self, source: "str | bytes | PreparedImage") -> PreparedImage:
+        if isinstance(source, PreparedImage):
+            return source
+        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
+        return PreparedImage(hashlib.sha256(data).hexdigest()[:32], data)
+
     def all_cached(self, sources: list) -> bool:
         """Every picture of `sources` was encoded already (a conversation sends its pictures with each turn): no reader has to run."""
         try:
+            prepared = [src if isinstance(src, PreparedImage) else self._prepare_source(src) for src in sources]
+            if any(item.error is not None for item in prepared):
+                return False
             with self.lock:
                 self._ensure_dir()
-                return all(hashlib.sha256(self.normalize(src if isinstance(src, bytes) else self.load(src))).hexdigest()[:32] in self.cache
-                           for src in sources)
+                return all(item.key in self.cache for item in prepared)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
@@ -3841,15 +3870,81 @@ class Vision:
             raise ValueError("the image URL is not allowed")
         return Vision._resolve_image_host(parsed.hostname, port)
 
+    @classmethod
+    def _default_ssl_context(cls) -> ssl.SSLContext:
+        ctx = cls._ssl_context
+        if ctx is None:
+            with cls._ssl_context_lock:
+                ctx = cls._ssl_context
+                if ctx is None:
+                    ctx = cls._ssl_context = ssl.create_default_context()
+        return ctx
+
     @staticmethod
     def _build_image_opener() -> urllib.request.OpenerDirector:
         opener = urllib.request.OpenerDirector()
         opener.add_handler(_ValidatedHTTPHandler())
-        opener.add_handler(_ValidatedHTTPSHandler(context=ssl.create_default_context()))
+        opener.add_handler(_ValidatedHTTPSHandler(context=Vision._default_ssl_context()))
         opener.add_handler(_SafeRedirectHandler())
         opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
         opener.add_handler(urllib.request.HTTPErrorProcessor())
         return opener
+
+    @staticmethod
+    def download_many(urls: list[str], cancel=None, *, collect_errors: bool = False):
+        """Download distinct HTTP/HTTPS image URLs concurrently using a bounded worker pool outside locks.
+        Deduplicates identical URLs while preserving first-seen order and honoring `cancel`.
+        When `collect_errors=False`, returns `{url: bytes}` and raises on the first failing URL in order.
+        When `collect_errors=True`, returns `({url: bytes}, {url: exc})` for `(ValueError, OSError, RuntimeError)`,
+        while still raising `ClientGone` immediately if cancelled."""
+        unique = list(dict.fromkeys(urls))
+        downloaded: dict[str, bytes] = {}
+        errors: dict[str, Exception] = {}
+        if not unique:
+            return (downloaded, errors) if collect_errors else downloaded
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+
+        def _fetch(url: str) -> bytes:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            return Vision.download(url)
+
+        if len(unique) == 1:
+            url = unique[0]
+            try:
+                downloaded[url] = _fetch(url)
+            except (ValueError, OSError, RuntimeError) as exc:
+                if not collect_errors:
+                    raise
+                errors[url] = exc
+            return (downloaded, errors) if collect_errors else downloaded
+
+        workers = min(Vision.MAX_DOWNLOAD_WORKERS, len(unique))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [(url, pool.submit(_fetch, url)) for url in unique]
+            for url, fut in futures:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    try:
+                        data = fut.result(timeout=0.1 if cancel is not None else None)
+                        downloaded[url] = data
+                        break
+                    except concurrent.futures.TimeoutError:
+                        continue
+                    except (ValueError, OSError, RuntimeError) as exc:
+                        if not collect_errors:
+                            raise
+                        errors[url] = exc
+                        break
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+        return (downloaded, errors) if collect_errors else downloaded
 
     @staticmethod
     def download(url: str) -> bytes:
@@ -3947,11 +4042,14 @@ class Vision:
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
 
-    def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
-        """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
+    def encode(self, source: "str | bytes | PreparedImage", keep=()) -> tuple[Path, int]:
+        """-> (embeddings file, number of image tokens).  `source`: what load() reads, the image's bytes,
+        or a PreparedImage from prepare_image().
         `keep`: files the caller still needs (never evicted by this call)."""
-        data = self.normalize(source if isinstance(source, bytes) else self.load(source))
-        key = hashlib.sha256(data).hexdigest()[:32]
+        prepared = source if isinstance(source, PreparedImage) else self._prepare_source(source)
+        if prepared.error is not None:
+            raise prepared.error
+        key, data = prepared.key, prepared.data
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
@@ -6183,36 +6281,101 @@ class Service:
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
         prompt's own encode below finds it."""
-        fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
+        entries = []
         for m in messages:
             content = m.get("content")
             if m.get("role") != "tool" or not isinstance(content, list):
                 continue
             for n, item in enumerate(content):
-                if not isinstance(item, dict) or item.get("type") != "image":
-                    continue
-                why = None if self.has_vision() else "this server has no image encoder"
-                if why is None:
-                    src = item["source"]
+                if isinstance(item, dict) and item.get("type") == "image":
+                    entries.append((content, n, item))
+        if not entries:
+            return {}
+
+        fetched = {}                     # orig source -> PreparedImage (or URL bytes) so prepare() does not re-fetch/re-decode
+        if not self.has_vision():
+            why = "this server has no image encoder"
+            for content, n, _item in entries:
+                print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
+                content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+            return fetched
+
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+
+        errors: dict[int, str] = {}
+        urls_to_fetch: list[str] = []
+        for idx, (_content, _n, item) in enumerate(entries):
+            src = item["source"]
+            if src.startswith(("http://", "https://")):
+                if self.offline:
+                    errors[idx] = "offline mode cannot download an image URL"
+                else:
+                    urls_to_fetch.append(src)
+
+        downloaded, dl_errors = Vision.download_many(urls_to_fetch, cancel=cancel, collect_errors=True)
+        for idx, (_content, _n, item) in enumerate(entries):
+            if idx in errors:
+                continue
+            src = item["source"]
+            if src in dl_errors:
+                errors[idx] = str(dl_errors[src])
+
+        can_prepare = self.vision is None or hasattr(self.vision, "prepare_image")
+        prepared_by_src: dict[str, PreparedImage] = {}
+        valid_entries: list[tuple[int, str, object]] = []
+        for idx, (_content, _n, item) in enumerate(entries):
+            if idx in errors:
+                continue
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            orig_src = item["source"]
+            raw_src = downloaded.get(orig_src, orig_src)
+            if can_prepare:
+                if orig_src in prepared_by_src:
+                    prep = prepared_by_src[orig_src]
+                else:
                     try:
-                        if cancel is not None and cancel.is_set():
-                            raise ClientGone()
-                        if self.offline and src.startswith(("http://", "https://")):
-                            raise ValueError("offline mode cannot download an image URL")
-                        if src.startswith(("http://", "https://")):
-                            src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
-                        if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
-                        else:
-                            # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
-                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                        prep = (self.vision.prepare_image(raw_src) if self.vision is not None
+                                else Vision.prepare_image(raw_src))
+                    except (ValueError, OSError, RuntimeError) as e:
+                        errors[idx] = str(e)
+                        continue
+                    prepared_by_src[orig_src] = prep
+                valid_entries.append((idx, orig_src, prep))
+            else:
+                valid_entries.append((idx, orig_src, raw_src))
+
+        if valid_entries and self.vision is not None:
+            with self._turn(cancel), \
+                    (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
+                to_encode = valid_entries
+                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([s for _, _, s in to_encode])):
+                    try:
+                        self._vision_up()         # an elastic encoder is not running until a picture needs it
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
-                        why = str(e)
-                if why is not None:
-                    print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
-                    content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+                        for idx, _, _ in to_encode:
+                            errors[idx] = str(e)
+                        to_encode = []
+                for idx, _orig_src, src in to_encode:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    try:
+                        self.vision.encode(src)
+                    except (ValueError, OSError, RuntimeError) as e:
+                        errors[idx] = str(e)
+
+        for idx, (content, n, item) in enumerate(entries):
+            if idx in errors:
+                why = errors[idx]
+                print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
+                content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+            else:
+                orig_src = item["source"]
+                if orig_src in prepared_by_src:
+                    fetched[orig_src] = prepared_by_src[orig_src]
+                elif orig_src in downloaded:
+                    fetched[orig_src] = downloaded[orig_src]
         return fetched
 
     def forget_prompt(self, ids):
@@ -6287,8 +6450,13 @@ class Service:
                 if self.inkling:
                     sizes.append(inkling_kind.picture_pixels(data))
                 return data
+            missing_urls = [src for src in images if src.startswith(("http://", "https://")) and src not in fetched]
+            if missing_urls:
+                fetched.update(Vision.download_many(missing_urls, cancel=cancel))
             written = kind_mod.write_images(
-                images, lambda s: fetched[s] if s in fetched else Vision.load(s), picture, cancel)
+                images,
+                lambda s: (fetched[s].data if isinstance(fetched[s], PreparedImage) else fetched[s]) if s in fetched else Vision.load(s),
+                picture, cancel)
             if self.inkling:
                 self.embeddings.inkling = written
                 # #7043: where the reader is the CPU, the engine says nothing while it reads a picture: this request may stay silent for as long as the
@@ -6309,17 +6477,39 @@ class Service:
                                  "'vision'), so it cannot read images")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
+            missing_urls = [src for src in images if src.startswith(("http://", "https://")) and src not in fetched]
+            if missing_urls:
+                fetched.update(Vision.download_many(missing_urls, cancel=cancel))
             def fetch(src):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                return fetched[src] if src in fetched else Vision.download(src) \
-                    if src.startswith(("http://", "https://")) else src
+                return fetched[src] if src in fetched else src
             images = [fetch(src) for src in images]
             if isinstance(self.vision, Hy4FlashPictures):
-                ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
+                ids, self.embeddings.path = self.vision.build(
+                    ids, [src.data if isinstance(src, PreparedImage) else (Vision.load(src) if isinstance(src, str) else src) for src in images])
                 images = []
                 gguf_images = True
         if images:
+            if hasattr(self.vision, "prepare_image"):
+                # Pre-load, normalize, and hash each image once outside self.fifo and self.vision.lock.
+                prepared_cache = {}
+                prepared_images = []
+                for src in images:
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone()
+                    if isinstance(src, PreparedImage):
+                        prepared_images.append(src)
+                    elif src in prepared_cache:
+                        prepared_images.append(prepared_cache[src])
+                    else:
+                        try:
+                            prep = self.vision.prepare_image(src)
+                        except (ValueError, OSError) as exc:
+                            prep = PreparedImage(None, b"", error=exc)
+                        prepared_cache[src] = prep
+                        prepared_images.append(prep)
+                images = prepared_images
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
             start = self.tok.encode(VISION_START, parse_special=True)[0]
             # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
