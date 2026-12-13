@@ -589,6 +589,155 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(v[0]["generated"], 4)
         self.assertEqual(v[1], {"slot": 1, "state": "idle", "held_tokens": 2})
 
+    def test_token_prefix_len_and_rfind_token_edge_cases(self):
+        # _token_prefix_len: empty, mismatch at 0, exact match, chunk boundaries (4096, 12288), limit
+        self.assertEqual(server._token_prefix_len([], []), 0)
+        self.assertEqual(server._token_prefix_len([], [1, 2]), 0)
+        self.assertEqual(server._token_prefix_len([1, 2], []), 0)
+        self.assertEqual(server._token_prefix_len([1, 2, 3], [9, 2, 3]), 0)
+        self.assertEqual(server._token_prefix_len([1], [1]), 1)
+        self.assertEqual(server._token_prefix_len([1], [2]), 0)
+        base = list(range(20000))
+        for cut in (0, 1, 2, 4095, 4096, 4097, 8192, 12287, 12288, 12289, 19999, 20000):
+            other = list(base)
+            if cut < len(other):
+                other[cut] = -1
+            self.assertEqual(server._token_prefix_len(base, other), cut, f"cut={cut}")
+            self.assertEqual(server._token_prefix_len(base, other, limit=cut), cut, f"limit=cut={cut}")
+            if cut > 0:
+                self.assertEqual(server._token_prefix_len(base, other, limit=cut - 1), cut - 1)
+        self.assertEqual(server._token_prefix_len(base, base, limit=0), 0)
+
+        # _rfind_token: empty, absent, single, start/end boundaries, chunk boundaries
+        T = StrataEngine.TURN_ID
+        self.assertEqual(server._rfind_token([], T), -1)
+        self.assertEqual(server._rfind_token([1, 2, 3], T), -1)
+        self.assertEqual(server._rfind_token([T], T), 0)
+        self.assertEqual(server._rfind_token([T, 1, 2], T), 0)
+        self.assertEqual(server._rfind_token([1, 2, T], T), 2)
+        arr = list(range(15000))
+        for pos in (0, 1, 4095, 4096, 4097, 8191, 8192, 8193, 14999):
+            arr[pos] = T
+            self.assertEqual(server._rfind_token(arr, T), pos, f"pos={pos}")
+            self.assertEqual(server._rfind_token(arr, T, pos, pos + 1), pos)
+            self.assertEqual(server._rfind_token(arr, T, pos + 1, len(arr)), -1)
+            arr[pos] = pos
+        arr[100] = T
+        arr[9000] = T
+        self.assertEqual(server._rfind_token(arr, T, 0, 9000), 100)
+        self.assertEqual(server._rfind_token(arr, T, 101, 9000), -1)
+        self.assertEqual(server._rfind_token(arr, T, 500, 100), -1)
+
+    def test_slot_prefix_exact_equivalence_and_edge_cases(self):
+        T = StrataEngine.TURN_ID
+        B = StrataEngine.BRANCH_BOUNDARY_MIN
+
+        # 1. Exact equality (h == prompt) must NOT match full held stream; falls back to turn checkpoint if present
+        e = self.engine(3)
+        e.slot_held = [[1, 2, 3, 4], [1, 2, T, 4], []]
+        self.assertEqual(e._slot_prefix(0, [1, 2, 3, 4], {}), 0)        # no TURN_ID, exact equal -> 0
+        self.assertEqual(e._slot_prefix(1, [1, 2, T, 4], {}), 2)        # exact equal -> turn checkpoint at index 2
+        self.assertEqual(e._slot_prefix(2, [1, 2, 3, 4], {}), 0)        # empty slot -> 0
+
+        # 2. TURN_ID only at index 0 (last == 0) and lo == 0
+        e = self.engine(2)
+        e.slot_held = [[T, 10, 11, 12], [20, 21, T, 22]]
+        self.assertEqual(e._slot_prefix(0, [T, 10, 99, 100], {}), 0)    # last == 0 is never a valid checkpoint
+        self.assertEqual(e._slot_prefix(1, [99, 98, 97, 96], {}), 0)    # lo == 0 -> 0
+
+        # 3. Branch boundary at exact BRANCH_BOUNDARY_MIN and at exact i, plus absent in branch window
+        e = self.engine(2)
+        h0 = list(range(1000, 1000 + B + 500))
+        h0[B] = T                                                       # boundary at exact BRANCH_BOUNDARY_MIN
+        h0[B + 400] = T                                                 # last turn marker
+        e.slot_held = [h0, list(range(50000, 50000 + B + 500))]         # other slot diverges immediately
+        # Prompt diverges at B + 100 -> i = B + 100, last TURN_ID in [B, i] is at B
+        p_at_min = h0[:B + 100] + [999999] * 50
+        self.assertEqual(e._slot_prefix(0, p_at_min, {}), B)
+        # Prompt diverges right after B -> i = B, TURN_ID at exact i
+        p_at_i = h0[:B] + [999999] * 50
+        self.assertEqual(e._slot_prefix(0, p_at_i, {}), B)
+        # No TURN_ID in [B, i]: move the earlier marker below B
+        h0_no_win = list(range(1000, 1000 + B + 500))
+        h0_no_win[B - 1] = T
+        h0_no_win[B + 400] = T
+        e.slot_held[0] = h0_no_win
+        self.assertEqual(e._slot_prefix(0, h0_no_win[:B + 100] + [999999] * 50, {}), 0)
+
+        # 4. Shared long prefix across all non-empty slots returns 0 on branch boundary
+        shared = list(range(2000, 2000 + B + 200))
+        shared[B + 50] = T
+        e = self.engine(3)
+        e.slot_held = [
+            shared + [100, 101, T, 102],
+            shared + [200, 201, T, 202],
+            [],
+        ]
+        p_shared = shared + [300, 301, T, 302]
+        self.assertEqual(e._slot_prefix(0, p_shared, {}), 0)
+        self.assertEqual(e._slot_prefix(1, p_shared, {}), 0)
+
+        # 5. Inkling checkpoint works both on StrataEngine and on a SimpleNamespace without _slot_agree
+        import types
+        p1 = list(range(1, 100))
+        held = p1 + [500, 501, 502]
+        p2 = p1[:-1] + [600, 601, 602]
+        ns = types.SimpleNamespace(slot_held=[held], slot_prompt=[p1], inkling_engine=True, tail_role_token=-1)
+        self.assertEqual(StrataEngine._slot_prefix(ns, 0, p2, {}), len(p1) - 1)
+        self.assertEqual(StrataEngine._slot_prefix(ns, 0, held + [700], {}), len(held))
+        self.assertEqual(StrataEngine._slot_prefix(ns, 0, [999] * 120, {}), 0)
+
+    def test_pick_slot_memoizes_slot_prefix_calls(self):
+        e = self.inkling(4)
+        e.slot_held = [
+            list(range(1, 100)),
+            list(range(1, 700)),
+            [],
+            list(range(1, 400)),
+        ]
+        e.slot_used = [1.0, 2.0, 0.0, 3.0]
+        prompt = list(range(1, 700)) + [9999]
+        calls = []
+        orig = e._slot_prefix
+        def counted(b, p, agreed):
+            calls.append(b)
+            return orig(b, p, agreed)
+        with mock.patch.object(e, "_slot_prefix", side_effect=counted):
+            self.assertEqual(e.pick_slot(prompt), 1)
+        self.assertEqual(sorted(calls), [0, 1, 2, 3], "pick_slot must evaluate _slot_prefix at most once per free slot")
+
+    def test_pick_slot_large_context_performance(self):
+        # Regression guard: 128K-token contexts across 8 slots must stay fast (O(L) prefix matching, no full reversals).
+        T = StrataEngine.TURN_ID
+        ctx = 131072
+        n_slots = 8
+        shared = [100 + i for i in range(12288)]
+        shared[0] = T
+        shared[-512] = T
+
+        e = self.engine(n_slots)
+        for s in range(n_slots):
+            body = [1_000_000 * (s + 1) + i for i in range(ctx - len(shared))]
+            for pos in range(0, len(body), 4096):
+                body[pos] = T
+            body[-64] = T
+            e.slot_held[s] = shared + body
+            e.slot_used[s] = float(s + 1)
+
+        cases = [
+            ("exact", e.slot_held[5] + [T, 9991, 9992], 5),
+            ("turn", e.slot_held[5][:ctx - 64] + [T, 8881, 8882, 8883], 5),
+            ("branch", e.slot_held[5][:ctx - 8192] + [T, 7771, 7772, 7773], 5),
+            ("shared_miss", shared + [T] + [9_000_000 + i for i in range(ctx - len(shared) - 1)], 0),
+            ("cold_miss", [5_000_000 + i for i in range(ctx)], 0),
+        ]
+        t0 = time.perf_counter()
+        for name, prompt, expected in cases:
+            self.assertEqual(e.pick_slot(prompt), expected, name)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        # Optimized path takes ~20 ms total; before optimization this took >200 ms.
+        self.assertLess(elapsed_ms, 150.0, f"pick_slot took {elapsed_ms:.1f} ms across 5x128K scenarios")
+
 
 class FakeEngineCase(unittest.TestCase):
     """The real StrataEngine and Service over HTTP, the fake engine behind them."""
