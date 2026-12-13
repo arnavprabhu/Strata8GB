@@ -116,10 +116,29 @@ function commitState(next:NativeState){
  if(!sameStructuralState(phaseStructuralState,next,true))phaseStructuralState=next;
  listeners.forEach(fn=>fn());
 }
+/* A full read (the HTTP poll or a structural 'native' event) is a fresh JSON object every time: keep the previous object for every slice
+   that did not change, so the structural selectors stay reference-stable and an unchanged read wakes no listener (as the old whole-state compare did). */
+const sameJson=(a:unknown,b:unknown)=>a===b||JSON.stringify(a)===JSON.stringify(b);
+function reuseUnchanged(prev:NativeState,next:NativeState):NativeState{
+ const out:Record<string,unknown>={...next};
+ const before=prev as unknown as Record<string,unknown>;
+ for(const k of Object.keys(out)){
+  if(k==='instances')continue;
+  if(k in before&&sameJson(before[k],out[k]))out[k]=before[k];
+ }
+ const prevById=new Map(prev.instances.map(i=>[i.id,i]));
+ const instances=next.instances.map(i=>{const p=prevById.get(i.id);return p&&sameJson(p,i)?p:i;});
+ out.instances=instances.length===prev.instances.length&&instances.every((i,n)=>i===prev.instances[n])?prev.instances:instances;
+ return out as unknown as NativeState;
+}
 function put(value:NativeState){
  if(state){
   if(typeof value.rev==='number'&&typeof state.rev==='number'&&value.rev<state.rev)return;
   if(sameNativeState(state,value))return;
+  value=reuseUnchanged(state,value);
+  const a=state as unknown as Record<string,unknown>,b=value as unknown as Record<string,unknown>;
+  const ka=Object.keys(a),kb=Object.keys(b);
+  if(ka.length===kb.length&&kb.every(k=>Object.is(a[k],b[k])))return;
  }
  commitState(value);
 }
@@ -222,8 +241,10 @@ export function refreshNative(force=false):Promise<void>{
 const POLL_MS=2500,RUNNING_POLL_MS=1000;
 let users=0,timeout:ReturnType<typeof setTimeout>|null=null,watching=false,sseConnected=false;
 const hidden=()=>typeof document!=='undefined'&&document.visibilityState==='hidden';
-/** How long until the next poll: quicker while a download or load is running, paused while SSE is connected and idle or while the window is hidden. */
-export const nativePollDelay=(value:NativeState|null,isHidden=false,isSseConnected=false):number|null=>isHidden?null:value?.jobs?.some(j=>j.state==='running')?RUNNING_POLL_MS:isSseConnected?null:POLL_MS;
+/** How long until the next poll: quicker while a download or load is running, none while the window is hidden. The poll keeps running while the
+    event stream is live: the host re-reads Control (models started by the Terminal, an install it is running, the first read that failed) only when
+    the page asks, and a structural 'native' frame a busy stream skipped is not sent again. An unchanged answer wakes no listener (put). */
+export const nativePollDelay=(value:NativeState|null,isHidden=false,_isSseConnected=false):number|null=>isHidden?null:value?.jobs?.some(j=>j.state==='running')?RUNNING_POLL_MS:POLL_MS;
 export function setNativeSseConnected(connected:boolean){
  const was=sseConnected;
  sseConnected=connected;

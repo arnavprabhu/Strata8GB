@@ -323,7 +323,7 @@ async function loadFrontendNative() {
   }
 }
 
-test('frontend native store merges compact deltas, preserves static slice refs, caps history at 60, pauses HTTP poll on SSE, and hydrates on requestsVersion mismatch', async () => {
+test('frontend native store merges compact deltas, preserves static slice refs, caps history at 60, keeps the HTTP poll with dedupe, and hydrates on requestsVersion mismatch', async () => {
   const mod = await loadFrontendNative();
   const {
     applyNativeEvent,
@@ -465,9 +465,29 @@ test('frontend native store merges compact deltas, preserves static slice refs, 
   });
   assert.equal(diverged.needsHydration, true, 'requestsVersion mismatch must trigger full hydration');
 
-  // Polling pauses when SSE is connected and no job is running, but stays active when a job is running
+  // A full read that brings the same content (the HTTP poll, a 'native' frame) is a fresh object: it wakes no listener and keeps every slice's reference.
+  const settledState = nativeState();
+  const structSettled = selectNativeStructural(settledState);
+  let wakes = 0;
+  const stop = mod.subscribeNative(() => { wakes += 1; });
+  applyNativeEvent(JSON.parse(JSON.stringify(settledState)));
+  assert.equal(wakes, 0, 'an unchanged full read wakes no listener');
+  assert.equal(nativeState(), settledState, 'an unchanged full read keeps the state object');
+  // A full read that changes only the jobs keeps the other slices' references.
+  const withJob = JSON.parse(JSON.stringify(settledState));
+  withJob.jobs = [{ id: 'j0', kind: 'install', state: 'done', startedAt: '', summary: 'Done', error: null, result: null }];
+  applyNativeEvent(withJob);
+  stop();
+  assert.equal(wakes, 1, 'a changed full read wakes the listeners once');
+  assert.equal(nativeState().catalog, settledState.catalog, 'catalog reference kept across a full read');
+  assert.equal(nativeState().installed, settledState.installed, 'installed reference kept across a full read');
+  assert.equal(nativeState().instances, settledState.instances, 'instances reference kept across a full read');
+  assert.notEqual(selectNativeStructural(nativeState()), structSettled, 'a jobs change is structural');
+  assert.equal(nativeState().jobs[0].id, 'j0');
+
+  // The HTTP poll keeps running while SSE is connected (the host re-reads Control only when the page asks); quicker while a job runs
   assert.equal(nativePollDelay(base, false, false), 2500);
-  assert.equal(nativePollDelay(base, false, true), null, 'HTTP polling pauses while SSE is connected and idle');
+  assert.equal(nativePollDelay(base, false, true), 2500, 'HTTP polling continues while SSE is connected: the host re-reads Control only when the page asks');
   const withRunningJob = { ...base, jobs: [{ id: 'j1', kind: 'install', state: 'running', startedAt: '', summary: '', error: null, result: null }] };
   assert.equal(nativePollDelay(withRunningJob, false, true), 1000, 'HTTP polling continues while a job is running');
   assert.equal(nativePollDelay(withRunningJob, true, true), null, 'HTTP polling pauses while hidden');
