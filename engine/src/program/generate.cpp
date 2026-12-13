@@ -11335,7 +11335,8 @@ int main(int argc, char** argv) {
     // STRATA_L3_PF=1 (opt-in): static row slices per worker, and after each layer the workers read the next layer's
     // likely non-resident experts (its router on this layer's input, the top STRATA_L3_PF_TOP by votes, default 4) into
     // their caches while the GPU works.  STRATA_POOL_STATIC=1: the static slices alone (an A/B arm); STRATA_POOL_STATIC=0
-    // (opt-in): the prefetch without static slices, dynamic STRATA_POOL_DEP kept (core::l3_pf_static_plan).
+    // (opt-in): the prefetch without static slices, dynamic STRATA_POOL_DEP kept.  Unset, static slices follow the prefetch
+    // only once its checks pass (core::l3_pf_static_slices).
     {
         const char* pf_env = std::getenv("STRATA_L3_PF");
         const char* st_env = std::getenv("STRATA_POOL_STATIC");
@@ -11343,13 +11344,9 @@ int main(int argc, char** argv) {
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
         const bool pool_native = !o.no_pool && strata::kernels::cpu::expert_layout().native;
-        const strata::core::L3PfStaticPlan l3p = strata::core::l3_pf_static_plan(st_env, want_pf, pool_native, pool.l3_prefetch_ready());
-        if (l3p.want_static && pool_native) {
-            pool.set_static_slices(true);
-            std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
-                         pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
-        }
-        if (l3p.prefetch) {
+        const bool pool_eligible = pool_native && pool.numa_slices() == 0 && pool.workers() > 1;
+        bool pf_active = false;
+        if (want_pf && pool_eligible) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -11363,19 +11360,27 @@ int main(int argc, char** argv) {
                 ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
             }
             if (ok) {
+                pf_active = true;
                 drive.l3_routers = std::move(routers);
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
                 if (const char* v = std::getenv("STRATA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
-                std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
-                             l3p.decoupled ? " (decoupled from static slices by STRATA_POOL_STATIC)" : "",
-                             drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
             } else {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
             }
-        } else if (l3p.say_off) {
+        } else if (want_pf && pool_native) {
             std::fprintf(stderr, "strata generate: L3 prefetch off (the NUMA split, or one thread)\n");
+        }
+        if (strata::core::l3_pf_static_slices(st_env, pf_active) && pool_native) {
+            pool.set_static_slices(true);
+            std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
+                         pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
+        }
+        if (pf_active) {
+            std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
+                         !pool.static_slices() ? " (decoupled from static slices by STRATA_POOL_STATIC)" : "",
+                         drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
         }
     }
 
