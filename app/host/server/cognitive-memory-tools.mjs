@@ -16,26 +16,30 @@ function tryRealpath(p) {
  * registered workspaces (or the default workspace). Returns `null` if an explicit `wsPath`
  * does not exist on disk (including broken symlinks) or resolves outside all known workspaces.
  */
-export function resolveKnownWorkspacePath(wsId, wsPath, { defaultWorkspace, workspaces = [] } = {}) {
+export function resolveKnownWorkspacePath(wsId, wsPath, { defaultWorkspace, workspaces = [], extraRoots = [] } = {}) {
+  // The containment check uses canonical (realpath) forms, but the path handed back stays the lexical
+  // resolve() form, as before: memories are keyed by that string, and the chat turn saves them under its
+  // lexical folder, so returning the real path would split one workspace's memories in two.
   if (wsId) {
     const found = workspaces.find(w => w.id === wsId)?.path ?? defaultWorkspace;
-    return tryRealpath(found) ?? (typeof found === 'string' && found.trim() ? resolve(found.trim()) : null);
+    return typeof found === 'string' && found.trim() ? resolve(found.trim()) : null;
   }
   if (typeof wsPath === 'string' && wsPath.trim()) {
     const realTarget = tryRealpath(wsPath);
     if (!realTarget) return null;
-    const roots = [defaultWorkspace, ...workspaces.map(w => w?.path)];
+    const roots = [defaultWorkspace, ...workspaces.map(w => w?.path), ...extraRoots];
     const allowed = roots.map(tryRealpath).filter(Boolean);
-    if (allowed.some(base => isInside(base, realTarget))) return realTarget;
+    if (allowed.some(base => isInside(base, realTarget))) return resolve(wsPath.trim());
     return null;
   }
-  return tryRealpath(defaultWorkspace) ?? (typeof defaultWorkspace === 'string' && defaultWorkspace.trim() ? resolve(defaultWorkspace.trim()) : null);
+  return typeof defaultWorkspace === 'string' && defaultWorkspace.trim() ? resolve(defaultWorkspace.trim()) : null;
 }
 
 /**
  * Create the executor for Strata's cognitive memory & workspace search MCP tools.
  * Every invocation validates `args.workspace_path` (or `fallbackWorkspace` when omitted)
- * through `resolveKnownWorkspace` before touching memory or workspace search indexes.
+ * through `resolveKnownWorkspace` (known workspaces plus the turn's own folder) before touching memory
+ * or workspace search indexes. With no `workspace_path` the host-chosen `fallbackWorkspace` is used as is.
  */
 export function createCognitiveMemoryToolExecutor({
   resolveKnownWorkspace,
@@ -48,11 +52,13 @@ export function createCognitiveMemoryToolExecutor({
     const requestedWsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim()
       ? args.workspace_path.trim()
       : null;
-    const wsPath = requestedWsPath
-      ? resolveKnownWorkspace(null, requestedWsPath)
-      : resolveKnownWorkspace(null, fallbackWorkspace);
-    if (!wsPath) {
-      throw new Error('That folder is not in your workspaces.');
+    // The fallback is the folder the host chose for this turn (the chat's own folder, which the person may
+    // have picked outside the registered workspaces), so it is trusted as is and also counts as an allowed
+    // root for a model-supplied workspace_path.
+    let wsPath = fallbackWorkspace;
+    if (requestedWsPath) {
+      wsPath = resolveKnownWorkspace(null, requestedWsPath, fallbackWorkspace ? [fallbackWorkspace] : []);
+      if (!wsPath) throw new Error('That folder is not in your workspaces.');
     }
 
     if (name === 'memory_remember') {

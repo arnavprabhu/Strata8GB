@@ -244,8 +244,8 @@ const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
 const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
 
-function resolveKnownWorkspace(wsId, wsPath) {
-  return resolveKnownWorkspacePath(wsId, wsPath, { defaultWorkspace: WORKSPACE, workspaces });
+function resolveKnownWorkspace(wsId, wsPath, extraRoots = []) {
+  return resolveKnownWorkspacePath(wsId, wsPath, { defaultWorkspace: WORKSPACE, workspaces, extraRoots });
 }
 
 const executeCognitiveMemoryTool = createCognitiveMemoryToolExecutor({

@@ -106,15 +106,18 @@ test('resolveKnownWorkspacePath and executeCognitiveMemoryTool confine workspace
     throw err;
   }
 
-  const resolveKnownWorkspace = (wsId, wsPath) => resolveKnownWorkspacePath(wsId, wsPath, {
+  const resolveKnownWorkspace = (wsId, wsPath, extraRoots = []) => resolveKnownWorkspacePath(wsId, wsPath, {
     defaultWorkspace: workspace,
     workspaces: [{ id: 'primary', path: workspace }],
+    extraRoots,
   });
 
-  // Canonical containment checks
-  assert.equal(resolveKnownWorkspace(null, subDir), realpathSync(subDir));
-  assert.equal(resolveKnownWorkspace(null, symlinkToInside), realpathSync(subDir));
-  assert.equal(resolveKnownWorkspace(null, symlinkedWorkspaceAlias), realpathSync(workspace));
+  // Canonical containment checks; the accepted path is handed back in its lexical form (the memory key).
+  assert.equal(resolveKnownWorkspace(null, subDir), resolve(subDir));
+  assert.equal(resolveKnownWorkspace(null, symlinkToInside), resolve(symlinkToInside));
+  assert.equal(resolveKnownWorkspace(null, symlinkedWorkspaceAlias), resolve(symlinkedWorkspaceAlias));
+  assert.equal(resolveKnownWorkspace('primary', null), resolve(workspace));
+  assert.equal(resolveKnownWorkspace(null, null), resolve(workspace));
   assert.equal(resolveKnownWorkspace(null, outsideDir), null);
   assert.equal(resolveKnownWorkspace(null, symlinkToOutside), null);
   assert.equal(resolveKnownWorkspace(null, brokenSymlink), null);
@@ -195,6 +198,32 @@ test('resolveKnownWorkspacePath and executeCognitiveMemoryTool confine workspace
       query: 'insideWorkspaceFn',
     }, workspace);
     assert.match(okSub.text, /app\.mjs/);
+
+    // A chat folder the person chose outside the registered workspaces is the host's own fallback:
+    // the tools keep working there with no workspace_path, and a path inside it is accepted, but a
+    // symlink from it to elsewhere is still refused.
+    const chatFolder = join(dir, 'chat-folder');
+    mkdirSync(join(chatFolder, 'lib'), { recursive: true });
+    writeFileSync(join(chatFolder, 'lib', 'chat.mjs'), 'export function chatFolderFn() { return 1; }\n');
+    symlinkSync(outsideDir, join(chatFolder, 'link-out'));
+    const okChat = await executeCognitiveMemoryTool('workspace_search', { query: 'chatFolderFn' }, chatFolder);
+    assert.match(okChat.text, /chat\.mjs/);
+    const okChatSub = await executeCognitiveMemoryTool('workspace_search', {
+      workspace_path: join(chatFolder, 'lib'),
+      query: 'chatFolderFn',
+    }, chatFolder);
+    assert.match(okChatSub.text, /chat\.mjs/);
+    const saved = await executeCognitiveMemoryTool('memory_remember', { title: 'Chat rule', content: 'Use tabs here.' }, chatFolder);
+    assert.match(saved.text, /Saved memory/);
+    const listed = await executeCognitiveMemoryTool('memory_list', {}, chatFolder);
+    assert.match(listed.text, /Chat rule/);
+    await assert.rejects(
+      () => executeCognitiveMemoryTool('workspace_search', {
+        workspace_path: join(chatFolder, 'link-out'),
+        query: 'INERT_CANARY_OUTSIDE_9182',
+      }, chatFolder),
+      /not in your workspaces/i,
+    );
   } finally {
     await workspaceIndexManager.close();
   }
