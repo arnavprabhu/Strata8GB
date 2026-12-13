@@ -232,6 +232,7 @@ def check_runs():
 
 # opt-in tools/check steps no GitHub-hosted runner can run, and why: under --strict they would exit 2 on every pull request
 LOCAL_ONLY = {"cmake-cuda": "needs nvcc (and for --device-tests an NVIDIA device the runtime can use); a hosted runner has neither",
+              "cmake-q4lite-sm89": "needs nvcc (no GPU needed, but a hosted runner has no CUDA toolkit)",
               "cmake-hip": "needs hipcc (and for --device-tests an AMD device the runtime can use); a hosted runner has neither"}
 
 
@@ -256,7 +257,7 @@ class OptInSteps(unittest.TestCase):
         opt_in = set(getattr(tc, "OPT_IN_STEPS", ()))
         self.assertLessEqual(set(LOCAL_ONLY), set(tc.STEPS), "LOCAL_ONLY names a step tools/check does not have")
         self.assertLessEqual(set(LOCAL_ONLY), opt_in, "a GPU step in the default run would make every plain --strict run exit 2")
-        self.assertEqual(set(getattr(tc, "GPU_STEPS", LOCAL_ONLY)), set(LOCAL_ONLY))
+        self.assertEqual(set(getattr(tc, "GPU_STEPS", ())) | set(getattr(tc, "GPU_HOST_STEPS", ())), set(LOCAL_ONLY))
         runs = [s for _, _, _, steps_ in check_runs() for s in steps_]
         for step in sorted(LOCAL_ONLY):
             with self.subTest(step=step):

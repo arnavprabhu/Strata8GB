@@ -161,6 +161,16 @@ class SettingsRegister(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("engine/src/does_not_exist.cpp", buf.getvalue())
 
+    def test_arena_cache_drop_headroom_is_documented(self):
+        fork = {e["name"]: e for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
+        entry = fork["STRATA_ARENA_CACHE_DROP_HEADROOM"]
+        self.assertEqual(entry["status"], "opt-in")
+        self.assertIn("docs/DETAILS.md", {m.rsplit(":", 1)[0] for m in entry["doc_mentions"]})
+        page = (sr.ROOT / "docs" / "SETTINGS.md").read_text(encoding="utf-8")
+        row = next(l for l in page.splitlines() if l.startswith("| `STRATA_ARENA_CACHE_DROP_HEADROOM`"))
+        self.assertIn("DETAILS.md", row)
+        self.assertNotRegex(row, r"\|\s*-\s*\|\s*$")
+
     def test_fork_register_freshness_and_doc_mentions(self):
         self.assertEqual(sr.fork_register_problems(), [])
         base_reads = {

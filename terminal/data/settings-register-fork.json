@@ -2,6 +2,41 @@
  "version": 1,
  "settings": [
   {
+   "name": "STRATA_ARENA_CACHE_DROP_HEADROOM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/page_cache_drop.hpp",
+     "line": 67,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:895"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in: on Linux, turn on the expert arena's file-cache give-back (drop-behind during the read and the call after it) when available RAM cannot hold both the arena and the file cache (platform::file_cache_keeps) or is unknown, and let a GGUF expert load drop behind its reads; off by default on every device class, and STRATA_UNBUFFERED_LOAD does not turn it on (engine/include/strata/core/page_cache_drop.hpp, engine/src/core/expert_source.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_MAPPED_RING",
    "backends": [
     "cuda-hip"
@@ -45,7 +80,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/dflash2_draft_limit.hpp",
-     "line": 15,
+     "line": 24,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59,7 +94,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1339",
+    "docs/DETAILS.md:1345",
     "docs/QWEN4_8GB.md:56",
     "docs/QWEN4_8GB.md:168",
     "README.md:41"
@@ -166,7 +201,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1338",
+    "docs/DETAILS.md:1344",
     "docs/QWEN4_8GB.md:58",
     "README.md:39"
    ],

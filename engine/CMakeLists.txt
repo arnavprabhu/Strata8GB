@@ -1094,12 +1094,6 @@ strata_cpu_tests()
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 
-# CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
-# to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v
-# or a GPU.  tools/check_cuda_spills.py reads the resource usage the compiler wrote into the kernel libraries
-# (cuobjdump: STACK and LOCAL per entry function and per sm_) and fails on any kernel outside its ALLOWED table, which
-# carries the measured allowance of the kernels that hold such an array on purpose.  CUDA only: HIP has no cuobjdump.
-strata_cuda_spill_guard()
 # the 8 GB KV sizing mirror against the engine's own sizing (tests/q4lite/q4_8gb_budget_parity_test.cpp)
 strata_q4_8gb_budget_parity()
 
@@ -1206,6 +1200,14 @@ option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
 endif()
+
+# CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
+# to device memory in the hottest loops the engine has, and nothing on the build machine says so without -Xptxas -v
+# or a GPU.  tools/check_cuda_spills.py reads the resource usage the compiler wrote into the kernel libraries
+# (cuobjdump: STACK and LOCAL per entry function and per sm_) and fails on any kernel outside its ALLOWED table, which
+# carries the measured allowance of the kernels that hold such an array on purpose.  CUDA only: HIP has no cuobjdump.
+# Deferred until the end of directory configuration so all subdirectory targets registered via strata_register_cuda_spill_target are resolved.
+cmake_language(DEFER CALL strata_cuda_spill_guard)
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)

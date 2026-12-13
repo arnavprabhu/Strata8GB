@@ -29,7 +29,7 @@ namespace strata::quant::avx2 {
 #define DECL(N)                                                                                                         \
     void dot_##N(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);                                                        \
     void dot_##N##_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
-DECL(q8_0_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq1_m_q8_K) DECL(iq3_xxs_q8_K) DECL(iq4_xs_q8_K)
+DECL(q8_0_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq1_m_q8_K) DECL(iq3_xxs_q8_K) DECL(iq3_s_q8_K) DECL(iq4_xs_q8_K)
 void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 void dot_q2_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
@@ -67,6 +67,8 @@ int main(int argc, char** argv) {
         {"q6_K", Type::Q6_K, PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr},
         {"iq1_m", Type::IQ1_M, PQ8_0, 56, 292, 256, dot_iq1_m_q8_K, dot_iq1_m_q8_K_opt, dot_iq1_m_q8_K_x4_avx2},
         {"iq3_xxs", Type::IQ3_XXS, PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr},
+        // iq3_s has no lane model in probe_blocks.hpp: PIQ3_XXS only places d at byte 0 (as in IQ3_S); the float64 check is skipped for it
+        {"iq3_s", Type::IQ3_S, PIQ3_XXS, 110, 292, 256, dot_iq3_s_q8_K, dot_iq3_s_q8_K_opt, nullptr},
         {"iq4_xs", Type::IQ4_XS, PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2},
     };
     std::mt19937_64 rng(424242);
@@ -168,7 +170,7 @@ int main(int argc, char** argv) {
                 }
             }
             // float64 sanity: |opt - V| <= 2^-20 * sum |terms|, V from the exact integer lanes (types with a lane model)
-            if (t.pt != PQ8_0 && t.st != Type::IQ1_M && real) {
+            if (t.pt != PQ8_0 && t.st != Type::IQ1_M && t.st != Type::IQ3_S && real) {
                 ProbeType pt{t.name, t.pt, strata::quant::Type::Q8_0, t.elems, t.wb, t.ab};
                 ProbeRow row(pt, nb);
                 std::memcpy(row.w.data(), w.data(), (size_t)nb * t.wb);

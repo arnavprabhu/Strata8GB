@@ -892,6 +892,12 @@ one program from taking all of it. The server, before it starts an engine, ends 
 to 120 s for it to be gone (it used to wait 10 s): an engine with tens of GB of pinned memory needs longer to give it back, and the
 next one started beside it ran the PC out of RAM (#4051).
 
+- Linux, opt-in: `STRATA_ARENA_CACHE_DROP_HEADROOM=1` gives the file cache of the model files back when RAM is short. When the RAM
+  available at the start is less than the arena and the cache of the files it reads (about twice the arena) plus 4 GiB, or is unknown,
+  the engine drops the pages behind its reads while it loads the experts (the expert arena and a GGUF expert load), and gives each
+  model file's cache back once the load is done. `STRATA_NO_ARENA_CACHE_DROP=1` still wins and turns it off. It is not measured yet,
+  so it is off by default on every device.
+
 **When it is still short after the wait: the RAM copy, and `--ram-keep-gib` (R5070).** The arena is used only when it fits. When it does
 not (#4846), the engine does not read every expert through the file any more: with a static expert profile it keeps the hottest experts
 in a RAM copy, as much as the RAM available at the start allows after a headroom, and reads the rest from the model files (the
