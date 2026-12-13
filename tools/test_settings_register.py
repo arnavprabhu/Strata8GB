@@ -9,11 +9,14 @@ Run:  python -m unittest tools.test_settings_register   (or pytest tools/test_se
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -105,6 +108,58 @@ class SettingsRegister(unittest.TestCase):
             problems = sr.settings_page_problems(self.entries, page_path=stale)
             self.assertEqual(len(problems), 1)
             self.assertIn("out of date", problems[0])
+
+    def test_reads_files_exist(self):
+        self.assertEqual(sr.read_path_problems(self.entries), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            present = root / "engine" / "src" / "present.cpp"
+            present.parent.mkdir(parents=True)
+            present.write_text("// ok\n", encoding="utf-8")
+            entries = [
+                {
+                    "name": "STRATA_PRESENT",
+                    "status": "opt-in",
+                    "reads": [{"file": "engine/src/present.cpp", "line": 1}],
+                },
+                {
+                    "name": "STRATA_RETIRED",
+                    "status": "retired",
+                    "retired_in": "0.1.0",
+                    "reads": [{"file": "engine/src/gone_retired.cpp", "line": 1}],
+                },
+            ]
+            self.assertEqual(sr.read_path_problems(entries, root=root), [])
+
+            missing_entry = {
+                "name": "STRATA_STALE",
+                "status": "opt-in",
+                "reads": [{"file": "engine/src/missing_pool.cpp", "line": 42}],
+            }
+            problems = sr.read_path_problems(entries + [missing_entry], root=root)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("STRATA_STALE", problems[0])
+            self.assertIn("engine/src/missing_pool.cpp", problems[0])
+
+    def test_check_cli_fails_on_missing_reads_file(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(sr.main(["--check"]), 0)
+
+        patched_entries = list(self.entries) + [
+            {
+                "name": "STRATA_POOL_SPIN_US",
+                "status": "opt-in",
+                "reads": [{"file": "engine/src/does_not_exist.cpp", "line": 1}],
+            }
+        ]
+        buf = io.StringIO()
+        with mock.patch.object(sr, "load_register_entries", return_value=patched_entries), \
+             mock.patch.object(sr, "settings_page_problems", return_value=[]), \
+             redirect_stdout(buf):
+            rc = sr.main(["--check"])
+        self.assertEqual(rc, 1)
+        self.assertIn("engine/src/does_not_exist.cpp", buf.getvalue())
 
     def test_arena_cache_drop_headroom_is_documented(self):
         fork = {e["name"]: e for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
