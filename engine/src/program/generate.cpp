@@ -9879,6 +9879,8 @@ int main(int argc, char** argv) {
     // Track 6A + #6128/#5915: remember post-cache unpriced + priced VRAM needs so sized_slots and the post-alloc
     // shrink loop (after cudaMemset(xcache)) never leave Windows WDDM below the free-VRAM safety floor.
     bool wddm_discrete = false;
+    int64_t min_reserve_mib = strata::core::kSmallReserveMib;
+    bool wddm_floor_active = false;
     // what the first auto sizing priced (include/strata/core/auto_cache.hpp): post_cache_extra_b = prefill_mib + mtp_bind + late_alloc_b
     // (added to reserve + pipe_first), post_cache_late_b = the late_alloc_b part of it (0 when it was not priced)
     strata::core::AutoCacheBudget cache_budget;
@@ -9905,9 +9907,18 @@ int main(int argc, char** argv) {
 #endif
                 wddm_discrete = strata::core::is_wddm_discrete(true, wp.integrated != 0, tcc);
                 if (wddm_discrete && tb_w > 0) {
+                    const char* floor_env = std::getenv("STRATA_WDDM_VRAM_FLOOR");
+                    const bool floor_disabled = floor_env != nullptr && floor_env[0] == '0';
+                    if (!floor_disabled) {
+                        const int floor_mib = strata::core::wddm_vram_safety_floor_mib((uint64_t) tb_w);
+                        if (floor_mib > min_reserve_mib) {
+                            min_reserve_mib = floor_mib;
+                            wddm_floor_active = true;
+                        }
+                    }
                     const int w_res = strata::core::wddm_effective_reserve_mib(
                         true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
-                        std::getenv("STRATA_WDDM_VRAM_FLOOR"));
+                        floor_env);
                     if (w_res > o.vram_reserve_mib) {
                         std::fprintf(stderr, "strata generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
                                              "so the driver does not page GPU memory to host RAM (#6128/#5915; "
@@ -10125,11 +10136,12 @@ int main(int argc, char** argv) {
         // ends LOW (`reserve_adapted`).  A reserve given on the command line is kept.  No slot at all: the start
         // stops, saying what is short and what makes room.  A card the default reserve leaves that much is sized as
         // before.
-        constexpr int kSmallReserveMib = (int) strata::core::kSmallReserveMib;
-        if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
+        const int64_t shrink_late_mib = wddm_floor_active ? cache_budget.late_mib : 0;
+        if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > min_reserve_mib) {
             // the largest reserve (in MiB) that still leaves min_slots
             const strata::core::ReserveShrink rs = strata::core::plan_reserve_shrink(
-                cache_budget, (int64_t) free_b, blob, min_slots, (int64_t) o.vram_reserve_mib, profile_len);
+                cache_budget, (int64_t) free_b, blob, min_slots, (int64_t) o.vram_reserve_mib, profile_len,
+                min_reserve_mib, shrink_late_mib);
             if (rs.applied) {
                 const int r = (int) rs.reserve_mib;
                 std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
@@ -10137,6 +10149,11 @@ int main(int argc, char** argv) {
                              o.vram_reserve_mib, (long long) min_slots, r, (long long) rs.slots);
                 o.vram_reserve_mib = r;
                 o.expert_cache = (int) rs.slots;
+                if (shrink_late_mib > 0) {
+                    cache_budget.post_cache_late_b = shrink_late_mib << 20;
+                    cache_budget.post_cache_extra_b =
+                        (cache_budget.prefill_mib << 20) + cache_budget.mtp_bind_b + cache_budget.post_cache_late_b;
+                }
                 reserve_adapted = true;
             }
         }
@@ -10176,9 +10193,15 @@ int main(int argc, char** argv) {
                 free_b = strata::core::device_free_bytes();
                 // the reserve lowered for the smaller cache, as above, when the moved head still leaves fewer than min_slots
                 const strata::core::HeadToHostPlan h4 = strata::core::plan_head_to_host(
-                    cache_budget, (int64_t) free_b, blob, min_slots, (int64_t) o.vram_reserve_mib, profile_len, strata::qwen_defaults_026());
+                    cache_budget, (int64_t) free_b, blob, min_slots, (int64_t) o.vram_reserve_mib, profile_len,
+                    strata::qwen_defaults_026(), min_reserve_mib, shrink_late_mib);
                 if (h4.reserve_shrunk) {
                     o.vram_reserve_mib = (int) h4.reserve_mib;
+                    if (shrink_late_mib > 0) {
+                        cache_budget.post_cache_late_b = shrink_late_mib << 20;
+                        cache_budget.post_cache_extra_b =
+                            (cache_budget.prefill_mib << 20) + cache_budget.mtp_bind_b + cache_budget.post_cache_late_b;
+                    }
                     reserve_adapted = true;
                 }
                 o.expert_cache = (int) h4.slots;
@@ -10214,13 +10237,14 @@ int main(int argc, char** argv) {
         if (o.expert_cache == 0 && !(native_pack && !profile.empty() && !o.no_pool && !multi_gpu && stages.empty() && !pf_borrow && o.prefill_chunk > 0)) {
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t short_mib = strata::core::auto_cache_short_mib(cache_budget, (int64_t) free_b, blob, min_slots,
-                                                                         (int64_t) o.vram_reserve_mib, o.vram_reserve_given);
+                                                                         (int64_t) o.vram_reserve_mib, o.vram_reserve_given,
+                                                                         min_reserve_mib);
             const int64_t session_mib =
                 (int64_t) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
             const std::string reserve_tip =
-                o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib
+                o.vram_reserve_given && o.vram_reserve_mib > min_reserve_mib
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
-                          std::to_string(kSmallReserveMib) + " is enough on a small card)"
+                          std::to_string(min_reserve_mib) + " is enough on a small card)"
                     : std::string();
             std::fprintf(stderr, "strata generate: no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "

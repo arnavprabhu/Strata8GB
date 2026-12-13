@@ -118,19 +118,24 @@ struct ReserveShrink {
     int64_t slots = 0;         ///< the cache at that reserve, capped to the profile
 };
 
-/// #496: the largest reserve, down to kSmallReserveMib, that still leaves `min_slots` beside the reserve, the prompt path's
-/// own buffers, the draft heads and the second verifier.  Not applied when the reserve is already kSmallReserveMib or less, or
-/// when even kSmallReserveMib leaves fewer than `min_slots` (the start then refuses or takes the next fallback).
+/// #496: the largest reserve, down to `min_reserve_mib` (default kSmallReserveMib, or the active WDDM floor), that still leaves
+/// `min_slots` beside the reserve, the prompt path's own buffers, the draft heads, the second verifier and `late_mib` (0 on
+/// Linux/TCC/UMA or STRATA_DEFAULTS=026, kWddmLateAllocMib when the WDDM floor is active).  Not applied when the reserve is
+/// already `min_reserve_mib` or less, or when even `min_reserve_mib` leaves fewer than `min_slots` (the start then refuses or
+/// takes the next fallback).
 inline ReserveShrink plan_reserve_shrink(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
-                                         int64_t vram_reserve_mib, int64_t profile_len) noexcept {
+                                         int64_t vram_reserve_mib, int64_t profile_len,
+                                         int64_t min_reserve_mib = kSmallReserveMib, int64_t late_mib = 0) noexcept {
     ReserveShrink r;
-    if (blob <= 0 || vram_reserve_mib <= kSmallReserveMib) return r;
+    if (blob <= 0 || vram_reserve_mib <= min_reserve_mib) return r;
+    const int64_t late = late_mib > 0 ? late_mib : 0;
     // C++ division (toward zero), as before: a negative remainder is never rounded down to a whole MiB
-    const int64_t fit_mib = (free_b - b.mtp_bind_b - b.pipe_first_b - min_slots * blob) / (1 << 20) - b.prefill_mib;
-    if (fit_mib < kSmallReserveMib) return r;
+    const int64_t fit_mib = (free_b - b.mtp_bind_b - b.pipe_first_b - min_slots * blob) / (1 << 20) - b.prefill_mib - late;
+    if (fit_mib < min_reserve_mib) return r;
     r.applied = true;
     r.reserve_mib = fit_mib < vram_reserve_mib ? fit_mib : vram_reserve_mib;
-    r.slots = cap_to_profile((free_b - (((r.reserve_mib + b.prefill_mib) << 20) + b.mtp_bind_b + b.pipe_first_b)) / blob, profile_len);
+    r.slots = cap_to_profile(
+        (free_b - (((r.reserve_mib + b.prefill_mib + late) << 20) + b.mtp_bind_b + b.pipe_first_b)) / blob, profile_len);
     return r;
 }
 
@@ -143,13 +148,15 @@ struct HeadToHostPlan {
 /// SHORT OF VRAM, the output head on the host: the cache from the free VRAM after the move (the first sizing's reserve, the
 /// fallback late allocation), then the reserve shrink above when that still leaves fewer than `min_slots`.
 inline HeadToHostPlan plan_head_to_host(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
-                                        int64_t vram_reserve_mib, int64_t profile_len, bool defaults026) noexcept {
+                                        int64_t vram_reserve_mib, int64_t profile_len, bool defaults026,
+                                        int64_t min_reserve_mib = kSmallReserveMib, int64_t late_mib = 0) noexcept {
     HeadToHostPlan h;
     h.reserve_mib = vram_reserve_mib;
     int64_t s4 = cap_to_profile(
         auto_cache_slots(free_b, b.reserve_b, blob, min_slots, auto_cache_fallback_late_mib(defaults026)).slots, profile_len);
     if (s4 < min_slots) {
-        const ReserveShrink rs = plan_reserve_shrink(b, free_b, blob, min_slots, vram_reserve_mib, profile_len);
+        const ReserveShrink rs = plan_reserve_shrink(b, free_b, blob, min_slots, vram_reserve_mib, profile_len,
+                                                     min_reserve_mib, late_mib);
         if (rs.applied) {
             s4 = rs.slots;
             h.reserve_shrunk = true;
@@ -161,11 +168,12 @@ inline HeadToHostPlan plan_head_to_host(const AutoCacheBudget& b, int64_t free_b
 }
 
 /// "No VRAM is left for the expert cache": how many MiB short the card is (at least 1).  The reserve priced is the one given on
-/// the command line, else at most kSmallReserveMib.
+/// the command line, else at most `min_reserve_mib` (default kSmallReserveMib, or the active WDDM floor).
 inline int64_t auto_cache_short_mib(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
-                                    int64_t vram_reserve_mib, bool reserve_given) noexcept {
+                                    int64_t vram_reserve_mib, bool reserve_given,
+                                    int64_t min_reserve_mib = kSmallReserveMib) noexcept {
     const int64_t at_reserve = reserve_given ? vram_reserve_mib
-                                             : (vram_reserve_mib < kSmallReserveMib ? vram_reserve_mib : kSmallReserveMib);
+                                             : (vram_reserve_mib < min_reserve_mib ? vram_reserve_mib : min_reserve_mib);
     const int64_t need_b = ((at_reserve + b.prefill_mib) << 20) + b.mtp_bind_b + b.pipe_first_b + min_slots * blob;
     const int64_t s = (need_b - free_b + (1 << 20) - 1) >> 20;
     return s > 1 ? s : 1;
