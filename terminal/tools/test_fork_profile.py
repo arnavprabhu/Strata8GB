@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -41,6 +42,25 @@ def ns(**kw) -> argparse.Namespace:
                 effort=None, thinking=None, ple=None, loop=None, vision=None, backend=None, gguf_dir=None, prebuilt=None, custom_label=None)
     base.update(kw)
     return argparse.Namespace(**base)
+
+
+def parsed_args(*argv: str) -> argparse.Namespace:
+    """setup.py's own argparse result for `argv` (its real defaults, STRATA_PREBUILT_URL unset); main() stops right after parsing."""
+    class Parsed(Exception):
+        pass
+    got = {}
+    real = argparse.ArgumentParser.parse_args
+
+    def spy(self, *args, **kw):
+        got["a"] = real(self, *args, **kw)
+        raise Parsed
+
+    env = {k: v for k, v in os.environ.items() if k != "STRATA_PREBUILT_URL"}
+    with mock.patch.object(sys, "argv", ["setup.py", *argv]), mock.patch.object(argparse.ArgumentParser, "parse_args", spy), \
+            mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.suppress(Parsed):
+            setup.main()
+    return got["a"]
 
 
 def write_pack(path: Path, *, hidden: int, taps: tuple, size: int = 2 << 20) -> Path:
@@ -876,7 +896,8 @@ class Qwen36AutoBuildAndOrigin(unittest.TestCase):
     def test_engine_step_auto_compiles_and_reuses_qwen36_local_build(self):
         bmock = mock.Mock(side_effect=self._fake_main_build)
         pmock = mock.Mock(side_effect=self._fake_prebuilt)
-        a = ns(family="qwen36", model="UD-Q4_K_XL")
+        a = ns(family="qwen36", model="UD-Q4_K_XL", prebuilt=parsed_args("--family", "qwen36", "--model", "UD-Q4_K_XL").prebuilt)
+        self.assertEqual(a.prebuilt, setup.PREBUILT_URL)                # the real default: the upstream URL, not None
         with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.dict(setup.FORK_ENGINE_TARGET, {"family": "qwen36", "model": "UD-Q4_K_XL"}, clear=True), \
                 mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), \
                 mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
@@ -905,7 +926,7 @@ class Qwen36AutoBuildAndOrigin(unittest.TestCase):
     def test_engine_step_qwen36_missing_tools_prompts_and_records_origin(self):
         bmock = mock.Mock(side_effect=self._fake_main_build)
         pmock = mock.Mock(side_effect=self._fake_prebuilt)
-        a = ns(family="qwen36", model="UD-Q4_K_XL", yes=False)
+        a = ns(family="qwen36", model="UD-Q4_K_XL", yes=False, prebuilt=parsed_args("--family", "qwen36", "--model", "UD-Q4_K_XL").prebuilt)
         with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.dict(setup.FORK_ENGINE_TARGET, {"family": "qwen36", "model": "UD-Q4_K_XL"}, clear=True), \
                 mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), \
                 mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
@@ -920,6 +941,28 @@ class Qwen36AutoBuildAndOrigin(unittest.TestCase):
         pmock.assert_called_once()
         self.assertEqual(fork_profile.engine_origin_for(eng / setup.EXE, meta), fork_profile.ENGINE_ORIGIN_UPSTREAM_PREBUILT)
         self.assertIn(fork_profile.ENGINE_ORIGIN_KEY, setup.SETUP_KEYS)
+
+    def test_engine_step_explicit_prebuilt_skips_the_fork_build(self):
+        """Only a --prebuilt the person passed (or STRATA_PREBUILT_URL) takes the ready-made engine; the default does not."""
+        self.assertFalse(setup.prebuilt_explicit(setup.PREBUILT_URL))
+        self.assertFalse(setup.prebuilt_explicit(setup.PREBUILT_URL.rstrip("/")))
+        self.assertFalse(setup.prebuilt_explicit(None))
+        mirror = str(self.home / "mirror")
+        a = parsed_args("--family", "qwen36", "--model", "UD-Q4_K_XL", "--prebuilt", mirror)
+        self.assertTrue(setup.prebuilt_explicit(a.prebuilt))
+        bmock = mock.Mock(side_effect=self._fake_main_build)
+        pmock = mock.Mock(side_effect=self._fake_prebuilt)
+        with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.dict(setup.FORK_ENGINE_TARGET, {"family": "qwen36", "model": "UD-Q4_K_XL"}, clear=True), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), \
+                mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=[]), \
+                mock.patch.object(setup, "pip_cuda_libs"), mock.patch.object(setup, "prebuilt_vision", return_value="none"), \
+                mock.patch.object(setup, "build_engine", bmock), mock.patch.object(setup, "get_prebuilt", pmock), \
+                mock.patch.object(setup, "cuda_lib_dirs", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+            setup.engine_step(a, GPU_8GB, False, False, 13, "none")
+        bmock.assert_not_called()
+        pmock.assert_called_once()
+        self.assertEqual(pmock.call_args.args[0], mirror)
 
     def test_update_never_compiles_the_main_engine_a_second_time(self):
         """update_installed_engine (called first by update_install) already compiles engine/ when its source changed or with

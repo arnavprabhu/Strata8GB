@@ -6687,6 +6687,15 @@ def prebuilt_bases(url_base) -> list[str]:
     return [PREBUILT_TAG_URL.format(version=version), base]
 
 
+def prebuilt_explicit(url_base) -> bool:
+    """Did the person name where the ready-made engine is (--prebuilt / STRATA_PREBUILT_URL)?  The argparse default is the
+    upstream PREBUILT_URL, never empty, so a plain truth test says yes to every run; the default counts as not given."""
+    if not url_base:
+        return False
+    base = url_base if url_base.endswith(("/", "\\")) else url_base + "/"
+    return base != PREBUILT_URL
+
+
 PREVIOUS_ENGINE = ".previous"
 
 
@@ -10655,7 +10664,7 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
         fork_mod = FORK_ENGINE_TARGET.get("model") or getattr(a, "model", None)
         fork_mode = fork_profile.engine_local_build_mode(a, gpu, family=fork_fam, build=fork_mod, hip=hip, control=CONTROL)
         eng = None
-        if fork_mode == "auto" and not a.prebuilt:     # Strata8GB: auto-compile engine/ for Qwen3.6 UD-Q4_K_XL on 8 GB NVIDIA GPUs
+        if fork_mode == "auto" and not prebuilt_explicit(a.prebuilt):     # Strata8GB: auto-compile engine/ for Qwen3.6 UD-Q4_K_XL on 8 GB NVIDIA GPUs
             eng = fork_engine_fresh(cuda_tk, vision)
             if eng is not None:
                 ok(f"Strata8GB engine: {eng} (built from this source; --build compiles it again)")
