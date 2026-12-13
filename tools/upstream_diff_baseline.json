@@ -2,15 +2,15 @@
   "version": 1,
   "upstream_base": "7f7dda380ce302f21439c5ad7f94d854f6048afd",
   "path_prefix": "engine/",
-  "max_modified_files": 93,
+  "max_modified_files": 111,
   "max_deleted_files": 0,
-  "max_total_diff_lines": 10801,
-  "max_total_hunks": 1286,
+  "max_total_diff_lines": 12523,
+  "max_total_hunks": 1405,
   "files": {
     "engine/CMakeLists.txt": {
       "hunks": 23,
-      "lines": 119,
-      "added": 109,
+      "lines": 128,
+      "added": 118,
       "deleted": 10
     },
     "engine/CMakePresets.json": {
@@ -20,9 +20,9 @@
       "deleted": 5
     },
     "engine/cmake/backends/cpu.cmake": {
-      "hunks": 9,
-      "lines": 63,
-      "added": 59,
+      "hunks": 11,
+      "lines": 74,
+      "added": 70,
       "deleted": 4
     },
     "engine/cmake/backends/cuda.cmake": {
@@ -57,15 +57,15 @@
     },
     "engine/include/strata/core/auto_cache.hpp": {
       "hunks": 1,
-      "lines": 127,
-      "added": 127,
+      "lines": 154,
+      "added": 154,
       "deleted": 0
     },
     "engine/include/strata/core/conversation_memory.hpp": {
-      "hunks": 5,
-      "lines": 18,
-      "added": 16,
-      "deleted": 2
+      "hunks": 6,
+      "lines": 24,
+      "added": 19,
+      "deleted": 5
     },
     "engine/include/strata/core/dflash2.hpp": {
       "hunks": 7,
@@ -81,8 +81,8 @@
     },
     "engine/include/strata/core/low_vram_rules.hpp": {
       "hunks": 1,
-      "lines": 24,
-      "added": 24,
+      "lines": 32,
+      "added": 32,
       "deleted": 0
     },
     "engine/include/strata/core/mtp.hpp": {
@@ -108,6 +108,12 @@
       "lines": 13,
       "added": 10,
       "deleted": 3
+    },
+    "engine/include/strata/core/ssd_stream_scheduler.hpp": {
+      "hunks": 10,
+      "lines": 37,
+      "added": 30,
+      "deleted": 7
     },
     "engine/include/strata/core/verify.hpp": {
       "hunks": 3,
@@ -195,9 +201,15 @@
     },
     "engine/src/core/auto_cache_test.cpp": {
       "hunks": 6,
-      "lines": 312,
-      "added": 287,
+      "lines": 387,
+      "added": 362,
       "deleted": 25
+    },
+    "engine/src/core/conversation_ckpt_race_test.cpp": {
+      "hunks": 2,
+      "lines": 46,
+      "added": 46,
+      "deleted": 0
     },
     "engine/src/core/conversation_file.cpp": {
       "hunks": 1,
@@ -218,10 +230,16 @@
       "deleted": 1
     },
     "engine/src/core/conversation_memory.cpp": {
-      "hunks": 22,
-      "lines": 310,
-      "added": 275,
-      "deleted": 35
+      "hunks": 24,
+      "lines": 332,
+      "added": 295,
+      "deleted": 37
+    },
+    "engine/src/core/conversation_state.cpp": {
+      "hunks": 2,
+      "lines": 13,
+      "added": 13,
+      "deleted": 0
     },
     "engine/src/core/dflash2.cpp": {
       "hunks": 66,
@@ -231,8 +249,8 @@
     },
     "engine/src/core/expert_source.cpp": {
       "hunks": 8,
-      "lines": 215,
-      "added": 27,
+      "lines": 216,
+      "added": 28,
       "deleted": 188
     },
     "engine/src/core/layer.cpp": {
@@ -243,8 +261,8 @@
     },
     "engine/src/core/low_vram_rules_test.cpp": {
       "hunks": 2,
-      "lines": 71,
-      "added": 71,
+      "lines": 84,
+      "added": 84,
       "deleted": 0
     },
     "engine/src/core/mtp.cpp": {
@@ -271,6 +289,12 @@
       "added": 181,
       "deleted": 143
     },
+    "engine/src/hy4flash/run/hy4_cpu_experts.cpp": {
+      "hunks": 11,
+      "lines": 67,
+      "added": 36,
+      "deleted": 31
+    },
     "engine/src/hy4flash/run/hy4_graph.hip.h": {
       "hunks": 13,
       "lines": 43,
@@ -283,16 +307,34 @@
       "added": 98,
       "deleted": 13
     },
+    "engine/src/image/dit/qi21_dit.cu": {
+      "hunks": 12,
+      "lines": 64,
+      "added": 43,
+      "deleted": 21
+    },
     "engine/src/inkling2/CMakeLists.txt": {
       "hunks": 1,
       "lines": 6,
       "added": 6,
       "deleted": 0
     },
+    "engine/src/inkling2/cuda/ink_hybrid.cuh": {
+      "hunks": 13,
+      "lines": 107,
+      "added": 48,
+      "deleted": 59
+    },
     "engine/src/kernels/cpu/bwg_pool_bench.cpp": {
       "hunks": 2,
       "lines": 3,
       "added": 2,
+      "deleted": 1
+    },
+    "engine/src/kernels/cpu/cgroup_cpu_test.cpp": {
+      "hunks": 1,
+      "lines": 48,
+      "added": 47,
       "deleted": 1
     },
     "engine/src/kernels/cpu/expert_multi_test.cpp": {
@@ -306,6 +348,30 @@
       "lines": 49,
       "added": 31,
       "deleted": 18
+    },
+    "engine/src/kernels/cpu/iq_avx2.cpp": {
+      "hunks": 1,
+      "lines": 2,
+      "added": 1,
+      "deleted": 1
+    },
+    "engine/src/kernels/cpu/iq_avx2_parity.cpp": {
+      "hunks": 5,
+      "lines": 65,
+      "added": 61,
+      "deleted": 4
+    },
+    "engine/src/kernels/cpu/iq_avx2_rows.inl": {
+      "hunks": 4,
+      "lines": 56,
+      "added": 32,
+      "deleted": 24
+    },
+    "engine/src/kernels/cpu/native_expert.cpp": {
+      "hunks": 1,
+      "lines": 2,
+      "added": 1,
+      "deleted": 1
     },
     "engine/src/kernels/cpu/native_hadamard_test.cpp": {
       "hunks": 4,
@@ -332,15 +398,15 @@
       "deleted": 0
     },
     "engine/src/kernels/cpu/pool_stress.cpp": {
-      "hunks": 1,
-      "lines": 2,
-      "added": 1,
-      "deleted": 1
+      "hunks": 12,
+      "lines": 145,
+      "added": 123,
+      "deleted": 22
     },
     "engine/src/kernels/cpu/pool_tasks_test.cpp": {
       "hunks": 9,
-      "lines": 348,
-      "added": 342,
+      "lines": 548,
+      "added": 542,
       "deleted": 6
     },
     "engine/src/kernels/cpu/pool_test.cpp": {
@@ -348,6 +414,12 @@
       "lines": 25,
       "added": 17,
       "deleted": 8
+    },
+    "engine/src/kernels/native_expert_parity.cpp": {
+      "hunks": 1,
+      "lines": 31,
+      "added": 31,
+      "deleted": 0
     },
     "engine/src/kernels/ngram.cpp": {
       "hunks": 29,
@@ -373,6 +445,12 @@
       "added": 781,
       "deleted": 31
     },
+    "engine/src/platform/direct_file.cpp": {
+      "hunks": 3,
+      "lines": 6,
+      "added": 4,
+      "deleted": 2
+    },
     "engine/src/prefill/copy_events_test.cpp": {
       "hunks": 3,
       "lines": 107,
@@ -392,10 +470,10 @@
       "deleted": 0
     },
     "engine/src/program/generate.cpp": {
-      "hunks": 81,
-      "lines": 540,
-      "added": 203,
-      "deleted": 337
+      "hunks": 84,
+      "lines": 570,
+      "added": 221,
+      "deleted": 349
     },
     "engine/src/q4lite/q4_mtp.cu": {
       "hunks": 7,
@@ -416,9 +494,9 @@
       "deleted": 15
     },
     "engine/src/quant/selfcheck.cpp": {
-      "hunks": 3,
-      "lines": 67,
-      "added": 67,
+      "hunks": 6,
+      "lines": 175,
+      "added": 175,
       "deleted": 0
     },
     "engine/src/quant/x86/dot_avx.cpp": {
@@ -428,10 +506,10 @@
       "deleted": 1
     },
     "engine/src/quant/x86/dot_avx2.cpp": {
-      "hunks": 19,
-      "lines": 282,
-      "added": 239,
-      "deleted": 43
+      "hunks": 24,
+      "lines": 520,
+      "added": 474,
+      "deleted": 46
     },
     "engine/src/quant/x86/dot_avx512.cpp": {
       "hunks": 3,
@@ -452,9 +530,9 @@
       "deleted": 305
     },
     "engine/sycl/CMakeLists.txt": {
-      "hunks": 1,
-      "lines": 4,
-      "added": 4,
+      "hunks": 2,
+      "lines": 9,
+      "added": 9,
       "deleted": 0
     },
     "engine/sycl/include/strata/core/dflash2.hpp": {
@@ -475,6 +553,12 @@
       "added": 18,
       "deleted": 19
     },
+    "engine/sycl/include/strata/core/remote_experts.hpp": {
+      "hunks": 1,
+      "lines": 2,
+      "added": 1,
+      "deleted": 1
+    },
     "engine/sycl/include/strata/core/verify.hpp": {
       "hunks": 5,
       "lines": 62,
@@ -493,6 +577,12 @@
       "added": 119,
       "deleted": 83
     },
+    "engine/sycl/src/core/remote_experts.cpp": {
+      "hunks": 3,
+      "lines": 7,
+      "added": 4,
+      "deleted": 3
+    },
     "engine/sycl/src/core/verify.cpp": {
       "hunks": 43,
       "lines": 183,
@@ -505,6 +595,12 @@
       "added": 93,
       "deleted": 28
     },
+    "engine/sycl/src/platform/direct_file.cpp": {
+      "hunks": 3,
+      "lines": 6,
+      "added": 4,
+      "deleted": 2
+    },
     "engine/sycl/src/program/generate.cpp": {
       "hunks": 109,
       "lines": 361,
@@ -512,28 +608,34 @@
       "deleted": 110
     },
     "engine/tests/clean_p2/dot_avx2_verify.cpp": {
-      "hunks": 11,
-      "lines": 81,
-      "added": 70,
-      "deleted": 11
+      "hunks": 14,
+      "lines": 102,
+      "added": 87,
+      "deleted": 15
     },
     "engine/tests/core/dot_x4_test.cpp": {
-      "hunks": 23,
-      "lines": 155,
-      "added": 116,
+      "hunks": 24,
+      "lines": 166,
+      "added": 127,
       "deleted": 39
     },
     "engine/tests/core/file_expert_source_test.cpp": {
-      "hunks": 2,
-      "lines": 6,
-      "added": 6,
-      "deleted": 0
+      "hunks": 4,
+      "lines": 12,
+      "added": 11,
+      "deleted": 1
     },
     "engine/tests/core/memory_guard_test.cpp": {
+      "hunks": 4,
+      "lines": 116,
+      "added": 115,
+      "deleted": 1
+    },
+    "engine/tests/core/ssd_stream_test.cpp": {
       "hunks": 3,
-      "lines": 66,
-      "added": 66,
-      "deleted": 0
+      "lines": 120,
+      "added": 119,
+      "deleted": 1
     },
     "engine/tests/prefill/share_rules_test.cpp": {
       "hunks": 2,
@@ -553,6 +655,12 @@
       "added": 1,
       "deleted": 1
     },
+    "engine/tests/quant/quant_bench.cpp": {
+      "hunks": 8,
+      "lines": 55,
+      "added": 50,
+      "deleted": 5
+    },
     "engine/tests/quant/quant_parity.cpp": {
       "hunks": 13,
       "lines": 81,
@@ -561,8 +669,8 @@
     },
     "engine/tests/quant/quant_selftest.cpp": {
       "hunks": 3,
-      "lines": 15,
-      "added": 13,
+      "lines": 19,
+      "added": 17,
       "deleted": 2
     }
   }
