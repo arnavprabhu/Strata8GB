@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Btn, ErrorNotice, Icon } from './ui';
 import { api } from '../lib/client';
 import { useImeKeys } from '../lib/ime-keys';
-import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { nativeAction, selectNativeStructural, useNative, type NativeJob } from '../lib/native';
 import { NativeProgress } from './NativeModels';
 import { DownloadRow } from './DownloadsPanel';
 import { bytesLabel, downloadAction, ROLE_LABEL, startDownload, useDownloads, VERIFIED_LABEL, type ScanBuild, type ScanResult } from '../lib/files';
@@ -17,7 +17,7 @@ const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && /^(UD|GSQ-RCO)-/.tes
  * Start (the files are used where they are: nothing is copied, renamed or changed) or Download the missing files. Control does the looking (`strata scan`).
  */
 export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: () => void; onCustom: (path: string) => void; initialPath?: string }) {
-    const native = useNative(), ime = useImeKeys(), downloads = useDownloads();
+    const native = useNative(selectNativeStructural), ime = useImeKeys(), downloads = useDownloads();
     const [typed, setTyped] = useState(initialPath), [scan, setScan] = useState<ScanResult | null>(null), [pending, setPending] = useState(false), [error, setError] = useState('');
     const [verify, setVerify] = useState<VerifyStatus | null>(null), [itemId, setItemId] = useState(''), [jobId, setJobId] = useState(''), [beside, setBeside] = useState(false), [preparedTo, setPreparedTo] = useState('');
     const job: NativeJob | undefined = native?.jobs.find(j => j.id === jobId);

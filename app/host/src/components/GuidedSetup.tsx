@@ -8,7 +8,7 @@ import { OnboardingResources } from './OnboardingResources';
 import { OnboardingCheckbox } from './OnboardingCheckbox';
 import { api } from '../lib/client';
 import { navigate } from '../lib/router';
-import { catalogLoading, nativeAction, useNative, type NativeJob } from '../lib/native';
+import { catalogLoading, nativeAction, selectNativeStructural, useNative, type NativeJob } from '../lib/native';
 import { completeSetup, completeSetupStep, go, newSession, openSetup, selectRemoteModel, setSettingsSection, useStore } from '../lib/store';
 import type { LocalModelFolder, SetupState } from '../lib/types';
 import { downloadCounter, engineNotReadyAfterInstall, filesHere, modelFolderLabel, onboardingError, prepareTitle, versionCardSize, type FilesHere } from '../lib/onboarding-download';
@@ -26,7 +26,7 @@ function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (!['ArrowLeft', 'A
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
 const steps = ['Welcome', 'Your model', 'Prepare', 'Make it yours'];
 export function GuidedSetup() {
-    const native = useNative(), setup = useStore(s => s.setup), hardware = useStore(s => s.hardware);
+    const native = useNative(selectNativeStructural), setup = useStore(s => s.setup), hardware = useStore(s => s.hardware);
     const families = nativeCatalogModels(native?.catalog?.families ?? []);
     const saved = !setup?.complete && !setup?.choices?.onboarding?.manual ? setup?.choices?.onboarding : undefined;
     const [step, setStep] = useState(saved?.manual || setup?.complete ? 1 : saved?.step ?? 1);

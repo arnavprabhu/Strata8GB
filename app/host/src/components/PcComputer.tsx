@@ -13,12 +13,13 @@ const bytesGb = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n
  * so the Models page itself does not redraw on every reading.
  */
 export function PcComputer(props: Omit<React.ComponentProps<typeof PcFitCard>, 'live'> & { vramAllGb?: number }) {
-  const native = useNative();
-  const nativeHw = native?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware;
+  const nativeVramUsed = useNative(n => bytesGb(n?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware?.gpu_mem_used));
+  const nativeRamUsed = useNative(n => bytesGb(n?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware?.ram_used));
+  const nativeVramTotal = useNative(n => bytesGb(n?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware?.gpu_mem_total));
   const hostVramUsed = useStore(s => tenth(s.monitor?.hardware?.vramUsedGb));
   const hostRamUsed = useStore(s => tenth(s.monitor?.hardware?.ramUsedGb));
-  const vramUsed = bytesGb(nativeHw?.gpu_mem_used) ?? hostVramUsed;
-  const ramUsed = bytesGb(nativeHw?.ram_used) ?? hostRamUsed;
+  const vramUsed = nativeVramUsed ?? hostVramUsed;
+  const ramUsed = nativeRamUsed ?? hostRamUsed;
   const diskRead = useStore(s => tenth(s.monitor?.hardware?.diskReadGbs));
   useEffect(() => {
     const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void api.get('/api/monitor').catch(() => undefined); };
@@ -26,7 +27,7 @@ export function PcComputer(props: Omit<React.ComponentProps<typeof PcFitCard>, '
     const timer = setInterval(ask, 10000);
     return () => clearInterval(timer);
   }, []);
-  const vramTotal = bytesGb(nativeHw?.gpu_mem_total) ?? props.vramAllGb ?? props.vramGb;
+  const vramTotal = nativeVramTotal ?? props.vramAllGb ?? props.vramGb;
   const live: PcLive = {
     vramTotalGb: vramTotal,
     freeVramGb: vramUsed !== null && vramTotal > 0 ? Math.max(0, Math.round((vramTotal - vramUsed) * 10) / 10) : null,

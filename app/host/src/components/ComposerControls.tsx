@@ -11,7 +11,7 @@ import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import type { ChatMode, Session } from '../lib/types';
 import { attachChatPhoto } from '../lib/chat-photos';
 import { uploadChatFile, FILE_ACCEPT } from '../lib/chat-attach-file';
-import { useNative } from '../lib/native';
+import { selectNativeStructural, useNative } from '../lib/native';
 import { QWEN4_EFFORT_MENU, QWEN4_DEFAULT_EFFORT_MENU, isQwen4Model } from '../lib/qwen4';
 import { pictureStatus } from '../lib/pictures';
 import { busyDropKind } from '../lib/busy-drop';
@@ -49,7 +49,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
 }) {
     const remoteModel = useStore(s => s.remoteModel);
     const defaultMode = useStore(s => s.chatDefaults.mode);
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const nativeModel = native?.instances.find(i => i.id === native.defaultId);
     const [toolsOpen, setToolsOpen] = useState(false);
     const library = useStore(s => s.library);

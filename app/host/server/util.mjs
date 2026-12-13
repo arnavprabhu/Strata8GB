@@ -107,8 +107,8 @@ export async function which(binary, { env = process.env, platform = process.plat
  * event may queue up to this much, then the client is let go: the page reconnects by itself and asks for the state again.
  */
 export const EVENT_BACKLOG_MAX = 4 * 1024 * 1024;
-/** Events that are a full snapshot of the current state: a client that is behind loses nothing by missing one. */
-const REPLACEABLE = new Set(['monitor']);
+/** Events that are a full snapshot or live telemetry tick of the current state: a client that is behind loses nothing by missing one. */
+const REPLACEABLE = new Set(['monitor', 'native', 'native-metrics']);
 
 /** Minimal SSE hub. */
 export class EventHub {

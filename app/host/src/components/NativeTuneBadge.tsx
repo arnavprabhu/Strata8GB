@@ -2,7 +2,7 @@ import { tr } from '../lib/i18n';
 import { useCallback, useEffect, useState } from 'react';
 import { Btn, Icon } from './ui';
 import { answerNotice, tunePresetAction, tuneOff, tuneStatus, type TuneStatus } from '../lib/native-tune';
-import { useNative } from '../lib/native';
+import { selectNativeStructural, useNative } from '../lib/native';
 
 /**
  * Which saved tuning a start will use, in plain words, and a way to switch it off (back to the standard settings) or on again.
@@ -10,7 +10,7 @@ import { useNative } from '../lib/native';
  * start (see strata_control/presets.py); this only reads it and flips it. Layout is the UI worker's: it is one line of text and one button.
  */
 export function NativeTuneBadge({ model, resourceProfile, vision }: { model: string; resourceProfile: 'work' | 'performance'; vision: string }) {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [status, setStatus] = useState<TuneStatus | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState('');
     const jobs = native?.jobs.filter(j => j.state === 'running').length ?? 0;
     const read = useCallback(async () => {
