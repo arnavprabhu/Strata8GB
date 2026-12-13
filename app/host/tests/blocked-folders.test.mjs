@@ -291,7 +291,6 @@ test('obfuscated shell commands (globs, POSIX backslashes, inline quotes) are de
   const negClassCmd = `cat ${blockedDir.replace(/secret$/, 'sec[!x]et')}/canary.txt`;
   const parentGlobCmd = `cat ${wsDir.replace(/[^/]+$/, '*')}/secret/canary.txt`;
   const prefixGlobCmd = `cat ${wsDir}/sec*`;
-  const doubleStarCmd = `cat ${tmpdir()}/**/canary.txt`;
   const doubleStarNamedCmd = `cat ${tmpdir()}/**/secret/canary.txt`;
   const backslashCmd = `cat ${blockedDir.replace(/secret$/, 'sec\\ret')}/canary.txt`;
   const multiBackslashCmd = `cat ${blockedDir.replace(/secret$/, 's\\ec\\re\\t')}/canary.txt`;
@@ -302,7 +301,7 @@ test('obfuscated shell commands (globs, POSIX backslashes, inline quotes) are de
 
   const mustDenyAbs = [
     globCmd, qmarkCmd, classCmd, rangeCmd, negClassCmd,
-    parentGlobCmd, prefixGlobCmd, doubleStarCmd, doubleStarNamedCmd,
+    parentGlobCmd, prefixGlobCmd, doubleStarNamedCmd,
     backslashCmd, multiBackslashCmd, inlineSingleQuoteCmd, inlineDoubleQuoteCmd,
     adjacentDoubleQuoteCmd, mixedFlagQuoteCmd,
   ];
@@ -321,7 +320,6 @@ test('obfuscated shell commands (globs, POSIX backslashes, inline quotes) are de
     [call('bash', { command: "cat ./sec'r'et/canary.txt" }), wsDir],
     [call('bash', { command: 'cat ./sec""ret/canary.txt' }), wsDir],
     [call('glob', { pattern: 'sec*et/*' }), wsDir],
-    [call('glob', { pattern: '**/canary.txt' }), wsDir],
   ]) {
     assert.equal(blockedFolderIn(exec, blocked, cwd), blockedDir, `relative must deny: ${JSON.stringify(exec.arguments)} @ ${cwd}`);
   }
@@ -385,5 +383,48 @@ test('obfuscated shell commands (globs, POSIX backslashes, inline quotes) are de
 
     const ok = await hook({ name: 'bash', arguments: { command: `cat ${publicDir}/*.txt` }, agent: { session } }, nextAllow);
     assert.notEqual(ok.kind, 'deny', `${preset}: non-blocked glob must not be denied`);
+  }
+});
+
+test('filters and globs that only could reach a blocked folder below the cwd stay allowed (cwd above the folder)', () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'strata-filter-blocked-'));
+  const blockedDir = resolve(wsDir, 'secret');
+  mkdirSync(blockedDir);
+  mkdirSync(resolve(wsDir, 'src'));
+  writeFileSync(join(blockedDir, 'canary.txt'), 'top-secret');
+  const blocked = blockedForms([blockedDir]);
+  // The cwd is above the blocked folder: a filter or a "**"/"*" only could expand into it. Plain grep/ls of the cwd is allowed too.
+  for (const exec of [
+    call('glob', { pattern: '**/*.ts' }),
+    call('glob', { pattern: '*/' }),
+    call('glob', { pattern: '**/canary.txt' }),
+    call('grep', { pattern: 'TODO', glob: '**/*.js' }),
+    call('grep', { pattern: 'se*', path: '.' }),
+    call('bash', { command: "rg TODO -g '**/*.ts'" }),
+    call('bash', { command: "rg TODO -g 's*' --iglob 'sec*' --glob=s*" }),
+    call('bash', { command: "grep -r TODO --include='s*' ." }),
+    call('bash', { command: 'ls */' }),
+    call('bash', { command: 'ls -d *' }),
+    call('bash', { command: "git ls-files '*.ts'" }),
+    call('bash', { command: 'grep -r TODO .' }),
+    call('write', { path: 'notes.md', content: '*' }),
+    call('write', { path: 'notes.md', content: 's*' }),
+    call('edit', { path: 'notes.md', oldText: 'x', newText: 's*' }),
+    call('edit', { path: 'notes.md', edits: [{ oldText: 'x', newText: 'sec*et' }] }),
+  ]) {
+    assert.equal(blockedFolderIn(exec, blocked, wsDir), null, `must allow: ${JSON.stringify(exec.arguments)}`);
+  }
+  // A glob whose literal part names the blocked folder itself is still refused.
+  for (const exec of [
+    call('glob', { pattern: 'sec*et/*' }),
+    call('glob', { pattern: `${wsDir}/sec*/**` }),
+    call('bash', { command: 'ls s*/' }),
+    call('bash', { command: `cat ${wsDir}/sec?et/canary.txt` }),
+    call('bash', { command: `cat ${wsDir.replace(/[^/]+$/, '*')}/secret/canary.txt` }),
+    call('bash', { command: "cat sec'r'et/canary.txt" }),
+    call('bash', { command: 'cat sec\\ret/canary.txt' }),
+    call('write', { path: 'sec*et/x.md', content: '*' }),
+  ]) {
+    assert.equal(blockedFolderIn(exec, blocked, wsDir), blockedDir, `must deny: ${JSON.stringify(exec.arguments)}`);
   }
 });

@@ -429,6 +429,16 @@ const strings = (value, out = [], depth = 0) => {
   else if (value && typeof value === 'object' && depth < 6) for (const v of Object.values(value)) strings(v, out, depth + 1);
   return out;
 };
+/** Argument keys whose strings are text or filters, not paths: they are still searched for a folder's name, but never read as a glob path. */
+const NOT_GLOB_PATH_KEYS = new Set(['command', 'description', 'content', 'text', 'oldtext', 'newtext', 'old_string', 'new_string', 'glob', 'iglob', 'include', 'exclude']);
+const globPathStrings = (value, key, out = [], depth = 0) => {
+  if (typeof value === 'string') { if (!NOT_GLOB_PATH_KEYS.has(String(key).toLowerCase())) out.push(value); }
+  else if (Array.isArray(value) && depth < 6) for (const v of value) globPathStrings(v, key, out, depth + 1);
+  else if (value && typeof value === 'object' && depth < 6) for (const [k, v] of Object.entries(value)) globPathStrings(v, k, out, depth + 1);
+  return out;
+};
+/** Shell options whose value is a filter on names (rg -g, grep --include, find -name), not a path. */
+const FILTER_OPTIONS = new Set(['-g', '--glob', '--iglob', '--include', '--exclude', '--exclude-dir', '-name', '-iname']);
 const isWinPath = (p) => /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
 const resolveFrom = (cwd, candidate) => (isWinPath(cwd) || isWinPath(candidate) ? win32.resolve(cwd, candidate) : resolve(cwd, candidate));
 const tryRealpath = (p) => { try { return realpathSync.native(p); } catch { return null; } };
@@ -463,17 +473,26 @@ const addGlobCandidate = (out, cwds, candidate) => {
 };
 const commandTokens = (command, posix) => {
   const tokens = [];
+  /** Indexes of tokens that are a filter option's value (rg -g '**\/*.ts'): matched as text, never as a glob path. */
+  tokens.filters = new Set();
+  let filterNext = false;
   const pushWord = (word, startsWithQuote) => {
     if (!word) return;
+    const isFilter = filterNext;
+    filterNext = false;
     if (!startsWithQuote && word.startsWith('-')) {
       const sep = word.indexOf('=');
-      if (sep > 1) tokens.push(word.slice(sep + 1));
-      else {
+      if (FILTER_OPTIONS.has(word.toLowerCase())) filterNext = true;
+      else if (sep > 1) {
+        if (FILTER_OPTIONS.has(word.slice(0, sep).toLowerCase())) tokens.filters.add(tokens.length);
+        tokens.push(word.slice(sep + 1));
+      } else {
         const colon = word.indexOf(':');
         if (colon > 1) tokens.push(word.slice(colon + 1));
       }
       return;
     }
+    if (isFilter) tokens.filters.add(tokens.length);
     tokens.push(word);
   };
   let cur = '';
@@ -587,6 +606,9 @@ const segmentMatches = (pSeg, fSeg) => {
   }
   return prev[n] === 1;
 };
+/** A segment of only "*" and "?" names no folder: it reaches a blocked folder only the way a plain listing of its parent does. */
+const WILDCARD_ONLY = /^[*?]+$/;
+/** True when the pattern names the blocked folder itself: the segment that matches the folder's last name is not "**" or a bare wildcard. */
 const globMatchesBlocked = (pattern, form) => {
   const pSegs = pattern.replace(/\/+$/, '').split('/');
   const fSegs = form.replace(/\/+$/, '').split('/');
@@ -597,18 +619,17 @@ const globMatchesBlocked = (pattern, form) => {
   for (let pi = 0; pi <= pLen; pi++) {
     for (let fi = 0; fi <= fLen; fi++) {
       if (!dp[pi][fi]) continue;
-      if (fi === fLen) return true;
-      if (pi === pLen) continue;
+      if (fi === fLen || pi === pLen) continue;
       const pSeg = pSegs[pi];
       if (pSeg === '**') {
         dp[pi + 1][fi] = 1;
-        dp[pi][fi + 1] = 1;
+        if (fi + 1 < fLen) dp[pi][fi + 1] = 1;
       } else if (segmentMatches(pSeg, fSegs[fi])) {
-        dp[pi + 1][fi + 1] = 1;
+        if (fi + 1 === fLen) { if (!WILDCARD_ONLY.test(pSeg)) return true; } else dp[pi + 1][fi + 1] = 1;
       }
     }
   }
-  return dp[pLen][fLen] === 1;
+  return false;
 };
 const matchBlocked = (texts, blocked, globCandidates = null) => {
   for (const folder of blocked) {
@@ -652,12 +673,17 @@ export function blockedFolderIn(exec, blocked = [], cwd = null) {
     if (activeCwd) {
       for (const base of cwds) addResolved(texts, base, raw);
     }
-    if (hasCommand && (raw === exec.arguments.command || raw === exec.arguments.description)) continue;
-    addGlobCandidate(globCandidates, cwds, raw);
+  }
+  const toolName = String(exec?.name ?? '');
+  for (const [key, value] of Object.entries(exec?.arguments ?? {})) {
+    // grep's pattern is a regular expression, not a path.
+    if (key === 'pattern' && toolName === 'grep') continue;
+    for (const raw of globPathStrings(value, key)) addGlobCandidate(globCandidates, cwds, raw);
   }
   if (hasCommand) {
     const posix = exec?.name !== 'pwsh' && (activeCwd ? !isWinPath(activeCwd) : exec?.name === 'bash' || process.platform !== 'win32');
-    for (const tok of commandTokens(exec.arguments.command, posix)) {
+    const toks = commandTokens(exec.arguments.command, posix);
+    for (const [ti, tok] of toks.entries()) {
       const s = tok.trim();
       if (s && s.length <= 1024 && !/[\0\r\n]/.test(s)) {
         texts.add(pathForm(s));
@@ -667,7 +693,7 @@ export function blockedFolderIn(exec, blocked = [], cwd = null) {
         }
       }
       for (const base of cwds) addResolved(texts, base, tok);
-      addGlobCandidate(globCandidates, cwds, tok);
+      if (!toks.filters.has(ti)) addGlobCandidate(globCandidates, cwds, tok);
     }
   }
   return matchBlocked(texts, blocked, globCandidates.size ? globCandidates : null);
