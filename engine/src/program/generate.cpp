@@ -1,6 +1,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/dflash2_ple_prefetch.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -17924,13 +17925,11 @@ int main(int argc, char** argv) {
             }
             return best - 1;
         };
-        // DFlash2 always produces all kDrafts=7 tokens in q.draft[]; ceil-snapping confident rows (extra >= 1) to {4, 8}
-        // preserves the tiny canonical graph count without dropping keep_n=1..2 to 0 (which caused defer/catch-up stalls)
-        // or truncating keep_n=4..6 down to 3.
-        auto snap_df2_extra = [&](int extra, int max_extra) -> int {
-            if (!batch_snap_on || extra <= 0 || max_extra <= 0) return std::min(extra, max_extra);
-            const int target = extra <= 3 ? 3 : 7;
-            return std::min(target, max_extra);
+        // DFlash2 produces up to eff_draft tokens in q.draft[]; ceil-snapping confident rows (extra >= 1) to {4, 8}
+        // bounded by min(max_extra, eff_draft) preserves the tiny canonical graph count without dropping keep_n=1..2 to 0
+        // (which caused defer/catch-up stalls), truncating keep_n=4..6 down to 3, or pulling masked zero slots into verify.
+        auto snap_df2_extra = [&](int extra, int max_extra, int eff_draft) -> int {
+            return strata::core::dflash2_batch_snap_extra(extra, max_extra, eff_draft, batch_snap_on);
         };
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
@@ -18328,8 +18327,13 @@ int main(int argc, char** argv) {
                     }
                     // 2) Compute DFlash2 draft budget for comparison
                     const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
+#if defined(STRATA_HAVE_DFLASH2)
+                    const int eff_draft = slot_df2[(size_t) b]->effective_drafts();
+#else
+                    const int eff_draft = (int) strata::core::Dflash2Drafter::kDrafts;
+#endif
                     const int df2_max = strata::program::batch_groups::df2_extra_rows(
-                        spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
+                        spare, nact, k, eff_draft, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, df2_cap);
                     int df2_want = df2_max;
@@ -18345,7 +18349,7 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < snapped; ++j) q.draft[(size_t) j] = sfx_tok[j];
                         if (b < 64) { df2_extra[b] = snapped; used_sfx[b] = true; }
                     } else {
-                        const int snapped = q.draft_ready ? snap_df2_extra(df2_want, df2_max) : df2_want;
+                        const int snapped = q.draft_ready ? snap_df2_extra(df2_want, df2_max, eff_draft) : df2_want;
                         if (b < 64) df2_extra[b] = snapped;
                     }
                 }
@@ -18375,7 +18379,7 @@ int main(int argc, char** argv) {
                         double chain = 1.0;
                         int keep_n = 0;
                         while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
-                        df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b]);
+                        df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b], d.effective_drafts());
                     }
                 }
 #endif

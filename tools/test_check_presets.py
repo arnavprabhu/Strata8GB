@@ -82,7 +82,8 @@ class TestCMakePresets(unittest.TestCase):
     def test_cpu_cmake_labels_offload_sanitizer_tests(self):
         with open(os.path.join(ROOT, "engine", "cmake", "backends", "cpu.cmake"), encoding="utf-8") as f:
             text = f.read()
-        for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test", "ple_reader_selftest"):
+        for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test",
+                          "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest"):
             self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "offload-sanitizer"\)')
 
 
