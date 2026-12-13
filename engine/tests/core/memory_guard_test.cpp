@@ -504,7 +504,12 @@ int main() {
         a = arena_cgroup_room(48 * GiB, 16 * GiB, cache, std::optional<uint64_t>(48 * GiB), false);
         check(!a.applies, "a limit at MemTotal: the earlier rule (caller)");
         check(!arena_cgroup_room(48 * GiB, 16 * GiB, cache, std::nullopt, false).applies, "MemTotal unknown: the earlier rule");
-        check(!arena_cgroup_room(48 * GiB, 16 * GiB, cache, host, true).applies, "STRATA_MEM_CREDIT_INACTIVE=1: the earlier rule");
+        a = arena_cgroup_room(48 * GiB, 16 * GiB, cache, host, true);
+        check(a.applies && a.credit == 4 * GiB - 48 * GiB / 64 && a.room == 36 * GiB - 48 * GiB / 64,
+              "STRATA_MEM_CREDIT_INACTIVE=1: inactive_file only");
+        a = arena_cgroup_room(48 * GiB, 16 * GiB, cache, std::nullopt, true);
+        check(a.applies && a.credit == 4 * GiB - 48 * GiB / 64 && a.room == 36 * GiB - 48 * GiB / 64,
+              "STRATA_MEM_CREDIT_INACTIVE=1 without MemTotal: inactive_file only");
         a = arena_cgroup_room(8 * GiB, 9 * GiB, "inactive_file 0\n", host, false);
         check(a.applies && a.room == 0, "usage over the limit: 0");
         a = arena_cgroup_room(48 * GiB, 16 * GiB, "", host, false);
@@ -637,6 +642,49 @@ int main() {
         check(sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup), "Startup policy succeeds on valid v2 fixture");
         check(r.available == 41 * GiB - 48 * GiB / 64 && r.cgroup_limit == 48 * GiB && r.commit == ~uint64_t{0} && r.why == nullptr,
               "Startup policy matches arena_cgroup_room and reports cgroup_limit");
+
+        // STRATA_MEM_CREDIT_INACTIVE=1 in Startup policy credits inactive_file alone (never active_file, shmem, or unevictable)
+#ifdef _WIN32
+        _putenv_s("STRATA_MEM_CREDIT_INACTIVE", "1");
+#else
+        setenv("STRATA_MEM_CREDIT_INACTIVE", "1", 1);
+#endif
+        check(sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup), "Startup policy succeeds with STRATA_MEM_CREDIT_INACTIVE=1");
+        check(r.source == MemorySource::cgroup && r.credit == 4 * GiB - 48 * GiB / 64 &&
+                  r.available == 33 * GiB - 48 * GiB / 64 && r.cgroup_limit == 48 * GiB,
+              "Startup policy with STRATA_MEM_CREDIT_INACTIVE=1 credits inactive_file only");
+#ifdef _WIN32
+        _putenv_s("STRATA_MEM_CREDIT_INACTIVE", "");
+#else
+        unsetenv("STRATA_MEM_CREDIT_INACTIVE");
+#endif
+
+        // memory.high = "max" does not fail or restrict headroom
+        f.put("cgroup/box/memory.high", "max\n");
+        check(sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup), "Startup policy allows memory.high = max");
+        check(r.available == 41 * GiB - 48 * GiB / 64 && r.cgroup_limit == 48 * GiB,
+              "Startup policy with memory.high = max keeps memory.max headroom");
+
+        // Finite memory.high below memory.max clamps available while keeping cgroup_limit scoped to hard memory.max
+        f.put("cgroup/box/memory.high", 32 * GiB);
+        check(sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup), "Startup policy enforces finite memory.high");
+        check(r.source == MemorySource::cgroup && r.limit == 32 * GiB && r.credit == 12 * GiB - 32 * GiB / 64 &&
+                  r.available == 25 * GiB - 32 * GiB / 64 && r.cgroup_limit == 48 * GiB,
+              "Startup policy clamps available to memory.high without lowering cgroup_limit");
+
+        // Exceeded memory.high with memory.max = "max" returns a known zero with cgroup_limit unset
+        f.put("cgroup/box/memory.max", "max\n");
+        f.put("cgroup/box/memory.high", 6 * GiB);
+        check(sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup), "Startup policy with exceeded memory.high returns known zero");
+        check(r.source == MemorySource::cgroup && r.limit == 6 * GiB && r.available == 0 && r.cgroup_limit == ~uint64_t{0},
+              "Startup policy exceeded memory.high yields 0 available and unset cgroup_limit");
+
+        // Malformed memory.high in Startup policy fails closed with diagnostic `why`
+        f.put("cgroup/box/memory.high", "32G\n");
+        check(!sample_host_memory(f.paths(), 0, r, HostMemoryPolicy::Startup) && r.why != nullptr,
+              "Startup policy fails closed on malformed memory.high with diagnostic why");
+        f.put("cgroup/box/memory.high", "max\n");
+        f.put("cgroup/box/memory.max", 48 * GiB);
 
         // Enforce explicit --memory-limit-mib cap tighter than cgroup and MemAvailable
         check(sample_host_memory(f.paths(), 30 * GiB, r, HostMemoryPolicy::Startup), "Startup policy enforces explicit cap");
