@@ -22,7 +22,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:895"
+   ],
    "first_commit": null,
    "first_date": null,
    "since": null,
@@ -78,7 +80,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/dflash2_draft_limit.hpp",
-     "line": 15,
+     "line": 24,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -92,7 +94,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1339",
+    "docs/DETAILS.md:1345",
     "docs/QWEN4_8GB.md:56",
     "docs/QWEN4_8GB.md:168",
     "README.md:41"
@@ -199,7 +201,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1338",
+    "docs/DETAILS.md:1344",
     "docs/QWEN4_8GB.md:58",
     "README.md:39"
    ],
