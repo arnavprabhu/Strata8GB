@@ -921,31 +921,38 @@ class Qwen36AutoBuildAndOrigin(unittest.TestCase):
         self.assertEqual(fork_profile.engine_origin_for(eng / setup.EXE, meta), fork_profile.ENGINE_ORIGIN_UPSTREAM_PREBUILT)
         self.assertIn(fork_profile.ENGINE_ORIGIN_KEY, setup.SETUP_KEYS)
 
-    def test_update_rebuilds_stale_qwen36_local_engine(self):
+    def test_update_never_compiles_the_main_engine_a_second_time(self):
+        """update_installed_engine (called first by update_install) already compiles engine/ when its source changed or with
+        --build: fork_q4_lite_update only checks it, so `--update --build` does not compile engine/ twice."""
         eng = self.home / "engine"
-        eng.mkdir(parents=True)
-        exe = eng / setup.EXE
-        exe.write_text("", encoding="utf-8")
-        (eng / "BUILD.json").write_text(json.dumps({"source": "local", "version": "0.1.75.0", "src": "stale-hash", "vision": "none"}), encoding="utf-8")
+        with mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home):
+            exe = self._fake_main_build(dict(GPU_8GB), "none", False, None, 13) / setup.EXE
         cfg_path = self.home / "strata-qwen36-ud-q4_k_xl.json"
         cfg_path.write_text(json.dumps({"exe": str(exe), "args": [], "model_name": "qwen3.6-35b-a3b-ud-q4_k_xl",
                                         fork_profile.ENGINE_ORIGIN_KEY: fork_profile.ENGINE_ORIGIN_FORK_LOCAL}), encoding="utf-8")
-        calls = []
-
-        def fake_build(gpu, vision, yes, llama, toolkit=None, *, install_tools=True):
-            calls.append((toolkit, install_tools))
-            return self._fake_main_build(gpu, vision, yes, llama, toolkit=toolkit, install_tools=install_tools)
-
-        out = io.StringIO()
-        with mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), mock.patch.object(setup, "update_engine_gpu", return_value=dict(GPU_8GB)), \
-                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=[]), \
-                mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
-                mock.patch.object(setup, "stale_binary", return_value=False), \
-                mock.patch.object(setup, "build_engine", side_effect=fake_build), contextlib.redirect_stdout(out):
+        bmock = mock.Mock(side_effect=self._fake_main_build)
+        patches = lambda: (mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home),  # noqa: E731
+                           mock.patch.object(setup, "update_engine_gpu", return_value=dict(GPU_8GB)),
+                           mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=[]),
+                           mock.patch.object(setup, "stale_binary", return_value=False), mock.patch.object(setup, "build_engine", bmock))
+        for build in (False, True):                                     # fresh: up to date, with or without --build
+            out = io.StringIO()
+            with contextlib.ExitStack() as st:
+                for p in patches():
+                    st.enter_context(p)
+                st.enter_context(contextlib.redirect_stdout(out))
+                self.assertEqual(setup.fork_q4_lite_update([cfg_path], ns(yes=False, build=build)), [])
+            self.assertIn("up to date", out.getvalue())
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+        (eng / "BUILD.json").write_text(json.dumps({**meta, "src": "stale-hash"}), encoding="utf-8")
+        with contextlib.ExitStack() as st:                              # still stale (the compile above failed): said, not compiled again
+            for p in patches():
+                st.enter_context(p)
+            st.enter_context(contextlib.redirect_stdout(io.StringIO()))
             problems = setup.fork_q4_lite_update([cfg_path], ns(yes=False))
-        self.assertEqual(problems, [])
-        self.assertEqual(calls, [(13, False)])
-
+        self.assertEqual(len(problems), 1)
+        self.assertIn("older than this source", problems[0])
+        bmock.assert_not_called()
 
 class UpstreamFeedAndComponentNotices(unittest.TestCase):
     """`strata update --check` upstream feed notice and `engine_component` fork source-build note."""

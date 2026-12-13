@@ -10519,9 +10519,11 @@ def fork_q4_lite_engine(a, gpu, hip: bool, cuda_tk=None) -> Path | None:
 
 
 def fork_q4_lite_update(have: list, a) -> list:
-    """Strata8GB, `--update`: rebuild locally compiled fork engines (`engine-q4_lite` and local `engine/` / `engine-cuda12/` builds such as
-    Qwen3.6 `UD-Q4_K_XL`) when engine sources changed or `--build` was passed.  No question is asked and no build tool is installed.
-    Returns what could not be updated, one line each ([] when up to date or no model starts a local fork engine)."""
+    """Strata8GB, `--update`: upstream's update_installed_engine looks at engine/ only, so the q4_lite engine compiled here (engine-q4_lite) that a run
+    config starts is compiled again when this source changed, or with --build.  A local engine/ (or engine-cuda12/) build, such as Qwen3.6
+    `UD-Q4_K_XL`'s, is compiled again by update_installed_engine itself (called just before): here it is only checked, never compiled a second
+    time.  No question is asked and no build tool is installed.  Returns what could not be updated, one line each ([] when up to date or no model
+    starts a local fork engine)."""
     from strata_control import shape_engine
     problems: list[str] = []
     eng = fork_q4_lite_dir()
@@ -10581,46 +10583,18 @@ def fork_q4_lite_update(have: list, a) -> list:
                     built, why = fork_q4_lite_try_build(gpu, hip, install_tools=False)      # `--update` never installs build tools (the precheck above says what is missing)
                     if built is None:
                         problems.append(f"the Strata8GB q4_lite engine in {eng} could not be compiled again ({why}): the installed one still starts")
-    for tk, meng in sorted(main_engines.items()):
-        try:
+    for tk, meng in sorted(main_engines.items()):      # engine/ and engine-cuda12/ were already compiled again by update_installed_engine (source
+        try:                                            # changed, or --build): only say when a local fork build is still behind this source
             mmeta = json.loads((meng / "BUILD.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             mmeta = {}
         if not isinstance(mmeta, dict) or mmeta.get("source") != "local" or mmeta.get("backend") == "hip":
             continue
-        mvision = mmeta.get("vision") or "none"
-        if fork_profile.use_upstream_prebuilt_requested(a):
-            problems.append(f"the Strata8GB engine in {meng} was not updated (--use-upstream-prebuilt). To move the model to the ready-made engine, set it up again "
-                            f"with --use-upstream-prebuilt")
-            continue
-        if not getattr(a, "build", False) and fork_engine_fresh(tk, mvision) is not None:
+        if fork_engine_fresh(tk, mmeta.get("vision") or "none") is not None:
             ok(f"Strata8GB engine: up to date ({mmeta.get('version')}, {meng})")
-            continue
-        locked = False
-        for bin_name in (EXE, VEXE):
-            if (meng / bin_name).is_file():
-                try:
-                    with open(meng / bin_name, "r+b"):
-                        pass
-                except OSError:
-                    problems.append(f"the Strata8GB engine in {meng} is in use: close the model and run this again to compile it")
-                    locked = True
-                    break
-        if locked:
-            continue
-        mgpu = update_engine_gpu(tk) or {}
-        if not mgpu:
-            problems.append(f"the Strata8GB engine in {meng} was not compiled again: no NVIDIA GPU found")
-            continue
-        missing = fork_q4_lite_missing_tools(mgpu, tk)
-        if missing:
-            problems.append(f"the Strata8GB engine in {meng} was not compiled again: this PC lacks " + ", ".join(missing) +
-                            f" (install them, or run {'START-HERE.bat' if WIN else './setup.sh'} --setup --build to have setup install them)")
-            continue
-        say(f"  compiling the Strata8GB engine in {meng} again ({'--build' if getattr(a, 'build', False) else 'its source changed'}) ...")
-        built, why = fork_engine_try_build(mgpu, mvision, False, llama_override(), tk, install_tools=False)
-        if built is None:
-            problems.append(f"the Strata8GB engine in {meng} could not be compiled again ({why}): the installed one still starts")
+        else:
+            problems.append(f"the Strata8GB engine in {meng} is older than this source and was not compiled again (see the note above): "
+                            f"the installed one still starts. Run {'START-HERE.bat' if WIN else './setup.sh'} --update --build to compile it")
     return problems
 
 
