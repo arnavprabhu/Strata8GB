@@ -10,6 +10,7 @@
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/batch_ram_budget.hpp"
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/core/dflash2_ple_prefetch.hpp"
 #include "strata/core/low_vram_rules.hpp"
 #include "strata/core/session.hpp"

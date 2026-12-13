@@ -6,14 +6,14 @@ This tracker audits every upstream-tracked file under `engine/` modified or dele
 
 | Metric (`engine/` vs `7f7dda380`) | Pre-Isolation | Post-Isolation | Delta |
 |---|---:|---:|---:|
-| Modified / deleted upstream-tracked files | 90 | 86 | -4 |
+| Modified / deleted upstream-tracked files | 91 | 87 | -4 |
 | Deleted upstream-tracked files | 4 | 0 | -4 |
-| Total diff lines (`+` + `-`) | 12723 (+8418/-4305) | 10168 (+7818/-2350) | -2555 |
-| Total `-U0` hunks | 1262 | 1208 | -54 |
+| Total diff lines (`+` + `-`) | 12753 (+8438/-4315) | 10197 (+7837/-2360) | -2556 |
+| Total `-U0` hunks | 1268 | 1214 | -54 |
 
-### Classification Breakdown (90 audited files)
+### Classification Breakdown (91 audited files)
 - `upstream-candidate`: **30** files
-- `fork-only`: **55** files
+- `fork-only`: **56** files
 - `removable-drift`: **5** files (4 deleted `hy4flash_gguf/cpu/pool*` files restored + CMake option gate)
 
 ## Standalone Upstream PR Branches (rooted at `7f7dda380`)
@@ -35,18 +35,18 @@ Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been mov
 
 - `engine/include/strata/fork/pool_8gb_adapter.hpp` -> isolates hybrid affinity & pool sizing glue from `engine/src/kernels/cpu/pool.cpp` (54 -> 40 hunks, +150 -> +73 lines).
 - `engine/include/strata/fork/prefill_share_adapter.hpp` -> isolates prefill CPU-share pre-pinning & runtime buffer adapters from `engine/src/prefill/prefill.cpp` (45 -> 24 hunks, +155 -> +47 lines).
-- `engine/include/strata/fork/generate_8gb_adapter.hpp` -> isolates batch slot RAM planning, unified startup adaptive cache policy, CPU-share host-memory gate, and DFlash2 PLE prefetch from `engine/src/program/generate.cpp` (85 -> 76 hunks, +340 -> +190 lines).
+- `engine/include/strata/fork/generate_8gb_adapter.hpp` -> isolates batch slot RAM planning, unified startup adaptive cache policy, CPU-share host-memory gate, and DFlash2 PLE prefetch / draft-limit includes from `engine/src/program/generate.cpp` (90 -> 81 hunks, +354 -> +203 lines).
 - `engine/include/strata/fork/q36_k8v4_kernels.cuh` -> isolates ring-buffer modulo helpers and the 6 fork-only Q36 CUDA kernels (`k_attn_prep_k8v4`, `k_attn_part_k8v4`, `k_kv_h_f16`, `k_kv_k8v4_f16`, `k_attn_tile_softmax16`, `k_attn_tile_norm_gate`), included inside `q36_engine.cu`'s anonymous namespace so `{anonymous}::k_attn_prep_k8v4` retains its exact symbol and object file for `tools/cuda_spill_baseline.json`.
 - `engine/include/strata/fork/q36_kv_adapter.cuh` -> isolates Q36 guarded host alloc, GDN checkpoint planning, `--memory-limit-mib` setup, and exact spec-sampling repick closures from `engine/src/qwen35/q36_engine.cu` (161 -> 154 hunks, +1,172 -> +903 lines).
 
 ## Ratcheting CI Diff-Budget Gate
 
 - Checker: `tools/check_upstream_diff.py` (stdlib + git only; exit 0 pass, 1 budget exceeded, 2 config/git error)
-- Baseline: `tools/upstream_diff_baseline.json` (`max_deleted_files: 0`, `max_modified_files: 86`, `max_total_hunks: 1208`, `max_total_diff_lines: 10168`)
+- Baseline: `tools/upstream_diff_baseline.json` (`max_deleted_files: 0`, `max_modified_files: 87`, `max_total_hunks: 1214`, `max_total_diff_lines: 10197`)
 - Unit tests: `tools/test_check_upstream_diff.py`
 - Wired into `tools/check` (`--only upstream-diff`) and `.github/workflows/check.yml` (`upstream-diff budget` job with `fetch-depth: 0`), pinned by `terminal/tests/terminal/test_fork_ci_contract.py`.
 
-## Full File Audit (90 Upstream-Tracked Files)
+## Full File Audit (91 Upstream-Tracked Files)
 
 | File | Classification | Pre-Isolation (hunks / lines) | Post-Isolation (hunks / lines) | Target Disposition |
 |---|---|---:|---:|---|
@@ -112,7 +112,8 @@ Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been mov
 | `engine/src/ngram/ple_reader_stress_test.cpp` | `fork-only` | 7 / 25 (+23/-2) | 7 / 25 (+23/-2) | Fork-scoped engine extension |
 | `engine/src/ngram/ple_reader_test.cpp` | `fork-only` | 10 / 623 (+620/-3) | 10 / 623 (+620/-3) | Fork-scoped engine extension |
 | `engine/src/prefill/prefill.cpp` | `fork-only` | 45 / 232 (+155/-77) | 24 / 159 (+47/-112) | Isolated into `engine/include/strata/fork/`; remaining hooks budgeted in baseline |
-| `engine/src/program/generate.cpp` | `upstream-candidate` | 85 / 642 (+340/-302) | 76 / 517 (+190/-327) | Packaged in `upstream/pr36-host-memory-raii-kv` (Host-memory service + RAII pinned KV) |
+| `engine/src/program/batch_groups_test.cpp` | `fork-only` | 1 / 6 (+6/-0) | 1 / 6 (+6/-0) | Fork DFlash2 reduced `effective_drafts()` batch-group test coverage |
+| `engine/src/program/generate.cpp` | `upstream-candidate` | 90 / 666 (+354/-312) | 81 / 540 (+203/-337) | Packaged in `upstream/pr36-host-memory-raii-kv` (Host-memory service + RAII pinned KV) |
 | `engine/src/q4lite/q4_mtp.cu` | `fork-only` | 7 / 19 (+7/-12) | 7 / 19 (+7/-12) | Fork-scoped engine extension |
 | `engine/src/q4lite/q4_mtp.hpp` | `fork-only` | 3 / 6 (+4/-2) | 3 / 6 (+4/-2) | Fork-scoped engine extension |
 | `engine/src/quant/dispatch.cpp` | `fork-only` | 4 / 31 (+16/-15) | 4 / 31 (+16/-15) | Fork-scoped engine extension |

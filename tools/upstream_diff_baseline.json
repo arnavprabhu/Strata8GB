@@ -2,10 +2,10 @@
   "version": 1,
   "upstream_base": "7f7dda380ce302f21439c5ad7f94d854f6048afd",
   "path_prefix": "engine/",
-  "max_modified_files": 86,
+  "max_modified_files": 87,
   "max_deleted_files": 0,
-  "max_total_diff_lines": 10168,
-  "max_total_hunks": 1208,
+  "max_total_diff_lines": 10197,
+  "max_total_hunks": 1214,
   "files": {
     "engine/CMakeLists.txt": {
       "hunks": 21,
@@ -355,11 +355,17 @@
       "added": 47,
       "deleted": 112
     },
+    "engine/src/program/batch_groups_test.cpp": {
+      "hunks": 1,
+      "lines": 6,
+      "added": 6,
+      "deleted": 0
+    },
     "engine/src/program/generate.cpp": {
-      "hunks": 76,
-      "lines": 517,
-      "added": 190,
-      "deleted": 327
+      "hunks": 81,
+      "lines": 540,
+      "added": 203,
+      "deleted": 337
     },
     "engine/src/q4lite/q4_mtp.cu": {
       "hunks": 7,

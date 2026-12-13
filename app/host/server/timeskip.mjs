@@ -443,16 +443,22 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
      * arbitrary shell command would hand a remote caller command execution. The path is configured,
      * not requested.
      */
-    async start({ workspace, prompt, attempts = 2, reviseCommand = null, signal } = {}) {
+    async start({ workspace, prompt, attempts = 2, reviseCommand = null, trustChecksDigest = null, signal } = {}) {
       if (!workspace || typeof workspace !== 'string') {
         return { ok: false, code: 2, error: 'workspace is required' };
       }
       if (!prompt || typeof prompt !== 'string') {
         return { ok: false, code: 2, error: 'prompt is required' };
       }
+      if (trustChecksDigest !== null && trustChecksDigest !== undefined) {
+        if (typeof trustChecksDigest !== 'string' || !/^[0-9a-f]{64}$/i.test(trustChecksDigest.trim())) {
+          return { ok: false, code: 2, error: 'trustChecksDigest must be a 64-character SHA-256 hex digest' };
+        }
+      }
       const args = ['timeskip', 'run', '--workspace', workspace, '--prompt', prompt,
         '--attempts', String(Math.max(0, Math.min(10, Number(attempts) || 0)))];
       if (reviseCommand) args.push('--revise-command', reviseCommand);
+      if (trustChecksDigest) args.push('--trust-checks-digest', trustChecksDigest.trim().toLowerCase());
       const result = await runCli(args, { signal });
       if (!result.ok) return { ok: false, code: result.code ?? 6, error: result.error ?? result.stderr };
       const run = result.envelope?.run;
@@ -463,14 +469,20 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
      * Start a run and return as soon as its record exists; the job goes on without the caller waiting.
      * The caller follows the run id with `status`. A command that ends before any record appears is an error, in the command's words.
      */
-    async startDetached({ workspace, prompt, attempts = 1, reviseCommand = null, extraEnv = {} } = {}) {
+    async startDetached({ workspace, prompt, attempts = 1, reviseCommand = null, trustChecksDigest = null, extraEnv = {} } = {}) {
       if (!workspace || typeof workspace !== 'string') return { ok: false, code: 2, error: 'workspace is required' };
       if (!prompt || typeof prompt !== 'string') return { ok: false, code: 2, error: 'prompt is required' };
+      if (trustChecksDigest !== null && trustChecksDigest !== undefined) {
+        if (typeof trustChecksDigest !== 'string' || !/^[0-9a-f]{64}$/i.test(trustChecksDigest.trim())) {
+          return { ok: false, code: 2, error: 'trustChecksDigest must be a 64-character SHA-256 hex digest' };
+        }
+      }
       const root = stateDir(env);
       const before = new Set(existsSync(root) ? readdirSync(root) : []);
       const args = ['timeskip', 'run', '--workspace', workspace, '--prompt', prompt,
         '--attempts', String(Math.max(0, Math.min(10, Number(attempts) || 0))), '--output', 'json'];
       if (reviseCommand) args.push('--revise-command', reviseCommand);
+      if (trustChecksDigest) args.push('--trust-checks-digest', trustChecksDigest.trim().toLowerCase());
       const child = spawn(python, [...pythonArgs, cli, ...args], {
         cwd: repoRoot, windowsHide: true, detached: ownGroup(), env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', ...extraEnv, STRATA_TIMESKIP_DIR: root }, stdio: ['ignore', 'pipe', 'pipe'],
       });
