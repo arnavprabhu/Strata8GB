@@ -681,6 +681,28 @@ def settings_page_problems(entries, page_path: Path | None = None) -> list[str]:
     return []
 
 
+def read_path_problems(entries=None, root: Path | None = None) -> list[str]:
+    """Verify that every non-retired setting's reads[].file path exists on disk."""
+    base = ROOT if root is None else root
+    problems = []
+    seen = set()
+    for e in (load_register_entries() if entries is None else entries):
+        if e.get("status") == "retired" and e.get("retired_in"):
+            continue
+        name = e.get("name", "?")
+        for r in e.get("reads") or []:
+            rel = r.get("file")
+            if not rel:
+                continue
+            key = (name, rel)
+            if key in seen:
+                continue
+            seen.add(key)
+            if not (base / rel).exists():
+                problems.append(f"{name}: missing reads[].file {rel}")
+    return problems
+
+
 def build(with_git=True):
     reads, esets = scan_engine()
     names = set(reads)
@@ -820,7 +842,10 @@ def main(argv=None):
         bad_page = settings_page_problems(entries)
         for line in bad_page:
             print("docs:", line)
-        return 1 if (missing or extra or bad or bad_keys or bad_page) else 0
+        bad_reads = read_path_problems(entries)
+        for line in bad_reads:
+            print("reads:", line)
+        return 1 if (missing or extra or bad or bad_keys or bad_page or bad_reads) else 0
     if a.docs:
         entries = load_register_entries()
         (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")

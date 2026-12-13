@@ -1,4 +1,5 @@
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
+#if defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -7,11 +8,20 @@
 #include <mutex>
 #include <stdexcept>
 #include <vector>
+#else
+#include "strata/hy4flash_gguf/cpu/pool.hpp"
+
+#include <array>
+#include <cmath>
+#include <mutex>
+#include <stdexcept>
+#endif
 
 namespace strata::hy4_flash {
 
 
 struct CpuExperts::Impl {
+#if defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL
     struct Job {
         const uint8_t* blob = nullptr;
         const cpu::NativeFmt* fmt = nullptr;
@@ -109,6 +119,20 @@ struct CpuExperts::Impl {
             }, &down_ctx);
         }
     }
+#else
+    cpu::ExpertPool pool;
+    std::mutex mutex;
+    alignas(64) std::array<uint8_t, cpu::kNativeActBytes> activation{};
+    std::array<cpu::NativeFmt, 16> formats{};
+    std::array<cpu::ExpertJobMulti, 16> jobs{};
+    alignas(64) uint8_t window_activations[kWindowTokens][cpu::kNativeActBytes]{};
+    std::array<cpu::NativeFmt, kWindowEntries> window_formats{};
+    std::array<cpu::ExpertJobMulti, kWindowEntries> window_jobs{};
+    explicit Impl(int workers) : pool(workers > 0 ? workers : 8, true, true) {
+        // The adaptive split uses the first CPU job to estimate execution cost.
+        pool.prepare_split_multi_native();
+    }
+#endif
 };
 
 CpuExperts::CpuExperts(int workers) {
@@ -178,12 +202,21 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
             fmt = f;
             fmt.gate_data = gates[j]; fmt.up_data = ups[j]; fmt.down_data = downs[j];
             auto& job = impl_->jobs[j];
+#if defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL
             job = Impl::Job{};
+#else
+            job = cpu::ExpertJobMulti{};
+#endif
             job.blob = gates[j]; job.fmt = &fmt; job.nt = 1;
             job.nact[0] = impl_->activation.data();
             job.out[0] = parts + (size_t) ranks[j] * (size_t) f.n_embd;
         }
+#if defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL
         impl_->run_native_batch(f, impl_->jobs.data(), count);
+#else
+        impl_->pool.run_split_multi_native(f, impl_->jobs.data(), count,
+                                           cpu::NativeArithmetic::WindowInvariant);
+#endif
         for (int j = 0; j < count; ++j)
             for (int64_t i = 0; i < f.n_embd; ++i)
                 if (!std::isfinite(parts[(size_t) ranks[j] * (size_t) f.n_embd + i])) {
@@ -197,6 +230,9 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
 
 bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jobs, int count,
                                 int tokens, const float* input, float* parts, std::string& err) {
+#if !(defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL)
+    static_assert(kWindowTokens <= cpu::MAXT);
+#endif
     if (!jobs || !input || !parts || tokens < 1 || tokens > kWindowTokens ||
         count < 1 || count > tokens * kWindowTopK) {
         err = "invalid CPU expert window";
@@ -220,7 +256,9 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
         fmt.up_data = source.plane[1];
         fmt.down_data = source.plane[2];
         auto& job = impl_->window_jobs[j];
+#if defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL
         job = Impl::Job{};
+#endif
         job.fmt = &fmt;
         job.blob = fmt.gate_data;
         job.nt = source.count;
@@ -247,7 +285,12 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
             job.out[i] = parts + size_t(entry) * f.n_embd;
         }
     }
+#if defined(STRATA_HY4_FLASH_SHARED_POOL) && STRATA_HY4_FLASH_SHARED_POOL
     impl_->run_native_batch(f, impl_->window_jobs.data(), count);
+#else
+    impl_->pool.run_split_multi_native(f, impl_->window_jobs.data(), count,
+                                       cpu::NativeArithmetic::WindowInvariant);
+#endif
     for (int j = 0; j < count; ++j) {
         const auto& job = impl_->window_jobs[j];
         for (int i = 0; i < job.nt; ++i) {

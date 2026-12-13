@@ -8,9 +8,15 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   # Strata own tensor-core MLA attention (strata/kernels/mla_latent_attn.hpp); replaces the third-party-derived kernel
   target_sources(strata_kernels PRIVATE src/kernels/cuda/mla_latent_attn.cu)
 endif()
+option(STRATA_HY4_FLASH_SHARED_POOL "Route Hy4-Flash CPU experts through shared strata::kernels::cpu::ExpertPool" OFF)
 add_library(strata_hy4_flash_cpu STATIC
     src/hy4flash_gguf/host_memory.cpp src/hy4flash_gguf/cpu/expert_layout.cpp
     src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp)
+if(STRATA_HY4_FLASH_SHARED_POOL)
+  target_compile_definitions(strata_hy4_flash_cpu PUBLIC STRATA_HY4_FLASH_SHARED_POOL=1)
+else()
+  target_sources(strata_hy4_flash_cpu PRIVATE src/hy4flash_gguf/cpu/pool.cpp)
+endif()
 # Strata's own CPU row kernels (cpu/own_rows.hpp): no ggml. The float sequence of every tier is the same fixed one (32 lane partials, explicit fused multiply-adds, the GPU decode kernels butterfly) with
 # no fused multiply-add, so contraction is off for every file of the row kernels (and the glue that does the SwiGLU).
 target_include_directories(strata_hy4_flash_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
