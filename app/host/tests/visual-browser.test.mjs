@@ -1,8 +1,8 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile } from '../server/visual-browser.mjs';
@@ -413,5 +413,398 @@ test('headless CDP visual browser intercepts and blocks HTTP 302 redirects to fo
     await new Promise(r => redirectServer.close(r));
     await new Promise(r => hostServer.close(r));
     await new Promise(r => canaryServer.close(r));
+  }
+});
+
+function createMockBrowserExecutable(dir, name, mjsSource) {
+  const mjsPath = join(dir, `${name}.mjs`);
+  writeFileSync(mjsPath, mjsSource, 'utf8');
+  if (process.platform === 'win32') {
+    const cmdPath = join(dir, `${name}.cmd`);
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${mjsPath}" %*\r\n`, 'utf8');
+    return cmdPath;
+  }
+  const shPath = join(dir, `${name}.sh`);
+  writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${mjsPath}" "$@"\n`, 'utf8');
+  chmodSync(shPath, 0o755);
+  return shPath;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  return !isPidAlive(pid);
+}
+
+function sendWsText(socket, text) {
+  const payload = Buffer.from(text, 'utf8');
+  let head;
+  if (payload.length < 126) {
+    head = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    head = Buffer.alloc(4);
+    head[0] = 0x81;
+    head[1] = 126;
+    head.writeUInt16BE(payload.length, 2);
+  } else {
+    head = Buffer.alloc(10);
+    head[0] = 0x81;
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  socket.write(Buffer.concat([head, payload]));
+}
+
+function attachMockCdpWebSocketServer(server, onCommand) {
+  const sockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1')
+      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    let buf = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < offset + maskLen + len) return;
+        const payload = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+        if (masked) {
+          const mask = buf.subarray(offset, offset + 4);
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+        }
+        buf = buf.subarray(offset + maskLen + len);
+        if (opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (opcode === 0x1) {
+          let msg;
+          try { msg = JSON.parse(payload.toString('utf8')); } catch { continue; }
+          onCommand(msg, reply => sendWsText(socket, JSON.stringify(reply)), socket);
+        }
+      }
+    });
+  });
+  return () => {
+    for (const s of sockets) {
+      try { s.destroy(); } catch {}
+    }
+  };
+}
+
+test('startup failure rolls back browser process, temporary profile dir, and uninitialized session', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-rollback-'));
+  const pidLog = join(workDir, 'spawned.json');
+
+  const cdpServer = http.createServer((_req, res) => {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end('cdp unavailable');
+  });
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-fail', `
+    import { appendFileSync } from 'node:fs';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid, profileDir }) + '\\n');
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-fail\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(
+      () => manager.snapshot('s_fail_rollback'),
+      /Failed to create browser page target|page WebSocket|fetch|HTTP 500/i,
+    );
+
+    const records = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(records.length, 1);
+    const { pid, profileDir } = records[0];
+
+    assert.equal(await waitForPidExit(pid), true, `expected failed startup browser PID ${pid} to be killed`);
+    assert.equal(existsSync(profileDir), false, `expected temp profileDir ${profileDir} to be removed on rollback`);
+    assert.equal(manager.getState('s_fail_rollback'), null, 'failed uninitialized session must be evicted from sessions');
+  } finally {
+    await manager.close();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('retrying startup after failure does not orphan prior browser PIDs or profile dirs', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-retry-'));
+  const pidLog = join(workDir, 'spawned.json');
+  let failCdpSetup = true;
+
+  const cdpServer = http.createServer((req, res) => {
+    const port = cdpServer.address().port;
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/1` }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply) => {
+    if (msg.method === 'Fetch.enable' && failCdpSetup) {
+      reply({ id: msg.id, error: { message: 'simulated Fetch.enable failure' } });
+      return;
+    }
+    if (msg.method === 'Runtime.evaluate') {
+      reply({
+        id: msg.id,
+        result: {
+          result: {
+            value: {
+              title: 'Mock Page',
+              url: 'https://example.test',
+              text: 'ok',
+              viewport: { width: 1280, height: 800 },
+              elements: [],
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (msg.method === 'Page.captureScreenshot') {
+      reply({ id: msg.id, result: { data: Buffer.from('jpg').toString('base64') } });
+      return;
+    }
+    reply({ id: msg.id, result: {} });
+  });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-retry', `
+    import { appendFileSync } from 'node:fs';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid, profileDir }) + '\\n');
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-retry\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(() => manager.snapshot('s_retry'), /simulated Fetch\.enable failure/);
+
+    const afterFirst = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(afterFirst.length, 1);
+    assert.equal(await waitForPidExit(afterFirst[0].pid), true, 'first failed browser PID must exit before retry');
+    assert.equal(existsSync(afterFirst[0].profileDir), false, 'first failed profileDir must be removed');
+
+    failCdpSetup = false;
+    const snap = await manager.snapshot('s_retry');
+    assert.equal(snap.snapshot.title, 'Mock Page');
+
+    const afterSecond = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(afterSecond.length, 2);
+    assert.notEqual(afterSecond[0].pid, afterSecond[1].pid);
+    assert.equal(isPidAlive(afterSecond[0].pid), false, 'prior failed PID must not survive retry');
+
+    await manager.close('s_retry');
+    assert.equal(await waitForPidExit(afterSecond[1].pid), true, 'second browser PID must exit on close');
+    assert.equal(existsSync(afterSecond[1].profileDir), false, 'second profileDir must be removed on close');
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('manager.close() during pending target discovery aborts launch, rejects callers, and prevents post-close WebSocket/screencast', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-cancel-'));
+  const pidLog = join(workDir, 'spawned.json');
+  const published = [];
+  let wsUpgrades = 0;
+  let screencastStarts = 0;
+  let listHitResolve;
+  const listHit = new Promise(r => { listHitResolve = r; });
+
+  const cdpServer = http.createServer((req, res) => {
+    if (req.url === '/json/list') {
+      listHitResolve?.();
+      listHitResolve = null;
+      // Return empty target list so spawnCdpSession stays in the polling loop until aborted.
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('[]');
+      return;
+    }
+    res.writeHead(500);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply) => {
+    if (msg.method === 'Page.startScreencast') screencastStarts++;
+    reply({ id: msg.id, result: {} });
+  });
+  cdpServer.on('upgrade', () => { wsUpgrades++; });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-cancel', `
+    import { appendFileSync } from 'node:fs';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    appendFileSync(${JSON.stringify(pidLog)}, JSON.stringify({ pid: process.pid, profileDir }) + '\\n');
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-cancel\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    publish: ev => published.push(ev),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    const pendingSnapshot = manager.snapshot('s_cancel_pending');
+    await listHit;
+
+    const closeStart = Date.now();
+    await manager.close('s_cancel_pending');
+    const closeElapsed = Date.now() - closeStart;
+    assert.ok(closeElapsed < 2000, `close() should abort pending startup promptly, took ${closeElapsed}ms`);
+
+    await assert.rejects(() => pendingSnapshot, /closed|abort/i);
+
+    // Wait briefly to confirm no delayed post-close WS connection or screencast occurs.
+    await new Promise(r => setTimeout(r, 200));
+
+    const records = readFileSync(pidLog, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(records.length, 1);
+    assert.equal(await waitForPidExit(records[0].pid), true, 'aborted browser PID must be terminated');
+    assert.equal(existsSync(records[0].profileDir), false, 'aborted profileDir must be removed');
+    assert.equal(wsUpgrades, 0, 'closed session must not open a WebSocket after close()');
+    assert.equal(screencastStarts, 0, 'closed session must not call Page.startScreencast after close()');
+    assert.equal(published.some(ev => ev.active === true || ev.frame), false, 'closed session must not emit active/frame events');
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('handover launch (exit code 0) sends Browser.close and removes profile dir when CDP setup fails', async () => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-handover-'));
+  const profileLog = join(workDir, 'profile.txt');
+  let browserCloseCalls = 0;
+
+  const cdpServer = http.createServer((req, res) => {
+    const port = cdpServer.address().port;
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/handover` }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply) => {
+    if (msg.method === 'Browser.close') {
+      browserCloseCalls++;
+      reply({ id: msg.id, result: {} });
+      return;
+    }
+    if (msg.method === 'DOM.enable') {
+      reply({ id: msg.id, error: { message: 'simulated DOM.enable failure' } });
+      return;
+    }
+    reply({ id: msg.id, result: {} });
+  });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-handover', `
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const profileArg = process.argv.find(a => a.startsWith('--user-data-dir=')) || '';
+    const profileDir = profileArg.slice('--user-data-dir='.length);
+    writeFileSync(${JSON.stringify(profileLog)}, profileDir, 'utf8');
+    writeFileSync(join(profileDir, 'DevToolsActivePort'), '${cdpPort}\\n/devtools/browser/handover-id', 'utf8');
+    process.exit(0);
+  `);
+
+  const manager = createVisualBrowserManager({
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(() => manager.snapshot('s_handover_fail'), /simulated DOM\.enable failure/);
+    const profileDir = readFileSync(profileLog, 'utf8').trim();
+    assert.equal(browserCloseCalls, 1, 'rollback must send Browser.close over CDP for handover launches');
+    assert.equal(existsSync(profileDir), false, 'handover rollback must remove temporary profile directory');
+    assert.equal(manager.getState('s_handover_fail'), null);
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

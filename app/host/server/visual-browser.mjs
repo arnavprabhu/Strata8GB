@@ -180,13 +180,49 @@ function assertIpAllowed(ip, parsed, { hostPort, forbiddenPorts = [] }) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+function createAbortError(message = 'Browser session closed.') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleepAbortable(ms, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectPromise(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolvePromise();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function combineAbortSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 /** Minimal RFC-6455 loopback WebSocket fallback in case `globalThis.WebSocket` is absent on older Node builds. */
-function connectWebSocket(wsUrl) {
+function connectWebSocket(wsUrl, signal) {
+  if (signal?.aborted) return Promise.reject(createAbortError());
   if (typeof globalThis.WebSocket === 'function') {
     return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
       const ws = new globalThis.WebSocket(wsUrl);
-      const onOpen = () => {
+      const cleanup = () => {
+        ws.removeEventListener('open', onOpen);
         ws.removeEventListener('error', onErr);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onOpen = () => {
+        if (settled) { try { ws.close(); } catch {} return; }
+        settled = true;
+        cleanup();
         resolvePromise({
           send: text => ws.send(text),
           onMessage: fn => ws.addEventListener('message', e => fn(typeof e.data === 'string' ? e.data : Buffer.from(e.data).toString('utf8'))),
@@ -194,12 +230,26 @@ function connectWebSocket(wsUrl) {
           close: () => { try { ws.close(); } catch {} },
         });
       };
-      const onErr = err => rejectPromise(err?.error ?? new Error(`WebSocket connection failed: ${wsUrl}`));
+      const onErr = err => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err?.error ?? new Error(`WebSocket connection failed: ${wsUrl}`));
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { ws.close(); } catch {}
+        rejectPromise(createAbortError());
+      };
       ws.addEventListener('open', onOpen, { once: true });
       ws.addEventListener('error', onErr, { once: true });
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
   return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
     const parsed = new URL(wsUrl);
     const key = randomBytes(16).toString('base64');
     const req = httpRequest({
@@ -213,8 +263,25 @@ function connectWebSocket(wsUrl) {
         'Sec-WebSocket-Key': key,
       },
     });
-    req.on('error', rejectPromise);
+    const onError = err => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      rejectPromise(err);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      req.off('error', onError);
+      try { req.destroy(); } catch {}
+      rejectPromise(createAbortError());
+    };
+    req.on('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
     req.on('upgrade', (_res, socket) => {
+      if (settled) { try { socket.destroy(); } catch {} return; }
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
       const listeners = [];
       const closeListeners = [];
       let buf = Buffer.alloc(0);
@@ -478,6 +545,10 @@ export function createVisualBrowserManager({
   const sessions = new Map();
   /** @type {Map<string, { sessionId: string, html: string, title: string }>} */
   const stagePages = new Map();
+  /** @type {Map<string, Promise<void>>} */
+  const closingBySession = new Map();
+  /** @type {Set<Promise<void>>} */
+  const inFlightCloses = new Set();
 
   function publicView(sess, includeFrame = true) {
     return {
@@ -506,35 +577,91 @@ export function createVisualBrowserManager({
 
   function touchIdle(sess) {
     if (sess.idleTimer) clearTimeout(sess.idleTimer);
+    sess.idleTimer = null;
+    if (sess.closed) return;
     sess.idleTimer = setTimeout(() => { void closeSession(sess.sessionId); }, IDLE_TTL_MS);
     sess.idleTimer.unref?.();
   }
 
   function armScreencastIdle(sess) {
     if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    sess.screencastTimer = null;
+    if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed) return;
     if (!(screencastIdleMs > 0)) return;
     sess.screencastTimer = setTimeout(() => {
       sess.screencastTimer = null;
-      if (!sess.active || !sess.cdp || sess.cdp.closed || !sess.screencastActive) return;
+      if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed || !sess.screencastActive) return;
       sess.screencastActive = false;
       sess.cdp.send('Page.stopScreencast', {}, 2000).catch(() => {});
     }, screencastIdleMs);
     sess.screencastTimer.unref?.();
   }
 
-  async function ensureScreencast(sess) {
-    if (!sess.cdp || sess.cdp.closed) return;
+  async function ensureScreencast(sess, signal = null) {
+    if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed || signal?.aborted) return;
     if (!sess.screencastActive) {
       sess.screencastActive = true;
-      await sess.cdp.send('Page.startScreencast', {
+      const startPromise = sess.cdp.send('Page.startScreencast', {
         format: 'jpeg',
         quality: 74,
         maxWidth: 1280,
         maxHeight: 900,
         everyNthFrame: 1,
       }, 4000).catch(() => { sess.screencastActive = false; });
+      if (signal) {
+        await new Promise(resolvePromise => {
+          if (signal.aborted || sess.closed) { resolvePromise(); return; }
+          const onAbort = () => resolvePromise();
+          signal.addEventListener('abort', onAbort, { once: true });
+          startPromise.finally(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolvePromise();
+          });
+        });
+      } else {
+        await startPromise;
+      }
+    }
+    if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed || signal?.aborted) {
+      sess.screencastActive = false;
+      return;
     }
     armScreencastIdle(sess);
+  }
+
+  async function teardownSessionResources(sess) {
+    if (sess.screencastTimer) {
+      clearTimeout(sess.screencastTimer);
+      sess.screencastTimer = null;
+    }
+    sess.screencastActive = false;
+    const cdp = sess.cdp;
+    const proc = sess.proc;
+    const profileDir = sess.profileDir;
+    sess.cdp = null;
+    sess.proc = null;
+    sess.profileDir = null;
+
+    if (cdp && !cdp.closed) {
+      try { await cdp.call('Browser.close', {}, 400); } catch {}
+    }
+    try { cdp?.close(); } catch {}
+    if (proc) {
+      const pid = proc.pid;
+      try { proc.kill(); } catch {}
+      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && proc.exitCode === null) {
+        let alive = false;
+        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+        if (alive) {
+          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
+        }
+      }
+    }
+    if (profileDir) {
+      try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+      setTimeout(() => { try { rmSync(profileDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
+      setTimeout(() => { try { rmSync(profileDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
+    }
   }
 
   function addStep(sess, kind, label, detail = '') {
@@ -542,152 +669,227 @@ export function createVisualBrowserManager({
     if (sess.steps.length > 24) sess.steps.shift();
   }
 
-  async function spawnCdpSession(sess) {
+  async function spawnCdpSession(sess, signal = null) {
+    const assertNotAborted = () => {
+      if (signal?.aborted || sess.closed) throw createAbortError();
+    };
+
+    assertNotAborted();
+    if (sess.cdp || sess.proc || sess.profileDir) {
+      await teardownSessionResources(sess);
+    }
+    assertNotAborted();
+
     const found = findBrowserImpl();
     if (!found.found || !found.path) {
       throw new Error('No Chrome, Microsoft Edge, or Chromium browser was found on this computer.');
     }
-    const profileDir = mkdtempSync(join(tmpdir(), 'strata-vbrowser-'));
-    sess.profileDir = profileDir;
-    const args = [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${profileDir}`,
-      `--window-size=${sess.viewport.width},${sess.viewport.height}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-sync',
-      '--disable-extensions',
-      '--disable-default-apps',
-      '--disable-popup-blocking',
-      '--mute-audio',
-      '--hide-scrollbars',
-      '--disable-gpu-sandbox',
-      'about:blank',
-    ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    sess.proc = proc;
-    sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
-    proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
+    assertNotAborted();
 
-    const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
-      let stderr = '', settled = false;
-      const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
-      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
-      const onData = chunk => {
-        stderr += chunk.toString('utf8');
-        const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
-        if (m) finish(resolvePromise, m[1].trim());
-      };
-      /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
-       * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
-      const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
-      proc.stderr.on('data', onData);
-      proc.once('error', err => finish(rejectPromise, err));
-      proc.once('exit', code => {
-        if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
-        finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+    try {
+      const profileDir = mkdtempSync(join(tmpdir(), 'strata-vbrowser-'));
+      sess.profileDir = profileDir;
+      assertNotAborted();
+
+      const args = [
+        '--headless=new',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${profileDir}`,
+        `--window-size=${sess.viewport.width},${sess.viewport.height}`,
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--disable-extensions',
+        '--disable-default-apps',
+        '--disable-popup-blocking',
+        '--mute-audio',
+        '--hide-scrollbars',
+        '--disable-gpu-sandbox',
+        'about:blank',
+      ];
+      const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      sess.proc = proc;
+      sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
+      proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
+      assertNotAborted();
+
+      const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
+        let stderr = '', settled = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(poll);
+          proc.stderr.off('data', onData);
+          proc.off('error', onError);
+          proc.off('exit', onExit);
+          signal?.removeEventListener('abort', onAbort);
+          fn(value);
+        };
+        const onAbort = () => finish(rejectPromise, createAbortError());
+        if (signal?.aborted || sess.closed) {
+          onAbort();
+          return;
+        }
+        const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
+        const onData = chunk => {
+          stderr += chunk.toString('utf8');
+          const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
+          if (m) finish(resolvePromise, m[1].trim());
+        };
+        const onError = err => finish(rejectPromise, err);
+        const onExit = code => {
+          if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
+          finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+        };
+        /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
+         * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
+        const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
+        proc.stderr.on('data', onData);
+        proc.once('error', onError);
+        proc.once('exit', onExit);
+        signal?.addEventListener('abort', onAbort, { once: true });
       });
-    });
 
-    const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
-    let pageWsUrl = null;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      try {
-        const res = await fetch(`${cdpOrigin}/json/list`, { signal: AbortSignal.timeout(2500) });
-        if (res.ok) {
-          const targets = await res.json();
-          const page = Array.isArray(targets) ? targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl) : null;
-          if (page) { pageWsUrl = page.webSocketDebuggerUrl; break; }
-        }
-      } catch { /* wait for target */ }
-      await sleep(120);
-    }
-    if (!pageWsUrl) {
-      const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
-      const created = await res.json();
-      pageWsUrl = created.webSocketDebuggerUrl;
-    }
+      assertNotAborted();
 
-    const ws = await connectWebSocket(pageWsUrl);
-    const cdp = new CdpConnection(ws);
-    sess.cdp = cdp;
-
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('DOM.enable');
-
-    cdp.on('Fetch.requestPaused', params => {
-      const requestId = params?.requestId;
-      if (!requestId) return;
-      const reqUrl = String(params?.request?.url ?? '');
-      void (async () => {
+      const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
+      let pageWsUrl = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        assertNotAborted();
         try {
-          if (reqUrl && reqUrl !== 'about:blank' && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
-            await validateBrowserTargetWithDns(reqUrl, {
-              hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
-              forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
-              workspacePath: sess.workspacePath ?? null,
-              lookup: lookupImpl,
-            });
+          const res = await fetch(`${cdpOrigin}/json/list`, { signal: combineAbortSignal(signal, 2500) });
+          if (res.ok) {
+            const targets = await res.json();
+            const page = Array.isArray(targets) ? targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl) : null;
+            if (page) { pageWsUrl = page.webSocketDebuggerUrl; break; }
           }
-          if (!cdp.closed) {
-            await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+        } catch {
+          if (signal?.aborted || sess.closed) throw createAbortError();
+          /* wait for target */
+        }
+        await sleepAbortable(120, signal);
+      }
+      assertNotAborted();
+      if (!pageWsUrl) {
+        const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: combineAbortSignal(signal, 3000) });
+        if (!res.ok) {
+          throw new Error(`Failed to create browser page target (HTTP ${res.status}).`);
+        }
+        const created = await res.json();
+        pageWsUrl = created?.webSocketDebuggerUrl;
+        if (!pageWsUrl) {
+          throw new Error('Browser did not return a page WebSocket URL.');
+        }
+      }
+
+      assertNotAborted();
+      const ws = await connectWebSocket(pageWsUrl, signal);
+      const cdp = new CdpConnection(ws);
+      sess.cdp = cdp;
+      assertNotAborted();
+
+      const sendStartup = (method, params = {}, timeoutMs = 20_000) => {
+        assertNotAborted();
+        if (!signal) return cdp.send(method, params, timeoutMs);
+        return new Promise((resolvePromise, rejectPromise) => {
+          const onAbort = () => rejectPromise(createAbortError());
+          if (signal.aborted || sess.closed) {
+            onAbort();
+            return;
           }
-        } catch (err) {
-          if (params?.resourceType === 'Document') {
-            sess.lastBlockedNavigation = {
-              url: reqUrl,
-              message: err?.message || 'Navigation to blocked address was denied.',
-            };
+          signal.addEventListener('abort', onAbort, { once: true });
+          cdp.send(method, params, timeoutMs).then(
+            val => { signal.removeEventListener('abort', onAbort); resolvePromise(val); },
+            err => { signal.removeEventListener('abort', onAbort); rejectPromise(err); },
+          );
+        });
+      };
+
+      await sendStartup('Page.enable');
+      await sendStartup('Runtime.enable');
+      await sendStartup('DOM.enable');
+
+      cdp.on('Fetch.requestPaused', params => {
+        const requestId = params?.requestId;
+        if (!requestId || sess.closed || cdp.closed) return;
+        const reqUrl = String(params?.request?.url ?? '');
+        void (async () => {
+          try {
+            if (reqUrl && reqUrl !== 'about:blank' && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
+              await validateBrowserTargetWithDns(reqUrl, {
+                hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
+                forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
+                workspacePath: sess.workspacePath ?? null,
+                lookup: lookupImpl,
+              });
+            }
+            if (!sess.closed && !cdp.closed) {
+              await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+            }
+          } catch (err) {
+            if (params?.resourceType === 'Document') {
+              sess.lastBlockedNavigation = {
+                url: reqUrl,
+                message: err?.message || 'Navigation to blocked address was denied.',
+              };
+            }
+            if (!sess.closed && !cdp.closed) {
+              await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+            }
           }
-          if (!cdp.closed) {
-            await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+        })();
+      });
+      await sendStartup('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+
+      await sendStartup('Emulation.setDeviceMetricsOverride', {
+        width: sess.viewport.width,
+        height: sess.viewport.height,
+        deviceScaleFactor: 1,
+        mobile: sess.viewport.preset !== 'desktop',
+      });
+
+      cdp.on('Runtime.consoleAPICalled', params => {
+        if (sess.closed || cdp.closed) return;
+        if (params.type === 'error') {
+          const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
+          if (text) {
+            sess.consoleErrors.push(text);
+            if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
           }
         }
-      })();
-    });
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
-
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: sess.viewport.width,
-      height: sess.viewport.height,
-      deviceScaleFactor: 1,
-      mobile: sess.viewport.preset !== 'desktop',
-    });
-
-    cdp.on('Runtime.consoleAPICalled', params => {
-      if (params.type === 'error') {
-        const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
-        if (text) {
-          sess.consoleErrors.push(text);
+      });
+      cdp.on('Runtime.exceptionThrown', params => {
+        if (sess.closed || cdp.closed) return;
+        const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
+        if (desc) {
+          sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
           if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
         }
-      }
-    });
-    cdp.on('Runtime.exceptionThrown', params => {
-      const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
-      if (desc) {
-        sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
-        if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
-      }
-    });
-    cdp.on('Page.screencastFrame', params => {
-      if (params.sessionId !== undefined) {
-        cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-      }
-      if (params.data) {
-        const now = Date.now();
-        sess.frame = `data:image/jpeg;base64,${params.data}`;
-        if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
-          sess.lastFrameEmitAt = now;
-          emit(sess, true);
+      });
+      cdp.on('Page.screencastFrame', params => {
+        if (sess.closed || !sess.active || cdp.closed) return;
+        if (params.sessionId !== undefined) {
+          cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
         }
-      }
-    });
+        if (params.data) {
+          const now = Date.now();
+          sess.frame = `data:image/jpeg;base64,${params.data}`;
+          if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
+            sess.lastFrameEmitAt = now;
+            emit(sess, true);
+          }
+        }
+      });
 
-    await ensureScreencast(sess);
+      assertNotAborted();
+      await ensureScreencast(sess, signal);
+      assertNotAborted();
+    } catch (err) {
+      await teardownSessionResources(sess);
+      throw err;
+    }
   }
 
   async function ensureSession(sessionId) {
@@ -699,11 +901,15 @@ export function createVisualBrowserManager({
         if (!oldest) break;
         await closeSession(oldest.sessionId);
       }
+      sess = sessions.get(id);
+    }
+    if (!sess) {
       const stageToken = randomBytes(16).toString('hex');
       sess = {
         sessionId: id,
         stageToken,
         active: true,
+        closed: false,
         status: 'browsing',
         url: 'about:blank',
         displayUrl: '',
@@ -725,18 +931,43 @@ export function createVisualBrowserManager({
         screencastTimer: null,
         screencastActive: false,
         starting: null,
+        startAbort: null,
         workspacePath: null,
         lastBlockedNavigation: null,
       };
       sessions.set(id, sess);
     }
+    if (sess.closed) {
+      throw createAbortError('Browser session was closed.');
+    }
     sess.active = true;
     touchIdle(sess);
     if (!sess.cdp || sess.cdp.closed) {
       if (!sess.starting) {
-        sess.starting = spawnCdpSession(sess).finally(() => { sess.starting = null; });
+        const startAbort = new AbortController();
+        sess.startAbort = startAbort;
+        const startPromise = spawnCdpSession(sess, startAbort.signal)
+          .catch(err => {
+            if (!sess.cdp || sess.cdp.closed) {
+              if (sess.idleTimer) { clearTimeout(sess.idleTimer); sess.idleTimer = null; }
+              if (sess.screencastTimer) { clearTimeout(sess.screencastTimer); sess.screencastTimer = null; }
+              if (sessions.get(id) === sess) sessions.delete(id);
+              stagePages.delete(sess.stageToken);
+              sess.active = false;
+              sess.closed = true;
+            }
+            throw err;
+          })
+          .finally(() => {
+            if (sess.starting === startPromise) sess.starting = null;
+            if (sess.startAbort === startAbort) sess.startAbort = null;
+          });
+        sess.starting = startPromise;
       }
       await sess.starting;
+      if (sess.closed || sessions.get(id) !== sess || !sess.cdp || sess.cdp.closed) {
+        throw createAbortError('Browser session was closed during startup.');
+      }
     } else {
       await ensureScreencast(sess);
     }
@@ -942,38 +1173,52 @@ export function createVisualBrowserManager({
   }
 
   async function closeSession(sessionId) {
-    const sess = sessions.get(String(sessionId));
-    if (!sess) return;
-    sessions.delete(String(sessionId));
+    const id = String(sessionId);
+    const sess = sessions.get(id);
+    if (!sess) {
+      const pendingClose = closingBySession.get(id);
+      if (pendingClose) await pendingClose;
+      return;
+    }
+
+    sess.closed = true;
+    sessions.delete(id);
     stagePages.delete(sess.stageToken);
-    if (sess.idleTimer) clearTimeout(sess.idleTimer);
-    if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    if (sess.idleTimer) {
+      clearTimeout(sess.idleTimer);
+      sess.idleTimer = null;
+    }
+    if (sess.screencastTimer) {
+      clearTimeout(sess.screencastTimer);
+      sess.screencastTimer = null;
+    }
     sess.screencastActive = false;
     sess.active = false;
     sess.status = 'idle';
     sess.highlight = null;
     sess.cursor = { ...sess.cursor, visible: false, clicking: false, label: null };
-    if (sess.cdp && !sess.cdp.closed) {
-      try { await sess.cdp.call('Browser.close', {}, 400); } catch {}
-    }
-    try { sess.cdp?.close(); } catch {}
-    if (sess.proc) {
-      const pid = sess.proc.pid;
-      try { sess.proc.kill(); } catch {}
-      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && sess.proc.exitCode === null) {
-        let alive = false;
-        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
-        if (alive) {
-          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
-        }
+
+    const starting = sess.starting;
+    try { sess.startAbort?.abort(); } catch {}
+
+    const closePromise = (async () => {
+      if (starting) {
+        await starting.catch(() => {});
       }
-    }
-    if (sess.profileDir) {
-      const userDataDir = sess.profileDir;
-      setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
-      setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
-    }
-    emit(sess, false);
+      await teardownSessionResources(sess);
+      emit(sess, false);
+    })();
+
+    inFlightCloses.add(closePromise);
+    closingBySession.set(id, closePromise);
+    closePromise.finally(() => {
+      inFlightCloses.delete(closePromise);
+      if (closingBySession.get(id) === closePromise) {
+        closingBySession.delete(id);
+      }
+    });
+
+    await closePromise;
   }
 
   return {
@@ -992,7 +1237,7 @@ export function createVisualBrowserManager({
 
     async close(sessionId) {
       if (sessionId) await closeSession(sessionId);
-      else await Promise.allSettled([...sessions.keys()].map(id => closeSession(id)));
+      else await Promise.allSettled([...[...sessions.keys()].map(id => closeSession(id)), ...inFlightCloses]);
     },
 
     async search(sessionId, { query, maxResults = 8 }, signal) {
