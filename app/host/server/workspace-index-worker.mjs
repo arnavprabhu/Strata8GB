@@ -61,18 +61,10 @@ function resolveCanonicalOrLexical(p) {
   return tryRealpath(lexical) ?? lexical;
 }
 
-function isBlockedPath(absPath, blockedFolders = []) {
-  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return false;
-  const targetNorms = new Set();
-  const lexicalNorm = normalizePathCheck(absPath);
-  if (lexicalNorm) targetNorms.add(lexicalNorm);
-  const realTarget = tryRealpath(resolve(String(absPath ?? '')));
-  if (realTarget) {
-    const realNorm = normalizePathCheck(realTarget);
-    if (realNorm) targetNorms.add(realNorm);
-  }
-  if (!targetNorms.size) return false;
-
+function compileBlockedFolderMatcher(blockedFolders = []) {
+  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return null;
+  const seen = new Set();
+  const entries = [];
   for (const entry of blockedFolders) {
     const forms = Array.isArray(entry?.forms)
       ? entry.forms
@@ -84,22 +76,45 @@ function isBlockedPath(absPath, blockedFolders = []) {
             ? [entry.shown]
             : [];
     for (const f of forms) {
-      const blockedCandidates = new Set();
       const b = normalizePathCheck(f);
-      if (b) blockedCandidates.add(b);
+      if (b && !seen.has(b)) {
+        seen.add(b);
+        entries.push({ base: b, prefix: `${b}/` });
+      }
       const realBlocked = tryRealpath(f);
       if (realBlocked) {
         const rb = normalizePathCheck(realBlocked);
-        if (rb) blockedCandidates.add(rb);
-      }
-      for (const candidate of blockedCandidates) {
-        for (const norm of targetNorms) {
-          if (norm === candidate || norm.startsWith(candidate + '/')) return true;
+        if (rb && !seen.has(rb)) {
+          seen.add(rb);
+          entries.push({ base: rb, prefix: `${rb}/` });
         }
       }
     }
   }
-  return false;
+  if (!entries.length) return null;
+  const matchesAny = norm => {
+    if (!norm) return false;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (norm === e.base || norm.startsWith(e.prefix)) return true;
+    }
+    return false;
+  };
+  return absPath => {
+    const lexicalNorm = normalizePathCheck(absPath);
+    if (matchesAny(lexicalNorm)) return true;
+    const realTarget = tryRealpath(resolve(String(absPath ?? '')));
+    if (realTarget) {
+      const realNorm = normalizePathCheck(realTarget);
+      if (realNorm && realNorm !== lexicalNorm && matchesAny(realNorm)) return true;
+    }
+    return false;
+  };
+}
+
+function isBlockedPath(absPath, blockedFolders = []) {
+  const matcher = compileBlockedFolderMatcher(blockedFolders);
+  return matcher ? matcher(absPath) : false;
 }
 
 export function extractSymbolsAndScopes(relPath, lines) {
@@ -175,6 +190,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
   const rootDir = join(dataDir, 'memory', 'workspaces');
   const openDbs = new Map();
   const dbLimit = Math.max(1, Number(maxOpenDbs) || 4);
+  let lastSymbolBoostChecks = 0;
 
   function dbPathForKey(wsKey) {
     const hash = createHash('sha256').update(wsKey).digest('hex').slice(0, 16);
@@ -238,16 +254,31 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
         body
       );
     `);
-    const handle = { db, dbPath, lastSyncMs: 0 };
+    const stmts = {
+      countChunks: db.prepare('SELECT COUNT(*) AS c FROM chunks'),
+      countFiles: db.prepare('SELECT COUNT(*) AS c FROM files'),
+      selectAllChunks: db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks'),
+      selectFilteredChunks: db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ?'),
+      findSymbols: db.prepare('SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? LIMIT 25'),
+      searchFts: db.prepare(`
+        SELECT chunk_id, bm25(chunks_fts, 0.0, 2.5, 2.0, 1.0) AS score
+        FROM chunks_fts
+        WHERE chunks_fts MATCH ?
+        ORDER BY score ASC
+        LIMIT 60
+      `),
+    };
+    const handle = { db, dbPath, lastSyncMs: 0, stmts };
     openDbs.set(wsKey, handle);
     return handle;
   }
 
   function walkWorkspace(rootPath, blockedFolders = []) {
+    const isBlocked = compileBlockedFolderMatcher(blockedFolders);
     const found = [];
     const walk = (dir, depth) => {
       if (depth > 8 || found.length >= MAX_FILES) return;
-      if (isBlockedPath(dir, blockedFolders)) return;
+      if (isBlocked && isBlocked(dir)) return;
       let entries;
       try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const entry of entries) {
@@ -257,7 +288,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
           if (entry.isDirectory()) continue;
         }
         const full = join(dir, name);
-        if (isBlockedPath(full, blockedFolders)) continue;
+        if (isBlocked && isBlocked(full)) continue;
         if (entry.isDirectory()) {
           if (SKIP_DIRS.has(name)) continue;
           walk(full, depth + 1);
@@ -290,8 +321,8 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     const handle = openWorkspaceDb(rootPath);
     const now = Date.now();
     if (!force && now - handle.lastSyncMs < SYNC_TTL_MS) {
-      const countRow = handle.db.prepare('SELECT COUNT(*) AS c FROM chunks').get();
-      const fileRow = handle.db.prepare('SELECT COUNT(*) AS c FROM files').get();
+      const countRow = handle.stmts.countChunks.get();
+      const fileRow = handle.stmts.countFiles.get();
       return { indexedFiles: Number(fileRow?.c ?? 0), updatedFiles: 0, totalChunks: Number(countRow?.c ?? 0) };
     }
 
@@ -364,36 +395,59 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     }
 
     handle.lastSyncMs = Date.now();
-    const totalChunks = Number(db.prepare('SELECT COUNT(*) AS c FROM chunks').get()?.c ?? 0);
+    const totalChunks = Number(handle.stmts.countChunks.get()?.c ?? 0);
     return { indexedFiles: diskFiles.length, updatedFiles, totalChunks };
   }
 
   function searchWorkspace({ workspacePath, query, pathFilter = null, limit = 6, blockedFolders = [] } = {}) {
+    lastSymbolBoostChecks = 0;
     const trimmed = String(query ?? '').trim();
     if (!trimmed) throw new Error('Enter a search query for workspace_search.');
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) throw new Error('A valid workspace folder is required for workspace_search.');
     const lexicalRoot = resolve(workspacePath);
     const rootPath = resolveCanonicalOrLexical(lexicalRoot);
-    if (isBlockedPath(lexicalRoot, blockedFolders) || isBlockedPath(rootPath, blockedFolders)) {
+    const isBlocked = compileBlockedFolderMatcher(blockedFolders);
+    if (isBlocked && (isBlocked(lexicalRoot) || isBlocked(rootPath))) {
       throw new Error('This folder is blocked in Settings → Tools.');
     }
     if (!existsSync(rootPath)) {
       return { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] };
     }
     const stats = syncWorkspace(rootPath, { blockedFolders });
-    const { db } = openWorkspaceDb(rootPath);
+    const { db, stmts } = openWorkspaceDb(rootPath);
     const maxOut = Math.max(1, Math.min(20, Number(limit) || 6));
     const filterNorm = pathFilter ? String(pathFilter).replace(/\\/g, '/').toLowerCase() : null;
 
     // Phase 1: lightweight metadata + Int8 embeddings only (no header/body strings loaded into V8)
     const allChunks = filterNorm
-      ? db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ?').all(`%${filterNorm}%`)
-      : db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks').all();
-    const validChunks = allChunks.filter(c => !isBlockedPath(join(rootPath, c.rel_path), blockedFolders));
+      ? stmts.selectFilteredChunks.all(`%${filterNorm}%`)
+      : stmts.selectAllChunks.all();
+    const validChunks = [];
+    const chunkById = new Map();
+    const chunksByPath = new Map();
+    const blockedByRelPath = isBlocked ? new Map() : null;
+    for (let i = 0; i < allChunks.length; i++) {
+      const c = allChunks[i];
+      if (blockedByRelPath) {
+        let blocked = blockedByRelPath.get(c.rel_path);
+        if (blocked === undefined) {
+          blocked = isBlocked(join(rootPath, c.rel_path));
+          blockedByRelPath.set(c.rel_path, blocked);
+        }
+        if (blocked) continue;
+      }
+      validChunks.push(c);
+      chunkById.set(c.id, c);
+      let pathChunks = chunksByPath.get(c.rel_path);
+      if (!pathChunks) {
+        pathChunks = [];
+        chunksByPath.set(c.rel_path, pathChunks);
+      }
+      pathChunks.push(c);
+    }
     if (!validChunks.length) return { stats, results: [] };
 
-    const chunkById = new Map(validChunks.map(c => [c.id, c]));
     const rrf = new Map();
     const addRank = (id, rank, weight = 1.0) => {
       if (!chunkById.has(id)) return;
@@ -402,32 +456,32 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
 
     // 1. Symbol-Graph Exact & Prefix Match Boost
     const queryTokens = (trimmed.toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).slice(0, 8);
+    let symbolBoostChecks = 0;
     if (queryTokens.length) {
       for (const tok of queryTokens) {
-        const symHits = db.prepare('SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? LIMIT 25')
-          .all(tok, `${tok}%`);
-        symHits.forEach((sym, sIdx) => {
-          const exact = sym.name.toLowerCase() === tok;
-          for (const ch of validChunks) {
-            if (ch.rel_path === sym.rel_path && sym.line >= ch.start_line && sym.line <= ch.end_line) {
-              addRank(ch.id, sIdx + 1, exact ? 1.8 : 1.1);
+        const symHits = stmts.findSymbols.all(tok, `${tok}%`);
+        for (let sIdx = 0; sIdx < symHits.length; sIdx++) {
+          const sym = symHits[sIdx];
+          const pathChunks = chunksByPath.get(sym.rel_path);
+          if (!pathChunks) continue;
+          const weight = sym.name.toLowerCase() === tok ? 1.8 : 1.1;
+          for (let j = 0; j < pathChunks.length; j++) {
+            symbolBoostChecks++;
+            const ch = pathChunks[j];
+            if (sym.line >= ch.start_line && sym.line <= ch.end_line) {
+              addRank(ch.id, sIdx + 1, weight);
             }
           }
-        });
+        }
       }
     }
+    lastSymbolBoostChecks = symbolBoostChecks;
 
     // 2. Lexical FTS5 BM25 Ranking
     const ftsQuery = toFtsQuery(trimmed);
     if (ftsQuery) {
       try {
-        const ftsRows = db.prepare(`
-          SELECT chunk_id, bm25(chunks_fts, 0.0, 2.5, 2.0, 1.0) AS score
-          FROM chunks_fts
-          WHERE chunks_fts MATCH ?
-          ORDER BY score ASC
-          LIMIT 60
-        `).all(ftsQuery);
+        const ftsRows = stmts.searchFts.all(ftsQuery);
         ftsRows.forEach((r, idx) => addRank(Number(r.chunk_id), idx + 1, 1.4));
       } catch { /* fallback to vector */ }
     }
@@ -447,11 +501,24 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
 
     // 4. Filename match boost
     const qLower = trimmed.toLowerCase();
-    validChunks.forEach(ch => {
-      if (ch.rel_path.toLowerCase().includes(qLower) || queryTokens.some(t => t.length >= 4 && ch.rel_path.toLowerCase().includes(t))) {
-        addRank(ch.id, 3, 0.75);
+    const filenameTokens = queryTokens.filter(t => t.length >= 4);
+    for (const [relPath, pathChunks] of chunksByPath) {
+      const relLower = relPath.toLowerCase();
+      let matched = relLower.includes(qLower);
+      if (!matched) {
+        for (let i = 0; i < filenameTokens.length; i++) {
+          if (relLower.includes(filenameTokens[i])) {
+            matched = true;
+            break;
+          }
+        }
       }
-    });
+      if (matched) {
+        for (let i = 0; i < pathChunks.length; i++) {
+          addRank(pathChunks[i].id, 3, 0.75);
+        }
+      }
+    }
 
     // Deduplicate excessive chunks from the same file (at most 2 per file unless filtered)
     const perFile = new Map();
@@ -523,7 +590,14 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     openDbs.clear();
   }
 
-  return { syncWorkspace, searchWorkspace, removeWorkspace, close, _openCount: () => openDbs.size };
+  return {
+    syncWorkspace,
+    searchWorkspace,
+    removeWorkspace,
+    close,
+    _openCount: () => openDbs.size,
+    _lastSymbolBoostChecks: () => lastSymbolBoostChecks,
+  };
 }
 
 if (!isMainThread && parentPort) {
