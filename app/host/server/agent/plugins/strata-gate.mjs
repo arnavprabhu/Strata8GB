@@ -437,8 +437,15 @@ const globPathStrings = (value, key, out = [], depth = 0) => {
   else if (value && typeof value === 'object' && depth < 6) for (const [k, v] of Object.entries(value)) globPathStrings(v, k, out, depth + 1);
   return out;
 };
-/** Shell options whose value is a filter on names (rg -g, grep --include, find -name), not a path. */
-const FILTER_OPTIONS = new Set(['-g', '--glob', '--iglob', '--include', '--exclude', '--exclude-dir', '-name', '-iname']);
+/** Per command, the options whose value is a filter on names (rg -g, grep --include, find -name), not a path. Matched case-sensitively:
+ *  ls -g or ls -G is not a filter, and the words after the value are still checked as paths. */
+const GREP_FILTERS = new Set(['--include', '--exclude', '--exclude-dir']);
+const FILTER_OPTIONS = {
+  rg: new Set(['-g', '--glob', '--iglob']),
+  grep: GREP_FILTERS, egrep: GREP_FILTERS, fgrep: GREP_FILTERS,
+  find: new Set(['-name', '-iname']),
+};
+const commandName = (word) => word.replace(/\\/g, '/').split('/').pop().replace(/\.exe$/i, '');
 const isWinPath = (p) => /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
 const resolveFrom = (cwd, candidate) => (isWinPath(cwd) || isWinPath(candidate) ? win32.resolve(cwd, candidate) : resolve(cwd, candidate));
 const tryRealpath = (p) => { try { return realpathSync.native(p); } catch { return null; } };
@@ -476,15 +483,22 @@ const commandTokens = (command, posix) => {
   /** Indexes of tokens that are a filter option's value (rg -g '**\/*.ts'): matched as text, never as a glob path. */
   tokens.filters = new Set();
   let filterNext = false;
+  /** The command the next words belong to; null at the start of a command (after ; | & ( ) or a new line). */
+  let cmdFilters = null;
+  let atCommand = true;
   const pushWord = (word, startsWithQuote) => {
     if (!word) return;
+    if (atCommand && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      atCommand = false;
+      cmdFilters = FILTER_OPTIONS[commandName(word)] ?? null;
+    }
     const isFilter = filterNext;
     filterNext = false;
     if (!startsWithQuote && word.startsWith('-')) {
       const sep = word.indexOf('=');
-      if (FILTER_OPTIONS.has(word.toLowerCase())) filterNext = true;
+      if (cmdFilters?.has(word)) filterNext = true;
       else if (sep > 1) {
-        if (FILTER_OPTIONS.has(word.slice(0, sep).toLowerCase())) tokens.filters.add(tokens.length);
+        if (cmdFilters?.has(word.slice(0, sep))) tokens.filters.add(tokens.length);
         tokens.push(word.slice(sep + 1));
       } else {
         const colon = word.indexOf(':');
@@ -523,6 +537,7 @@ const commandTokens = (command, posix) => {
     }
     if (/[\s;|&<>()]/.test(c)) {
       if (hasWord) { pushWord(cur, startsWithQuote); cur = ''; hasWord = false; startsWithQuote = false; }
+      if (/[;|&()\n]/.test(c)) { atCommand = true; cmdFilters = null; filterNext = false; }
       continue;
     }
     hasWord = true;

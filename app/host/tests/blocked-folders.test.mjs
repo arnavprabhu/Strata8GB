@@ -403,6 +403,8 @@ test('filters and globs that only could reach a blocked folder below the cwd sta
     call('bash', { command: "rg TODO -g '**/*.ts'" }),
     call('bash', { command: "rg TODO -g 's*' --iglob 'sec*' --glob=s*" }),
     call('bash', { command: "grep -r TODO --include='s*' ." }),
+    call('bash', { command: "find . -name 's*' -type f" }),
+    call('bash', { command: "cd src && rg TODO -g 'sec*'" }),
     call('bash', { command: 'ls */' }),
     call('bash', { command: 'ls -d *' }),
     call('bash', { command: "git ls-files '*.ts'" }),
@@ -423,6 +425,18 @@ test('filters and globs that only could reach a blocked folder below the cwd sta
     call('bash', { command: `cat ${wsDir.replace(/[^/]+$/, '*')}/secret/canary.txt` }),
     call('bash', { command: "cat sec'r'et/canary.txt" }),
     call('bash', { command: 'cat sec\\ret/canary.txt' }),
+    // Filter options are only filters for their own command, matched case-sensitively, and only their value is exempt.
+    call('bash', { command: `ls -g ${wsDir}/sec*et` }),
+    call('bash', { command: `ls -G ${wsDir}/sec*et` }),
+    call('bash', { command: 'ls -g sec*et' }),
+    call('bash', { command: 'ls --include sec*et' }),
+    call('bash', { command: "rg TODO -g '*.ts' sec*et" }),
+    call('bash', { command: "rg TODO --glob='*.ts' sec*et/" }),
+    call('bash', { command: "rg TODO -G '*.ts' sec*et" }),
+    call('bash', { command: "grep -r TODO --include='*.ts' sec*et" }),
+    call('bash', { command: "grep -r TODO --INCLUDE sec*et" }),
+    call('bash', { command: "find . -path 'sec*et/*'" }),
+    call('bash', { command: "rg TODO -g '*.ts'; ls -g sec*et" }),
     call('write', { path: 'sec*et/x.md', content: '*' }),
   ]) {
     assert.equal(blockedFolderIn(exec, blocked, wsDir), blockedDir, `must deny: ${JSON.stringify(exec.arguments)}`);
