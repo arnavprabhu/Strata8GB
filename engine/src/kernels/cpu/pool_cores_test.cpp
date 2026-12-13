@@ -313,7 +313,7 @@ int main() {
         // is the opt-in.
         static const char* const kProfile[][2] = {
             {"STRATA_ADAPT_FETCH", "0"}, {"STRATA_L3_PF", "1"}, {"STRATA_POOL_STATIC", "0"}, {"STRATA_L3_PF_TOP", "8"},
-            {"STRATA_DF2_GEMM_TC", "1"}, {"STRATA_DF2_MAX_DRAFTS", "5"}, {"STRATA_L2_PF", "1"}, {"STRATA_L2_PF_MIB", "24"},
+            {"STRATA_DF2_GEMM_TC", "1"}, {"STRATA_L2_PF", "1"}, {"STRATA_L2_PF_MIB", "24"},
             {"STRATA_PREFILL_CPU_SHARE", "auto"}, {"STRATA_PREFILL_CPU_SHARE_MAX", "16384"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "256"},
         };

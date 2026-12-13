@@ -11,8 +11,8 @@ export function UsageDashboard({ loaded }: {
     loaded: boolean;
     onPickPrompt?: (prompt: string) => void;
 }) {
-    const native = useNative(), remoteModel = useStore(s => s.remoteModel);
-    const canChat = loaded || !!remoteModel || !!native?.instances.some(i => i.id === native.defaultId && i.status === 'ready');
+    const nativeReady = useNative(n => !!n?.instances.some(i => i.id === n.defaultId && i.status === 'ready')), remoteModel = useStore(s => s.remoteModel);
+    const canChat = loaded || !!remoteModel || nativeReady;
     const sessions = useStore(s => s.sessions), library = useStore(s => s.library);
     const [tab, setTab] = useState<'overview' | 'models'>('overview'), [period, setPeriod] = useState<UsagePeriod>('all'), [expanded, setExpanded] = useState(false);
     const now = new Date();

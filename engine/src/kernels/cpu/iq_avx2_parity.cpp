@@ -122,7 +122,7 @@ uint64_t mix(uint64_t& s) {   // splitmix64
 
 const ggml_type_traits_cpu* traits_cpu(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-// random bytes, then a sane fp16 scale at the front of every block (each format here starts its block with it)
+// random bytes, then a sane fp16 scale at the front of every block (IQ1_M spreads its fp16 scale across top nibbles of scales[0..3])
 void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
     for (size_t i = 0; i < bytes; i += 8) {
         const uint64_t v = mix(seed);
@@ -132,7 +132,17 @@ void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
     for (size_t o = 0; o + bs <= bytes; o += bs) {
         const float d = (0.5f + (float) (mix(seed) >> 40) * (1.f / 16777216.f)) * 1e-3f;
         const ggml_fp16_t h = ggml_fp32_to_fp16(d);
-        std::memcpy(p + o, &h, 2);
+        if (type == 29) {
+            uint16_t sc[4];
+            std::memcpy(sc, p + o + 48, sizeof sc);
+            sc[0] = (uint16_t) ((sc[0] & 0x0FFFu) | ((h & 0x000Fu) << 12));
+            sc[1] = (uint16_t) ((sc[1] & 0x0FFFu) | ((h & 0x00F0u) << 8));
+            sc[2] = (uint16_t) ((sc[2] & 0x0FFFu) | ((h & 0x0F00u) << 4));
+            sc[3] = (uint16_t) ((sc[3] & 0x0FFFu) | (h & 0xF000u));
+            std::memcpy(p + o + 48, sc, sizeof sc);
+        } else {
+            std::memcpy(p + o, &h, 2);
+        }
     }
 }
 
@@ -393,6 +403,52 @@ int check_engine_width(int type) {
                 "rows\n", type_name(type), differ);
     return differ ? 1 : 0;
 }
+
+int check_iq1m_wide() {
+    if (!cpu::iq256_supported(29)) {
+        std::printf("  iq1_m    FAIL: iq256_supported(29) is false\n");
+        return 1;
+    }
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(29, 20, kH, kFF, f, err)) {
+        std::printf("  iq1_m    wide: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> blob(f.bytes);
+    uint64_t seed = 0x10135eedull;
+    fill_blob(blob.data(), f, seed);
+    constexpr int kWideT = 16;
+    std::vector<std::vector<uint8_t>> acts(kWideT, std::vector<uint8_t>(cpu::kNativeActBytes));
+    const void* ap[kWideT];
+    std::mt19937 rng(2901u);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) kH);
+    for (int t = 0; t < kWideT; ++t) {
+        for (auto& v : x) v = nd(rng);
+        cpu::native_quant_act(f, x.data(), acts[(size_t) t].data());
+        ap[t] = acts[(size_t) t].data();
+    }
+    const size_t R = (size_t) kFF;
+    std::vector<float> ref((size_t) kWideT * R), got((size_t) kWideT * R);
+    for (int t = 0; t < kWideT; ++t)
+        for (size_t r = 0; r < R; ++r)
+            traits_cpu(29)->vec_dot((int) kH, &ref[(size_t) t * R + r], 0, blob.data() + r * f.gu_row, 0, ap[t], 0, 1);
+    float* op[kWideT];
+    for (int t = 0; t < kWideT; ++t) op[t] = &got[(size_t) t * R];
+    cpu::iq256x_rows(29, blob.data(), f.gu_row, (int) kH, ap, kWideT, op, 0, (int) kFF);
+    const double r_wide = rel(got.data(), ref.data(), got.size());
+    size_t differ = 0;
+    for (int t = 0; t < kWideT; ++t) differ += rows_differ(op[t], &ref[(size_t) t * R], R);
+    std::printf("  iq1_m    wide prompt (%d tokens, iq256x_rows) vs ggml vec_dot: rel %.2e (%zu rows differ bitwise)\n",
+                kWideT, r_wide, differ);
+    int failures = 0;
+    if (!(r_wide <= 1e-5)) ++failures;
+#if !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
+    if (differ) ++failures;
+#endif
+    return failures;
+}
 #endif
 
 // ---- bench
@@ -574,10 +630,11 @@ int main(int argc, char** argv) {
 #endif
     if (do_bench) return bench(pairs, nts, mb, reps, dispatch_only);
     int failures = 0;
-    for (int type : {16, 17, 22, 18, 21, 23}) failures += check_gate_up(type);
+    for (int type : {16, 17, 22, 18, 21, 23, 29}) failures += check_gate_up(type);
     for (int type : {20, 42}) failures += check_down(type);
 #if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
-    for (int type : {16, 17, 22, 18, 21, 23}) failures += check_engine_width(type);
+    for (int type : {16, 17, 22, 18, 21, 23, 29}) failures += check_engine_width(type);
+    failures += check_iq1m_wide();
 #endif
     std::printf("iq_avx2_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;

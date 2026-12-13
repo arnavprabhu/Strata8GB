@@ -5,6 +5,7 @@
 #include "strata/qwen35/memory_policy.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -393,6 +394,61 @@ void test_kv_resident_streaming_plan() {
     check(kv_cold_end_cells(262144, 16384) == 262144 - 16384, "exact multiple cold_end");
 }
 
+void test_splitk_partial_sizing() {
+    using namespace strata::qwen35;
+    constexpr size_t HKV = 2, HD = 256, N_ATTN = 11;
+    constexpr int CTX_262K = 262144;
+
+    check(kSplitKMaxTokens == 8, "kSplitKMaxTokens == 8");
+    // 256K context => 1024 chunks; per (head, token, chunk) = (256 + 2) * 4 = 1032 B.
+    // n_head = 16: 16 * 8 * 1024 * 1032 = 129 MiB (vs 1032 MiB at 64 tokens -> 903 MiB saved).
+    const uint64_t h16_8 = splitk_attn_partial_bytes(CTX_262K, 16, HD);
+    const uint64_t h16_64 = splitk_attn_partial_bytes(CTX_262K, 16, HD, 64);
+    check(h16_8 == 129 * MiB, "split-K partials at 256K, n_head=16, 8 tokens == 129 MiB");
+    check(h16_64 - h16_8 == 903 * MiB, "8-token cap reclaims 903 MiB at 256K for n_head=16");
+
+    // n_head = 32: 32 * 8 * 1024 * 1032 = 258 MiB (vs 2064 MiB at 64 tokens -> 1806 MiB ~= 1.76 GiB saved).
+    const uint64_t h32_8 = splitk_attn_partial_bytes(CTX_262K, 32, HD);
+    const uint64_t h32_64 = splitk_attn_partial_bytes(CTX_262K, 32, HD, 64);
+    check(h32_8 == 258 * MiB, "split-K partials at 256K, n_head=32, 8 tokens == 258 MiB");
+    check(h32_64 - h32_8 == 1806 * MiB, "8-token cap reclaims 1806 MiB (~1.76 GiB) at 256K for n_head=32");
+
+    // Edge cases: zero/negative inputs, partial chunks, and large ctx overflow guard.
+    check(splitk_attn_partial_bytes(0, 16, HD) == 0, "ctx == 0 => 0 bytes");
+    check(splitk_attn_partial_bytes(-1, 16, HD) == 0, "ctx < 0 => 0 bytes");
+    check(splitk_attn_partial_bytes(CTX_262K, 0, HD) == 0, "n_head == 0 => 0 bytes");
+    check(splitk_attn_partial_bytes(CTX_262K, 16, 0) == 0, "head_dim == 0 => 0 bytes");
+    check(splitk_attn_partial_bytes(CTX_262K, 16, HD, 0) == 0, "max_tokens == 0 => 0 bytes");
+    const uint64_t one_chunk = 16ull * 8ull * (HD + 2ull) * sizeof(float);
+    check(splitk_attn_partial_bytes(1, 16, HD) == one_chunk, "ctx == 1 rounds up to 1 chunk");
+    check(splitk_attn_partial_bytes(257, 16, HD) == 2 * one_chunk, "ctx == 257 rounds up to 2 chunks");
+    const uint64_t large_ctx_chunks = ((uint64_t) INT_MAX + (uint64_t) kKvChunkCells - 1u) / (uint64_t) kKvChunkCells;
+    check(splitk_attn_partial_bytes(INT_MAX, 16, HD) == large_ctx_chunks * one_chunk,
+          "INT_MAX ctx does not overflow chunk calculation");
+
+    // plan_kv_resident() default n_head=0 keeps splitk_partial_bytes == 0; explicit n_head populates it in both modes.
+    {
+        const auto p_default = plan_kv_resident(CTX_262K, 0, HKV, HD, N_ATTN, KV_K8V4);
+        check(p_default.splitk_partial_bytes == 0, "plan_kv_resident default n_head=0 leaves splitk_partial_bytes == 0");
+
+        const auto p_res16 = plan_kv_resident(CTX_262K, 0, HKV, HD, N_ATTN, KV_K8V4, 16);
+        check(!p_res16.stream_on && p_res16.splitk_partial_bytes == 129 * MiB,
+              "plan_kv_resident resident 256K n_head=16 reports 129 MiB split-K partials");
+
+        const auto p_res32 = plan_kv_resident(CTX_262K, 0, HKV, HD, N_ATTN, KV_K8V4, 32);
+        check(!p_res32.stream_on && p_res32.splitk_partial_bytes == 258 * MiB,
+              "plan_kv_resident resident 256K n_head=32 reports 258 MiB split-K partials");
+
+        const auto p_str16 = plan_kv_resident(CTX_262K, 16384, HKV, HD, N_ATTN, KV_K8V4, 16);
+        check(p_str16.stream_on && p_str16.splitk_partial_bytes == 129 * MiB,
+              "plan_kv_resident streamed 256K n_head=16 reports full-ctx 129 MiB split-K partials");
+
+        const auto p_str32 = plan_kv_resident(CTX_262K, 16384, HKV, HD, N_ATTN, KV_K8V4, 32);
+        check(p_str32.stream_on && p_str32.splitk_partial_bytes == 258 * MiB,
+              "plan_kv_resident streamed 256K n_head=32 reports full-ctx 258 MiB split-K partials");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -402,6 +458,7 @@ int main() {
     test_arena_pin_budget_and_memory_limit();
     test_gdn_checkpoint_admission();
     test_kv_resident_streaming_plan();
+    test_splitk_partial_sizing();
     if (fails) {
         std::fprintf(stderr, "q36_memory_policy_test: %d failed\n", fails);
         return 1;

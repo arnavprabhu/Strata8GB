@@ -7,7 +7,7 @@ import { Popover } from './Popover';
 import { chatMetrics, compactTokens, elapsed } from '../lib/chat-metrics';
 import { getSessionStreamingOverlay, useStore } from '../lib/store';
 import { Num } from './Num';
-import { refreshNative, useNative } from '../lib/native';
+import { refreshNative, selectNativeStructural, useNative } from '../lib/native';
 import type { Session } from '../lib/types';
 import { api } from '../lib/client';
 import { roomBeforeSummary, type CompactionModel } from '../lib/compaction-room';
@@ -93,7 +93,7 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
     const monitor = useStore(s => s.monitor);
     const hardware = useStore(s => s.hardware);
     const engine = useStore(s => s.engine);
-    const native = useNative();
+    const native = useNative(open ? undefined : selectNativeStructural);
     const running = native?.instances.find(i => i.id === native.defaultId && i.status === 'ready') ?? native?.instances.find(i => i.status === 'ready');
     const runningContext = running ? Number(running.metrics?.engine?.max_context) || running.context || undefined : undefined;
     const [now, setNow] = useState(() => Date.now());

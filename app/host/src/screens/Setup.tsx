@@ -1,14 +1,14 @@
 import '../styles/onboarding.css';
 import { tr } from '../lib/i18n';
 import { GuidedSetup } from '../components/GuidedSetup';
-import { useNative } from '../lib/native';
+import { selectNativeStructural, useNative } from '../lib/native';
 import { useStore } from '../lib/store';
 import { useEngineUnpacking } from '../lib/engine-setup';
 import { EngineFirstRun, useEngineNeeded } from '../components/EngineFirstRun';
 import { useEffect, useState } from 'react';
 /** Every setup entry uses the same guided onboarding. */
 export function SetupScreen() {
-    const native = useNative(), setup = useStore(s => s.setup);
+    const native = useNative(selectNativeStructural), setup = useStore(s => s.setup);
     const needsEngine = useEngineNeeded(), [engineStepDone, setEngineStepDone] = useState(false), [cardShown, setCardShown] = useState(false);
     useEffect(() => { if (needsEngine) setCardShown(true); }, [needsEngine]);
     const unpacking = useEngineUnpacking(!native || !setup);

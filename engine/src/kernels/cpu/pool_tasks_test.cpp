@@ -260,45 +260,245 @@ int main(int argc, char** argv) {
             // Decoupled L3 prefetch stress (STRATA_POOL_SPIN_US=0, static_slices() == false): alternate
             // run_split_multi_native (mode 7) with prefetch_next (mode 9) while workers sleep between batches
             // so late-waking workers exercise the per-worker epoch tag (a stale worker never runs a newer batch's task).
+            // Sweep both STRATA_POOL_DEP modes (0 and 1) and both static_slices settings (false and true).
             if (n == 7) {
                 ScopedEnv saved_dep("STRATA_POOL_DEP");
                 ScopedEnv saved_spin("STRATA_POOL_SPIN_US");
-                put_env("STRATA_POOL_DEP", "1");
+                ScopedEnv saved_numa("STRATA_NUMA_POOL");
                 put_env("STRATA_POOL_SPIN_US", "0");
-                for (bool host : {false, true}) for (int workers : {2, 3, 5}) {
-                    cpu::ExpertPool pool(workers, false, host);
-                    if (pool.static_slices()) {
-                        std::fprintf(stderr, "decoupled-prefetch stress pool unexpectedly had static_slices enabled\n");
-                        return 1;
-                    }
-                    for (int repeat = 0; repeat < 16; ++repeat) {
-                        std::fill(out.begin(), out.end(), 0.0f);
-                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
-                            std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
-                        pool.run_split_multi_native(f, jobs.data(), n);
-                        if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
-                            std::fprintf(stderr, "decoupled-prefetch stress reverted from mode 7 workers=%d host=%d repeat=%d\n",
-                                         workers, host, repeat);
+                put_env("STRATA_NUMA_POOL", "0");
+                for (const char* dep : {"0", "1"}) {
+                    put_env("STRATA_POOL_DEP", dep);
+                    for (bool static_slices : {false, true})
+                    for (bool host : {false, true}) for (int workers : {2, 3}) {
+                        cpu::ExpertPool pool(workers, false, host);
+                        pool.set_static_slices(static_slices);
+                        if (pool.static_slices() != static_slices) {
+                            std::fprintf(stderr, "sleeping prefetch parity pool static_slices mismatch (want=%d got=%d)\n",
+                                         (int) static_slices, (int) pool.static_slices());
                             return 1;
                         }
-                        if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
-                            std::fprintf(stderr, "decoupled-prefetch stress mismatch n=%d workers=%d host=%d repeat=%d\n",
-                                         n, workers, host, repeat);
+                        for (int repeat = 0; repeat < 8; ++repeat) {
+                            if (repeat % 2 == 1)
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            cpu::ExpertPool::L3Prefetch q;
+                            q.router = router.data();
+                            q.n_embd = cpu::H;
+                            q.n_expert = ne;
+                            q.nt = 2;
+                            q.k = 10;
+                            q.top = 4;
+                            q.fmt = f;
+                            q.blob = [&](int) { return (const uint8_t*) blob.data(); };
+                            pool.prefetch_next(q, px.data(), res.data());
+                            if (repeat % 4 == 3)
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            std::fill(out.begin(), out.end(), 0.0f);
+                            for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                                std::fill(job.out[t], job.out[t] + cpu::H, std::numeric_limits<float>::quiet_NaN());
+                            pool.run_split_multi_native(f, jobs.data(), n);
+                            if (!static_slices) {
+                                if (dep[0] == '0') {
+                                    if (!(pool.ms_multi_down > 0.0)) {
+                                        std::fprintf(stderr, "sleeping prefetch dep=0 did not take two-phase path workers=%d host=%d\n",
+                                                     workers, host);
+                                        return 1;
+                                    }
+                                } else if (pool.ms_multi_q != 0.0 || pool.ms_multi_down != 0.0) {
+                                    std::fprintf(stderr, "sleeping prefetch dep=1 reverted from mode 7 workers=%d host=%d repeat=%d\n",
+                                                 workers, host, repeat);
+                                    return 1;
+                                }
+                            }
+                            if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "sleeping prefetch parity mismatch dep=%s static=%d n=%d workers=%d host=%d repeat=%d\n",
+                                             dep, (int) static_slices, n, workers, host, repeat);
+                                return 1;
+                            }
+                            ++checks;
+                        }
+                    }
+                }
+            }
+            // Deterministic L3 prefetch selection: nt = 10 (two 8-token chunks), mixed res_row (resident experts excluded),
+            // and q.top = 20 (clamped at 16). Drain prefetch_next via run_range before asserting on recorded q.blob IDs.
+            if (n == 7) {
+                ScopedEnv saved_numa("STRATA_NUMA_POOL");
+                ScopedEnv saved_split("STRATA_NUMA_SPLIT");
+                put_env("STRATA_NUMA_POOL", "0");
+                unset_env("STRATA_NUMA_SPLIT");
+                constexpr int det_ne = 32;
+                constexpr int det_nt = 10;
+                constexpr int det_k = 10;
+                constexpr int det_top = 20;
+                auto f32_to_bf16 = [](float v) -> uint16_t {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &v, sizeof(u));
+                    return (uint16_t) (u >> 16);
+                };
+                std::vector<uint16_t> det_router((size_t) det_ne * cpu::H, 0);
+                std::vector<float> det_x((size_t) det_nt * cpu::H, 0.0f);
+                std::vector<int32_t> det_res(det_ne, -1);
+                for (int e = 0; e < det_ne; e += 4) det_res[(size_t) e] = e / 4;
+                for (int t = 0; t < det_nt; ++t) {
+                    det_x[(size_t) t * cpu::H + (size_t) t] = 1.0f;
+                    for (int e = 0; e < det_ne; ++e) {
+                        const int dist = (e + det_ne - (t * 2) % det_ne) % det_ne;
+                        det_router[(size_t) e * cpu::H + (size_t) t] = f32_to_bf16((float) (det_ne - dist));
+                    }
+                }
+                // Compute exact expected top-16 non-resident picks using the same voting rule as pool.cpp.
+                std::vector<int32_t> votes(det_ne, 0);
+                std::vector<int32_t> order(det_ne);
+                for (int t = 0; t < det_nt; ++t) {
+                    for (int e = 0; e < det_ne; ++e) order[(size_t) e] = e;
+                    auto logit = [&](int e) -> float {
+                        const int dist = (e + det_ne - (t * 2) % det_ne) % det_ne;
+                        return (float) (det_ne - dist);
+                    };
+                    std::partial_sort(order.begin(), order.begin() + det_k, order.end(), [&](int32_t a, int32_t b) {
+                        return logit(a) > logit(b) || (logit(a) == logit(b) && a < b);
+                    });
+                    for (int r = 0; r < det_k; ++r)
+                        if (det_res[(size_t) order[(size_t) r]] < 0) votes[(size_t) order[(size_t) r]] += det_k - r;
+                }
+                std::vector<int> expected_picks;
+                for (int p = 0; p < 16; ++p) {
+                    int best = -1;
+                    for (int e = 0; e < det_ne; ++e)
+                        if (votes[(size_t) e] > 0 && (best < 0 || votes[(size_t) e] > votes[(size_t) best])) best = e;
+                    if (best < 0) break;
+                    expected_picks.push_back(best);
+                    votes[(size_t) best] = 0;
+                }
+                if (expected_picks.size() != 16) {
+                    std::fprintf(stderr, "deterministic prefetch setup expected 16 picks, got %zu\n", expected_picks.size());
+                    return 1;
+                }
+                for (int workers : {2, 3}) {
+                    cpu::ExpertPool pool(workers, false, true);
+                    std::vector<std::atomic<int>> seen(det_ne);
+                    for (int e = 0; e < det_ne; ++e) seen[(size_t) e].store(0, std::memory_order_relaxed);
+                    std::atomic<int> total_calls{0};
+                    const int target_calls = (int) expected_picks.size() * workers;
+                    cpu::ExpertPool::L3Prefetch q;
+                    q.router = det_router.data();
+                    q.n_embd = cpu::H;
+                    q.n_expert = det_ne;
+                    q.nt = det_nt;
+                    q.k = det_k;
+                    q.top = det_top;
+                    q.fmt = f;
+                    q.blob = [&](int e) -> const uint8_t* {
+                        if (e >= 0 && e < det_ne) seen[(size_t) e].fetch_add(1, std::memory_order_relaxed);
+                        total_calls.fetch_add(1, std::memory_order_release);
+                        return blob.data();
+                    };
+                    pool.prefetch_next(q, det_x.data(), det_res.data());
+                    const auto wait_t0 = std::chrono::steady_clock::now();
+                    while (total_calls.load(std::memory_order_acquire) < target_calls &&
+                           std::chrono::steady_clock::now() - wait_t0 < std::chrono::seconds(5)) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    }
+                    // Drain prefetch_next via run_range so all workers have exited prefetch_task before asserting.
+                    pool.run_range(2, [](void*, int) {}, nullptr);
+                    std::vector<bool> is_expected(det_ne, false);
+                    for (int e : expected_picks) is_expected[(size_t) e] = true;
+                    for (int e = 0; e < det_ne; ++e) {
+                        const int got = seen[(size_t) e].load(std::memory_order_relaxed);
+                        const int want = is_expected[(size_t) e] ? workers : 0;
+                        if (got != want) {
+                            std::fprintf(stderr, "deterministic prefetch mismatch workers=%d expert=%d res=%d got=%d want=%d\n",
+                                         workers, e, det_res[(size_t) e], got, want);
                             return 1;
+                        }
+                    }
+                    ++checks;
+                }
+            }
+            // NativeArithmetic::WindowInvariant through run_split_multi_native: every token in a multi-token batch
+            // must match its solo (nt = 1) evaluation bit for bit across worker counts, host, tasks, static_slices, and dep modes.
+            if (n == 7) {
+                ScopedEnv saved_dep("STRATA_POOL_DEP");
+                ScopedEnv saved_numa("STRATA_NUMA_POOL");
+                put_env("STRATA_NUMA_POOL", "0");
+                std::vector<std::vector<float>> solo_ref(cpu::MAXT, std::vector<float>(cpu::H, 0.0f));
+                {
+                    cpu::ExpertPool solo_pool(2, false, true);
+                    for (int t = 0; t < cpu::MAXT; ++t) {
+                        cpu::ExpertJobMulti sj;
+                        sj.blob = blob.data();
+                        sj.nt = 1;
+                        sj.nact[0] = act[(size_t) t].data();
+                        sj.act[0] = &qact[(size_t) t];
+                        sj.out[0] = solo_ref[(size_t) t].data();
+                        nan_h(sj.out[0]);
+                        solo_pool.run_split_multi_native(f, &sj, 1, cpu::NativeArithmetic::WindowInvariant);
+                        for (float v : solo_ref[(size_t) t]) {
+                            if (!std::isfinite(v)) {
+                                std::fprintf(stderr, "WindowInvariant solo_ref not finite for t=%d\n", t);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                for (const char* dep : {"0", "1"}) {
+                    put_env("STRATA_POOL_DEP", dep);
+                    for (bool host : {false, true}) for (int workers : {1, 3})
+                    for (int tasks : {0, 1, 41}) for (bool static_slices : {false, true}) {
+                        if (static_slices && workers <= 1) continue;
+                        cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);
+                        pool.set_static_slices(static_slices);
+                        std::fill(out.begin(), out.end(), 0.0f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                        pool.run_split_multi_native(f, jobs.data(), n, cpu::NativeArithmetic::WindowInvariant);
+                        for (int e = 0; e < n; ++e) {
+                            for (int t = 0; t < jobs[e].nt; ++t) {
+                                if (!same_h(jobs[e].out[t], solo_ref[(size_t) t].data())) {
+                                    std::fprintf(stderr, "WindowInvariant mismatch dep=%s workers=%d host=%d tasks=%d static=%d e=%d t=%d\n",
+                                                 dep, workers, host, tasks, (int) static_slices, e, t);
+                                    return 1;
+                                }
+                            }
                         }
                         ++checks;
-                        cpu::ExpertPool::L3Prefetch q;
-                        q.router = router.data();
-                        q.n_embd = cpu::H;
-                        q.n_expert = ne;
-                        q.nt = 2;
-                        q.k = 10;
-                        q.top = 4;
-                        q.fmt = f;
-                        q.blob = [&](int) { return (const uint8_t*) blob.data(); };
-                        pool.prefetch_next(q, px.data(), res.data());
-                        if (repeat % 4 == 3)
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            }
+            // run_range for 0, 1, and multi-task counts (including under STRATA_POOL_SPIN_US=0).
+            if (n == 7) {
+                ScopedEnv saved_spin("STRATA_POOL_SPIN_US");
+                for (const char* spin : {"", "0"}) {
+                    if (spin[0] == '\0') unset_env("STRATA_POOL_SPIN_US");
+                    else put_env("STRATA_POOL_SPIN_US", spin);
+                    for (bool host : {false, true}) for (int workers : {1, 3}) {
+                        cpu::ExpertPool pool(workers, false, host);
+                        for (int n_tasks : {0, 1, 2, 7, 64}) {
+                            std::vector<std::atomic<int>> hits((size_t) (n_tasks > 0 ? n_tasks : 1));
+                            for (auto& h : hits) h.store(0, std::memory_order_relaxed);
+                            pool.run_range(n_tasks, [](void* ctx, int i) {
+                                auto* arr = static_cast<std::atomic<int>*>(ctx);
+                                arr[i].fetch_add(1, std::memory_order_relaxed);
+                            }, hits.data());
+                            if (n_tasks == 0) {
+                                if (hits[0].load(std::memory_order_relaxed) != 0) {
+                                    std::fprintf(stderr, "run_range(0) invoked callback (workers=%d host=%d)\n", workers, host);
+                                    return 1;
+                                }
+                            } else {
+                                for (int i = 0; i < n_tasks; ++i) {
+                                    const int c = hits[(size_t) i].load(std::memory_order_relaxed);
+                                    if (c != 1) {
+                                        std::fprintf(stderr, "run_range(%d) task %d ran %d times (workers=%d host=%d spin=%s)\n",
+                                                     n_tasks, i, c, workers, host, spin);
+                                        return 1;
+                                    }
+                                }
+                            }
+                            ++checks;
+                        }
+                        // Null callback must be a safe no-op.
+                        pool.run_range(4, nullptr, nullptr);
                     }
                 }
             }
@@ -311,6 +511,8 @@ int main(int argc, char** argv) {
                     for (int workers : {2, 3, 5}) {
                         for (int repeat = 0; repeat < 8; ++repeat) {
                             cpu::ExpertPool pool(workers, false, false);
+                            // drain_prefetch() when idle must be a safe no-op.
+                            pool.drain_prefetch();
                             if (repeat % 2 == 1)
                                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                             cpu::ExpertPool::L3Prefetch q;
@@ -323,6 +525,52 @@ int main(int argc, char** argv) {
                             q.fmt = f;
                             q.blob = [&](int) { return (const uint8_t*) blob.data(); };
                             pool.prefetch_next(q, px.data(), res.data());
+                        }
+                    }
+                }
+                // Draining an in-flight prefetch before freeing the router/blob buffers (as ~Drive() does
+                // before ~ExpertPool() runs) must ensure no worker reads freed memory or invokes q.blob()
+                // after drain_prefetch() returns.
+                {
+                    ScopedEnv saved_spin("STRATA_POOL_SPIN_US");
+                    put_env("STRATA_POOL_SPIN_US", "0");
+                    for (int workers : {2, 3, 5}) {
+                        cpu::ExpertPool pool(workers, false, false);
+                        for (int repeat = 0; repeat < 16; ++repeat) {
+                            auto dyn_router = std::make_unique<uint16_t[]>((size_t) ne * cpu::H);
+                            std::memcpy(dyn_router.get(), router.data(), (size_t) ne * cpu::H * sizeof(uint16_t));
+                            auto dyn_blob = std::make_unique<uint8_t[]>(blob.size());
+                            std::memcpy(dyn_blob.get(), blob.data(), blob.size());
+                            std::atomic<bool> freed{false};
+                            std::atomic<bool> uaf_detected{false};
+                            cpu::ExpertPool::L3Prefetch q;
+                            q.router = dyn_router.get();
+                            q.n_embd = cpu::H;
+                            q.n_expert = ne;
+                            q.nt = 2;
+                            q.k = 10;
+                            q.top = 4;
+                            q.fmt = f;
+                            q.blob = [&freed, &uaf_detected, b = dyn_blob.get()](int) -> const uint8_t* {
+                                if (freed.load(std::memory_order_acquire)) {
+                                    uaf_detected.store(true, std::memory_order_release);
+                                    return nullptr;
+                                }
+                                return b;
+                            };
+                            pool.prefetch_next(q, px.data(), res.data());
+                            pool.drain_prefetch();
+                            // Calling drain_prefetch() a second time while idle is a no-op.
+                            pool.drain_prefetch();
+                            freed.store(true, std::memory_order_release);
+                            dyn_router.reset();
+                            dyn_blob.reset();
+                            if (uaf_detected.load(std::memory_order_acquire)) {
+                                std::fprintf(stderr, "drain_prefetch did not stop workers before buffer free (workers=%d repeat=%d)\n",
+                                             workers, repeat);
+                                return 1;
+                            }
+                            ++checks;
                         }
                     }
                 }

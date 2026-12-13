@@ -50,6 +50,12 @@ int main() {
     for (int slot = 0; slot < 4; ++slot)
         check(bg::df2_extra_rows(12, 4, slot, 7, 7, 100, 100, 99) == 3, "T16 DF2: each of four slots gets three proposals");
     check(bg::df2_extra_rows(12, 4, 0, 7, 1, 100, 100, 99) == 1, "DF2 cannot consume proposals its configured drafter did not make");
+    check(bg::df2_extra_rows(12, 1, 0, 1, 7, 100, 100, 99) == 1 &&
+          bg::df2_extra_rows(12, 1, 0, 2, 7, 100, 100, 99) == 2 &&
+          bg::df2_extra_rows(12, 2, 0, 3, 7, 100, 100, 99) == 3 &&
+          bg::df2_extra_rows(12, 2, 1, 5, 7, 100, 100, 99) == 5 &&
+          bg::df2_extra_rows(12, 4, 0, 2, 7, 100, 100, 99) == 2,
+          "DF2 respects reduced effective max_drafts below 7");
     check(bg::df2_extra_rows(12, 4, 0, 7, 7, 2, 100, 99) == 2, "DF2 respects remaining output");
     check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 1, 99) == 1, "DF2 respects remaining context");
     check(bg::df2_extra_rows(12, 4, 0, 7, 7, 100, 100, 0) == 0, "DF2 respects explicit cap");

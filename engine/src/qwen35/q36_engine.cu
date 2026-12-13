@@ -2395,7 +2395,7 @@ struct Engine {
         size_t n_attn_init = m->has_mtp ? 1 : 0;
         for (const Layer& L : m->layers) if (L.attn) ++n_attn_init;
         const strata::qwen35::KvResidentPlan kvp = strata::qwen35::plan_kv_resident(
-            ctx, kv_resident, (size_t) g.n_head_kv, (size_t) g.head_dim, n_attn_init, kv_mode);
+            ctx, kv_resident, (size_t) g.n_head_kv, (size_t) g.head_dim, n_attn_init, kv_mode, (size_t) g.n_head);
         kv_stream_on = kvp.stream_on;
         kv_vram_cells = kvp.vram_cells;
         kv_tile_cells = kvp.tile_cells;
@@ -2543,11 +2543,6 @@ struct Engine {
         amv = dalloc((size_t) kArgBlocks * kVerify);
         ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
         host_alloc_required((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault, "hpin");
-        n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
-        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
-        pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
-        pm = dalloc((size_t) att_rows * n_chunk);
-        pl = dalloc((size_t) att_rows * n_chunk);
         for (const Layer& L : m->layers) {   // the verify windows' GDN inputs (one set, whichever session runs)
             if (L.attn) {
                 for (auto* v : {&v_qkv, &v_hc, &v_alpha, &v_beta}) v->push_back(nullptr);
@@ -2583,7 +2578,7 @@ struct Engine {
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
                              kv_stream_on ? (" (" + std::to_string(kv_vram_cells) + " resident)").c_str() : "",
                              (double) per * n_sess / (1 << 30), (double) fr0 / (1 << 30));
-            if (n_sess > 1 && per * (size_t) n_sess + ((size_t) 1 << 30) > fr0) {
+            if (n_sess > 1 && per * (size_t) n_sess + (size_t) kvp.splitk_partial_bytes + ((size_t) 1 << 30) > fr0) {
                 std::fprintf(stderr, "strata-q36: not enough VRAM for %d slots at a context of %d (%.2f GiB each, %.2f GiB "
                              "free): use fewer slots (\"parallel\" / --batch) or a shorter --max-context\n", n_sess, ctx,
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
@@ -2592,6 +2587,9 @@ struct Engine {
             if (n_sess == 1 && !kv_stream_on) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
                 const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
                 const size_t kv_tok = kv_tok_1;
+                const size_t fixed_state = per - kv_tok * (size_t) ctx;
+                const size_t splitk_chunk_bytes = (size_t) strata::qwen35::splitk_attn_partial_bytes(
+                    kChunkCells, (size_t) g.n_head, (size_t) g.head_dim, (int) std::min<int64_t>((int64_t) T, kGemmT));
                 const size_t ne = (size_t) g.n_expert;
                 size_t total_main = 0, max_layer = 0, packed = 0;
                 for (const Layer& L : m->layers) {
@@ -2602,10 +2600,11 @@ struct Engine {
                 for (const auto& pk : m->packed) packed += std::get<2>(pk);
                 const size_t peer_headroom = peer_device >= 1 ? ((size_t) 192 << 20) : 0;
                 const strata::qwen35::OneSessionFit f = strata::qwen35::one_session_fit(
-                    {(size_t) ctx, kv_tok, shared_tok, per - kv_tok * (size_t) ctx, fr0, total_main, packed,
+                    {(size_t) ctx, kv_tok, shared_tok, fixed_state, fr0, total_main, packed,
                      kAttScoreFloats > ((size_t) 16 << 20) ? (kAttScoreFloats - ((size_t) 16 << 20)) * 6 : 0,
                      strata::qwen35::one_session_staging_counted(use_mmq, n_i8 > 0, use_pf, MMQ::built())
-                         ? 2 * (max_layer + kMmqTail) : 0, T * Kp * N * 4 + T * Kp * 4, peer_headroom});
+                         ? 2 * (max_layer + kMmqTail) : 0, T * Kp * N * 4 + T * Kp * 4, peer_headroom,
+                     splitk_chunk_bytes});
                 if (f.refuse) {   // the old ending: the bare cudaMalloc line in alloc_session, or the hybrid buffers' text in place_experts
                     std::fprintf(stderr, "strata-q36: %s\n", strata::qwen35::one_session_fit_line(ctx, f).c_str());
                     std::exit(1);
@@ -2623,6 +2622,11 @@ struct Engine {
                 }
             }
         }
+        n_chunk = (ctx + kChunkCells - 1) / kChunkCells;
+        att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));   // split-K only runs for T <= kGemmT
+        pacc = dalloc((size_t) att_rows * n_chunk * g.head_dim);
+        pm = dalloc((size_t) att_rows * n_chunk);
+        pl = dalloc((size_t) att_rows * n_chunk);
         size_t host_kv_pin_b = 0, host_kv_page_b = 0;
         // --kv-resident: the host KV is optional pinned memory.  Take the headroom for the required buffers (the expert
         // staging after the arena) first, so the host KV cannot spend it; place_experts' own take is then a no-op.
@@ -2873,7 +2877,8 @@ struct Engine {
 
     /// A batch above kGemmT tokens (a prompt chunk) runs its projections as GEMMs (prefill::Gemm::native: the GGUF
     /// blocks dequantized to FP16, the activations FP16); a decode batch on the native MMVQ (q8_1 activations).
-    static constexpr int kGemmT = 8;
+    static constexpr int kGemmT = strata::qwen35::kSplitKMaxTokens;
+    static_assert(kVerify >= kGemmT, "Engine::init() enforces tmax >= kVerify so att_rows/n_head >= kGemmT");
     void prep(const float* xin, int n, int T, void* q) {
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
         else quant(xin, n, T, q);
@@ -5564,7 +5569,12 @@ struct Serve {
         static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
-            if (!slots[(size_t) act[(size_t) i]].smp.needs_logits() || mtp_sampled) { cand[(size_t) i] = 1; ++nc; }
+            const int b = act[(size_t) i];
+            if (strata::qwen35::mtp_window_slot_eligible(slots[(size_t) b].smp.needs_logits(), mtp_sampled,
+                                                         E.sess[(size_t) b].pos, E.ctx)) {
+                cand[(size_t) i] = 1;
+                ++nc;
+            }
         }
         ++mtp_turn;
         // a candidate without a proposal gets its first one from the state its last row left
@@ -5663,6 +5673,7 @@ struct Serve {
             sl.draft_ready = false;
             if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
             const int64_t p_new = ss.pos;   // commit_rows moved it: the cell of the token the next window feeds
+            if (!strata::qwen35::mtp_has_room(p_new, 1, E.ctx)) continue;
             if (keep[(size_t) i] == 2) {
                 nx.push_back({b, sl.draft, p_new - 1, E.hmain + (size_t) r0 * N});
                 nx.push_back({b, last[(size_t) i], p_new, E.hmain + (size_t) (r0 + 1) * N});
@@ -5696,8 +5707,14 @@ struct Serve {
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and an eligible slot
             static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
             int act = 0, elig = 0;
-            for (const Slot& sl : slots)
-                if (sl.active) { ++act; elig += (!sl.smp.needs_logits() || mtp_sampled); }
+            for (int b = 0; b < E.n_sess; ++b) {
+                const Slot& sl = slots[(size_t) b];
+                if (sl.active) {
+                    ++act;
+                    elig += strata::qwen35::mtp_window_slot_eligible(sl.smp.needs_logits(), mtp_sampled,
+                                                                     E.sess[(size_t) b].pos, E.ctx);
+                }
+            }
             if (elig > 0 && Engine::kVerify - act > 0) { window_mtp(); return; }
         }
         window_plain();
@@ -6054,7 +6071,7 @@ struct Serve {
                 const std::function<int32_t(int)>* repick =
                     !smp.needs_logits() ? nullptr : smp.temperature > 0.f ? &repick_s : &repick_g;
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, repick);
-                offered += E.mtp_d;
+                offered += (int64_t) drafts.size();
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them

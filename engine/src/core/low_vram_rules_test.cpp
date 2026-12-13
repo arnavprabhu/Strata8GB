@@ -60,6 +60,19 @@ int main() {
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
 
+    // 4a. Post-validation static slice policy (l3_pf_static_slices)
+    CHECK(l3_pf_static_slices(nullptr, true));                           // unset + pf active: ON
+    CHECK(!l3_pf_static_slices(nullptr, false));                         // unset + pf off/fallback: OFF
+    CHECK(l3_pf_static_slices("", true));                                // empty + pf active: ON
+    CHECK(!l3_pf_static_slices("", false));                              // empty + pf off/fallback: OFF
+    CHECK(!l3_pf_static_slices("0", true));                              // explicit =0 decouples even when pf active
+    CHECK(!l3_pf_static_slices("0", false));                             // explicit =0 + pf off: OFF
+    CHECK(!l3_pf_static_slices("abc", true));                            // unparseable atoi==0: OFF
+    CHECK(l3_pf_static_slices("1", true));                               // explicit =1 + pf active: ON
+    CHECK(l3_pf_static_slices("1", false));                              // explicit =1 stays ON when pf off/fallback
+    CHECK(l3_pf_static_slices("2", false));                              // non-zero integer: ON
+    CHECK(l3_pf_static_slices("-1", false));                             // negative non-zero integer: ON
+
     // 4b. STRATA_POOL_STATIC with L3 prefetch (l3_pf_static_plan): the default keeps static slices on every CPU; only an
     //     explicit value changes them (=0 decouples the prefetch, keeping dynamic STRATA_POOL_DEP).  The NUMA split and a
     //     single worker (prefetch_ready false) never prefetch.

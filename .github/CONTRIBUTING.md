@@ -76,7 +76,8 @@ passed, failed, skipped and not run. Run the **whole** step set, or at least eve
 |---|---|
 | `py-tests` | `pytest terminal/tests` (without `snapshot`) |
 | `py-serve` | `pytest terminal/serve` |
-| `py-tools` | `pytest terminal/tools/test_*.py tools/test_*.py` |
+| `py-tools` | `pytest terminal/tools/test_*.py tools/test_*.py`, `terminal/strata_control`, `tools/packaging/release`, `terminal/tools/image/gate`, `tools/hy4_flash/test_clean_gate.py` |
+| `rust-test` | `cargo test` in `terminal/crates/strata-gguf-preflight` and `app/desktop/src-tauri` (needs Rust; on Linux also the GTK and WebKit2GTK dev packages) |
 | `host-typecheck`, `host-test`, `host-build` | `npm run typecheck`, `npm test`, `npm run build` in `app/host` |
 | `cmake-cpu` | the CPU CMake preset (MSVC on Windows), build and CTest |
 | `snapshot`, `docs` | the config snapshot (needs Node 24) and the documentation checks |
@@ -108,7 +109,7 @@ fails instead of passing quietly.
 
 | Workflow | Name | Runs |
 |---|---|---|
-| [`check.yml`](workflows/check.yml) ([#34](https://github.com/arnavprabhu/Strata8GB/pull/34)) | Checks | One job per entry: `docs`, `cmake-cpu`, `py-tests`, `py-serve`, `py-tools`, `app-gate`, and `host-typecheck,host-test,host-build,snapshot` together. That is every step plain `python tools/check` runs, except `py-optional` (it needs torch, which is several GB). Linux only: the Windows and macOS notes above describe upstream's Checks. |
+| [`check.yml`](workflows/check.yml) ([#34](https://github.com/arnavprabhu/Strata8GB/pull/34)) | Checks | One job per entry: `docs`, `cmake-cpu`, `py-tests`, `py-serve`, `py-tools`, `rust-test`, `app-gate`, and `host-typecheck,host-test,host-build,snapshot` together. That is every step plain `python tools/check` runs, except `py-optional` (it needs torch, which is several GB). Linux only: the Windows and macOS notes above describe upstream's Checks. |
 | `ci.yml` ([#33](https://github.com/arnavprabhu/Strata8GB/pull/33)) | Sanitizers | `cmake-tsan` and `cmake-asan-ubsan`, one job each. These steps are opt-in: plain `python tools/check` does not run them; `--only` does. The job installs `ninja-build` and `ccache`. |
 
 Upstream's other workflows are not in the fork: the triage bots (`intake.yml`, `reopen.yml`, `title-area.yml`), the self-hosted

@@ -5,7 +5,7 @@ import { Btn, Dialog, Icon } from './ui';
 import { api } from '../lib/client';
 import { useStore } from '../lib/store';
 import type { SoftwareUpdate, UpdateCheckResult } from '../lib/types';
-import { nativeAction, useNative } from '../lib/native';
+import { nativeAction, selectNativeStructural, useNative } from '../lib/native';
 import { NativeProgress } from './NativeModels';
 import { EngineUpdateDialog } from './EngineUpdateDialog';
 import { currentUpdateFailure, jobErrorText, updateFinishedAfter } from '../lib/native-job-diagnostics';
@@ -21,7 +21,7 @@ function checkedLabel(at: string) {
 }
 /** Installed versions are real host values. Installation needs a host updater. */
 export function SettingsUpdates() {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [confirm, setConfirm] = useState('');
     // A refusal of the Update press is said inside the dialog: the page error line is behind the modal, and the dialog used to stay open with nothing said.
     const [confirmError, setConfirmError] = useState('');
@@ -113,7 +113,7 @@ export function SettingsUpdates() {
 
 /** "Strata 0.2.28 · Engine 0.1.74 · Harness 0.2.1": the app's own version first, the engine and harness beside it (About). */
 export function AboutVersions() {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const app = releaseVersionBadge(appVersionLabel(useStore(s => s.setup?.app.version), native?.version));
     const engineVersion = useStore(s => s.engine?.engine.version);
     const engine = shownEngineVersion(native, engineVersion);

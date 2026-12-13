@@ -1,14 +1,14 @@
 import { tr } from '../lib/i18n';
 import { useState } from 'react';
 import { Btn, Dialog, ErrorNotice } from './ui';
-import { nativeAction, nativeState, refreshNative, useNative, type NativeJob } from '../lib/native';
+import { nativeAction, nativeState, refreshNative, selectNativeStructural, useNative, type NativeJob } from '../lib/native';
 import { catalogVersionLabel, nativeCatalogModels } from '../lib/native-catalog';
 import { sizeGb } from '../lib/format';
 
 /** Delete a downloaded (native) model: its own files and run config. What another installed model still uses stays. A loaded model
  *  is unloaded first by the host. Same dialog and words as deleting a version of the managed library. */
 export function NativeDeleteDialog({ id, onClose }: { id: string | null; onClose: () => void }) {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [pending, setPending] = useState(false), [error, setError] = useState('');
     const entry = native?.installed?.models.find(m => m.model === id);
     const label = (() => { const sizes = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models).flatMap(f => f.sizes); const v = sizes.find(s => s.id === id); return v ? `${catalogVersionLabel(v)} · ${v.model}` : entry?.model_name ?? id ?? ''; })();

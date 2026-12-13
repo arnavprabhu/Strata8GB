@@ -2,7 +2,7 @@
 
 `Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
 
-For the earlier Qwen3.6-35B-A3B 200K work on the same machine, see the [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) branch.
+Qwen3.6 `k8v4` KV streaming (`--kv k8v4`, `--kv-resident`) and opt-in `STRATA_Q36_MTP_SAMPLED=1` are merged on `main` (see [docs/QWEN36.md](QWEN36.md)); for the earlier Qwen3.6-35B-A3B 200K benchmark writeup on the same machine, see the [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) branch.
 
 ---
 
@@ -25,7 +25,7 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 | **Warm prefix reuse (205.6K turn 2)** | — | **196,608 cached tok** *(TTFT 6.09 s)* | — | — |
 | **Peak VRAM / Peak RSS** | 7,256 MiB | **7,642 MiB / 23.13 GiB** | ~7.6 GiB / ~22 GiB | — |
 
-> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the 5 remaining non-upstreamed engine optimizations are cleanly rebased onto upstream `main` (`7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
+> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the fork's non-upstreamed engine optimizations are cleanly rebased onto upstream `main` (`7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
 
 ---
 
@@ -52,8 +52,16 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
    - Reuses already-prefetched PLE rows inside `PleTable::gather_batch` when the chosen verify window is shorter than the prefetched set.
 4. **Serve-loop DFlash2 PLE prefetch fix & anchor overlap (`engine/src/program/generate.cpp`)**
    - Matches `choose_window()` (`o.draft_conf` cumulative product instead of `req_spec_min_p`) and overlaps anchor-token PLE NVMe prefetch with the 1.8 ms DFlash2 GPU pass (cutting PLE stage time `1.95 → 0.47 ms/window`).
-5. **DFlash2 draft-head trim (`engine/src/core/dflash2.cpp`)**
+5. **DFlash2 draft-head trim (`engine/src/core/dflash2.cpp`, `engine/include/strata/core/dflash2_draft_limit.hpp`)**
    - Opt-in `STRATA_DF2_MAX_DRAFTS` trims unused draft rows from the head/topk/selector pass for non-tree runs when set below `spec - 1` (for example, `STRATA_DF2_MAX_DRAFTS=5` with `--spec 8`).
+6. **Hybrid CPU worker opt-in (`engine/src/kernels/cpu/pool.cpp`, `engine/include/strata/kernels/cpu/pool_plan.hpp`)**
+   - Opt-in `STRATA_POOL_HYBRID_WORKERS=1` (with `STRATA_POOL_STATIC=0` and `STRATA_POOL_DEP` on) counts every non-LP E-core on hybrid CPUs with more E- than P-cores (for example, `6P+8E`: `9 → 13` workers). Unmeasured as a default and never written by the 8 GB setup profile (`--pool-workers` and `--pool-cores` always take precedence).
+7. **Mapped DFlash2 deferred-rows ring (`engine/src/core/dflash2.cpp`)**
+   - Opt-in `STRATA_DF2_MAPPED_RING=1` maps the DFlash2 deferred-rows ring in pinned host memory and replays it in contiguous batched runs in `catch_up()`, falling back to the default 8-row replay if mapping fails.
+8. **Per-token PLE `madvise` opt-in (`engine/src/kernels/ngram.cpp`)**
+   - Opt-in `STRATA_PLE_TOKEN_MADVISE=1` issues POSIX `madvise(..., MADV_WILLNEED)` for a single token's 16 PLE rows in `prefetch_rows`/`issue`/`gather` (mmap/ram tables). Unmeasured and off by default.
+9. **Qwen3.6 `k8v4` KV streaming & sampled MTP (`engine/src/qwen35/q36_engine.cu`)**
+   - Adds Qwen3.6 host pin-budget accounting, multi-slot GDN accounting, `--kv k8v4` KV format, and `--kv-resident` streaming on `main`, plus opt-in `STRATA_Q36_MTP_SAMPLED=1` for exact host-verified MTP drafts on sampled (`temperature > 0`) and penalized requests (solo `--mtp` and `--batch-mtp`; see [docs/QWEN36.md](QWEN36.md)).
 
 ---
 
@@ -111,9 +119,9 @@ The preset builds the `q4_lite` `sm_89` CUDA `strata` target with `STRATA_BUILD_
   CUDA release, or a library whose note cannot be read, gets no allowance from it. The note is read for each SASS image.
   If one object name holds several images (two archive members with the same name, or the images of one linked
   program), every image with code there must name the same single ptxas release. One image with no note (CUDA 12.x
-  writes none) or with two releases takes the allowance away from all of them. A new spill, or one of the 14 with more
+  writes none) or with two releases takes the allowance away from all of them. A new spill, or one of the 15 with more
   bytes, still fails.
-- The 14 were measured only with this preset, on the `q4_lite` geometry. Other presets and geometries (`flash_next` among
+- The 15 were measured only with this preset, on the `q4_lite` geometry. Other presets and geometries (`flash_next` among
   them) build other kernel instances and may show more `sm_89` violations with the same CUDA. Those are real findings:
   fix them or measure them on their own. Do not loosen the guard to hide them.
 - `check_cuda_spills_unit`: the checker's own tests.
@@ -194,5 +202,5 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
 - The source version stays `0.1.75.2`, the version of upstream `7f7dda380` and of the `v0.2.28` Control packages. No `0.1.75.2` hardware numbers from the rebased `main` are published yet: the table above is from the `0.1.75.0` binary. They come from running `python tools/exp_runner.py --mode gate-256k` on the 8 GB `sm_89` machine.
-- `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 15 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 4 in `libstrata_qwen35.a` (`k_attn_prep_k8v4` came with #30; all 15 were measured on `main` `90d8b1760` and `34ffbf956`, the other 14 also on `main` `73dd2dc95`). Each still needs a fix or a measured allowance. On `main` the test passes the FP4 stub library to the check, which then exits as skipped and hides them. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
+- `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 15 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 4 in `libstrata_qwen35.a` (`k_attn_prep_k8v4` came with #30; all 15 were measured on `main` `90d8b1760` and `34ffbf956`, the other 14 also on `main` `73dd2dc95`). Each still needs a fix or a measured allowance. On builds without `sm_120`/`sm_121`, `engine/cmake/backends/cuda.cmake` skips targets marked `STRATA_NO_SASS`, so the host-only FP4 stub library is excluded from `cuda_spill_guard` and cannot turn the check into a skip. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
 - The Tier 2 runner reads engine processes through Linux `/proc` and samples NVIDIA cards with `nvidia-smi`. On other systems the engine RSS is not observed, so the gate fails rather than passing without it.

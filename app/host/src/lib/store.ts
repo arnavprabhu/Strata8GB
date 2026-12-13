@@ -26,7 +26,7 @@ import { lifecyclePolicy } from './lifecycle';
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
-import { applyNativeEvent, nativeState } from './native';
+import { applyNativeEvent, applyNativeMetricsEvent, nativeState, setNativeSseConnected } from './native';
 import { pictureStatus } from './pictures';
 import { noModelNotice } from './no-model';
 import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandoverTitle } from './task-handover';
@@ -1365,6 +1365,9 @@ function applyEvent(e: StreamEvent) {
     case 'native':
       applyNativeEvent(data);
       break;
+    case 'native-metrics':
+      applyNativeMetricsEvent(data);
+      break;
     case 'image-models':
       if (Array.isArray(data.variants)) set({ imageModels: data as unknown as ImageModelLibrary });
       break;
@@ -1491,6 +1494,7 @@ export async function bootstrap() {
     closeEvents?.();
     let reconnect = false;
     closeEvents = onEvent(applyEvent, (status) => {
+      setNativeSseConnected(status === 'live');
       if (status === 'offline') reconnect = true;
       if (status === 'live' && reconnect) {
         reconnect = false;

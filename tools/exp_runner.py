@@ -53,43 +53,20 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 ROOT = Path(__file__).resolve().parent.parent
+TERMINAL_DIR = ROOT / "terminal"
+if str(TERMINAL_DIR) not in sys.path:
+    sys.path.insert(0, str(TERMINAL_DIR))
+from strata_control import fork_profile  # noqa: E402
+
 SERVER_SCRIPT = ROOT / "terminal" / "serve" / "server.py"
 MIB = 1024.0 * 1024.0
 GIB = MIB * 1024.0
 
-# Documented iq4-256k launch profile (docs/QWEN4_8GB.md, "Production Launch Settings")
+# Documented iq4-256k launch profile (shared with terminal/strata_control/fork_profile.py and docs/QWEN4_8GB.md)
 DEFAULT_POOL_CORES = "2,4,6,8,10,12,13,14,15,16,17,18,19"
 
-IQ4_256K_FLAGS: tuple[str, ...] = (
-    "--expert-cache", "auto",
-    "--vram-reserve-mib", "64",
-    "--kv", "int8",
-    "--max-context", "262144",
-    "--kv-resident", "16384",
-    "--prefill", "8192",
-    "--pool-cores", DEFAULT_POOL_CORES,
-    "--pcie-frac", "0.0",
-    "--ple-inflight", "512",
-    "--ple-row-cache", "4194304",
-    "--draft", "dflash2",
-    "--draft-tap", "block-input",
-    "--spec", "6",
-    "--draft-conf", "0.25",
-)
-
-IQ4_256K_ENV: dict[str, str] = {
-    "STRATA_ADAPT_FETCH": "0",
-    "STRATA_L3_PF": "1",
-    "STRATA_POOL_STATIC": "0",
-    "STRATA_L3_PF_TOP": "8",
-    "STRATA_DF2_GEMM_TC": "1",
-    "STRATA_DF2_MAX_DRAFTS": "5",
-    "STRATA_L2_PF": "1",
-    "STRATA_L2_PF_MIB": "24",
-    "STRATA_PREFILL_CPU_SHARE": "auto",
-    "STRATA_PREFILL_CPU_SHARE_MAX": "16384",
-    "STRATA_PREFILL_CPU_SHARE_NT": "256",
-}
+IQ4_256K_FLAGS: tuple[str, ...] = fork_profile.iq4_256k_flags(pool_cores=DEFAULT_POOL_CORES)
+IQ4_256K_ENV: dict[str, str] = dict(fork_profile.QWEN4_8GB_ENV)
 
 # flags of the other drafter (the MTP sidecar), taken out when the profile runs DFlash2 alone
 MTP_FLAGS = ("--mtp", "--spec-min-p")

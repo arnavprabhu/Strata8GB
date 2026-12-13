@@ -139,7 +139,16 @@ inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64
     return pool_workers >= 8;
 }
 
-/// What the CPU expert pool does with STRATA_L3_PF and STRATA_POOL_STATIC (generate.cpp reads both and follows this).
+/// Whether CPU expert pool static row slices should be enabled given `STRATA_POOL_STATIC` and whether L3 prefetch
+/// is actually active (post-validation). Returns false for `"0"` (or unparseable 0), true for non-zero integers,
+/// and `pf_active` when `static_env` is unset or empty.
+inline bool l3_pf_static_slices(const char* static_env, bool pf_active) noexcept {
+    if (static_env != nullptr && static_env[0] != '\0') return std::atoi(static_env) != 0;
+    return pf_active;
+}
+
+/// What the CPU expert pool would do with STRATA_L3_PF and STRATA_POOL_STATIC before the prefetch's own checks (the RAM
+/// copy, AVX2, one GPU, BF16 routers).  generate.cpp decides static slices after those checks, with l3_pf_static_slices.
 /// `st_env`: STRATA_POOL_STATIC as read.  Set (non-empty), its std::atoi value decides: non-zero turns static row slices
 /// on, 0 (an unparseable value too, as before) turns them off; unset or empty: static slices with L3 prefetch, as always,
 /// on every CPU (hybrid ones included).  `pool_native`: the pool runs native packs (not --no-pool);
@@ -154,8 +163,7 @@ struct L3PfStaticPlan {
 
 inline L3PfStaticPlan l3_pf_static_plan(const char* st_env, bool want_pf, bool pool_native, bool prefetch_ready) noexcept {
     L3PfStaticPlan p;
-    const bool st_set = st_env != nullptr && st_env[0] != '\0';
-    p.want_static = st_set ? std::atoi(st_env) != 0 : want_pf;
+    p.want_static = l3_pf_static_slices(st_env, want_pf);
     p.static_on = p.want_static && pool_native && prefetch_ready;
     p.prefetch = want_pf && pool_native && prefetch_ready;
     p.decoupled = p.prefetch && !p.static_on;

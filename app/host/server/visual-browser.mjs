@@ -11,11 +11,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
-import { isIP, isIPv4 } from 'node:net';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
+import { connect as netConnect, isIP, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
-import { extname, join, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
@@ -135,7 +135,10 @@ function parseIpv6Groups(ip) {
 function classifyIpv4Octets([a, b, c, d]) {
   const isMetadata = (a === 169 && b === 254) || (a === 100 && b === 100 && c === 100 && d === 200);
   const isLoopback = a === 127 || a === 0;
-  return { isMetadata, isLoopback };
+  const isRfc1918 = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  const isCgnat = a === 100 && b >= 64 && b <= 127;
+  const isReservedOrMulticast = (a === 192 && b === 0 && c === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+  return { isMetadata, isLoopback, isPrivate: isRfc1918 || isCgnat || isReservedOrMulticast };
 }
 
 function classifyIpAddress(rawIp) {
@@ -143,50 +146,101 @@ function classifyIpAddress(rawIp) {
   const v4 = parseIpv4Octets(ip);
   if (v4) return classifyIpv4Octets(v4);
   const v6 = parseIpv6Groups(ip);
-  if (!v6) return { isMetadata: false, isLoopback: false };
+  if (!v6) return { isMetadata: false, isLoopback: false, isPrivate: false };
   const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0xffff;
-  if (isV4Mapped) {
+  const isNat64WellKnown = v6[0] === 0x0064 && v6[1] === 0xff9b && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0;
+  if (isV4Mapped || isNat64WellKnown) {
     return classifyIpv4Octets([(v6[6] >> 8) & 0xff, v6[6] & 0xff, (v6[7] >> 8) & 0xff, v6[7] & 0xff]);
   }
   const isUnspecified = v6.every(g => g === 0);
   const isLoopbackV6 = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
   const isLinkLocal = (v6[0] & 0xffc0) === 0xfe80;
   const isAwsImdsV6 = v6[0] === 0xfd00 && v6[1] === 0x0ec2 && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 0x0254;
+  const isUniqueLocal = (v6[0] & 0xfe00) === 0xfc00;
+  const isSiteLocal = (v6[0] & 0xffc0) === 0xfec0;
+  const isMulticastV6 = (v6[0] & 0xff00) === 0xff00;
   return {
     isMetadata: isLinkLocal || isAwsImdsV6,
     isLoopback: isUnspecified || isLoopbackV6,
+    isPrivate: isUniqueLocal || isSiteLocal || isMulticastV6,
   };
 }
 
-function assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts = [] }) {
+function assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts = [], loopbackPolicy = 'all-non-forbidden' }) {
   const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
   if (forbiddenPorts.some(p => Number(p) === port)) {
     throw new Error('Access to internal Strata engine or bridge ports is blocked.');
   }
-  if (hostPort && port === Number(hostPort) && !parsed.pathname.startsWith('/api/visual-browser/stage/')) {
+  const isStageRoute = Boolean(hostPort && port === Number(hostPort) && parsed.pathname.startsWith('/api/visual-browser/stage/'));
+  if (loopbackPolicy === 'none') {
+    throw new Error('Access to loopback addresses from public pages is blocked.');
+  }
+  if (loopbackPolicy === 'stage-only' && !isStageRoute) {
+    throw new Error('Access to loopback addresses from staged previews is blocked.');
+  }
+  if (hostPort && port === Number(hostPort) && !isStageRoute) {
     throw new Error('Access to Strata internal API routes from the visual browser is blocked.');
   }
 }
 
-function assertIpAllowed(ip, parsed, { hostPort, forbiddenPorts = [] }) {
-  const { isMetadata, isLoopback } = classifyIpAddress(ip);
+function assertIpAllowed(ip, parsed, { hostPort, forbiddenPorts = [], loopbackPolicy = 'all-non-forbidden' }) {
+  const { isMetadata, isLoopback, isPrivate } = classifyIpAddress(ip);
   if (isMetadata) {
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
+  if (isPrivate) {
+    throw new Error('Access to private or reserved network addresses is blocked.');
+  }
   if (isLoopback) {
-    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts });
+    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts, loopbackPolicy });
   }
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+function createAbortError(message = 'Browser session closed.') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleepAbortable(ms, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectPromise(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolvePromise();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function combineAbortSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 /** Minimal RFC-6455 loopback WebSocket fallback in case `globalThis.WebSocket` is absent on older Node builds. */
-function connectWebSocket(wsUrl) {
+function connectWebSocket(wsUrl, signal) {
+  if (signal?.aborted) return Promise.reject(createAbortError());
   if (typeof globalThis.WebSocket === 'function') {
     return new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
       const ws = new globalThis.WebSocket(wsUrl);
-      const onOpen = () => {
+      const cleanup = () => {
+        ws.removeEventListener('open', onOpen);
         ws.removeEventListener('error', onErr);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onOpen = () => {
+        if (settled) { try { ws.close(); } catch {} return; }
+        settled = true;
+        cleanup();
         resolvePromise({
           send: text => ws.send(text),
           onMessage: fn => ws.addEventListener('message', e => fn(typeof e.data === 'string' ? e.data : Buffer.from(e.data).toString('utf8'))),
@@ -194,12 +248,26 @@ function connectWebSocket(wsUrl) {
           close: () => { try { ws.close(); } catch {} },
         });
       };
-      const onErr = err => rejectPromise(err?.error ?? new Error(`WebSocket connection failed: ${wsUrl}`));
+      const onErr = err => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err?.error ?? new Error(`WebSocket connection failed: ${wsUrl}`));
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { ws.close(); } catch {}
+        rejectPromise(createAbortError());
+      };
       ws.addEventListener('open', onOpen, { once: true });
       ws.addEventListener('error', onErr, { once: true });
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
   return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
     const parsed = new URL(wsUrl);
     const key = randomBytes(16).toString('base64');
     const req = httpRequest({
@@ -213,8 +281,25 @@ function connectWebSocket(wsUrl) {
         'Sec-WebSocket-Key': key,
       },
     });
-    req.on('error', rejectPromise);
+    const onError = err => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      rejectPromise(err);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      req.off('error', onError);
+      try { req.destroy(); } catch {}
+      rejectPromise(createAbortError());
+    };
+    req.on('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
     req.on('upgrade', (_res, socket) => {
+      if (settled) { try { socket.destroy(); } catch {} return; }
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
       const listeners = [];
       const closeListeners = [];
       let buf = Buffer.alloc(0);
@@ -295,8 +380,8 @@ function connectWebSocket(wsUrl) {
   });
 }
 
-/** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, or files outside the chat workspace. */
-export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null } = {}) {
+/** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, private networks, or files outside the chat workspace. */
+export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null, loopbackPolicy = 'all-non-forbidden' } = {}) {
   const input = String(rawUrl ?? '').trim();
   if (!input) throw new Error('Provide a URL or HTML file path to open.');
 
@@ -307,7 +392,7 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
       const real = realpathSync(full);
       const inside = real === root || real.startsWith(root + sep);
       if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
-      return { url: pathToFileURL(real).href, displayUrl: input, localFile: real };
+      return { url: pathToFileURL(real).href, displayUrl: input, localFile: real, isLoopback: false };
     }
   }
 
@@ -326,7 +411,7 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
     if (targetPath !== root && !targetPath.startsWith(root + sep)) {
       throw new Error('Browser file:// access outside the chat workspace folder is blocked.');
     }
-    return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath };
+    return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath, isLoopback: false };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -338,23 +423,27 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
     throw new Error('Access to cloud metadata addresses is blocked.');
   }
 
+  let isLoopbackTarget = false;
   if (isIP(host) !== 0) {
-    assertIpAllowed(host, parsed, { hostPort, forbiddenPorts });
+    assertIpAllowed(host, parsed, { hostPort, forbiddenPorts, loopbackPolicy });
+    isLoopbackTarget = classifyIpAddress(host).isLoopback;
   } else if (host === 'localhost' || host.endsWith('.localhost')) {
-    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts });
+    assertLoopbackPortAllowed(parsed, { hostPort, forbiddenPorts, loopbackPolicy });
+    isLoopbackTarget = true;
   }
 
-  return { url: parsed.href, displayUrl: parsed.href, localFile: null };
+  return { url: parsed.href, displayUrl: parsed.href, localFile: null, isLoopback: isLoopbackTarget };
 }
 
-/** Validate a target URL and resolve non-literal hostnames via DNS to block loopback/metadata aliases and DNS rebinding. */
+/** Validate a target URL and resolve non-literal hostnames via DNS to block loopback/metadata/private aliases and DNS rebinding. */
 export async function validateBrowserTargetWithDns(rawUrl, {
   hostPort,
   forbiddenPorts = [],
   workspacePath = null,
+  loopbackPolicy = 'all-non-forbidden',
   lookup = dnsLookup,
 } = {}) {
-  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath });
+  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath, loopbackPolicy });
   if (checked.localFile) return checked;
   const parsed = new URL(checked.url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return checked;
@@ -369,11 +458,278 @@ export async function validateBrowserTargetWithDns(rawUrl, {
     throw new Error(`Could not resolve browser host "${host}".`);
   }
   const list = Array.isArray(addresses) ? addresses : [addresses];
+  let resolvedAny = false;
+  let resolvedLoopback = false;
   for (const entry of list) {
     const addr = typeof entry === 'string' ? entry : entry?.address;
-    if (addr) assertIpAllowed(addr, parsed, { hostPort, forbiddenPorts });
+    if (!addr) continue;
+    resolvedAny = true;
+    assertIpAllowed(addr, parsed, { hostPort, forbiddenPorts, loopbackPolicy });
+    if (classifyIpAddress(addr).isLoopback) resolvedLoopback = true;
   }
-  return checked;
+  if (!resolvedAny) {
+    throw new Error(`Could not resolve browser host "${host}".`);
+  }
+  return { ...checked, isLoopback: checked.isLoopback || resolvedLoopback };
+}
+
+function parseConnectAuthority(rawAuthority) {
+  const target = String(rawAuthority ?? '').trim();
+  const v6Match = /^\[([^\]]+)\]:(\d+)$/.exec(target);
+  let rawHost;
+  let portStr;
+  if (v6Match) {
+    rawHost = v6Match[1];
+    portStr = v6Match[2];
+  } else {
+    const lastColon = target.lastIndexOf(':');
+    if (lastColon <= 0) return null;
+    rawHost = target.slice(0, lastColon);
+    portStr = target.slice(lastColon + 1);
+  }
+  const port = Number(portStr);
+  const host = normalizeHostname(rawHost);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+function connectPinnedSocket(ips, port, timeoutMs = 8_000) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let idx = 0;
+    let lastErr = new Error('Could not connect to upstream host.');
+    const tryNext = () => {
+      if (idx >= ips.length) {
+        rejectPromise(lastErr);
+        return;
+      }
+      const pinnedIp = ips[idx++];
+      const sock = netConnect({ host: pinnedIp, port });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        lastErr = new Error(`Upstream connection timed out (${pinnedIp}:${port}).`);
+        sock.destroy();
+        tryNext();
+      }, timeoutMs);
+      sock.once('connect', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise(sock);
+      });
+      sock.once('error', err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        lastErr = err;
+        sock.destroy();
+        tryNext();
+      });
+    };
+    tryNext();
+  });
+}
+
+/**
+ * Per-session local HTTP/CONNECT forward proxy bound to 127.0.0.1 that resolves DNS once,
+ * validates every returned A/AAAA record with `assertIpAllowed`, and connects upstream
+ * directly to the pinned IP address so Chromium cannot bypass validation via DNS rebinding.
+ */
+async function createPinnedProxyServer({
+  getPolicy,
+  lookup = dnsLookup,
+  onBlocked = () => {},
+  connectTimeoutMs = 8_000,
+}) {
+  const activeSockets = new Set();
+
+  async function resolveAndValidate(rawHost, parsedUrl) {
+    const policy = getPolicy();
+    const host = normalizeHostname(rawHost);
+    if (!host) throw new Error('Invalid proxy target host.');
+    if (BLOCKED_HOSTS.has(host)) {
+      throw new Error('Access to cloud metadata addresses is blocked.');
+    }
+    if (isIP(host) !== 0) {
+      assertIpAllowed(host, parsedUrl, policy);
+      return [host];
+    }
+    if (host === 'localhost' || host.endsWith('.localhost')) {
+      assertLoopbackPortAllowed(parsedUrl, policy);
+      let addresses = [];
+      try {
+        const res = await lookup(host, { all: true, verbatim: true });
+        addresses = (Array.isArray(res) ? res : [res])
+          .map(entry => (typeof entry === 'string' ? entry : entry?.address))
+          .filter(Boolean);
+      } catch {
+        addresses = ['127.0.0.1'];
+      }
+      if (!addresses.length) addresses = ['127.0.0.1'];
+      for (const addr of addresses) assertIpAllowed(addr, parsedUrl, policy);
+      return addresses;
+    }
+    let addresses;
+    try {
+      addresses = await lookup(host, { all: true, verbatim: true });
+    } catch {
+      throw new Error(`Could not resolve browser host "${host}".`);
+    }
+    const ips = (Array.isArray(addresses) ? addresses : [addresses])
+      .map(entry => (typeof entry === 'string' ? entry : entry?.address))
+      .filter(Boolean);
+    if (!ips.length) {
+      throw new Error(`Could not resolve browser host "${host}".`);
+    }
+    for (const addr of ips) {
+      assertIpAllowed(addr, parsedUrl, policy);
+    }
+    return ips;
+  }
+
+  const server = createHttpServer((clientReq, clientRes) => {
+    void (async () => {
+      let parsed;
+      try {
+        parsed = new URL(clientReq.url ?? '');
+      } catch {
+        clientRes.writeHead(400, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end('Bad proxy request');
+        return;
+      }
+      if (parsed.protocol !== 'http:') {
+        clientRes.writeHead(403, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end('Unsupported proxy protocol');
+        return;
+      }
+      const port = Number(parsed.port || 80);
+      let pinnedIps;
+      try {
+        pinnedIps = await resolveAndValidate(parsed.hostname, parsed);
+      } catch (err) {
+        onBlocked(parsed.href, err?.message || 'Navigation to blocked address was denied.');
+        clientRes.writeHead(403, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end(err?.message || 'Blocked by visual browser proxy');
+        return;
+      }
+
+      let upstreamSocket;
+      try {
+        upstreamSocket = await connectPinnedSocket(pinnedIps, port, connectTimeoutMs);
+      } catch (err) {
+        clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
+        clientRes.end(err?.message || 'Upstream connection failed');
+        return;
+      }
+      activeSockets.add(upstreamSocket);
+      upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+
+      const headers = {};
+      for (const [k, v] of Object.entries(clientReq.headers)) {
+        const lower = k.toLowerCase();
+        if (lower === 'proxy-connection' || lower === 'proxy-authorization' || lower === 'proxy-authenticate') continue;
+        headers[k] = v;
+      }
+      headers.host = parsed.host;
+
+      const upstreamReq = httpRequest({
+        method: clientReq.method,
+        path: `${parsed.pathname}${parsed.search}`,
+        headers,
+        createConnection: () => upstreamSocket,
+      }, upstreamRes => {
+        clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+        upstreamRes.pipe(clientRes);
+      });
+
+      upstreamReq.on('error', () => {
+        if (!clientRes.headersSent) {
+          clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
+        }
+        clientRes.end();
+      });
+      clientReq.on('aborted', () => upstreamReq.destroy());
+      clientReq.pipe(upstreamReq);
+    })();
+  });
+
+  server.on('connection', sock => {
+    activeSockets.add(sock);
+    sock.once('close', () => activeSockets.delete(sock));
+  });
+
+  server.on('connect', (clientReq, clientSocket, head) => {
+    activeSockets.add(clientSocket);
+    clientSocket.once('close', () => activeSockets.delete(clientSocket));
+
+    void (async () => {
+      const authority = parseConnectAuthority(clientReq.url);
+      if (!authority) {
+        clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      const hostFormatted = authority.host.includes(':') ? `[${authority.host}]` : authority.host;
+      const syntheticUrl = new URL(`https://${hostFormatted}:${authority.port}/`);
+      let pinnedIps;
+      try {
+        pinnedIps = await resolveAndValidate(authority.host, syntheticUrl);
+      } catch (err) {
+        onBlocked(syntheticUrl.href, err?.message || 'Navigation to blocked address was denied.');
+        clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
+
+      let upstreamSocket;
+      try {
+        upstreamSocket = await connectPinnedSocket(pinnedIps, authority.port, connectTimeoutMs);
+      } catch {
+        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      activeSockets.add(upstreamSocket);
+      upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+
+      if (clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) upstreamSocket.write(head);
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+
+      const teardown = () => {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        if (!clientSocket.destroyed) clientSocket.destroy();
+      };
+      upstreamSocket.once('error', teardown);
+      clientSocket.once('error', teardown);
+    })();
+  });
+
+  await new Promise((resolvePromise, rejectPromise) => {
+    server.once('error', rejectPromise);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', rejectPromise);
+      resolvePromise();
+    });
+  });
+
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    port,
+    close() {
+      for (const sock of activeSockets) {
+        try { sock.destroy(); } catch {}
+      }
+      activeSockets.clear();
+      return new Promise(resolvePromise => {
+        try { server.close(() => resolvePromise()); } catch { resolvePromise(); }
+      });
+    },
+  };
 }
 
 class CdpConnection {
@@ -459,13 +815,133 @@ function keySpec(key) {
   return map[key] ?? { key: String(key), code: String(key), windowsVirtualKeyCode: String(key).toUpperCase().charCodeAt(0) || 0 };
 }
 
+function isWithinRoot(candidate, root) {
+  const c = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const r = process.platform === 'win32' ? root.toLowerCase() : root;
+  const prefix = r.endsWith(sep) ? r : r + sep;
+  return c === r || c.startsWith(prefix);
+}
+
+function normalizeBlockedPath(p) {
+  const s = String(p ?? '').replace(/\\/g, '/').toLowerCase();
+  if (s === '/') return '/';
+  return s.replace(/\/+$/, '');
+}
+
+function findBlockedFolderMatch(absPath, blockedFolders = []) {
+  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return null;
+  const norm = normalizeBlockedPath(absPath);
+  for (const entry of blockedFolders) {
+    const rawForms = Array.isArray(entry?.forms)
+      ? entry.forms
+      : typeof entry === 'string'
+        ? [entry]
+        : entry?.path
+          ? [entry.path]
+          : [];
+    const forms = new Set(rawForms);
+    const canonicalSource = typeof entry === 'string' ? entry : (entry?.path || entry?.shown || null);
+    if (canonicalSource) {
+      try { forms.add(realpathSync(canonicalSource)); } catch { /* folder may not exist yet */ }
+    }
+    for (const f of forms) {
+      const b = normalizeBlockedPath(f);
+      if (b && (b === '/' || norm === b || norm.startsWith(b + '/'))) {
+        return typeof entry === 'string' ? entry : (entry?.shown || entry?.path || f);
+      }
+    }
+  }
+  return null;
+}
+
+export function validateWorkspaceHtmlWriteTarget({ workspacePath, filePath, blockedFolders = [] }) {
+  const rawPath = String(filePath ?? '').trim();
+  if (!rawPath || rawPath.includes('\0') || /[\\/]$/.test(rawPath)) {
+    throw new Error('Invalid HTML file path.');
+  }
+  const root = realpathSync(workspacePath);
+  const full = resolve(root, rawPath);
+  if (full === root || !isWithinRoot(full, root)) {
+    throw new Error('HTML file path must stay inside the workspace.');
+  }
+  const base = basename(full);
+  if (!base || base === '.' || base === '..' || !/\.html?$/i.test(extname(base))) {
+    throw new Error('Only .html and .htm files can be written by browser_update_html.');
+  }
+  const parent = dirname(full);
+  let realParent;
+  try {
+    realParent = realpathSync(parent);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`Parent directory does not exist for HTML file: ${rawPath}`);
+    }
+    throw err;
+  }
+  if (!statSync(realParent).isDirectory()) {
+    throw new Error(`Parent path is not a directory: ${rawPath}`);
+  }
+  if (!isWithinRoot(realParent, root)) {
+    throw new Error('HTML file parent directory resolves outside the workspace.');
+  }
+  const target = join(realParent, base);
+  if (target === root || !isWithinRoot(target, root)) {
+    throw new Error('HTML file target resolves outside the workspace.');
+  }
+  const blocked = findBlockedFolderMatch(target, blockedFolders) || findBlockedFolderMatch(full, blockedFolders);
+  if (blocked) {
+    throw new Error(`Refusing to write inside blocked folder: ${blocked}`);
+  }
+  let st = null;
+  try {
+    st = lstatSync(target);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write to symbolic link: ${rawPath}`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Refusing to write to non-regular file: ${rawPath}`);
+    }
+  }
+  return { root, realParent, target, relative: rawPath };
+}
+
+export function writeWorkspaceHtmlFile({ workspacePath, filePath, content, blockedFolders = [] }) {
+  const { target, relative } = validateWorkspaceHtmlWriteTarget({ workspacePath, filePath, blockedFolders });
+  const noFollowFlag = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | noFollowFlag;
+  let fd;
+  try {
+    fd = openSync(target, flags, 0o666);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+      throw new Error(`Refusing to follow symbolic link when writing: ${relative}`);
+    }
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(`Refusing to write to non-regular file: ${relative}`);
+    }
+    writeFileSync(fd, content, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  return { target, relative };
+}
+
 export function createVisualBrowserManager({
   hostPort = () => 8787,
   forbiddenPorts = () => [],
+  blockedFolders = () => [],
   publish = () => {},
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
   lookupImpl = dnsLookup,
+  proxyConnectTimeoutMs = 8_000,
   animationDelayMs = 560,
   maxSessions = MAX_SESSIONS,
   screencastIdleMs = SCREENCAST_IDLE_MS,
@@ -478,6 +954,10 @@ export function createVisualBrowserManager({
   const sessions = new Map();
   /** @type {Map<string, { sessionId: string, html: string, title: string }>} */
   const stagePages = new Map();
+  /** @type {Map<string, Promise<void>>} */
+  const closingBySession = new Map();
+  /** @type {Set<Promise<void>>} */
+  const inFlightCloses = new Set();
 
   function publicView(sess, includeFrame = true) {
     return {
@@ -506,35 +986,96 @@ export function createVisualBrowserManager({
 
   function touchIdle(sess) {
     if (sess.idleTimer) clearTimeout(sess.idleTimer);
+    sess.idleTimer = null;
+    if (sess.closed) return;
     sess.idleTimer = setTimeout(() => { void closeSession(sess.sessionId); }, IDLE_TTL_MS);
     sess.idleTimer.unref?.();
   }
 
   function armScreencastIdle(sess) {
     if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    sess.screencastTimer = null;
+    if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed) return;
     if (!(screencastIdleMs > 0)) return;
     sess.screencastTimer = setTimeout(() => {
       sess.screencastTimer = null;
-      if (!sess.active || !sess.cdp || sess.cdp.closed || !sess.screencastActive) return;
+      if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed || !sess.screencastActive) return;
       sess.screencastActive = false;
       sess.cdp.send('Page.stopScreencast', {}, 2000).catch(() => {});
     }, screencastIdleMs);
     sess.screencastTimer.unref?.();
   }
 
-  async function ensureScreencast(sess) {
-    if (!sess.cdp || sess.cdp.closed) return;
+  async function ensureScreencast(sess, signal = null) {
+    if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed || signal?.aborted) return;
     if (!sess.screencastActive) {
       sess.screencastActive = true;
-      await sess.cdp.send('Page.startScreencast', {
+      const startPromise = sess.cdp.send('Page.startScreencast', {
         format: 'jpeg',
         quality: 74,
         maxWidth: 1280,
         maxHeight: 900,
         everyNthFrame: 1,
       }, 4000).catch(() => { sess.screencastActive = false; });
+      if (signal) {
+        await new Promise(resolvePromise => {
+          if (signal.aborted || sess.closed) { resolvePromise(); return; }
+          const onAbort = () => resolvePromise();
+          signal.addEventListener('abort', onAbort, { once: true });
+          startPromise.finally(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolvePromise();
+          });
+        });
+      } else {
+        await startPromise;
+      }
+    }
+    if (sess.closed || !sess.active || !sess.cdp || sess.cdp.closed || signal?.aborted) {
+      sess.screencastActive = false;
+      return;
     }
     armScreencastIdle(sess);
+  }
+
+  async function teardownSessionResources(sess) {
+    if (sess.screencastTimer) {
+      clearTimeout(sess.screencastTimer);
+      sess.screencastTimer = null;
+    }
+    sess.screencastActive = false;
+    const cdp = sess.cdp;
+    const proxyServer = sess.proxyServer;
+    const proc = sess.proc;
+    const profileDir = sess.profileDir;
+    sess.cdp = null;
+    sess.proxyServer = null;
+    sess.proc = null;
+    sess.profileDir = null;
+
+    if (cdp && !cdp.closed) {
+      try { await cdp.call('Browser.close', {}, 400); } catch {}
+    }
+    try { cdp?.close(); } catch {}
+    if (proxyServer) {
+      try { await proxyServer.close(); } catch {}
+    }
+    if (proc) {
+      const pid = proc.pid;
+      try { proc.kill(); } catch {}
+      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && proc.exitCode === null) {
+        let alive = false;
+        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+        if (alive) {
+          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
+        }
+      }
+    }
+    if (profileDir) {
+      try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
+      setTimeout(() => { try { rmSync(profileDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
+      setTimeout(() => { try { rmSync(profileDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
+    }
   }
 
   function addStep(sess, kind, label, detail = '') {
@@ -542,152 +1083,248 @@ export function createVisualBrowserManager({
     if (sess.steps.length > 24) sess.steps.shift();
   }
 
-  async function spawnCdpSession(sess) {
+  async function spawnCdpSession(sess, signal = null) {
+    const assertNotAborted = () => {
+      if (signal?.aborted || sess.closed) throw createAbortError();
+    };
+
+    assertNotAborted();
+    if (sess.cdp || sess.proxyServer || sess.proc || sess.profileDir) {
+      await teardownSessionResources(sess);
+    }
+    assertNotAborted();
+
     const found = findBrowserImpl();
     if (!found.found || !found.path) {
       throw new Error('No Chrome, Microsoft Edge, or Chromium browser was found on this computer.');
     }
-    const profileDir = mkdtempSync(join(tmpdir(), 'strata-vbrowser-'));
-    sess.profileDir = profileDir;
-    const args = [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${profileDir}`,
-      `--window-size=${sess.viewport.width},${sess.viewport.height}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-sync',
-      '--disable-extensions',
-      '--disable-default-apps',
-      '--disable-popup-blocking',
-      '--mute-audio',
-      '--hide-scrollbars',
-      '--disable-gpu-sandbox',
-      'about:blank',
-    ];
-    const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    sess.proc = proc;
-    sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
-    proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
+    assertNotAborted();
 
-    const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
-      let stderr = '', settled = false;
-      const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(timer); clearInterval(poll); proc.stderr.off('data', onData); fn(value); };
-      const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
-      const onData = chunk => {
-        stderr += chunk.toString('utf8');
-        const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
-        if (m) finish(resolvePromise, m[1].trim());
-      };
-      /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
-       * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
-      const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
-      proc.stderr.on('data', onData);
-      proc.once('error', err => finish(rejectPromise, err));
-      proc.once('exit', code => {
-        if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
-        finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+    try {
+      const proxyServer = await createPinnedProxyServer({
+        getPolicy: () => ({
+          hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
+          forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
+          loopbackPolicy: sess.loopbackPolicy ?? 'all-non-forbidden',
+        }),
+        lookup: lookupImpl,
+        connectTimeoutMs: proxyConnectTimeoutMs,
+        onBlocked: (url, message) => {
+          const navBase = String(sess.url ?? '').split('#')[0];
+          if (!sess.lastBlockedNavigation && url && navBase && (url === navBase || url.startsWith(navBase))) {
+            sess.lastBlockedNavigation = { url, message };
+          }
+        },
       });
-    });
+      sess.proxyServer = proxyServer;
+      assertNotAborted();
 
-    const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
-    let pageWsUrl = null;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      try {
-        const res = await fetch(`${cdpOrigin}/json/list`, { signal: AbortSignal.timeout(2500) });
-        if (res.ok) {
-          const targets = await res.json();
-          const page = Array.isArray(targets) ? targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl) : null;
-          if (page) { pageWsUrl = page.webSocketDebuggerUrl; break; }
+      const profileDir = mkdtempSync(join(tmpdir(), 'strata-vbrowser-'));
+      sess.profileDir = profileDir;
+      assertNotAborted();
+
+      const args = [
+        '--headless=new',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${profileDir}`,
+        `--window-size=${sess.viewport.width},${sess.viewport.height}`,
+        `--proxy-server=http://127.0.0.1:${proxyServer.port}`,
+        '--proxy-bypass-list=<-loopback>',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--disable-extensions',
+        '--disable-default-apps',
+        '--disable-popup-blocking',
+        '--mute-audio',
+        '--hide-scrollbars',
+        '--disable-gpu-sandbox',
+        'about:blank',
+      ];
+      const proc = spawn(found.path, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      sess.proc = proc;
+      sess.browserLog = '';                                  // the end of what the browser printed: said with a navigation that timed out
+      proc.stderr.on('data', chunk => { sess.browserLog = (sess.browserLog + chunk.toString('utf8')).slice(-2000); });
+      assertNotAborted();
+
+      const browserWsUrl = await new Promise((resolvePromise, rejectPromise) => {
+        let stderr = '', settled = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          clearInterval(poll);
+          proc.stderr.off('data', onData);
+          proc.off('error', onError);
+          proc.off('exit', onExit);
+          signal?.removeEventListener('abort', onAbort);
+          fn(value);
+        };
+        const onAbort = () => finish(rejectPromise, createAbortError());
+        if (signal?.aborted || sess.closed) {
+          onAbort();
+          return;
         }
-      } catch { /* wait for target */ }
-      await sleep(120);
-    }
-    if (!pageWsUrl) {
-      const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: AbortSignal.timeout(3000) });
-      const created = await res.json();
-      pageWsUrl = created.webSocketDebuggerUrl;
-    }
+        const timer = setTimeout(() => finish(rejectPromise, new Error(`${found.name} did not open its DevTools port in time.`)), 15_000);
+        const onData = chunk => {
+          stderr += chunk.toString('utf8');
+          const m = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\r\n]+)/i);
+          if (m) finish(resolvePromise, m[1].trim());
+        };
+        const onError = err => finish(rejectPromise, err);
+        const onExit = code => {
+          if (code === 0) return;                          /* a hand-over, not a failure: the port file or the timeout decides */
+          finish(rejectPromise, new Error(`${found.name} exited early (code ${code}).`));
+        };
+        /* A browser with a pending update (Chrome or Edge that was updated while it kept running) hands the start over to a new process and the first one
+         * exits with code 0, so its stderr never says "DevTools listening". The browser always writes DevToolsActivePort into its profile folder: read that too. */
+        const poll = setInterval(() => { const url = readDevToolsPortFile(profileDir); if (url) finish(resolvePromise, url); }, 100);
+        proc.stderr.on('data', onData);
+        proc.once('error', onError);
+        proc.once('exit', onExit);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
 
-    const ws = await connectWebSocket(pageWsUrl);
-    const cdp = new CdpConnection(ws);
-    sess.cdp = cdp;
+      assertNotAborted();
 
-    await cdp.send('Page.enable');
-    await cdp.send('Runtime.enable');
-    await cdp.send('DOM.enable');
-
-    cdp.on('Fetch.requestPaused', params => {
-      const requestId = params?.requestId;
-      if (!requestId) return;
-      const reqUrl = String(params?.request?.url ?? '');
-      void (async () => {
+      const cdpOrigin = new URL(browserWsUrl).origin.replace(/^ws:/i, 'http:');
+      let pageWsUrl = null;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        assertNotAborted();
         try {
-          if (reqUrl && reqUrl !== 'about:blank' && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
-            await validateBrowserTargetWithDns(reqUrl, {
-              hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
-              forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
-              workspacePath: sess.workspacePath ?? null,
-              lookup: lookupImpl,
-            });
+          const res = await fetch(`${cdpOrigin}/json/list`, { signal: combineAbortSignal(signal, 2500) });
+          if (res.ok) {
+            const targets = await res.json();
+            const page = Array.isArray(targets) ? targets.find(t => t.type === 'page' && t.webSocketDebuggerUrl) : null;
+            if (page) { pageWsUrl = page.webSocketDebuggerUrl; break; }
           }
-          if (!cdp.closed) {
-            await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+        } catch {
+          if (signal?.aborted || sess.closed) throw createAbortError();
+          /* wait for target */
+        }
+        await sleepAbortable(120, signal);
+      }
+      assertNotAborted();
+      if (!pageWsUrl) {
+        const res = await fetch(`${cdpOrigin}/json/new?about:blank`, { method: 'PUT', signal: combineAbortSignal(signal, 3000) });
+        if (!res.ok) {
+          throw new Error(`Failed to create browser page target (HTTP ${res.status}).`);
+        }
+        const created = await res.json();
+        pageWsUrl = created?.webSocketDebuggerUrl;
+        if (!pageWsUrl) {
+          throw new Error('Browser did not return a page WebSocket URL.');
+        }
+      }
+
+      assertNotAborted();
+      const ws = await connectWebSocket(pageWsUrl, signal);
+      const cdp = new CdpConnection(ws);
+      sess.cdp = cdp;
+      assertNotAborted();
+
+      const sendStartup = (method, params = {}, timeoutMs = 20_000) => {
+        assertNotAborted();
+        if (!signal) return cdp.send(method, params, timeoutMs);
+        return new Promise((resolvePromise, rejectPromise) => {
+          const onAbort = () => rejectPromise(createAbortError());
+          if (signal.aborted || sess.closed) {
+            onAbort();
+            return;
           }
-        } catch (err) {
-          if (params?.resourceType === 'Document') {
-            sess.lastBlockedNavigation = {
-              url: reqUrl,
-              message: err?.message || 'Navigation to blocked address was denied.',
-            };
+          signal.addEventListener('abort', onAbort, { once: true });
+          cdp.send(method, params, timeoutMs).then(
+            val => { signal.removeEventListener('abort', onAbort); resolvePromise(val); },
+            err => { signal.removeEventListener('abort', onAbort); rejectPromise(err); },
+          );
+        });
+      };
+
+      await sendStartup('Page.enable');
+      await sendStartup('Runtime.enable');
+      await sendStartup('DOM.enable');
+
+      cdp.on('Fetch.requestPaused', params => {
+        const requestId = params?.requestId;
+        if (!requestId || sess.closed || cdp.closed) return;
+        const reqUrl = String(params?.request?.url ?? '');
+        void (async () => {
+          try {
+            if (reqUrl && reqUrl !== 'about:blank' && !reqUrl.startsWith('data:') && !reqUrl.startsWith('blob:')) {
+              await validateBrowserTargetWithDns(reqUrl, {
+                hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
+                forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
+                workspacePath: sess.workspacePath ?? null,
+                loopbackPolicy: sess.loopbackPolicy ?? 'all-non-forbidden',
+                lookup: lookupImpl,
+              });
+            }
+            if (!sess.closed && !cdp.closed) {
+              await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+            }
+          } catch (err) {
+            if (params?.resourceType === 'Document') {
+              sess.lastBlockedNavigation = {
+                url: reqUrl,
+                message: err?.message || 'Navigation to blocked address was denied.',
+              };
+            }
+            if (!sess.closed && !cdp.closed) {
+              await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+            }
           }
-          if (!cdp.closed) {
-            await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+        })();
+      });
+      await sendStartup('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+
+      await sendStartup('Emulation.setDeviceMetricsOverride', {
+        width: sess.viewport.width,
+        height: sess.viewport.height,
+        deviceScaleFactor: 1,
+        mobile: sess.viewport.preset !== 'desktop',
+      });
+
+      cdp.on('Runtime.consoleAPICalled', params => {
+        if (sess.closed || cdp.closed) return;
+        if (params.type === 'error') {
+          const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
+          if (text) {
+            sess.consoleErrors.push(text);
+            if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
           }
         }
-      })();
-    });
-    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
-
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: sess.viewport.width,
-      height: sess.viewport.height,
-      deviceScaleFactor: 1,
-      mobile: sess.viewport.preset !== 'desktop',
-    });
-
-    cdp.on('Runtime.consoleAPICalled', params => {
-      if (params.type === 'error') {
-        const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
-        if (text) {
-          sess.consoleErrors.push(text);
+      });
+      cdp.on('Runtime.exceptionThrown', params => {
+        if (sess.closed || cdp.closed) return;
+        const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
+        if (desc) {
+          sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
           if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
         }
-      }
-    });
-    cdp.on('Runtime.exceptionThrown', params => {
-      const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || '';
-      if (desc) {
-        sess.consoleErrors.push(String(desc).split('\n')[0].slice(0, 220));
-        if (sess.consoleErrors.length > 20) sess.consoleErrors.shift();
-      }
-    });
-    cdp.on('Page.screencastFrame', params => {
-      if (params.sessionId !== undefined) {
-        cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
-      }
-      if (params.data) {
-        const now = Date.now();
-        sess.frame = `data:image/jpeg;base64,${params.data}`;
-        if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
-          sess.lastFrameEmitAt = now;
-          emit(sess, true);
+      });
+      cdp.on('Page.screencastFrame', params => {
+        if (sess.closed || !sess.active || cdp.closed) return;
+        if (params.sessionId !== undefined) {
+          cdp.send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
         }
-      }
-    });
+        if (params.data) {
+          const now = Date.now();
+          sess.frame = `data:image/jpeg;base64,${params.data}`;
+          if (now - (sess.lastFrameEmitAt ?? 0) >= 90) {
+            sess.lastFrameEmitAt = now;
+            emit(sess, true);
+          }
+        }
+      });
 
-    await ensureScreencast(sess);
+      assertNotAborted();
+      await ensureScreencast(sess, signal);
+      assertNotAborted();
+    } catch (err) {
+      await teardownSessionResources(sess);
+      throw err;
+    }
   }
 
   async function ensureSession(sessionId) {
@@ -699,11 +1336,15 @@ export function createVisualBrowserManager({
         if (!oldest) break;
         await closeSession(oldest.sessionId);
       }
+      sess = sessions.get(id);
+    }
+    if (!sess) {
       const stageToken = randomBytes(16).toString('hex');
       sess = {
         sessionId: id,
         stageToken,
         active: true,
+        closed: false,
         status: 'browsing',
         url: 'about:blank',
         displayUrl: '',
@@ -720,23 +1361,50 @@ export function createVisualBrowserManager({
         lastFrameEmitAt: 0,
         cdp: null,
         proc: null,
+        proxyServer: null,
         profileDir: null,
         idleTimer: null,
         screencastTimer: null,
         screencastActive: false,
         starting: null,
+        startAbort: null,
         workspacePath: null,
+        loopbackPolicy: 'all-non-forbidden',
         lastBlockedNavigation: null,
       };
       sessions.set(id, sess);
+    }
+    if (sess.closed) {
+      throw createAbortError('Browser session was closed.');
     }
     sess.active = true;
     touchIdle(sess);
     if (!sess.cdp || sess.cdp.closed) {
       if (!sess.starting) {
-        sess.starting = spawnCdpSession(sess).finally(() => { sess.starting = null; });
+        const startAbort = new AbortController();
+        sess.startAbort = startAbort;
+        const startPromise = spawnCdpSession(sess, startAbort.signal)
+          .catch(err => {
+            if (!sess.cdp || sess.cdp.closed) {
+              if (sess.idleTimer) { clearTimeout(sess.idleTimer); sess.idleTimer = null; }
+              if (sess.screencastTimer) { clearTimeout(sess.screencastTimer); sess.screencastTimer = null; }
+              if (sessions.get(id) === sess) sessions.delete(id);
+              stagePages.delete(sess.stageToken);
+              sess.active = false;
+              sess.closed = true;
+            }
+            throw err;
+          })
+          .finally(() => {
+            if (sess.starting === startPromise) sess.starting = null;
+            if (sess.startAbort === startAbort) sess.startAbort = null;
+          });
+        sess.starting = startPromise;
       }
       await sess.starting;
+      if (sess.closed || sessions.get(id) !== sess || !sess.cdp || sess.cdp.closed) {
+        throw createAbortError('Browser session was closed during startup.');
+      }
     } else {
       await ensureScreencast(sess);
     }
@@ -924,6 +1592,7 @@ export function createVisualBrowserManager({
   async function openStageHtml(sess, { html, title = 'HTML Preview', filePath = null, stepLabel = 'Loaded HTML preview' }) {
     stagePages.set(sess.stageToken, { sessionId: sess.sessionId, html: String(html), title });
     sess.isLocalStage = true;
+    sess.loopbackPolicy = 'stage-only';
     sess.stageHtml = String(html);
     sess.displayUrl = filePath ? String(filePath) : `${title}.html`;
     sess.title = title;
@@ -942,38 +1611,51 @@ export function createVisualBrowserManager({
   }
 
   async function closeSession(sessionId) {
-    const sess = sessions.get(String(sessionId));
-    if (!sess) return;
-    sessions.delete(String(sessionId));
+    const id = String(sessionId);
+    const sess = sessions.get(id);
+    if (!sess) {
+      const pendingClose = closingBySession.get(id);
+      if (pendingClose) await pendingClose;
+      return;
+    }
+
+    sess.closed = true;
+    sessions.delete(id);
     stagePages.delete(sess.stageToken);
-    if (sess.idleTimer) clearTimeout(sess.idleTimer);
-    if (sess.screencastTimer) clearTimeout(sess.screencastTimer);
+    if (sess.idleTimer) {
+      clearTimeout(sess.idleTimer);
+      sess.idleTimer = null;
+    }
+    if (sess.screencastTimer) {
+      clearTimeout(sess.screencastTimer);
+      sess.screencastTimer = null;
+    }
     sess.screencastActive = false;
     sess.active = false;
     sess.status = 'idle';
     sess.highlight = null;
     sess.cursor = { ...sess.cursor, visible: false, clicking: false, label: null };
-    if (sess.cdp && !sess.cdp.closed) {
-      try { await sess.cdp.call('Browser.close', {}, 400); } catch {}
-    }
-    try { sess.cdp?.close(); } catch {}
-    if (sess.proc) {
-      const pid = sess.proc.pid;
-      try { sess.proc.kill(); } catch {}
-      if (process.platform === 'win32' && Number.isInteger(pid) && pid > 0 && sess.proc.exitCode === null) {
-        let alive = false;
-        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
-        if (alive) {
-          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
-        }
+    const starting = sess.starting;
+    try { sess.startAbort?.abort(); } catch {}
+
+    const closePromise = (async () => {
+      if (starting) {
+        await starting.catch(() => {});
       }
-    }
-    if (sess.profileDir) {
-      const userDataDir = sess.profileDir;
-      setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
-      setTimeout(() => { try { rmSync(userDataDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
-    }
-    emit(sess, false);
+      await teardownSessionResources(sess);
+      emit(sess, false);
+    })();
+
+    inFlightCloses.add(closePromise);
+    closingBySession.set(id, closePromise);
+    closePromise.finally(() => {
+      inFlightCloses.delete(closePromise);
+      if (closingBySession.get(id) === closePromise) {
+        closingBySession.delete(id);
+      }
+    });
+
+    await closePromise;
   }
 
   return {
@@ -992,7 +1674,7 @@ export function createVisualBrowserManager({
 
     async close(sessionId) {
       if (sessionId) await closeSession(sessionId);
-      else await Promise.allSettled([...sessions.keys()].map(id => closeSession(id)));
+      else await Promise.allSettled([...[...sessions.keys()].map(id => closeSession(id)), ...inFlightCloses]);
     },
 
     async search(sessionId, { query, maxResults = 8 }, signal) {
@@ -1007,6 +1689,7 @@ export function createVisualBrowserManager({
       const html = renderSearchResultsHtml(q, sources);
       stagePages.set(sess.stageToken, { sessionId: sess.sessionId, html, title: `${q} — Search` });
       sess.isLocalStage = false;
+      sess.loopbackPolicy = 'stage-only';
       sess.stageHtml = null;
       sess.displayUrl = `search://${q}`;
       sess.title = `${q} — Web Search`;
@@ -1054,6 +1737,7 @@ export function createVisualBrowserManager({
       const sess = await ensureSession(sessionId);
       sess.workspacePath = workspacePath;
       sess.isLocalStage = false;
+      sess.loopbackPolicy = checked.isLoopback ? 'all-non-forbidden' : 'none';
       sess.stageHtml = null;
       sess.url = checked.url;
       sess.displayUrl = checked.displayUrl;
@@ -1245,20 +1929,31 @@ export function createVisualBrowserManager({
       };
     },
 
-    async updateHtml(sessionId, { html, title = 'Improved Design', filePath = null, workspacePath = null, mode = 'manual' }) {
+    async updateHtml(sessionId, { html, title = 'Improved Design', filePath = null, workspacePath = null, mode = 'manual', blockedFolders: callBlockedFolders = null }) {
       const content = String(html ?? '');
       if (!content.trim()) throw new Error('Provide the updated HTML content.');
+      const requestedFilePath = filePath == null ? '' : String(filePath).trim();
+      const activeBlockedFolders = callBlockedFolders != null
+        ? callBlockedFolders
+        : (typeof blockedFolders === 'function' ? blockedFolders() : blockedFolders);
+      if (requestedFilePath && workspacePath && mode !== 'plan') {
+        validateWorkspaceHtmlWriteTarget({
+          workspacePath,
+          filePath: requestedFilePath,
+          blockedFolders: activeBlockedFolders,
+        });
+      }
       const sess = await ensureSession(sessionId);
       sess.status = 'updating';
       let savedRelative = null;
-      if (filePath && workspacePath && mode !== 'plan') {
-        const root = realpathSync(workspacePath);
-        const full = resolve(root, String(filePath));
-        const parent = resolve(full, '..');
-        if ((full === root || full.startsWith(root + sep)) && existsSync(parent)) {
-          writeFileSync(full, content, 'utf8');
-          savedRelative = String(filePath);
-        }
+      if (requestedFilePath && workspacePath && mode !== 'plan') {
+        const written = writeWorkspaceHtmlFile({
+          workspacePath,
+          filePath: requestedFilePath,
+          content,
+          blockedFolders: activeBlockedFolders,
+        });
+        savedRelative = written.relative;
       }
       const snap = await openStageHtml(sess, {
         html: content,

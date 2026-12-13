@@ -75,7 +75,6 @@ QWEN4_8GB_ENV: dict[str, str] = {
     "STRATA_POOL_STATIC": "0",
     "STRATA_L3_PF_TOP": "8",
     "STRATA_DF2_GEMM_TC": "1",
-    "STRATA_DF2_MAX_DRAFTS": "5",
     "STRATA_L2_PF": "1",
     "STRATA_L2_PF_MIB": "24",
     "STRATA_PREFILL_CPU_SHARE": "auto",
@@ -83,6 +82,11 @@ QWEN4_8GB_ENV: dict[str, str] = {
     "STRATA_PREFILL_CPU_SHARE_NT": "256",
 }
 QWEN4_8GB_ENV_KEYS: frozenset[str] = frozenset(QWEN4_8GB_ENV)
+
+#: Baseline engine flags shared with the documented `iq4-256k` profile (docs/QWEN4_8GB.md, "Production Launch Settings").
+QWEN4_8GB_EXPERT_CACHE = "auto"
+QWEN4_8GB_KV = "int8"
+QWEN4_8GB_KV_RESIDENT = "16384"
 
 #: Engine flags the profile sets over setup's own (docs/QWEN4_8GB.md "Key engine flags").  --kv, --max-context and --kv-resident are
 #: not here: setup's own choice already is int8 / 16384 on the measured PC, and the person's --kv / --context must stand.
@@ -106,6 +110,34 @@ DFLASH2_CONF = "0.25"
 DFLASH2_QWEN4_HIDDEN = 2048
 DFLASH2_QWEN4_TAPS = (19, 23, 27, 31, 35)
 _PACK_SUFFIXES = (".df2p", ".pack")
+
+
+def iq4_256k_flags(pool_cores: str | None = None, *, include_dflash2: bool = True) -> tuple[str, ...]:
+    """Canonical `iq4-256k` engine flags shared by setup docs, tools/exp_runner.py, and metadata checks."""
+    arg_map = dict(QWEN4_8GB_ARGS)
+    flags: list[str] = [
+        "--expert-cache", QWEN4_8GB_EXPERT_CACHE,
+        "--vram-reserve-mib", arg_map["--vram-reserve-mib"],
+        "--kv", QWEN4_8GB_KV,
+        "--max-context", str(QWEN4_8GB_CONTEXT),
+        "--kv-resident", QWEN4_8GB_KV_RESIDENT,
+        "--prefill", arg_map["--prefill"],
+    ]
+    if pool_cores is not None:
+        flags += ["--pool-cores", pool_cores]
+    flags += [
+        "--pcie-frac", arg_map["--pcie-frac"],
+        "--ple-inflight", arg_map["--ple-inflight"],
+        "--ple-row-cache", arg_map["--ple-row-cache"],
+    ]
+    if include_dflash2:
+        flags += [
+            "--draft", "dflash2",
+            "--draft-tap", DFLASH2_TAP,
+            "--spec", DFLASH2_SPEC,
+            "--draft-conf", DFLASH2_CONF,
+        ]
+    return tuple(flags)
 
 
 # --------------------------------------------------------------------------- hardware / profile detection
