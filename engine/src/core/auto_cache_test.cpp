@@ -276,11 +276,9 @@ int main() {
               "sized-cache auto: cap equals free_room when asked * max_blob exceeds room");
         check(sized_cache_cap_bytes((uint64_t) free_b, 128 * (uint64_t) MiB, 700, pipe_first, b.post_cache_extra_b, true) == expected_room,
               "sized-cache auto: cap returns free_room directly regardless of budget_b");
-        // Secondary auto-enable check: full pack that fits without post-cache reserves must be rejected when reserves are enforced.
-        const uint64_t full_pack_b = expected_room + 64 * (uint64_t) MiB;
-        check(full_pack_b <= (uint64_t) (free_b - 700 * MiB), "pack would falsely fit under reserve-only math");
-        check(full_pack_b > sized_cache_free_room_bytes((uint64_t) free_b, 700, pipe_first, b.post_cache_extra_b, true),
-              "secondary auto-enable rejects full pack when pipe_first + post_cache_extra_b are reserved");
+        // The per-layer switch (generate.cpp) tests the reserve only; the sizing above keeps the rest free.
+        check(sized_cache_free_room_bytes((uint64_t) free_b, 700, 0, 0, false) == (uint64_t) (free_b - 700 * MiB),
+              "per-layer switch: reserve-only room");
 
         // 2. Explicit --expert-cache N with pipe_first: reserves reserve + pipe_first, ignores post_cache_extra_b, caps at min(budget, free_room).
         const uint64_t manual_keep = (uint64_t) (700 * MiB + pipe_first);

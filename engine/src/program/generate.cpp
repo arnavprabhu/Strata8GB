@@ -10259,8 +10259,10 @@ int main(int argc, char** argv) {
     uint64_t per_layer_bytes = 0;
     if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
         const size_t free_b = strata::core::device_free_bytes();
-        const uint64_t free_room = strata::core::sized_cache_free_room_bytes(
-            (uint64_t) free_b, (int64_t) o.vram_reserve_mib, pipe_first, cache_budget.post_cache_extra_b, auto_cache);
+        // only the reserve here, on purpose: this check picks per-layer slots over uniform slots of the largest blob, and the
+        // per-layer sizing below keeps pipe_first and the post-cache figures free itself.  A stricter test here would fall back
+        // to a uniform cache of n_layers * n_expert largest blobs (the auto sizing priced them at the mean), which cannot fit.
+        const uint64_t free_room = strata::core::sized_cache_free_room_bytes((uint64_t) free_b, (int64_t) o.vram_reserve_mib, 0, 0, false);
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t min_b = max_b, sum_b = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
