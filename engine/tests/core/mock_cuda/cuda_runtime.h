@@ -12,6 +12,7 @@ enum cudaError_t {
     cudaSuccess = 0,
     cudaErrorMemoryAllocation = 2,
     cudaErrorNotReady = 600,
+    cudaErrorUnknown = 999,
 };
 enum cudaMemcpyKind {
     cudaMemcpyHostToHost = 0,
@@ -40,6 +41,8 @@ constexpr unsigned cudaHostAllocPortable = 0x01;
 constexpr unsigned cudaHostAllocMapped = 0x02;
 constexpr unsigned cudaHostRegisterPortable = 0x01;
 constexpr unsigned cudaHostRegisterMapped = 0x02;
+constexpr unsigned cudaStreamNonBlocking = 0x01;
+constexpr unsigned cudaEventDisableTiming = 0x02;
 
 namespace strata_mock_cuda {
 struct Counters {
@@ -51,6 +54,13 @@ struct Counters {
     int fail_host_register_on = -1;
     std::set<void*> live_host_allocs;
     std::set<void*> live_registered;
+    int device_alloc_calls = 0;
+    int device_free_calls = 0;
+    int stream_sync_calls = 0;
+    int fail_device_alloc_on = -1;
+    int fail_device_free_on = -1;
+    int fail_stream_sync_on = -1;
+    std::set<void*> live_device_allocs;
 };
 inline Counters& counters() {
     static Counters c;
@@ -59,7 +69,15 @@ inline Counters& counters() {
 }  // namespace strata_mock_cuda
 
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }
-inline cudaError_t cudaFree(void* p) { std::free(p); return cudaSuccess; }
+inline cudaError_t cudaFree(void* p) {
+    if (p == nullptr) return cudaSuccess;
+    auto& c = strata_mock_cuda::counters();
+    ++c.device_free_calls;
+    if (c.fail_device_free_on == c.device_free_calls) return cudaErrorUnknown;
+    c.live_device_allocs.erase(p);
+    std::free(p);
+    return cudaSuccess;
+}
 
 inline cudaError_t cudaHostAlloc(void** p, size_t bytes, unsigned /*flags*/) {
     auto& c = strata_mock_cuda::counters();
@@ -102,9 +120,16 @@ inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
 inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
 inline cudaError_t cudaGetDevice(int* d) { if (d) *d = 0; return cudaSuccess; }
+inline cudaError_t cudaMallocHost(void** p, size_t bytes) { return cudaHostAlloc(p, bytes, cudaHostAllocDefault); }
 inline cudaError_t cudaMalloc(void** p, size_t bytes) {
-    *p = std::calloc(bytes > 0 ? bytes : 1, 1);
-    return *p != nullptr ? cudaSuccess : cudaErrorMemoryAllocation;
+    auto& c = strata_mock_cuda::counters();
+    ++c.device_alloc_calls;
+    if (c.fail_device_alloc_on == c.device_alloc_calls) return cudaErrorMemoryAllocation;
+    void* q = std::calloc(bytes > 0 ? bytes : 1, 1);
+    if (q == nullptr) return cudaErrorMemoryAllocation;
+    c.live_device_allocs.insert(q);
+    *p = q;
+    return cudaSuccess;
 }
 inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return cudaSuccess; }
 inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { if (n) std::memmove(d, s, n); return cudaSuccess; }
@@ -121,8 +146,14 @@ inline cudaError_t cudaMemset2DAsync(void* d, size_t p, int v, size_t w, size_t 
     return cudaSuccess;
 }
 inline cudaError_t cudaStreamCreate(cudaStream_t* s) { *s = nullptr; return cudaSuccess; }
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { *s = nullptr; return cudaSuccess; }
 inline cudaError_t cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
-inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) {
+    auto& c = strata_mock_cuda::counters();
+    ++c.stream_sync_calls;
+    if (c.fail_stream_sync_on == c.stream_sync_calls) return cudaErrorUnknown;
+    return cudaSuccess;
+}
 inline cudaError_t cudaStreamQuery(cudaStream_t) { return cudaSuccess; }
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t, cudaStreamCaptureMode) { return cudaSuccess; }
 inline cudaError_t cudaStreamEndCapture(cudaStream_t, cudaGraph_t* g) { *g = nullptr; return cudaSuccess; }
@@ -131,7 +162,9 @@ inline cudaError_t cudaGraphLaunch(cudaGraphExec_t, cudaStream_t) { return cudaS
 inline cudaError_t cudaGraphDestroy(cudaGraph_t) { return cudaSuccess; }
 inline cudaError_t cudaGraphExecDestroy(cudaGraphExec_t) { return cudaSuccess; }
 inline cudaError_t cudaEventCreate(cudaEvent_t* e) { *e = nullptr; return cudaSuccess; }
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { *e = nullptr; return cudaSuccess; }
 inline cudaError_t cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
 inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t = nullptr) { return cudaSuccess; }
+inline cudaError_t cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
 inline cudaError_t cudaEventQuery(cudaEvent_t) { return cudaSuccess; }
 inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) { *ms = 0.0f; return cudaSuccess; }
