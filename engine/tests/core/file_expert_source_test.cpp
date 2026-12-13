@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1175,11 +1176,139 @@ void test_replace_resident(bool pin) {
     std::cout << "replace_resident: pinned=" << pin << " exact_bytes=PASS\n";
 }
 
+// Concurrent swap-and-read test for atomic complement_offsets_ (CPU-only, no GPU needed):
+// multiple readers resolve offsets with memory_order_acquire while a writer unpublishes
+// the outgoing slot, overwrites its bytes, and publishes the incoming slot with memory_order_release.
+void test_atomic_complement_swap_reads() {
+    using namespace strata::core::detail;
+    constexpr size_t kExperts = 8;
+    constexpr size_t kBlobBytes = 256;
+    std::vector<uint8_t> host(kBlobBytes, 0x11);
+    auto offsets = std::make_unique<std::atomic<uint64_t>[]>(kExperts);
+    for (size_t i = 0; i < kExperts; ++i)
+        offsets[i].store(kNoCacheComplement, std::memory_order_relaxed);
+    offsets[0].store(0, std::memory_order_release);
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad{false};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                for (size_t e = 0; e < kExperts; ++e) {
+                    const uint8_t* p = cache_complement_blob_or_fallback(e, offsets.get(), kExperts, host.data(), nullptr);
+                    if (p != nullptr && p != host.data()) {
+                        bad.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    size_t cur = 0;
+    for (int round = 0; round < 500; ++round) {
+        const size_t next = (cur + 1) % kExperts;
+        offsets[cur].store(kNoCacheComplement, std::memory_order_release);
+        std::memset(host.data(), (int) ((round & 0x7f) + 1), kBlobBytes);
+        offsets[next].store(0, std::memory_order_release);
+        cur = next;
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+    require(!bad.load(std::memory_order_acquire), "atomic complement reader observed an invalid offset");
+    require(cache_complement_blob_or_fallback(cur, offsets.get(), kExperts, host.data(), nullptr) == host.data(),
+            "final published expert not resolved");
+    for (size_t e = 0; e < kExperts; ++e) {
+        if (e != cur)
+            require(cache_complement_blob_or_fallback(e, offsets.get(), kExperts, host.data(), nullptr) == nullptr,
+                    "evicted expert still resolved");
+    }
+    std::cout << "atomic complement swap reads: PASS\n";
+}
+
+// Concurrent swap-and-read test against FileExpertSource::resident_blob() covering commit_exchanges(),
+// two-phase unpublish_staged_evictions() + commit_copies() + commit_flip(), and replace_resident().
+void test_concurrent_resident_swap_reads() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+#if defined(_WIN32)
+    _putenv_s("STRATA_EXCHANGE_ROTATE", "0");
+#else
+    setenv("STRATA_EXCHANGE_ROTATE", "0", 1);
+#endif
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 1, 5, err), err);
+    const size_t bytes = (size_t) BLOB;
+    std::vector<std::vector<uint8_t>> truth(5, std::vector<uint8_t>(bytes));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        for (size_t e = 0; e < truth.size(); ++e) {
+            for (size_t i = 0; i < bytes; ++i) truth[e][i] = (uint8_t) ((i * 131u + e * 37u) ^ (i >> 8));
+            out.write((const char*) truth[e].data(), (std::streamsize) bytes);
+        }
+        require((bool) out, "fixture write failed");
+    }
+    FileExpertSource src;
+    ExpertCache cache;
+    require(src.open(dir.path.string(), 1, 5, err), err);
+    require(cache.open(2, 1, 5, BLOB, err), err);
+    for (int e : {2, 3}) {
+        const int slot = cache.admit(0, e);
+        require(slot >= 0 && cache.fill_slot_blocking(slot, truth[e].data(), err), err);
+    }
+    const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{0,1},{0,2},{0,3},{0,4}};
+    require(src.pin_cache_complement(cache, err, false, {}, -1, 0, 2 * bytes, &rank), err);
+    require(src.reserve_exchanges(1, err), err);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            for (int e = 0; e < 5; ++e) {
+                const uint8_t* p = src.resident_blob(0, e);
+                if (p != nullptr) reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    int in = 0, out = 2;
+    for (int round = 0; round < 16; ++round) {
+        uint8_t* ev = src.exchange_buffer(0);
+        const uint8_t* prior = src.blob(0, in);
+        require(cudaMemcpy(ev, cache.device_slot(0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H failed");
+        require(src.stage_exchange(0, in, out, 0), "stage failed");
+        require(cache.fill_slot_blocking(0, prior, err), err);
+        if (round % 2 == 0) {
+            require(src.commit_exchanges() == 1, "commit_exchanges failed");
+        } else {
+            src.unpublish_staged_evictions();
+            require(!src.has_resident(0, in), "evicted slot remained published after unpublish_staged_evictions");
+            src.commit_copies();
+            require(src.commit_flip() == 1, "commit_flip failed");
+        }
+        require(!src.has_resident(0, in) && src.has_resident(0, out), "swap residency mismatch");
+        require(std::memcmp(src.resident_blob(0, out), truth[(size_t) out].data(), bytes) == 0, "swapped bytes mismatch");
+        std::swap(in, out);
+        // Exercise replace_resident concurrently with reader.
+        const int r_in = (round % 2 == 0) ? 4 : 1;
+        const int r_out = (round % 2 == 0) ? 1 : 4;
+        require(src.replace_resident(0, r_in, r_out), "replace_resident failed");
+        require(src.has_resident(0, r_in) && !src.has_resident(0, r_out), "replace residency mismatch");
+    }
+
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    require(reads.load(std::memory_order_relaxed) > 0, "reader performed no resident_blob queries");
+    std::cout << "concurrent resident swap reads: PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         test_complement_plan();
+        test_atomic_complement_swap_reads();
         test_resident_lend_region();
         test_split_lend_regions();
         test_resident_exchange();
@@ -1203,6 +1332,7 @@ int main(int argc, char** argv) {
             test_foresight_exchange(true);
             test_replace_resident(true);
             test_replace_resident(false);
+            test_concurrent_resident_swap_reads();
         }
         std::cout << "file_expert_source_test: PASS\n";
         return 0;

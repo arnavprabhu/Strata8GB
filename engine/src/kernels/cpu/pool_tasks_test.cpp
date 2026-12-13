@@ -511,6 +511,8 @@ int main(int argc, char** argv) {
                     for (int workers : {2, 3, 5}) {
                         for (int repeat = 0; repeat < 8; ++repeat) {
                             cpu::ExpertPool pool(workers, false, false);
+                            // drain_prefetch() when idle must be a safe no-op.
+                            pool.drain_prefetch();
                             if (repeat % 2 == 1)
                                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                             cpu::ExpertPool::L3Prefetch q;
@@ -523,6 +525,52 @@ int main(int argc, char** argv) {
                             q.fmt = f;
                             q.blob = [&](int) { return (const uint8_t*) blob.data(); };
                             pool.prefetch_next(q, px.data(), res.data());
+                        }
+                    }
+                }
+                // Draining an in-flight prefetch before freeing the router/blob buffers (as ~Drive() does
+                // before ~ExpertPool() runs) must ensure no worker reads freed memory or invokes q.blob()
+                // after drain_prefetch() returns.
+                {
+                    ScopedEnv saved_spin("STRATA_POOL_SPIN_US");
+                    put_env("STRATA_POOL_SPIN_US", "0");
+                    for (int workers : {2, 3, 5}) {
+                        cpu::ExpertPool pool(workers, false, false);
+                        for (int repeat = 0; repeat < 16; ++repeat) {
+                            auto dyn_router = std::make_unique<uint16_t[]>((size_t) ne * cpu::H);
+                            std::memcpy(dyn_router.get(), router.data(), (size_t) ne * cpu::H * sizeof(uint16_t));
+                            auto dyn_blob = std::make_unique<uint8_t[]>(blob.size());
+                            std::memcpy(dyn_blob.get(), blob.data(), blob.size());
+                            std::atomic<bool> freed{false};
+                            std::atomic<bool> uaf_detected{false};
+                            cpu::ExpertPool::L3Prefetch q;
+                            q.router = dyn_router.get();
+                            q.n_embd = cpu::H;
+                            q.n_expert = ne;
+                            q.nt = 2;
+                            q.k = 10;
+                            q.top = 4;
+                            q.fmt = f;
+                            q.blob = [&freed, &uaf_detected, b = dyn_blob.get()](int) -> const uint8_t* {
+                                if (freed.load(std::memory_order_acquire)) {
+                                    uaf_detected.store(true, std::memory_order_release);
+                                    return nullptr;
+                                }
+                                return b;
+                            };
+                            pool.prefetch_next(q, px.data(), res.data());
+                            pool.drain_prefetch();
+                            // Calling drain_prefetch() a second time while idle is a no-op.
+                            pool.drain_prefetch();
+                            freed.store(true, std::memory_order_release);
+                            dyn_router.reset();
+                            dyn_blob.reset();
+                            if (uaf_detected.load(std::memory_order_acquire)) {
+                                std::fprintf(stderr, "drain_prefetch did not stop workers before buffer free (workers=%d repeat=%d)\n",
+                                             workers, repeat);
+                                return 1;
+                            }
+                            ++checks;
                         }
                     }
                 }
