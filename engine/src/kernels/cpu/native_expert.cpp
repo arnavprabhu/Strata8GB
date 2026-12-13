@@ -283,7 +283,7 @@ bool iq512_supported(int type) noexcept {
 }
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29;
 }
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }

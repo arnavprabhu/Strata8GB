@@ -230,11 +230,15 @@ async function pictureRefusal(connection, model) {
 const optimizerSettings = () => savedContextOptimizer(store.get().agentChat?.contextOptimizer);
 const visualBrowserToken = randomBytes(32).toString('hex');
 const shellBridgePort = (() => { try { return process.env.STRATA_SHELL_BRIDGE ? Number(new URL(process.env.STRATA_SHELL_BRIDGE).port) : null; } catch { return null; } })();
+let sharePortRef = null;
+let tunnelPortRef = null;
 const visualBrowser = createVisualBrowserManager({
   hostPort: () => PORT,
   forbiddenPorts: () => [
     ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
     ...(shellBridgePort ? [shellBridgePort] : []),
+    ...(Number.isFinite(sharePortRef) ? [sharePortRef] : []),
+    ...(Number.isFinite(tunnelPortRef) ? [tunnelPortRef] : []),
   ],
   blockedFolders: () => agentTools.profileView().blockedFolders ?? [],
   publish: view => hub.send('browser-view', view),
@@ -1104,8 +1108,10 @@ taskTimer.unref();
 // The probe listens on the loopback address only: a probe on 0.0.0.0 made Windows Defender Firewall ask "Allow Node.js to communicate on these networks?" on the
 // first start of every new install path (QA 0213). Reserved or taken ports are caught on any address; the share listener itself binds 0.0.0.0 only when the person turns sharing on.
 const sharePort = await findFreePort(Number(process.env.STRATA_SHARE_PORT ?? PORT + 1), '127.0.0.1', { skip: [PORT] });
+sharePortRef = sharePort;
 const localShare = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'share'), hasKey: () => !!store.get().serving?.apiKey, port: sharePort, allowResponses: true, changed: () => serving.setSharing(localShare.state()) });
 const tunnelPort = await findFreePort(Number(process.env.STRATA_TUNNEL_PORT ?? PORT + 2), '127.0.0.1', { skip: [PORT, sharePort] });
+tunnelPortRef = tunnelPort;
 const tunnelOrigin = createLocalShare({ handle: (req, res, path, method) => openai(req, res, path, method, 'tunnel'), hasKey: () => !!store.get().serving?.apiKey, host: '127.0.0.1', port: tunnelPort });
 const connector = createConnectorInstaller({ directory: join(store.HOME, 'engine', 'cloudflare'), componentDirectory: join(componentsDirectory(), 'cloudflared') });
 const cloudflare = createCloudflare({ origin: tunnelOrigin, originUrl: `http://127.0.0.1:${tunnelPort}`, hasKey: () => !!store.get().serving?.apiKey, changed: serving.setTunnel, locate: connector.locate, prepareConnector: connector.ensure, connectorInfo: connector.connector, findRunning: findRunningConnector });
@@ -1580,8 +1586,10 @@ async function api(req, res, path, method, url) {
     const iid = url.searchParams.get('id');
     const found = forkTs.has(iid) ? (() => { const p = forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version')); return p ? { path: p, type: imageTypeOf(p) } : null; })() : timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
     if (!found) return error(res, 404, 'No such picture in this Time-skip run.');
-    res.writeHead(200, { 'content-type': found.type, 'cache-control': 'private, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" });
-    createReadStream(found.path).pipe(res);
+    streamFile(res, found.path, {
+      status: 200,
+      headers: { 'content-type': found.type, 'cache-control': 'private, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:" },
+    });
     return;
   }
   if (path === '/api/timeskip/stop' && method === 'POST') {
@@ -3016,6 +3024,56 @@ const MIME = {
   '.md': 'text/markdown; charset=utf-8',
 };
 
+/**
+ * Streams a file to an HTTP response with error and client-disconnect handling.
+ * Opens the read stream before writing response headers so pre-open failures
+ * (ENOENT, EACCES/EPERM, etc.) return an HTTP error response instead of turning
+ * into an unhandled stream error that shuts down the host.
+ */
+function streamFile(res, filePath, { status = 200, headers = {}, start, end } = {}) {
+  const opts = {};
+  if (start !== undefined) opts.start = start;
+  if (end !== undefined) opts.end = end;
+
+  let settled = false;
+  let closed = false;
+  const stream = createReadStream(filePath, opts);
+
+  const onResClose = () => {
+    closed = true;
+    if (!res.writableEnded && !stream.destroyed) stream.destroy();
+  };
+  res.on('close', onResClose);
+
+  stream.once('close', () => {
+    res.off('close', onResClose);
+  });
+
+  stream.on('error', err => {
+    if (settled) return;
+    settled = true;
+    res.off('close', onResClose);
+    if (!stream.destroyed) stream.destroy();
+    console.error('[strata] file stream error:', err?.message ?? err);
+    if (closed || res.closed || res.destroyed || res.writableEnded) return;
+    if (!res.headersSent) {
+      if (err?.code === 'ENOENT') return error(res, 404, 'Not found');
+      if (err?.code === 'EACCES' || err?.code === 'EPERM') return error(res, 403, 'Forbidden');
+      return error(res, 500, 'Failed to read file');
+    }
+    res.destroy();
+  });
+
+  stream.once('open', () => {
+    if (settled || closed || res.closed || res.destroyed || res.writableEnded) {
+      if (!stream.destroyed) stream.destroy();
+      return;
+    }
+    res.writeHead(status, headers);
+    stream.pipe(res);
+  });
+}
+
 async function staticFile(req, res, path) {
   if (!existsSync(DIST)) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -3060,12 +3118,14 @@ async function staticFile(req, res, path) {
     const start=match?.[1]?Number(match[1]):match?.[2]?Math.max(0,size-Number(match[2])):NaN;
     const end=match?.[1]&&match[2]?Math.min(size-1,Number(match[2])):size-1;
     if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start>end||start<0||start>=size){res.writeHead(416,{'content-range':`bytes */${size}`});res.end();return;}
-    res.writeHead(206,{...headers,'content-range':`bytes ${start}-${end}/${size}`,'content-length':end-start+1});
-    if(req.method==='HEAD')res.end();else createReadStream(file,{start,end}).pipe(res);
+    const rangeHeaders={...headers,'content-range':`bytes ${start}-${end}/${size}`,'content-length':end-start+1};
+    if(req.method==='HEAD'){res.writeHead(206,rangeHeaders);res.end();return;}
+    streamFile(res,file,{status:206,headers:rangeHeaders,start,end});
     return;
   }
-  res.writeHead(200,{...headers,'content-length':size});
-  if(req.method==='HEAD')res.end();else createReadStream(file).pipe(res);
+  const fullHeaders={...headers,'content-length':size};
+  if(req.method==='HEAD'){res.writeHead(200,fullHeaders);res.end();return;}
+  streamFile(res,file,{status:200,headers:fullHeaders});
 }
 
 /* ------------------------------------------------------------------ start --- */

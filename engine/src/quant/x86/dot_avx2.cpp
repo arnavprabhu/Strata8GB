@@ -3,8 +3,8 @@
 // What is here: the registration table of the Avx2 contract (the plain kernels `avx2::dot_<N>` come from x86_dots.inc, which is included below
 // and is also each optimised kernel's bit oracle) and Strata's optimised kernels
 //
-//     dot_{q8_0_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq3_xxs_q8_K, iq4_xs_q8_K}_opt     one weight row x one activation row
-//     dot_{q8_0_q8_0, q4_K_q8_K, iq4_xs_q8_K}_x4_avx2                                      four weight rows x one activation row
+//     dot_{q8_0_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq1_m_q8_K, iq3_xxs_q8_K, iq4_xs_q8_K}_opt     one weight row x one activation row
+//     dot_{q2_0_q8_0, q8_0_q8_0, q4_K_q8_K, iq1_m_q8_K, iq4_xs_q8_K}_x4_avx2                        four weight rows x one activation row
 //
 // All of them compute the same bits as the plain kernel of the same name.  What was measured on the plain kernels (probe_*.cpp / model_*.cpp in
 // tests/clean_p2) and is reproduced here:
@@ -56,6 +56,7 @@ inline float tree4(__m128 a) {
     return _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b, b, 1)));
 }
 
+inline uint64_t ld64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 inline uint32_t ld32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint16_t ld16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 inline float ldf(const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; }
@@ -308,6 +309,42 @@ inline void acc_q2_0_block(float& sumf, float d0, float d1_0, float d1_1, float 
     float prod = d0 * sumi;
     STRATA_NOFUSE(prod);
     sumf += prod;
+}
+
+// ============================================================================================================================================
+// IQ1_M x Q8_K : 56-byte blocks: qs[32], qh[16], scales[8] (16 x 3-bit sub-scales + fp16 d in top nibbles)
+// ============================================================================================================================================
+inline __m256i iq1_m_scales_and_d(const uint8_t* scb, uint16_t& d16) {
+    const uint16_t sc0 = ld16(scb), sc1 = ld16(scb + 2), sc2 = ld16(scb + 4), sc3 = ld16(scb + 6);
+    d16 = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000));
+    const __m256i mask = _mm256_set1_epi16(0x7);
+    const __m256i mone = _mm256_set1_epi16(1);
+    // VPSHUFB cannot cross 128-bit lanes so odd shifts go to upper half.
+    const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
+    __m256i scales = _mm256_set1_epi64x((long long)ld64(scb));
+    scales = _mm256_srlv_epi64(scales, scales_shift);
+    return _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(scales, mask), 1), mone);
+}
+
+inline void iq1_m_grid_pair(const uint8_t* qs, uint32_t qh32, __m256i& g1, __m256i& g2) {
+    const uint64_t qs64 = ld64(qs);
+    const uint32_t i0 = (uint32_t)(qs64 & 0xffu) | ((qh32 << 8) & 0x700u);
+    const uint32_t i1 = (uint32_t)((qs64 >> 8) & 0xffu) | ((qh32 << 4) & 0x700u);
+    const uint32_t i2 = (uint32_t)((qs64 >> 16) & 0xffu) | (qh32 & 0x700u);
+    const uint32_t i3 = (uint32_t)((qs64 >> 24) & 0xffu) | ((qh32 >> 4) & 0x700u);
+    const uint32_t i4 = (uint32_t)((qs64 >> 32) & 0xffu) | ((qh32 >> 8) & 0x700u);
+    const uint32_t i5 = (uint32_t)((qs64 >> 40) & 0xffu) | ((qh32 >> 12) & 0x700u);
+    const uint32_t i6 = (uint32_t)((qs64 >> 48) & 0xffu) | ((qh32 >> 16) & 0x700u);
+    const uint32_t i7 = (uint32_t)(qs64 >> 56) | ((qh32 >> 20) & 0x700u);
+    g1 = _mm256_set_epi64x((long long)iq1s_grid[i3], (long long)iq1s_grid[i2], (long long)iq1s_grid[i1], (long long)iq1s_grid[i0]);
+    g2 = _mm256_set_epi64x((long long)iq1s_grid[i7], (long long)iq1s_grid[i6], (long long)iq1s_grid[i5], (long long)iq1s_grid[i4]);
+}
+
+inline void iq1_m_delta_neg(uint32_t qh32, __m256i& neg1, __m256i& neg2) {
+    const __m256i sgn_shift = _mm256_setr_epi32(28, 24, 20, 16, 12, 8, 4, 0);
+    const __m256i d32 = _mm256_srai_epi32(_mm256_sllv_epi32(_mm256_set1_epi32((int)qh32), sgn_shift), 31);
+    neg1 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32));
+    neg2 = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32, 1));
 }
 
 }  // namespace d2_
@@ -619,6 +656,200 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     *s = d2_::tree8(acc);
 }
 
+// ============================================================================================================================================
+// IQ1_M x Q8_K : 56-byte blocks: qs[32], qh[16], scales[8]
+// ============================================================================================================================================
+void dot_iq1_m_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const uint8_t* x = (const uint8_t*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / QK_K;
+
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const __m256i two8 = _mm256_set1_epi8(2);
+    const __m256i base_idx1 = _mm256_set1_epi16(0x0100);
+    const __m256i base_idx2 = _mm256_add_epi8(base_idx1, _mm256_set1_epi8(8));
+
+    __m256 accum1 = _mm256_setzero_ps();
+    __m256 accum2 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = x + (size_t)i * 56;
+        const uint8_t* yb = y + (size_t)i * 292;
+        d2_::prefetch2(xb + 4 * 56);
+
+        uint16_t d16 = 0;
+        const __m256i scales = d2_::iq1_m_scales_and_d(xb + 48, d16);
+        __m256i sidx1 = base_idx1;
+        __m256i sidx2 = base_idx2;
+
+        __m256i sumi1 = _mm256_setzero_si256();
+        __m256i sumi2 = _mm256_setzero_si256();
+        D2_UNROLL4
+        for (int it = 0; it < 4; ++it) {
+            const uint32_t qh32 = d2_::ld32(xb + 32 + 4 * it);
+            __m256i g1, g2, neg1, neg2;
+            d2_::iq1_m_grid_pair(xb + 8 * it, qh32, g1, g2);
+            d2_::iq1_m_delta_neg(qh32, neg1, neg2);
+
+            const __m256i q8_1 = d2_::ld256(yb + 4 + 64 * it);
+            const __m256i q8_2 = d2_::ld256(yb + 4 + 64 * it + 32);
+
+            // Grid values are in {-1, 0, +1}, so |g| == g & 1 (uses all ALU ports).
+            const __m256i dot1 = _mm256_maddubs_epi16(_mm256_and_si256(g1, one8), _mm256_sign_epi8(q8_1, g1));
+            const __m256i dot2 = _mm256_maddubs_epi16(_mm256_and_si256(g2, one8), _mm256_sign_epi8(q8_2, g2));
+            const __m256i dot3 = _mm256_maddubs_epi16(one8, _mm256_sign_epi8(q8_1, _mm256_or_si256(neg1, one8)));
+            const __m256i dot4 = _mm256_maddubs_epi16(one8, _mm256_sign_epi8(q8_2, _mm256_or_si256(neg2, one8)));
+
+            const __m256i scale1 = _mm256_shuffle_epi8(scales, sidx1);
+            const __m256i scale2 = _mm256_shuffle_epi8(scales, sidx2);
+            sidx1 = _mm256_add_epi8(sidx1, two8);
+            sidx2 = _mm256_add_epi8(sidx2, two8);
+
+            const __m256i p1 = _mm256_madd_epi16(dot1, scale1);
+            const __m256i p2 = _mm256_madd_epi16(dot2, scale2);
+            const __m256i p3 = _mm256_madd_epi16(dot3, scale1);
+            const __m256i p4 = _mm256_madd_epi16(dot4, scale2);
+
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p1, p2));
+            sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(p3, p4));
+        }
+
+        const float d = d2_::ldf(yb) * h2f(d16);
+        accum1 = d2_::acc_step(accum1, d, sumi1);
+        accum2 = d2_::acc_step(accum2, d, sumi2);
+    }
+
+    *s = d2_::tree8(accum1) + IQ1M_DELTA * d2_::tree8(accum2);
+}
+
+void dot_iq1_m_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT a) {
+    assert(n % QK_K == 0);
+    const uint8_t* w0 = (const uint8_t*)w_base;
+    const uint8_t* y = (const uint8_t*)a;
+    const int nb = n / QK_K;
+
+    const __m256i one8 = _mm256_set1_epi8(1);
+    const __m256i mone16 = _mm256_set1_epi16(1);
+    const __m256i v_m128 = _mm256_set1_epi8((char)0x80);
+    const __m256i two8 = _mm256_set1_epi8(2);
+    const __m256i base_idx1 = _mm256_set1_epi16(0x0100);
+    const __m256i base_idx2 = _mm256_add_epi8(base_idx1, _mm256_set1_epi8(8));
+
+    __m256 accum1[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    __m256 accum2[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* yb = y + (size_t)i * 292;
+        const float da = d2_::ldf(yb);
+
+        // Precompute activation pair sums once per block for all 4 rows.
+        // Detect any -128 byte once per block so the common [-127, 127] path avoids per-row sign/maddubs on the delta term.
+        alignas(32) int16_t p_pos[8][16];
+        __m256i any_m128 = _mm256_setzero_si256();
+        D2_UNROLL8
+        for (int c = 0; c < 8; ++c) {
+            const __m256i q8c = d2_::ld256(yb + 4 + 32 * c);
+            any_m128 = _mm256_or_si256(any_m128, _mm256_cmpeq_epi8(q8c, v_m128));
+            _mm256_store_si256((__m256i*)p_pos[c], _mm256_maddubs_epi16(one8, q8c));
+        }
+        const bool has_m128 = !_mm256_testz_si256(any_m128, any_m128);
+
+        if (!has_m128) {
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* xb = w0 + r * row_bytes + (size_t)i * 56;
+                d2_::prefetch2(xb + 4 * 56);
+
+                uint16_t d16 = 0;
+                const __m256i scales = d2_::iq1_m_scales_and_d(xb + 48, d16);
+                __m256i sidx1 = base_idx1;
+                __m256i sidx2 = base_idx2;
+
+                __m256i sumi1 = _mm256_setzero_si256();
+                __m256i sumi2 = _mm256_setzero_si256();
+                D2_UNROLL4
+                for (int it = 0; it < 4; ++it) {
+                    const uint32_t qh32 = d2_::ld32(xb + 32 + 4 * it);
+                    __m256i g1, g2, neg1, neg2;
+                    d2_::iq1_m_grid_pair(xb + 8 * it, qh32, g1, g2);
+                    d2_::iq1_m_delta_neg(qh32, neg1, neg2);
+
+                    const __m256i q8_1 = d2_::ld256(yb + 4 + 64 * it);
+                    const __m256i q8_2 = d2_::ld256(yb + 4 + 64 * it + 32);
+
+                    const __m256i dot1 = _mm256_maddubs_epi16(_mm256_and_si256(g1, one8), _mm256_sign_epi8(q8_1, g1));
+                    const __m256i dot2 = _mm256_maddubs_epi16(_mm256_and_si256(g2, one8), _mm256_sign_epi8(q8_2, g2));
+
+                    const __m256i scale1 = _mm256_shuffle_epi8(scales, sidx1);
+                    const __m256i scale2 = _mm256_shuffle_epi8(scales, sidx2);
+                    sidx1 = _mm256_add_epi8(sidx1, two8);
+                    sidx2 = _mm256_add_epi8(sidx2, two8);
+
+                    const __m256i sscale1 = _mm256_sign_epi16(scale1, _mm256_or_si256(neg1, mone16));
+                    const __m256i sscale2 = _mm256_sign_epi16(scale2, _mm256_or_si256(neg2, mone16));
+
+                    const __m256i p1 = _mm256_madd_epi16(dot1, scale1);
+                    const __m256i p2 = _mm256_madd_epi16(dot2, scale2);
+                    const __m256i p3 = _mm256_madd_epi16(_mm256_load_si256((const __m256i*)p_pos[2 * it]), sscale1);
+                    const __m256i p4 = _mm256_madd_epi16(_mm256_load_si256((const __m256i*)p_pos[2 * it + 1]), sscale2);
+
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p1, p2));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(p3, p4));
+                }
+
+                const float d = da * h2f(d16);
+                accum1[r] = d2_::acc_step(accum1[r], d, sumi1);
+                accum2[r] = d2_::acc_step(accum2[r], d, sumi2);
+            }
+        } else {
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* xb = w0 + r * row_bytes + (size_t)i * 56;
+                d2_::prefetch2(xb + 2 * 56);
+
+                uint16_t d16 = 0;
+                const __m256i scales = d2_::iq1_m_scales_and_d(xb + 48, d16);
+                __m256i sidx1 = base_idx1;
+                __m256i sidx2 = base_idx2;
+
+                __m256i sumi1 = _mm256_setzero_si256();
+                __m256i sumi2 = _mm256_setzero_si256();
+                D2_UNROLL4
+                for (int it = 0; it < 4; ++it) {
+                    const uint32_t qh32 = d2_::ld32(xb + 32 + 4 * it);
+                    __m256i g1, g2, neg1, neg2;
+                    d2_::iq1_m_grid_pair(xb + 8 * it, qh32, g1, g2);
+                    d2_::iq1_m_delta_neg(qh32, neg1, neg2);
+
+                    const __m256i q8_1 = d2_::ld256(yb + 4 + 64 * it);
+                    const __m256i q8_2 = d2_::ld256(yb + 4 + 64 * it + 32);
+
+                    const __m256i dot1 = _mm256_maddubs_epi16(_mm256_and_si256(g1, one8), _mm256_sign_epi8(q8_1, g1));
+                    const __m256i dot2 = _mm256_maddubs_epi16(_mm256_and_si256(g2, one8), _mm256_sign_epi8(q8_2, g2));
+                    const __m256i dot3 = _mm256_maddubs_epi16(one8, _mm256_sign_epi8(q8_1, _mm256_or_si256(neg1, one8)));
+                    const __m256i dot4 = _mm256_maddubs_epi16(one8, _mm256_sign_epi8(q8_2, _mm256_or_si256(neg2, one8)));
+
+                    const __m256i scale1 = _mm256_shuffle_epi8(scales, sidx1);
+                    const __m256i scale2 = _mm256_shuffle_epi8(scales, sidx2);
+                    sidx1 = _mm256_add_epi8(sidx1, two8);
+                    sidx2 = _mm256_add_epi8(sidx2, two8);
+
+                    const __m256i p1 = _mm256_madd_epi16(dot1, scale1);
+                    const __m256i p2 = _mm256_madd_epi16(dot2, scale2);
+                    const __m256i p3 = _mm256_madd_epi16(dot3, scale1);
+                    const __m256i p4 = _mm256_madd_epi16(dot4, scale2);
+
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p1, p2));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(p3, p4));
+                }
+
+                const float d = da * h2f(d16);
+                accum1[r] = d2_::acc_step(accum1[r], d, sumi1);
+                accum2[r] = d2_::acc_step(accum2[r], d, sumi2);
+            }
+        }
+    }
+
+    for (int r = 0; r < 4; ++r) out[r] = d2_::tree8(accum1[r]) + IQ1M_DELTA * d2_::tree8(accum2[r]);
+}
+
 }  // namespace avx2
 
 namespace {
@@ -642,7 +873,7 @@ const DotKernel kTable[] = {
     ENTRY_OPT(Q5_K, Q8_K, q5_K_q8_K),
     ENTRY_OPT(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),
-    ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),
+    ENTRY_OPT(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
     ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K),
     ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
@@ -656,6 +887,7 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q2_0, Q8_0, q2_0_q8_0),
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
+    ENTRY_X4(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
 };
 

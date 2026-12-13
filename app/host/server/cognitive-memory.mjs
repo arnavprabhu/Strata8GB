@@ -125,16 +125,22 @@ function toFtsQuery(query) {
   return terms.map(t => `"${t}"*`).join(' OR ');
 }
 
-function snapshotFileCitation(filePath, workspacePath) {
+const MAX_HASH_BYTES = 262144;
+const PRIORITY_KIND = { convention: 0, preference: 1, architecture: 2, decision: 3, bugfix: 4, fact: 5 };
+
+function snapshotFileCitation(filePath, workspacePath, io = {}) {
   const raw = String(filePath ?? '').trim();
   if (!raw) return null;
   const full = isAbsolute(raw) ? raw : workspacePath ? resolve(workspacePath, raw) : null;
-  if (!full || !existsSync(full)) return { path: raw, mtimeMs: null, size: null, hash: null };
+  if (!full) return { path: raw, mtimeMs: null, size: null, hash: null };
+  const statFn = io.statSyncImpl ?? statSync;
+  const readFn = io.readFileSyncImpl ?? readFileSync;
+  const hashFn = io.createHashImpl ?? createHash;
   try {
-    const st = statSync(full);
+    const st = statFn(full);
     if (!st.isFile()) return { path: raw, mtimeMs: null, size: null, hash: null };
-    const hash = st.size <= 262144
-      ? createHash('sha256').update(readFileSync(full)).digest('hex').slice(0, 16)
+    const hash = st.size <= MAX_HASH_BYTES
+      ? hashFn('sha256').update(readFn(full)).digest('hex').slice(0, 16)
       : null;
     return { path: raw, mtimeMs: Math.round(st.mtimeMs), size: st.size, hash };
   } catch {
@@ -142,34 +148,60 @@ function snapshotFileCitation(filePath, workspacePath) {
   }
 }
 
-function verifyCitations(citedFiles, workspacePath) {
+export function verifyCitations(citedFiles, workspacePath, { fileCache = null, statSyncImpl = statSync, readFileSyncImpl = readFileSync, createHashImpl = createHash } = {}) {
   if (!Array.isArray(citedFiles) || !citedFiles.length) return { stale: false, staleFiles: [] };
+  const cache = fileCache ?? new Map();
   const staleFiles = [];
   for (const cite of citedFiles) {
     if (!cite?.path) continue;
     const full = isAbsolute(cite.path) ? cite.path : workspacePath ? resolve(workspacePath, cite.path) : null;
     if (!full) continue;
-    try {
-      if (!existsSync(full)) {
-        if (cite.mtimeMs !== null) staleFiles.push(`${cite.path} (deleted)`);
-        continue;
+
+    let entry = cache.get(full);
+    if (!entry) {
+      try {
+        const st = statSyncImpl(full);
+        entry = st.isFile()
+          ? { exists: true, isFile: true, mtimeMs: Math.round(st.mtimeMs), size: st.size, hash: undefined, hashError: false }
+          : { exists: true, isFile: false };
+      } catch (err) {
+        entry = err?.code === 'ENOENT' ? { exists: false } : { unreadable: true };
       }
-      const st = statSync(full);
-      if (!st.isFile()) continue;
-      if (cite.hash && st.size <= 262144) {
-        const nowHash = createHash('sha256').update(readFileSync(full)).digest('hex').slice(0, 16);
-        if (nowHash !== cite.hash) staleFiles.push(`${cite.path} (modified)`);
-      } else if (cite.size !== null && st.size !== cite.size) {
-        staleFiles.push(`${cite.path} (modified)`);
+      cache.set(full, entry);
+    }
+
+    if (entry.unreadable) continue;
+    if (!entry.exists) {
+      if (cite.mtimeMs !== null && cite.mtimeMs !== undefined) staleFiles.push(`${cite.path} (deleted)`);
+      continue;
+    }
+    if (!entry.isFile) continue;
+
+    // Metadata fast-path: skip reading and hashing when mtimeMs and size match snapshot
+    if (cite.mtimeMs !== null && cite.mtimeMs !== undefined && cite.size !== null && cite.size !== undefined && entry.mtimeMs === cite.mtimeMs && entry.size === cite.size) {
+      continue;
+    }
+
+    if (cite.hash && entry.size <= MAX_HASH_BYTES) {
+      if (entry.hash === undefined && !entry.hashError) {
+        try {
+          entry.hash = createHashImpl('sha256').update(readFileSyncImpl(full)).digest('hex').slice(0, 16);
+        } catch {
+          entry.hashError = true;
+        }
       }
-    } catch { /* ignore unreadable path */ }
+      if (!entry.hashError && entry.hash !== cite.hash) staleFiles.push(`${cite.path} (modified)`);
+    } else if (cite.size !== null && cite.size !== undefined && entry.size !== cite.size) {
+      staleFiles.push(`${cite.path} (modified)`);
+    }
   }
   return { stale: staleFiles.length > 0, staleFiles };
 }
 
-export function createCognitiveMemoryStore({ dataDir }) {
+export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, readFileSyncImpl = readFileSync, createHashImpl = createHash }) {
   const memoryDir = join(dataDir, 'memory');
   const dbPath = join(memoryDir, 'cognitive.db');
+  const io = { statSyncImpl, readFileSyncImpl, createHashImpl };
   let db = null;
   let stmts = null;
 
@@ -224,6 +256,19 @@ export function createCognitiveMemoryStore({ dataDir }) {
         WHERE scope = 'global' OR (scope = 'workspace' AND workspace_key = ?)
         ORDER BY updated_at DESC
       `),
+      stmtCandidatesLimited: db.prepare(`
+        SELECT * FROM memories
+        WHERE scope = 'global' OR (scope = 'workspace' AND workspace_key = ?)
+        ORDER BY updated_at DESC
+        LIMIT ?
+      `),
+      stmtFtsBm25: db.prepare(`
+        SELECT id, bm25(memories_fts, 0.0, 3.0, 1.5, 2.0, 1.0) AS score
+        FROM memories_fts
+        WHERE memories_fts MATCH ?
+        ORDER BY score ASC
+        LIMIT 40
+      `),
       stmtAll: db.prepare(`SELECT * FROM memories ORDER BY updated_at DESC LIMIT ?`),
       stmtBumpUse: db.prepare(`UPDATE memories SET use_count = use_count + 1 WHERE id = ?`),
       stmtScopeRows: db.prepare(`
@@ -237,12 +282,12 @@ export function createCognitiveMemoryStore({ dataDir }) {
 
   const hasDb = () => Boolean(db) || existsSync(dbPath);
 
-  function hydrateRow(row, workspacePath = null) {
+  function hydrateRow(row, workspacePath = null, { fileCache = null, citationCheck = null } = {}) {
     if (!row) return null;
     let tags = [], citedFiles = [];
     try { tags = JSON.parse(row.tags_json); } catch { tags = []; }
     try { citedFiles = JSON.parse(row.citations_json); } catch { citedFiles = []; }
-    const check = verifyCitations(citedFiles, workspacePath || row.workspace_path);
+    const check = citationCheck ?? verifyCitations(citedFiles, workspacePath || row.workspace_path, { fileCache, ...io });
     return {
       id: row.id,
       scope: row.scope,
@@ -292,7 +337,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const normKind = VALID_KINDS.has(kind) ? kind : 'fact';
     const cleanTags = Array.isArray(tags) ? [...new Set(tags.map(t => String(t ?? '').trim().slice(0, 48)).filter(Boolean))].slice(0, 12) : [];
     const citations = Array.isArray(citedFiles)
-      ? citedFiles.map(f => snapshotFileCitation(typeof f === 'string' ? f : f?.path, workspacePath)).filter(Boolean).slice(0, 12)
+      ? citedFiles.map(f => snapshotFileCitation(typeof f === 'string' ? f : f?.path, workspacePath, io)).filter(Boolean).slice(0, 12)
       : [];
 
     const combinedText = `${cleanTitle}\n${cleanContent}\n${cleanTags.join(' ')}`;
@@ -317,7 +362,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
       stmtUpdate.run(normKind, cleanTitle, cleanContent, JSON.stringify(cleanTags), JSON.stringify(citations), mergedSource, vecBuf, now, duplicate.id);
       stmtDeleteFts.run(duplicate.id);
       stmtInsertFts.run(duplicate.id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
-      return { action: 'updated', memory: hydrateRow(stmtById.get(duplicate.id), workspacePath) };
+      return { action: 'updated', memory: hydrateRow(stmtById.get(duplicate.id), workspacePath, { citationCheck: { stale: false, staleFiles: [] } }) };
     }
 
     const id = `mem_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -338,27 +383,16 @@ export function createCognitiveMemoryStore({ dataDir }) {
     );
     stmtInsertFts.run(id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
     enforceCap(finalScope, wsKey);
-    return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath) };
+    return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath, { citationCheck: { stale: false, staleFiles: [] } }) };
   }
 
-  function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
-    if (!hasDb()) return [];
-    const { stmtCandidates, stmtBumpUse } = ensureDb();
-    const wsKey = normalizeWorkspaceKey(workspacePath);
-    const maxOut = Math.max(1, Math.min(25, Number(limit) || 6));
-    const candidates = stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind);
-    if (!candidates.length) return [];
+  function rankStandingCandidates(candidates, maxOut) {
+    return [...candidates]
+      .sort((a, b) => (PRIORITY_KIND[a.kind] ?? 9) - (PRIORITY_KIND[b.kind] ?? 9) || b.updated_at.localeCompare(a.updated_at))
+      .slice(0, maxOut);
+  }
 
-    const trimmedQuery = String(query ?? '').trim();
-    if (!trimmedQuery) {
-      // Standing recall (e.g., conventions/preferences first, then most recently updated)
-      const priorityKind = { convention: 0, preference: 1, architecture: 2, decision: 3, bugfix: 4, fact: 5 };
-      const ranked = [...candidates]
-        .sort((a, b) => (priorityKind[a.kind] ?? 9) - (priorityKind[b.kind] ?? 9) || b.updated_at.localeCompare(a.updated_at))
-        .slice(0, maxOut);
-      return ranked.map(r => hydrateRow(r, workspacePath));
-    }
-
+  function rankQueryCandidates(candidates, trimmedQuery, maxOut, stmtFtsBm25) {
     const candidateById = new Map(candidates.map(c => [c.id, c]));
     const rrf = new Map();
     const addRank = (id, rank, weight = 1.0) => {
@@ -370,13 +404,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const ftsQuery = toFtsQuery(trimmedQuery);
     if (ftsQuery) {
       try {
-        const bm25Rows = db.prepare(`
-          SELECT id, bm25(memories_fts, 0.0, 3.0, 1.5, 2.0, 1.0) AS score
-          FROM memories_fts
-          WHERE memories_fts MATCH ?
-          ORDER BY score ASC
-          LIMIT 40
-        `).all(ftsQuery);
+        const bm25Rows = stmtFtsBm25.all(ftsQuery);
         bm25Rows.forEach((r, idx) => addRank(r.id, idx + 1, 1.35));
       } catch { /* fallback to vector + substring */ }
     }
@@ -404,23 +432,43 @@ export function createCognitiveMemoryStore({ dataDir }) {
       }
     });
 
-    const selected = [...rrf.entries()]
+    return [...rrf.entries()]
       .sort((a, b) => b[1] - a[1])
       .slice(0, maxOut)
-      .map(([id, score]) => {
-        if (touch) { try { stmtBumpUse.run(id); } catch { /* ignore */ } }
-        return { ...hydrateRow(candidateById.get(id), workspacePath), score: Number(score.toFixed(4)) };
-      });
-    return selected;
+      .map(([id, score]) => ({ row: candidateById.get(id), score }));
+  }
+
+  function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
+    if (!hasDb()) return [];
+    const { stmtCandidates, stmtFtsBm25, stmtBumpUse } = ensureDb();
+    const wsKey = normalizeWorkspaceKey(workspacePath);
+    const maxOut = Math.max(1, Math.min(25, Number(limit) || 6));
+    const candidates = stmtCandidates.all(wsKey).filter(r => !kind || r.kind === kind);
+    if (!candidates.length) return [];
+
+    const fileCache = new Map();
+    const trimmedQuery = String(query ?? '').trim();
+    if (!trimmedQuery) {
+      // Standing recall (e.g., conventions/preferences first, then most recently updated)
+      const ranked = rankStandingCandidates(candidates, maxOut);
+      return ranked.map(r => hydrateRow(r, workspacePath, { fileCache }));
+    }
+
+    const ranked = rankQueryCandidates(candidates, trimmedQuery, maxOut, stmtFtsBm25);
+    return ranked.map(({ row, score }) => {
+      if (touch) { try { stmtBumpUse.run(row.id); } catch { /* ignore */ } }
+      return { ...hydrateRow(row, workspacePath, { fileCache }), score: Number(score.toFixed(4)) };
+    });
   }
 
   function list({ workspacePath = '', includeAllWorkspaces = false, limit = 50 } = {}) {
     if (!hasDb()) return [];
-    const { stmtAll, stmtCandidates } = ensureDb();
+    const { stmtAll, stmtCandidatesLimited } = ensureDb();
     const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-    if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath));
+    const fileCache = new Map();
+    if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath, { fileCache }));
     const wsKey = normalizeWorkspaceKey(workspacePath);
-    return stmtCandidates.all(wsKey).slice(0, cap).map(r => hydrateRow(r, workspacePath));
+    return stmtCandidatesLimited.all(wsKey, cap).map(r => hydrateRow(r, workspacePath, { fileCache }));
   }
 
   function forget({ id = null, query = null, workspacePath = '' } = {}) {
@@ -448,19 +496,39 @@ export function createCognitiveMemoryStore({ dataDir }) {
    * leaving the root `<|im_start|>system` prompt byte-identical across sessions.
    */
   function recallForFirstTurn({ message = '', workspacePath = '', maxChars = 2200 } = {}) {
-    const standing = recall({ query: '', workspacePath, limit: 4, touch: false })
-      .filter(m => m.kind === 'convention' || m.kind === 'preference' || m.kind === 'architecture');
-    const queryHits = String(message ?? '').trim()
-      ? recall({ query: message, workspacePath, limit: 5, touch: true })
+    if (!hasDb()) return { block: '', memories: [] };
+    const { stmtCandidates, stmtFtsBm25, stmtBumpUse } = ensureDb();
+    const wsKey = normalizeWorkspaceKey(workspacePath);
+    const candidates = stmtCandidates.all(wsKey);
+    if (!candidates.length) return { block: '', memories: [] };
+
+    const standingRows = rankStandingCandidates(candidates, 4)
+      .filter(r => r.kind === 'convention' || r.kind === 'preference' || r.kind === 'architecture');
+    const trimmedMessage = String(message ?? '').trim();
+    const queryRows = trimmedMessage
+      ? rankQueryCandidates(candidates, trimmedMessage, 5, stmtFtsBm25)
       : [];
-    const seen = new Set();
-    const merged = [];
-    for (const m of [...standing, ...queryHits]) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
-      merged.push(m);
+
+    for (const { row } of queryRows) {
+      try { stmtBumpUse.run(row.id); } catch { /* ignore */ }
     }
-    if (!merged.length) return { block: '', memories: [] };
+
+    const seen = new Set();
+    const mergedRows = [];
+    for (const row of standingRows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      mergedRows.push(row);
+    }
+    for (const { row } of queryRows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      mergedRows.push(row);
+    }
+    if (!mergedRows.length) return { block: '', memories: [] };
+
+    const fileCache = new Map();
+    const merged = mergedRows.map(row => hydrateRow(row, workspacePath, { fileCache }));
 
     const lines = ['[Saved workspace & user memory — historical context; verify against current files if marked modified]'];
     const used = [];

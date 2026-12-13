@@ -243,6 +243,15 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     add_test(NAME batch_ram_and_raii_kv_test COMMAND batch_ram_and_raii_kv_test)
     set_tests_properties(batch_ram_and_raii_kv_test PROPERTIES TIMEOUT 60)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/qi21_dit_alloc_test.cpp")
+    add_executable(qi21_dit_alloc_test
+      tests/cuda/qi21_dit_alloc_test.cpp
+      src/image/dit/qi21_rope.cpp
+      src/image/te/te_dequant_host.cpp)
+    target_include_directories(qi21_dit_alloc_test PRIVATE tests/core/mock_cuda tests/core src/image/dit include)
+    add_test(NAME qi21_dit_alloc_test COMMAND qi21_dit_alloc_test)
+    set_tests_properties(qi21_dit_alloc_test PROPERTIES TIMEOUT 60)
+  endif()
   # The production session code (layer.cpp, session.cpp) against a pinned-memory ceiling, CUDA mocked: a --batch slot
   # never spends the pinned headroom, a session copy's release never frees the original's layer state.  The kernel
   # entry points session_init does not reach stay unresolved (GNU ld), so Linux only.

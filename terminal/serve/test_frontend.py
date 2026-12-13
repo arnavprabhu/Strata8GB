@@ -302,6 +302,135 @@ class QuotedToolCallCloser(unittest.TestCase):
         self.assertEqual(ids, self.tok.encode(text, parse_special=True))
 
 
+class LiteralTagMatcher(unittest.TestCase):
+    """Single-pass cached tag/mark matchers in serve.frontend."""
+
+    def test_overlapping_tags_match_longest_first(self):
+        from serve.frontend import mark_think_literals, unmark_think_literals
+        # Intentionally shortest-first order in the input dict.
+        tags = {"<tag>": "\U000F0E20", "<tag>extra": "\U000F0E21", "<tag>extra_long": "\U000F0E22"}
+        text = "a <tag>extra_long b <tag>extra c <tag> d"
+        marked, _, changed = mark_think_literals([{"role": "user", "content": text}], None, tags)
+        self.assertTrue(changed)
+        self.assertEqual(marked[0]["content"], "a \U000F0E22 b \U000F0E21 c \U000F0E20 d")
+        restored, spans = unmark_think_literals(marked[0]["content"], tags)
+        self.assertEqual(restored, text)
+        self.assertEqual([restored[s:e] for s, e in spans], ["<tag>extra_long", "<tag>extra", "<tag>"])
+
+    def test_empty_and_tool_only_tag_dicts(self):
+        from serve.frontend import TOOL_LITERAL_TAGS, mark_think_literals, unmark_think_literals
+        msgs = [{"role": "user", "content": "hello <think>world</think>"}]
+        tools = [{"name": "t", "description": "<tool_call>"}]
+        out_m, out_t, changed = mark_think_literals(msgs, tools, {})
+        self.assertFalse(changed)
+        self.assertIs(out_m, msgs)
+        self.assertIs(out_t, tools)
+        self.assertEqual(unmark_think_literals("hello world", {}), ("hello world", []))
+
+        # Tool-only tags => matcher.own is empty (own_re is None).
+        tool_only = dict(TOOL_LITERAL_TAGS)
+        conv = [
+            {"role": "user", "content": "quote <tool_call>"},
+            {"role": "assistant", "content": "<think>plan</think><tool_call>x</tool_call>"},
+        ]
+        marked, _, changed = mark_think_literals(conv, None, tool_only)
+        self.assertTrue(changed)
+        self.assertNotIn("<tool_call>", marked[0]["content"])
+        self.assertEqual(marked[1]["content"], "<think>plan</think><tool_call>x</tool_call>")
+        restored, spans = unmark_think_literals(marked[0]["content"], tool_only)
+        self.assertEqual(restored, "quote <tool_call>")
+        self.assertEqual([restored[s:e] for s, e in spans], ["<tool_call>"])
+
+    def test_custom_non_contiguous_and_multichar_marks(self):
+        from serve.frontend import _tag_matcher, mark_think_literals, unmark_think_literals
+        # Non-contiguous single-char marks including regex character-class metacharacters.
+        tags = {
+            "<m1>": "]",
+            "<m2>": "-",
+            "<m3>": "^",
+            "<m4>": "\\",
+            "<m5>": "\uE001",
+            "<m6>": "\uE050",
+            "<m7>": "\U000F0E01",
+            "<m8>": "\U000F0E02",
+            "<m9>": "\U000F0E03",
+        }
+        matcher = _tag_matcher(tags)
+        self.assertIsNotNone(matcher.mark_re)
+        self.assertTrue(matcher.mark_re.pattern.startswith("[") and matcher.mark_re.pattern.endswith("]"))
+        # Characters in gaps between non-contiguous codepoints must not match.
+        self.assertIsNone(matcher.mark_re.search("plain text \uE002 \uE04F"))
+
+        text = "<m1> <m2> <m3> <m4> <m5> \uE002 <m6> <m7><m8><m9>"
+        marked, _, changed = mark_think_literals([{"role": "user", "content": text}], None, tags)
+        self.assertTrue(changed)
+        restored, spans = unmark_think_literals(marked[0]["content"], tags)
+        self.assertEqual(restored, text)
+        self.assertEqual([restored[s:e] for s, e in spans], [f"<m{i}>" for i in range(1, 10)])
+
+        # Multi-character marks fall back to escaped longest-first alternation.
+        multi_tags = {"<short>": "<<M>>", "<long>": "<<M>>2"}
+        multi_matcher = _tag_matcher(multi_tags)
+        self.assertFalse(multi_matcher.mark_re.pattern.startswith("["))
+        text2 = "x <long> y <short> z"
+        marked2, _, changed2 = mark_think_literals([{"role": "user", "content": text2}], None, multi_tags)
+        self.assertTrue(changed2)
+        self.assertEqual(marked2[0]["content"], "x <<M>>2 y <<M>> z")
+        restored2, spans2 = unmark_think_literals(marked2[0]["content"], multi_tags)
+        self.assertEqual(restored2, text2)
+        self.assertEqual([restored2[s:e] for s, e in spans2], ["<long>", "<short>"])
+
+    def test_assistant_inline_think_block_preserved(self):
+        from serve.frontend import literal_tags, mark_think_literals, unmark_think_literals
+        tags = literal_tags(["<|im_end|>"])
+        content = "  <think>inner <think> and <|im_end|> and <tool_call></think> tail </think> <tool_call>"
+        marked, _, changed = mark_think_literals([{"role": "assistant", "content": content}], None, tags)
+        self.assertTrue(changed)
+        m = marked[0]["content"]
+        self.assertTrue(m.startswith("  <think>inner "))
+        self.assertIn("</think> tail ", m)
+        self.assertIn("<tool_call></think>", m)
+        self.assertTrue(m.endswith(" <tool_call>"))
+        restored, spans = unmark_think_literals(m, tags)
+        self.assertEqual(restored, content)
+        self.assertEqual([restored[s:e] for s, e in spans], ["<think>", "<|im_end|>", "</think>"])
+
+    def test_user_tool_response_wrapper_multipart(self):
+        from serve.frontend import literal_tags, mark_think_literals, unmark_think_literals
+        tags = literal_tags(["<|im_end|>"])
+        parts = [
+            {"type": "text", "text": " <tool_response>part1 <think>"},
+            {"type": "text", "text": " middle <|im_end|> </tool_call> "},
+            {"type": "text", "text": "part3 <tool_response></tool_response> "},
+        ]
+        marked, _, changed = mark_think_literals([{"role": "user", "content": parts}], None, tags)
+        self.assertTrue(changed)
+        joined = "".join(p["text"] for p in marked[0]["content"])
+        self.assertTrue(joined.startswith(" <tool_response>part1 "))
+        self.assertTrue(joined.endswith("</tool_response> "))
+        restored, spans = unmark_think_literals(joined, tags)
+        self.assertEqual(restored, "".join(p["text"] for p in parts))
+        self.assertEqual([restored[s:e] for s, e in spans],
+                         ["<think>", "<|im_end|>", "</tool_call>", "<tool_response>"])
+
+    def test_matcher_cache_reuse_and_range_compression(self):
+        from serve.frontend import _tag_matcher, literal_tags
+        tags1 = literal_tags([f"<|ctrl_{i}|>" for i in range(20)])
+        tags2 = dict(tags1)
+        m1 = _tag_matcher(tags1)
+        m2 = _tag_matcher(tags2)
+        self.assertIs(m1, m2)
+        # Contiguous PUA ranges compress into character-class ranges.
+        self.assertTrue(m1.mark_re.pattern.startswith("[") and m1.mark_re.pattern.endswith("]"))
+        self.assertIn("-", m1.mark_re.pattern)
+        # Mutating the caller's dict does not return a stale matcher or corrupt the cached one.
+        tags2["<|extra|>"] = "\U000F0EFF"
+        m3 = _tag_matcher(tags2)
+        self.assertIsNot(m1, m3)
+        self.assertNotIn("<|extra|>", m1.tags)
+        self.assertIn("<|extra|>", m3.tags)
+
+
 class FencedJsonCallInWrapper(unittest.TestCase):
     """#2037: with recovery on, a declared tool's JSON call in a Markdown fence inside <tool_call> is the call."""
     TOOLS = [{"name": "write_file", "parameters": {"type": "object", "properties": {"content": {"type": "string"}}}}]

@@ -117,6 +117,51 @@ void race(const ModelGeometry& g, const char* name, int dev_a, int64_t rows_a, i
     }
     std::printf("%s: %d hook wait(s) timed out (0 = the forced overlap happened; the fix holds B back)\n", name, held_back.load());
 }
+
+SessionState* fail_ss = nullptr;
+std::atomic<bool> fail_bg_entered{false};
+std::atomic<bool> fail_bg_resumed{false};
+
+void fail_hook(int point) {
+    if (point == 3 && fail_ss != nullptr) {
+        // Force the subsequent ple small-vector copy to fail after the async GDN copy is queued.
+        fail_ss->ple_hist = nullptr;
+    } else if (point == 2) {
+        fail_bg_entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        fail_bg_resumed.store(true, std::memory_order_release);
+    }
+}
+
+void fail_after_async_launch(const ModelGeometry& g, int dev, int64_t rows) {
+    Session S(g, dev, rows, 73);
+    S.ss.ple_hist = S.ss.gdn_state;   // non-null so c.ple is resized; cleared by fail_hook(3) before the ple copy
+    fail_ss = &S.ss;
+    fail_bg_entered.store(false, std::memory_order_release);
+    fail_bg_resumed.store(false, std::memory_order_release);
+    conversation_checkpoint_test_hook(fail_hook);
+    {
+        ConversationCheckpoint c;
+        c.ids = {1, 2, 3};
+        std::string err;
+        const bool ok = conversation_checkpoint_save(c, S.ss, g, err);
+        check(!ok, "fail after async launch: save fails on small-vector copy");
+        check(!err.empty(), "fail after async launch: error message set");
+        check(c.dev_tag == 0, "fail after async launch: c.dev_tag reset to 0");
+        check(fail_bg_entered.load(std::memory_order_acquire),
+              "fail after async launch: background GDN copy started");
+        check(fail_bg_resumed.load(std::memory_order_acquire),
+              "fail after async launch: background GDN copy joined before return");
+        check(c.gdn == S.want, "fail after async launch: background GDN copy completed before return");
+    }   // destroy local ConversationCheckpoint immediately without calling conversation_checkpoint_join
+    fail_ss = nullptr;
+    conversation_checkpoint_test_hook(nullptr);
+    std::vector<uint8_t> clobber(S.bytes, 0xA5);
+    check(clobber.size() == S.bytes, "fail after async launch: freed storage clobbered safely");
+    cudaSetDevice(dev);
+    const cudaError_t e = cudaDeviceSynchronize();
+    check(e == cudaSuccess, std::string("fail after async launch: card healthy (") + cudaGetErrorString(e) + ")");
+}
 }  // namespace
 
 int main() {
@@ -133,6 +178,7 @@ int main() {
     if (devices >= 2) race(g, "same size, two cards", 0, 2, 1, 2);
     else std::puts("two-card case skipped: one card");
     conversation_checkpoint_test_hook(nullptr);
+    fail_after_async_launch(g, 0, 2);
     std::printf("conversation_ckpt_race_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -708,7 +708,7 @@ void test_host_memory() {
     put("fs/box/memory.current", std::to_string(19 * GiB) + "\n");
     require(probe("0::/box\n") && m.available == 41 * GiB - 48 * GiB / 64, "container: shmem and locked pages are not credited");
     set_env("STRATA_MEM_CREDIT_INACTIVE", "1");
-    require(probe("0::/box\n") && m.available == 44 * GiB - 48 * GiB / 64, "STRATA_MEM_CREDIT_INACTIVE=1: the earlier file credit");
+    require(probe("0::/box\n") && m.available == 33 * GiB - 48 * GiB / 64, "STRATA_MEM_CREDIT_INACTIVE=1: inactive_file only");
     set_env("STRATA_MEM_CREDIT_INACTIVE", nullptr);
     put("meminfo", "MemTotal: 41943040 kB\nMemAvailable: 104857600 kB\n");   // 40 GiB: the 48 GiB limit is not a container's
     require(probe("0::/box\n") && m.available == 44 * GiB - 48 * GiB / 64, "a limit above MemTotal: the earlier file credit");
@@ -717,6 +717,10 @@ void test_host_memory() {
     put("fs/box/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
     put("fs/box/memory.max", "max\n");
     require(probe("0::/box\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 max");
+    put("fs/box/memory.high", std::to_string(8 * GiB) + "\n");
+    require(probe("0::/box\n") && m.available == 0 && m.cgroup_limit == ~0ull,
+            "v2 exceeded memory.high with memory.max=max returns known zero");
+    fs::remove(t.path / "fs/box/memory.high");
     put("fs/box/memory.max", "48G\n");
     require(!probe("0::/box\n"), "v2 malformed limit accepted");
     fs::remove(t.path / "fs/box/memory.max");

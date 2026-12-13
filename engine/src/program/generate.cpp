@@ -10260,7 +10260,10 @@ int main(int argc, char** argv) {
     uint64_t per_layer_bytes = 0;
     if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
         const size_t free_b = strata::core::device_free_bytes();
-        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        // only the reserve here, on purpose: this check picks per-layer slots over uniform slots of the largest blob, and the
+        // per-layer sizing below keeps pipe_first and the post-cache figures free itself.  A stricter test here would fall back
+        // to a uniform cache of n_layers * n_expert largest blobs (the auto sizing priced them at the mean), which cannot fit.
+        const uint64_t free_room = strata::core::sized_cache_free_room_bytes((uint64_t) free_b, (int64_t) o.vram_reserve_mib, 0, 0, false);
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t min_b = max_b, sum_b = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -10268,7 +10271,7 @@ int main(int argc, char** argv) {
             sum_b += lb;
             if (lb < min_b) min_b = lb;
         }
-        if (min_b < max_b && sum_b * (uint64_t) g.n_expert <= (uint64_t) free_room) {
+        if (min_b < max_b && sum_b * (uint64_t) g.n_expert <= free_room) {
             o.expert_cache_per_layer = true;
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
@@ -10282,8 +10285,8 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
-        size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
-        const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        const uint64_t cap = strata::core::sized_cache_cap_bytes(
+            (uint64_t) free_b, budget, (int64_t) o.vram_reserve_mib, pipe_first, cache_budget.post_cache_extra_b, auto_cache);
         uint64_t sum = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
@@ -10311,10 +10314,8 @@ int main(int argc, char** argv) {
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
-                                 (auto_cache && cache_budget.post_cache_extra_b > 0 ? (size_t) cache_budget.post_cache_extra_b : 0);
-        size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
-        const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
+        const uint64_t cap = strata::core::sized_cache_cap_bytes(
+            (uint64_t) free_b, budget, (int64_t) o.vram_reserve_mib, pipe_first, cache_budget.post_cache_extra_b, auto_cache);
         for (const auto& pr : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
@@ -11334,7 +11335,8 @@ int main(int argc, char** argv) {
     // STRATA_L3_PF=1 (opt-in): static row slices per worker, and after each layer the workers read the next layer's
     // likely non-resident experts (its router on this layer's input, the top STRATA_L3_PF_TOP by votes, default 4) into
     // their caches while the GPU works.  STRATA_POOL_STATIC=1: the static slices alone (an A/B arm); STRATA_POOL_STATIC=0
-    // (opt-in): the prefetch without static slices, dynamic STRATA_POOL_DEP kept (core::l3_pf_static_plan).
+    // (opt-in): the prefetch without static slices, dynamic STRATA_POOL_DEP kept.  Unset, static slices follow the prefetch
+    // only once its checks pass (core::l3_pf_static_slices).
     {
         const char* pf_env = std::getenv("STRATA_L3_PF");
         const char* st_env = std::getenv("STRATA_POOL_STATIC");
@@ -11342,13 +11344,9 @@ int main(int argc, char** argv) {
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
         const bool pool_native = !o.no_pool && strata::kernels::cpu::expert_layout().native;
-        const strata::core::L3PfStaticPlan l3p = strata::core::l3_pf_static_plan(st_env, want_pf, pool_native, pool.l3_prefetch_ready());
-        if (l3p.want_static && pool_native) {
-            pool.set_static_slices(true);
-            std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
-                         pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
-        }
-        if (l3p.prefetch) {
+        const bool pool_eligible = pool_native && pool.numa_slices() == 0 && pool.workers() > 1;
+        bool pf_active = false;
+        if (want_pf && pool_eligible) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -11362,19 +11360,27 @@ int main(int argc, char** argv) {
                 ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
             }
             if (ok) {
+                pf_active = true;
                 drive.l3_routers = std::move(routers);
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
                 if (const char* v = std::getenv("STRATA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
-                std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
-                             l3p.decoupled ? " (decoupled from static slices by STRATA_POOL_STATIC)" : "",
-                             drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
             } else {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
             }
-        } else if (l3p.say_off) {
+        } else if (want_pf && pool_native) {
             std::fprintf(stderr, "strata generate: L3 prefetch off (the NUMA split, or one thread)\n");
+        }
+        if (strata::core::l3_pf_static_slices(st_env, pf_active) && pool_native) {
+            pool.set_static_slices(true);
+            std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
+                         pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
+        }
+        if (pf_active) {
+            std::fprintf(stderr, "strata generate: L3 prefetch on%s: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
+                         !pool.static_slices() ? " (decoupled from static slices by STRATA_POOL_STATIC)" : "",
+                         drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
         }
     }
 

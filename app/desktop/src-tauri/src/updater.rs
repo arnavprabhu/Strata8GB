@@ -16,6 +16,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -266,13 +267,13 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         None => return Err("There is no newer version of the Strata app.".into()),
     };
     {
-        let mut p = progress.lock().unwrap();
+        let mut p = crate::lock_or_recover(progress, "updater progress");
         *p = Progress { state: "downloading", version: Some(update.version.clone()), ..Default::default() };
     }
     let on_chunk = {
         let progress = progress.clone();
         move |chunk: usize, total: Option<u64>| {
-            let mut p = progress.lock().unwrap();
+            let mut p = crate::lock_or_recover(&progress, "updater progress");
             p.downloaded += chunk as u64;
             p.total = total.unwrap_or(p.total);
         }
@@ -283,11 +284,11 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
 
 async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<Mutex<Progress>>) {
     let fail = |message: String| {
-        let mut p = progress.lock().unwrap();
+        let mut p = crate::lock_or_recover(&progress, "updater progress");
         p.state = "error";
         p.error = Some(message);
     };
-    progress.lock().unwrap().state = "installing";
+    crate::lock_or_recover(&progress, "updater progress").state = "installing";
     #[cfg(windows)]
     {
         // Stop the App Host and Control Python tree before starting NSIS so DLLs/_bz2.pyd are unlocked (#7396).
@@ -298,7 +299,7 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
     // Job Object, so `launch_installer` starts NSIS outside the job before exiting; elsewhere `update.install` replaces in place.
     match launch_installer(&staged_update.update.version, &staged_update.bytes) {
         Ok(()) => {
-            progress.lock().unwrap().state = "done";
+            crate::lock_or_recover(&progress, "updater progress").state = "done";
             app.exit(0);
         }
         Err(first) => install_fallback(&app, &staged_update, &progress, first, &fail),
@@ -323,7 +324,7 @@ fn install_fallback(app: &AppHandle, _staged: &StagedUpdate, _progress: &Arc<Mut
 fn install_fallback(app: &AppHandle, staged: &StagedUpdate, progress: &Arc<Mutex<Progress>>, first: String, fail: &dyn Fn(String)) {
     match staged.update.install(&staged.bytes) {
         Ok(()) => {
-            progress.lock().unwrap().state = "done";
+            crate::lock_or_recover(progress, "updater progress").state = "done";
             app.restart();
         }
         Err(e) => fail(format!("{first}; {e}")),
@@ -356,7 +357,7 @@ where
         let mut seen = (0u64, std::time::Instant::now());
         loop {
             std::thread::sleep(STALL_POLL);
-            let mut p = progress.lock().unwrap();
+            let mut p = crate::lock_or_recover(&progress, "updater progress");
             if p.state != "downloading" {
                 return;
             }
@@ -373,11 +374,11 @@ where
 async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
     match stage_download(&app, &progress).await {
         Ok(ready) => {
-            *staged.lock().unwrap() = Some(ready);
-            progress.lock().unwrap().state = "staged";
+            *crate::lock_or_recover(&staged, "updater staged") = Some(ready);
+            crate::lock_or_recover(&progress, "updater progress").state = "staged";
         }
         Err(message) => {
-            let mut p = progress.lock().unwrap();
+            let mut p = crate::lock_or_recover(&progress, "updater progress");
             p.state = "error";
             p.error = Some(message);
         }
@@ -385,13 +386,13 @@ async fn download_only(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: A
 }
 
 async fn install(app: AppHandle, progress: Arc<Mutex<Progress>>, staged: Arc<Mutex<Option<StagedUpdate>>>) {
-    let existing = staged.lock().unwrap().take();
+    let existing = crate::lock_or_recover(&staged, "updater staged").take();
     let ready = match existing {
         Some(s) => s,
         None => match stage_download(&app, &progress).await {
             Ok(s) => s,
             Err(message) => {
-                let mut p = progress.lock().unwrap();
+                let mut p = crate::lock_or_recover(&progress, "updater progress");
                 p.state = "error";
                 p.error = Some(message);
                 return;
@@ -481,6 +482,58 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
+const BRIDGE_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_BRIDGE_CONNECTIONS: usize = 16;
+
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_connection(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnectionGuard> {
+    let mut current = active.load(Ordering::Acquire);
+    while current < limit {
+        match active.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ConnectionGuard(Arc::clone(active))),
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
+
+fn dispatch_connection<F>(
+    mut stream: TcpStream,
+    active: &Arc<AtomicUsize>,
+    limit: usize,
+    handler: F,
+) where
+    F: FnOnce(TcpStream) + Send + 'static,
+{
+    let Some(guard) = try_acquire_connection(active, limit) else {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "error": "bridge busy" }));
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("strata-bridge-req".into())
+        .spawn(move || {
+            let _guard = guard;
+            handler(stream);
+        });
+}
+
+fn progress_snapshot(progress: &Arc<Mutex<Progress>>) -> serde_json::Value {
+    crate::lock_or_recover(progress, "updater progress").json()
+}
+
+fn respond_status(stream: &mut TcpStream, progress: &Arc<Mutex<Progress>>) {
+    let snap = progress_snapshot(progress);
+    respond(stream, "200 OK", &snap);
+}
+
 fn handle(
     mut stream: TcpStream,
     app: &AppHandle,
@@ -489,7 +542,8 @@ fn handle(
     progress: &Arc<Mutex<Progress>>,
     staged: &Arc<Mutex<Option<StagedUpdate>>>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(BRIDGE_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(BRIDGE_IO_TIMEOUT));
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
@@ -516,48 +570,66 @@ fn handle(
             Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
         },
         ("POST", "/app-update/download") => {
-            {
-                let mut p = progress.lock().unwrap();
+            let early_response = {
+                let mut p = crate::lock_or_recover(progress, "updater progress");
                 if p.state == "downloading" || p.state == "installing" {
-                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                    Some(("409 Conflict", serde_json::json!({ "error": "An app update is already running." })))
+                } else if p.state == "staged" && crate::lock_or_recover(staged, "updater staged").is_some() {
+                    Some(("200 OK", p.json()))
+                } else {
+                    *p = Progress { state: "downloading", ..Default::default() };
+                    None
                 }
-                if p.state == "staged" && staged.lock().unwrap().is_some() {
-                    return respond(&mut stream, "200 OK", &p.json());
-                }
-                *p = Progress { state: "downloading", ..Default::default() };
+            };
+            if let Some((status, body)) = early_response {
+                return respond(&mut stream, status, &body);
             }
             spawn_watched(progress, download_only(app.clone(), progress.clone(), staged.clone()));
-            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+            let snap = progress_snapshot(progress);
+            respond(&mut stream, "202 Accepted", &snap);
         }
         ("POST", "/app-update/apply") => {
-            let ready = {
-                let mut p = progress.lock().unwrap();
+            let result = {
+                let mut p = crate::lock_or_recover(progress, "updater progress");
                 if p.state == "downloading" || p.state == "installing" {
-                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                    Err(("409 Conflict", serde_json::json!({ "error": "An app update is already running." })))
+                } else {
+                    let taken = crate::lock_or_recover(staged, "updater staged").take();
+                    match taken {
+                        Some(ready) => {
+                            p.state = "installing";
+                            Ok((ready, p.json()))
+                        }
+                        None => Err(("409 Conflict", serde_json::json!({ "error": "No downloaded app update is staged." }))),
+                    }
                 }
-                let taken = staged.lock().unwrap().take();
-                if taken.is_none() {
-                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "No downloaded app update is staged." }));
-                }
-                p.state = "installing";
-                taken.unwrap()
             };
-            let snap = progress.lock().unwrap().json();
-            respond(&mut stream, "202 Accepted", &snap);
-            tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
+            match result {
+                Ok((ready, snap)) => {
+                    respond(&mut stream, "202 Accepted", &snap);
+                    tauri::async_runtime::spawn(apply_bytes(app.clone(), ready, progress.clone()));
+                }
+                Err((status, body)) => respond(&mut stream, status, &body),
+            }
         }
         ("POST", "/app-update/install") => {
-            {
-                let mut p = progress.lock().unwrap();
+            let conflict = {
+                let mut p = crate::lock_or_recover(progress, "updater progress");
                 if p.state == "downloading" || p.state == "installing" {
-                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                    true
+                } else {
+                    *p = Progress { state: "downloading", ..Default::default() };
+                    false
                 }
-                *p = Progress { state: "downloading", ..Default::default() };
+            };
+            if conflict {
+                return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
             }
             spawn_watched(progress, install(app.clone(), progress.clone(), staged.clone()));
-            respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
+            let snap = progress_snapshot(progress);
+            respond(&mut stream, "202 Accepted", &snap);
         }
-        ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
+        ("GET", "/app-update/status") => respond_status(&mut stream, progress),
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
             let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();
@@ -631,12 +703,19 @@ pub fn start(app: &AppHandle, token: String, host_port: u16) -> Option<Bridge> {
     let port = listener.local_addr().ok()?.port();
     let progress = Arc::new(Mutex::new(Progress::default()));
     let staged = Arc::new(Mutex::new(None));
+    let active = Arc::new(AtomicUsize::new(0));
     let app = app.clone();
-    let secret = token.clone();
+    let secret: Arc<str> = Arc::from(token.as_str());
     std::thread::spawn(move || {
         let _ = sweep_stale_temp_updates(&std::env::temp_dir(), std::time::SystemTime::now(), STALE_TEMP_UPDATE_AGE);
         for stream in listener.incoming().flatten() {
-            handle(stream, &app, &secret, host_port, &progress, &staged);
+            let app = app.clone();
+            let secret = Arc::clone(&secret);
+            let progress = Arc::clone(&progress);
+            let staged = Arc::clone(&staged);
+            dispatch_connection(stream, &active, MAX_BRIDGE_CONNECTIONS, move |stream| {
+                handle(stream, &app, &secret, host_port, &progress, &staged);
+            });
         }
     });
     Some(Bridge { url: format!("http://127.0.0.1:{port}"), token })
@@ -767,5 +846,200 @@ mod tests {
         assert_eq!(sweep_stale_temp_updates(&root, future, STALE_TEMP_UPDATE_AGE), 2);
         assert!(!stale.exists() && !fresh.exists() && unrelated.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_bridge_dispatch_serves_fast_requests_while_slow_one_blocks_and_caps_at_limit() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let active_srv = Arc::clone(&active);
+        let server = std::thread::spawn(move || {
+            // Serve 3 connections with limit=2:
+            // 1) slow connection (blocks on release_rx)
+            // 2) fast connection (runs concurrently with slow connection)
+            // 3) extra connection while 2 slots are occupied -> 503 Service Unavailable
+            let mut streams = listener.incoming();
+            if let Some(Ok(s1)) = streams.next() {
+                let started_tx = started_tx.clone();
+                let release_rx = Arc::clone(&release_rx);
+                dispatch_connection(s1, &active_srv, 2, move |mut s| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                    respond(&mut s, "200 OK", &serde_json::json!({ "route": "slow" }));
+                });
+            }
+            if let Some(Ok(s2)) = streams.next() {
+                dispatch_connection(s2, &active_srv, 2, move |mut s| {
+                    respond(&mut s, "200 OK", &serde_json::json!({ "route": "fast" }));
+                });
+            }
+            if let Some(Ok(s3)) = streams.next() {
+                let release_rx = Arc::clone(&release_rx);
+                dispatch_connection(s3, &active_srv, 2, move |mut s| {
+                    let _ = release_rx.lock().unwrap().recv();
+                    respond(&mut s, "200 OK", &serde_json::json!({ "route": "slow2" }));
+                });
+            }
+            if let Some(Ok(s4)) = streams.next() {
+                dispatch_connection(s4, &active_srv, 2, move |mut s| {
+                    respond(&mut s, "200 OK", &serde_json::json!({ "route": "should-not-run" }));
+                });
+            }
+        });
+
+        // 1) Connect slow client and wait until its worker thread is active.
+        let mut c1 = TcpStream::connect(addr).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("slow handler started");
+
+        // 2) Connect fast client while slow client is still blocked; it must complete promptly.
+        let mut c2 = TcpStream::connect(addr).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut resp2 = String::new();
+        c2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 200 OK\r\n"), "fast request should succeed concurrently: {resp2}");
+        assert!(resp2.contains("\"fast\""), "{resp2}");
+
+        // Wait briefly for c2's worker thread to exit and decrement `active` to 1.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::Acquire) != 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        // 3) Connect a second blocking client so active reaches limit=2.
+        let mut c3 = TcpStream::connect(addr).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::Acquire) != 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(active.load(Ordering::Acquire), 2);
+
+        // 4) Connect a fourth client while at cap; it must receive 503 Service Unavailable immediately.
+        let mut c4 = TcpStream::connect(addr).unwrap();
+        c4.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut resp4 = String::new();
+        c4.read_to_string(&mut resp4).unwrap();
+        assert!(resp4.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "expected 503 at cap: {resp4}");
+
+        // Release both blocking handlers and verify they finish and drop `active` back to 0.
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        let mut resp1 = String::new();
+        c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c1.read_to_string(&mut resp1).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 200 OK\r\n"), "{resp1}");
+        let mut resp3 = String::new();
+        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 200 OK\r\n"), "{resp3}");
+
+        server.join().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(MAX_BRIDGE_CONNECTIONS, 16);
+    }
+
+    #[test]
+    fn poisoned_progress_and_staged_locks_recover_without_panicking() {
+        let progress = Arc::new(Mutex::new(Progress {
+            state: "downloading",
+            downloaded: 42,
+            total: 100,
+            version: Some("0.2.29".into()),
+            error: None,
+        }));
+        let staged: Arc<Mutex<Option<StagedUpdate>>> = Arc::new(Mutex::new(None));
+
+        let p = Arc::clone(&progress);
+        let _ = std::thread::spawn(move || {
+            let _g = p.lock().unwrap();
+            panic!("poison progress");
+        })
+        .join();
+
+        let s = Arc::clone(&staged);
+        let _ = std::thread::spawn(move || {
+            let _g = s.lock().unwrap();
+            panic!("poison staged");
+        })
+        .join();
+
+        assert!(progress.is_poisoned());
+        assert!(staged.is_poisoned());
+
+        let snap = progress_snapshot(&progress);
+        assert_eq!(snap["state"], "downloading");
+        assert_eq!(snap["downloaded"], 42);
+        assert_eq!(snap["total"], 100);
+        assert_eq!(snap["version"], "0.2.29");
+        assert!(crate::lock_or_recover(&staged, "updater staged").is_none());
+    }
+
+    #[test]
+    fn write_timeout_terminates_stalled_socket_without_holding_progress_lock() {
+        assert_eq!(BRIDGE_IO_TIMEOUT, Duration::from_secs(5));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+        server_stream.set_write_timeout(Some(Duration::from_millis(100))).unwrap();
+
+        let progress = Arc::new(Mutex::new(Progress {
+            state: "downloading",
+            downloaded: 50,
+            total: 100,
+            version: Some("0.2.29".into()),
+            error: None,
+        }));
+
+        // Respond with status snapshot (which drops the progress lock before writing),
+        // then write a large payload until the peer's unread buffer triggers the write timeout.
+        let progress_writer = Arc::clone(&progress);
+        let writer = std::thread::spawn(move || {
+            respond_status(&mut server_stream, &progress_writer);
+            let big = serde_json::json!({ "pad": "x".repeat(4 * 1024 * 1024) });
+            respond(&mut server_stream, "200 OK", &big);
+        });
+
+        // While the writer is stalled on the unread socket, `progress` must remain immediately lockable.
+        let lock_start = std::time::Instant::now();
+        {
+            let mut p = crate::lock_or_recover(&progress, "updater progress");
+            p.downloaded = 75;
+        }
+        assert!(lock_start.elapsed() < Duration::from_millis(50), "progress lock should not be held during socket writes");
+
+        // The stalled writer must exit promptly once the 100ms write timeout expires.
+        let wait_start = std::time::Instant::now();
+        writer.join().unwrap();
+        assert!(wait_start.elapsed() < Duration::from_secs(2), "stalled write should terminate on write timeout");
+    }
+
+    #[test]
+    fn connection_guard_releases_slot_when_handler_panics() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+
+        let _client = TcpStream::connect(addr).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        dispatch_connection(server_stream, &active, 1, move |_stream| {
+            panic!("simulated handler panic");
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 }

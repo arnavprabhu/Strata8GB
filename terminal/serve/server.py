@@ -5924,6 +5924,7 @@ class Service:
                   if isinstance(req.get("response_format"), dict) else None,
                   "input": inp, "input_truncated": inp_truncated,
                   "output": "", "reasoning": "", "output_truncated": False, "reasoning_truncated": False,
+                  "_output_parts": [], "_reasoning_parts": [], "_output_len": 0, "_reasoning_len": 0,
                   "queue_s": 0.0, "load_s": 0.0, "first_token_s": None,
                   "_clock": time.perf_counter()}
         with self.status_lock:
@@ -5932,13 +5933,21 @@ class Service:
         return record
 
     def request_records(self, request_id=None):
-        with self.status_lock:
-            records = list(self.api_requests)
-            if request_id:
-                record = next((r for r in records if r["id"] == request_id), None)
+        if request_id:
+            with self.status_lock:
+                record = next((r for r in self.api_requests if r["id"] == request_id), None)
                 if record is None:
                     return None
-                return {k: v for k, v in record.items() if not k.startswith("_")}
+                result = {k: v for k, v in record.items() if not k.startswith("_")}
+                output_parts = list(record["_output_parts"]) if record.get("_output_parts") else None
+                reasoning_parts = list(record["_reasoning_parts"]) if record.get("_reasoning_parts") else None
+            if output_parts is not None:
+                result["output"] = "".join(output_parts)
+            if reasoning_parts is not None:
+                result["reasoning"] = "".join(reasoning_parts)
+            return result
+        with self.status_lock:
+            records = list(self.api_requests)
             return [{k: v for k, v in r.items()
                      if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
@@ -9092,24 +9101,51 @@ def make_handler(svc: Service):
                             delta = event.get("delta", {})
                             content, reasoning = delta.get("text", ""), delta.get("thinking", "")
                             usage, timings = event.get("usage"), None
-                        with svc.status_lock:
-                            for name, value in (("output", content), ("reasoning", reasoning)):
-                                if value:
-                                    cur = self.record[name]
-                                    if len(cur) >= 262144:
-                                        self.record[name + "_truncated"] = True
-                                    elif len(cur) + len(value) > 262144:
-                                        self.record[name] = cur + value[:262144 - len(cur)]
-                                        self.record[name + "_truncated"] = True
-                                    else:
-                                        self.record[name] += value
-                            if usage:
-                                self.record["usage"] = usage
-                            if timings:
-                                self.record["timings"] = timings
+                        if content or reasoning or usage or timings:
+                            with svc.status_lock:
+                                for name, value in (("output", content), ("reasoning", reasoning)):
+                                    if value:
+                                        parts_key = f"_{name}_parts"
+                                        len_key = f"_{name}_len"
+                                        parts = self.record.get(parts_key)
+                                        if parts is None:
+                                            existing = self.record.get(name, "")
+                                            parts = [existing] if existing else []
+                                            self.record[parts_key] = parts
+                                            self.record[len_key] = len(existing)
+                                        cur_len = self.record[len_key]
+                                        if cur_len >= 262144:
+                                            self.record[name + "_truncated"] = True
+                                        elif cur_len + len(value) > 262144:
+                                            parts.append(value[:262144 - cur_len])
+                                            self.record[len_key] = 262144
+                                            self.record[name + "_truncated"] = True
+                                        else:
+                                            parts.append(value)
+                                            self.record[len_key] = cur_len + len(value)
+                                if usage:
+                                    self.record["usage"] = usage
+                                if timings:
+                                    self.record["timings"] = timings
                     yield item
             finally:
-                items.close()
+                try:
+                    with svc.status_lock:
+                        out_parts = self.record.get("_output_parts")
+                        reas_parts = self.record.get("_reasoning_parts")
+                        out_snap = list(out_parts) if out_parts else None
+                        reas_snap = list(reas_parts) if reas_parts else None
+                    out_text = "".join(out_snap) if out_snap is not None else None
+                    reas_text = "".join(reas_snap) if reas_snap is not None else None
+                    with svc.status_lock:
+                        if out_text is not None:
+                            self.record["output"] = out_text
+                        if reas_text is not None:
+                            self.record["reasoning"] = reas_text
+                        self.record.pop("_output_parts", None)
+                        self.record.pop("_reasoning_parts", None)
+                finally:
+                    items.close()
 
         def _hy4_flash_completion(self, req):
             """Greedy, non-streaming raw hy4-flash completion with native timing counters."""
