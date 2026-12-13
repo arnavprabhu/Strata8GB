@@ -87,6 +87,35 @@ inline int64_t wddm_late_alloc_mib(bool wddm_discrete, bool defaults026, int64_t
     return wddm_discrete ? kWddmLateAllocMib : base_late_mib;
 }
 
+/// Opt-in switch (`STRATA_WDDM_SHRINK_FLOOR=1`): enforce the Windows WDDM VRAM safety floor and late-allocation
+/// allowance during auto-cache reserve shrinking (`plan_reserve_shrink` / `plan_head_to_host`).
+/// Off by default to preserve main's 300 MiB shrink fallback on tight 6-8 GB cards until measured on WDDM hardware.
+inline bool wddm_shrink_floor_enabled(const char* env) noexcept { return env != nullptr && env[0] == '1' && env[1] == '\0'; }
+
+struct WddmShrinkPolicy {
+    int64_t min_reserve_mib = 300;   ///< smallest reserve (MiB) auto-cache reserve shrink may drop to
+    bool floor_active = false;       ///< true when STRATA_WDDM_SHRINK_FLOOR=1 raised min_reserve_mib to the WDDM floor
+};
+
+/// Resolve the reserve-shrink floor policy for Windows WDDM discrete GPUs.
+/// Default (when `STRATA_WDDM_SHRINK_FLOOR` is not "1", or `STRATA_WDDM_VRAM_FLOOR=0`, or non-WDDM):
+/// keeps `default_min_reserve_mib` (300 MiB) and `floor_active = false`, matching main.
+inline WddmShrinkPolicy wddm_shrink_policy(bool wddm_discrete, uint64_t total_vram_bytes,
+                                           const char* floor_env, const char* shrink_floor_env,
+                                           int64_t default_min_reserve_mib = 300) noexcept {
+    WddmShrinkPolicy p;
+    p.min_reserve_mib = default_min_reserve_mib;
+    if (!wddm_discrete || total_vram_bytes == 0) return p;
+    if (floor_env != nullptr && floor_env[0] == '0') return p;
+    if (!wddm_shrink_floor_enabled(shrink_floor_env)) return p;
+    const int floor_mib = wddm_vram_safety_floor_mib(total_vram_bytes);
+    if (floor_mib > p.min_reserve_mib) {
+        p.min_reserve_mib = floor_mib;
+        p.floor_active = true;
+    }
+    return p;
+}
+
 /// Automatic non-vision VRAM reserve (MiB) for discrete <= 12.5 GiB GPUs.
 /// Never overrides an explicit --vram-reserve-mib (vision passes 2100 explicitly) or non-default reserves.
 inline int low_vram_auto_reserve_mib(bool discrete, bool reserve_given, int cur_reserve_mib, uint64_t total_vram_bytes) noexcept {

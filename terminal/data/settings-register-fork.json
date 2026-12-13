@@ -139,6 +139,34 @@
    "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_WDDM_SHRINK_FLOOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 9912,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in: enforce the Windows WDDM VRAM safety floor and late-allocation allowance during auto-cache reserve shrink (plan_reserve_shrink / plan_head_to_host); unmeasured as a default, off by default to preserve main's 300 MiB shrink fallback on tight 6-8 GB cards (engine/include/strata/core/low_vram_rules.hpp)",
+   "retire_after": "",
+   "retired_in": ""
   }
  ]
 }

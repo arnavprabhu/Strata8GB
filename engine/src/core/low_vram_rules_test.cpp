@@ -163,6 +163,33 @@ int main() {
     CHECK(wddm_late_alloc_mib(false, false) == 256);
     CHECK(wddm_late_alloc_mib(true, true) == 0);
 
+    // 6. Opt-in STRATA_WDDM_SHRINK_FLOOR=1 policy (off by default to preserve main's 300 MiB shrink)
+    CHECK(!wddm_shrink_floor_enabled(nullptr));
+    CHECK(!wddm_shrink_floor_enabled(""));
+    CHECK(!wddm_shrink_floor_enabled("0"));
+    CHECK(!wddm_shrink_floor_enabled("10"));
+    CHECK(!wddm_shrink_floor_enabled("true"));
+    CHECK(wddm_shrink_floor_enabled("1"));
+
+    {
+        const WddmShrinkPolicy def8 = wddm_shrink_policy(true, 8 * GiB, nullptr, nullptr);
+        CHECK(!def8.floor_active && def8.min_reserve_mib == 300);
+        const WddmShrinkPolicy off8 = wddm_shrink_policy(true, 8 * GiB, nullptr, "0");
+        CHECK(!off8.floor_active && off8.min_reserve_mib == 300);
+        const WddmShrinkPolicy on8 = wddm_shrink_policy(true, 8 * GiB, nullptr, "1");
+        CHECK(on8.floor_active && on8.min_reserve_mib == 640);
+        const WddmShrinkPolicy on16 = wddm_shrink_policy(true, 16 * GiB, nullptr, "1");
+        CHECK(on16.floor_active && on16.min_reserve_mib == 1280);
+        const WddmShrinkPolicy on4 = wddm_shrink_policy(true, 4 * GiB, nullptr, "1");
+        CHECK(on4.floor_active && on4.min_reserve_mib == 448);
+        const WddmShrinkPolicy dis = wddm_shrink_policy(true, 8 * GiB, "0", "1");
+        CHECK(!dis.floor_active && dis.min_reserve_mib == 300);  // STRATA_WDDM_VRAM_FLOOR=0 overrides opt-in
+        const WddmShrinkPolicy linux_p = wddm_shrink_policy(false, 8 * GiB, nullptr, "1");
+        CHECK(!linux_p.floor_active && linux_p.min_reserve_mib == 300);  // non-WDDM untouched
+        const WddmShrinkPolicy zero_v = wddm_shrink_policy(true, 0, nullptr, "1");
+        CHECK(!zero_v.floor_active && zero_v.min_reserve_mib == 300);
+    }
+
     if (fails == 0) std::printf("low_vram_rules_test: ok\n");
     return fails ? 1 : 0;
 }

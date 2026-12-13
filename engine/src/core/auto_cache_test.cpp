@@ -189,54 +189,66 @@ int main() {
         check(plan_tight_loan_slots(b, free_t - 1, blob, 40, 0, false) == (free_t - 1 - b.reserve_b) / blob,
               "one byte less: the tight loan drops the late allocation");
         check(plan_head_to_host(b, free_t, blob, 40, wres, 0, false).slots == 40, "WDDM head on host prices 256 MiB too");
-        // WDDM floor active: an 8 GB WDDM card at its 640 MiB floor never shrinks down to 300 MiB
-        const int64_t floor8 = wddm_vram_safety_floor_mib(8ull << 30);
-        check(floor8 == 640, "WDDM 8 GB safety floor is 640 MiB");
+        // the shrink may still go to 300 MiB, under the WDDM floor, as on main
         const int64_t free_s = (300 * MiB) + 184 * MiB + 300 * blob;
-        const ReserveShrink rs = plan_reserve_shrink(b, free_s, blob, 300, wres, 0, floor8, b.late_mib);
-        check(!rs.applied, "WDDM: the shrink refuses to drop below the 640 MiB floor");
+        const ReserveShrink rs = plan_reserve_shrink(b, free_s, blob, 300, wres, 0);
+        check(rs.applied && rs.reserve_mib == 300 && rs.slots == 300, "WDDM: the shrink reaches 300 MiB, as before");
+        // Default policy (STRATA_WDDM_SHRINK_FLOOR unset) matches main (300 MiB, late=0); opt-in (=1) enforces the 640 MiB floor
+        const WddmShrinkPolicy pol_default = wddm_shrink_policy(true, 8ull << 30, nullptr, nullptr, kSmallReserveMib);
+        check(!pol_default.floor_active && pol_default.min_reserve_mib == kSmallReserveMib,
+              "WDDM default shrink policy stays at 300 MiB (main parity)");
+        const WddmShrinkPolicy pol_optin = wddm_shrink_policy(true, 8ull << 30, nullptr, "1", kSmallReserveMib);
+        check(pol_optin.floor_active && pol_optin.min_reserve_mib == 640,
+              "STRATA_WDDM_SHRINK_FLOOR=1 activates 640 MiB floor on 8 GB WDDM");
+        const ReserveShrink rs_optin = plan_reserve_shrink(b, free_s, blob, 300, wres, 0, pol_optin.min_reserve_mib,
+                                                           pol_optin.floor_active ? b.late_mib : 0);
+        check(!rs_optin.applied, "STRATA_WDDM_SHRINK_FLOOR=1: the shrink refuses to drop below the 640 MiB floor");
     }
     {
-        // WDDM floor enforcement when initial reserve > floor (8 GB default 700 MiB -> 640 MiB floor, +192 MiB late)
-        const int64_t floor8 = wddm_vram_safety_floor_mib(8ull << 30);
+        // Opt-in STRATA_WDDM_SHRINK_FLOOR=1 when initial reserve > floor (8 GB default 700 MiB -> 640 MiB floor, +192 MiB late)
+        const WddmShrinkPolicy pol8 = wddm_shrink_policy(true, 8ull << 30, nullptr, "1", kSmallReserveMib);
+        const int64_t floor8 = pol8.min_reserve_mib;
         const int wres = wddm_effective_reserve_mib(true, false, false, 700, 8ull << 30, nullptr);
-        check(wres == 700 && floor8 == 640, "WDDM 8 GB keeps 700 MiB reserve above 640 MiB floor");
+        check(wres == 700 && pol8.floor_active && floor8 == 640, "WDDM 8 GB keeps 700 MiB reserve above 640 MiB opt-in floor");
         AutoCacheBudget b = make_auto_cache_budget(wres, 150, 184 * MiB, 64 * MiB, wddm_late_alloc_mib(true, false, kLateAllocMib));
         const int64_t free_at_floor = (floor8 + 150 + 192) * MiB + 184 * MiB + 64 * MiB + 300 * blob;
         // first sizing is below min_slots at 700 MiB reserve, so post_cache_late_b starts at 0
         (void) plan_initial_slots(b, free_at_floor, blob, 300, 0);
         check(b.post_cache_late_b == 0, "WDDM: first sizing below min_slots leaves post_cache_late_b at 0");
         const ReserveShrink rs = plan_reserve_shrink(b, free_at_floor, blob, 300, wres, 0, floor8, b.late_mib);
-        check(rs.applied && rs.reserve_mib == 640 && rs.slots == 300, "WDDM: shrink stops at 640 MiB floor and prices 192 MiB late");
+        check(rs.applied && rs.reserve_mib == 640 && rs.slots == 300, "WDDM opt-in: shrink stops at 640 MiB floor and prices 192 MiB late");
         // updating post-cache figures preserves the 192 MiB late allowance for downstream sized_slots / write-and-shrink loops
         b.post_cache_late_b = b.late_mib << 20;
         b.post_cache_extra_b = (b.prefill_mib << 20) + b.mtp_bind_b + b.post_cache_late_b;
         const int64_t want = (rs.reserve_mib << 20) + b.pipe_first_b + b.post_cache_extra_b;
-        check(want == (640 + 150 + 192 + 184 + 64) * MiB, "WDDM: downstream want includes floor + prefill + mtp + pipe + 192 MiB late");
+        check(want == (640 + 150 + 192 + 184 + 64) * MiB, "WDDM opt-in: downstream want includes floor + prefill + mtp + pipe + 192 MiB late");
         // one byte less than floor + 192 MiB late: refuses rather than dropping below 640 MiB or omitting late_mib
         check(!plan_reserve_shrink(b, free_at_floor - 1, blob, 300, wres, 0, floor8, b.late_mib).applied,
-              "WDDM: one byte under floor + late refuses to shrink");
+              "WDDM opt-in: one byte under floor + late refuses to shrink");
         // intermediate fit between floor (640) and initial reserve (700)
         const int64_t free_mid = (670 + 150 + 192) * MiB + 184 * MiB + 64 * MiB + 300 * blob;
         const ReserveShrink rs_mid = plan_reserve_shrink(b, free_mid, blob, 300, wres, 0, floor8, b.late_mib);
-        check(rs_mid.applied && rs_mid.reserve_mib == 670 && rs_mid.slots == 300, "WDDM: shrink picks 670 MiB between floor and reserve");
-        // Windows HIP 16+ GB: 2560 MiB initial reserve shrinks down to 1280 MiB WDDM floor (never 300 MiB)
-        const int64_t floor16 = wddm_vram_safety_floor_mib(16ull << 30);
-        check(floor16 == 1280, "WDDM 16+ GB safety floor is 1280 MiB");
+        check(rs_mid.applied && rs_mid.reserve_mib == 670 && rs_mid.slots == 300, "WDDM opt-in: shrink picks 670 MiB between floor and reserve");
+        // Windows HIP 16+ GB with STRATA_WDDM_SHRINK_FLOOR=1: 2560 MiB initial reserve shrinks down to 1280 MiB floor
+        const WddmShrinkPolicy pol16 = wddm_shrink_policy(true, 16ull << 30, nullptr, "1", kSmallReserveMib);
+        const int64_t floor16 = pol16.min_reserve_mib;
+        check(pol16.floor_active && floor16 == 1280, "WDDM 16+ GB opt-in safety floor is 1280 MiB");
         AutoCacheBudget b16 = make_auto_cache_budget(2560, 0, 184 * MiB, 0, wddm_late_alloc_mib(true, false, kLateAllocMib));
         const int64_t free_hip_floor = (floor16 + 192) * MiB + 184 * MiB + 300 * blob;
         const ReserveShrink rs_hip = plan_reserve_shrink(b16, free_hip_floor, blob, 300, 2560, 0, floor16, b16.late_mib);
-        check(rs_hip.applied && rs_hip.reserve_mib == 1280 && rs_hip.slots == 300, "Windows HIP 16+ GB: shrink stops at 1280 MiB floor");
+        check(rs_hip.applied && rs_hip.reserve_mib == 1280 && rs_hip.slots == 300, "Windows HIP 16+ GB opt-in: shrink stops at 1280 MiB floor");
         check(!plan_reserve_shrink(b16, free_hip_floor - 1, blob, 300, 2560, 0, floor16, b16.late_mib).applied,
-              "Windows HIP 16+ GB: refuses below 1280 MiB + 192 MiB late");
+              "Windows HIP 16+ GB opt-in: refuses below 1280 MiB + 192 MiB late");
     }
     {
-        // STRATA_WDDM_VRAM_FLOOR=0: opt-out restores 300 MiB floor and late_mib = 0 in reserve shrink
+        // STRATA_WDDM_VRAM_FLOOR=0 overrides STRATA_WDDM_SHRINK_FLOOR=1 and keeps 300 MiB floor and late_mib = 0
         const int wres_off = wddm_effective_reserve_mib(true, false, false, 700, 8ull << 30, "0");
-        check(wres_off == 700, "STRATA_WDDM_VRAM_FLOOR=0 leaves reserve untouched");
+        const WddmShrinkPolicy pol_off = wddm_shrink_policy(true, 8ull << 30, "0", "1", kSmallReserveMib);
+        check(wres_off == 700 && !pol_off.floor_active && pol_off.min_reserve_mib == kSmallReserveMib,
+              "STRATA_WDDM_VRAM_FLOOR=0 disables opt-in shrink floor too");
         AutoCacheBudget b = make_auto_cache_budget(wres_off, 0, 184 * MiB, 0, wddm_late_alloc_mib(true, false, kLateAllocMib));
         const int64_t free_300 = (300 * MiB) + 184 * MiB + 300 * blob;
-        const ReserveShrink rs = plan_reserve_shrink(b, free_300, blob, 300, wres_off, 0, kSmallReserveMib, 0);
+        const ReserveShrink rs = plan_reserve_shrink(b, free_300, blob, 300, wres_off, 0, pol_off.min_reserve_mib, 0);
         check(rs.applied && rs.reserve_mib == 300 && rs.slots == 300, "STRATA_WDDM_VRAM_FLOOR=0: shrink reaches 300 MiB with late=0");
     }
     {

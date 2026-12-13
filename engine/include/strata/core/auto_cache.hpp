@@ -118,11 +118,11 @@ struct ReserveShrink {
     int64_t slots = 0;         ///< the cache at that reserve, capped to the profile
 };
 
-/// #496: the largest reserve, down to `min_reserve_mib` (default kSmallReserveMib, or the active WDDM floor), that still leaves
-/// `min_slots` beside the reserve, the prompt path's own buffers, the draft heads, the second verifier and `late_mib` (0 on
-/// Linux/TCC/UMA or STRATA_DEFAULTS=026, kWddmLateAllocMib when the WDDM floor is active).  Not applied when the reserve is
-/// already `min_reserve_mib` or less, or when even `min_reserve_mib` leaves fewer than `min_slots` (the start then refuses or
-/// takes the next fallback).
+/// #496: the largest reserve, down to `min_reserve_mib` (default kSmallReserveMib, or the WDDM floor when opted in via
+/// STRATA_WDDM_SHRINK_FLOOR=1), that still leaves `min_slots` beside the reserve, the prompt path's own buffers, the draft
+/// heads, the second verifier and `late_mib` (0 by default and on STRATA_DEFAULTS=026, kWddmLateAllocMib when opted in via
+/// STRATA_WDDM_SHRINK_FLOOR=1).  Not applied when the reserve is already `min_reserve_mib` or less, or when even
+/// `min_reserve_mib` leaves fewer than `min_slots` (the start then refuses or takes the next fallback).
 inline ReserveShrink plan_reserve_shrink(const AutoCacheBudget& b, int64_t free_b, int64_t blob, int64_t min_slots,
                                          int64_t vram_reserve_mib, int64_t profile_len,
                                          int64_t min_reserve_mib = kSmallReserveMib, int64_t late_mib = 0) noexcept {

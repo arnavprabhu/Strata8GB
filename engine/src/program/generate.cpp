@@ -9908,14 +9908,11 @@ int main(int argc, char** argv) {
                 wddm_discrete = strata::core::is_wddm_discrete(true, wp.integrated != 0, tcc);
                 if (wddm_discrete && tb_w > 0) {
                     const char* floor_env = std::getenv("STRATA_WDDM_VRAM_FLOOR");
-                    const bool floor_disabled = floor_env != nullptr && floor_env[0] == '0';
-                    if (!floor_disabled) {
-                        const int floor_mib = strata::core::wddm_vram_safety_floor_mib((uint64_t) tb_w);
-                        if (floor_mib > min_reserve_mib) {
-                            min_reserve_mib = floor_mib;
-                            wddm_floor_active = true;
-                        }
-                    }
+                    const strata::core::WddmShrinkPolicy shrink_pol = strata::core::wddm_shrink_policy(
+                        true, (uint64_t) tb_w, floor_env, std::getenv("STRATA_WDDM_SHRINK_FLOOR"),
+                        strata::core::kSmallReserveMib);
+                    min_reserve_mib = shrink_pol.min_reserve_mib;
+                    wddm_floor_active = shrink_pol.floor_active;
                     const int w_res = strata::core::wddm_effective_reserve_mib(
                         true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
                         floor_env);
