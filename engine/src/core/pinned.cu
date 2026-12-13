@@ -1489,7 +1489,14 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
                         bool cache_counts, uint64_t read_bytes) {
     const char* env = std::getenv("STRATA_UNBUFFERED_LOAD");
     if (env != nullptr && env[0] != '\0') {
+#if defined(__linux__)
+        why = std::string("STRATA_UNBUFFERED_LOAD=") + env +
+              (env[0] != '0' && !strata::core::page_cache_drop::off_by_env()
+                   ? " (buffered with drop-behind on Linux)"
+                   : " (buffered on Linux)");
+#else
         why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
+#endif
         return env[0] != '0';
     }
 #ifdef _WIN32
@@ -1547,6 +1554,10 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
                       keepable ? "can" : "cannot");
     why = msg;
     return (!cached || !cache_counts) && !keepable;
+#elif defined(__linux__)
+    (void) files; (void) arena_bytes; (void) cache_counts; (void) read_bytes;
+    why = strata::core::page_cache_drop::enabled() ? "buffered with drop-behind (Linux)" : "buffered (Linux)";
+    return false;
 #else
     (void) files; (void) arena_bytes; (void) cache_counts; (void) read_bytes;
     why = "buffered (not Windows)";

@@ -75,9 +75,42 @@ int main() {
         ::setenv("STRATA_NO_ARENA_CACHE_DROP", "", 1);
         CHECK(pcd::enabled() && !pcd::off_by_env());
         ::unsetenv("STRATA_NO_ARENA_CACHE_DROP");
+        // Headroom-based cache drop activation on Linux
+        constexpr uint64_t GiB = 1ull << 30;
+        // High RAM (128 GiB avail, 32 GiB arena, 32 GiB read): file_cache_keeps is true -> stays disabled
+        arena_cache_drop_flag().store(false);
+        CHECK(!pcd::enable_for_headroom(128 * GiB, 32 * GiB, 32 * GiB, false));
+        CHECK(!arena_cache_drop_flag().load() && !pcd::enabled());
+        // Low RAM (48 GiB avail, 32 GiB arena, 32 GiB read): file_cache_keeps is false -> enabled
+        arena_cache_drop_flag().store(false);
+        CHECK(pcd::enable_for_headroom(48 * GiB, 32 * GiB, 32 * GiB, false));
+        CHECK(arena_cache_drop_flag().load() && pcd::enabled());
+        // Unknown / zero available RAM -> enabled to protect low-RAM hosts from OOM
+        arena_cache_drop_flag().store(false);
+        CHECK(pcd::enable_for_headroom(0, 32 * GiB, 32 * GiB, false));
+        CHECK(arena_cache_drop_flag().load() && pcd::enabled());
+        // High RAM with unbuffered requested -> enabled
+        arena_cache_drop_flag().store(false);
+        CHECK(pcd::enable_for_headroom(128 * GiB, 32 * GiB, 32 * GiB, true));
+        CHECK(arena_cache_drop_flag().load() && pcd::enabled());
+        // Pre-existing device-class default (e.g. AMD HIP iGPU / RDNA23) stays enabled on high-RAM hosts
+        arena_cache_drop_flag().store(true);
+        CHECK(pcd::enable_for_headroom(128 * GiB, 32 * GiB, 32 * GiB, false));
+        CHECK(arena_cache_drop_flag().load() && pcd::enabled());
+        // STRATA_NO_ARENA_CACHE_DROP=1 keeps cache drop disabled even under low RAM, zero RAM, or unbuffered request
+        ::setenv("STRATA_NO_ARENA_CACHE_DROP", "1", 1);
+        arena_cache_drop_flag().store(false);
+        CHECK(!pcd::enable_for_headroom(48 * GiB, 32 * GiB, 32 * GiB, false));
+        CHECK(!arena_cache_drop_flag().load() && !pcd::enabled());
+        CHECK(!pcd::enable_for_headroom(0, 32 * GiB, 32 * GiB, false));
+        CHECK(!arena_cache_drop_flag().load() && !pcd::enabled());
+        CHECK(!pcd::enable_for_headroom(128 * GiB, 32 * GiB, 32 * GiB, true));
+        CHECK(!arena_cache_drop_flag().load() && !pcd::enabled());
+        ::unsetenv("STRATA_NO_ARENA_CACHE_DROP");
 #else
         arena_cache_drop_flag().store(true);
         CHECK(!pcd::enabled());   // never off Linux
+        CHECK(!pcd::enable_for_headroom(0, 32ull << 30, 32ull << 30, true));
 #endif
         arena_cache_drop_flag().store(false);
     }

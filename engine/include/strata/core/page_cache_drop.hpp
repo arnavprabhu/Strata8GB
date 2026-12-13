@@ -19,6 +19,8 @@
 // meminfo reader, the draft line.
 #pragma once
 
+#include "strata/platform/memory.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -50,11 +52,29 @@ inline bool off_by_env() {
     return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
-/// Whether the engine gives the cache back: Linux, the device class set the flag, the switch is not set.
+/// Whether the engine gives the cache back: Linux, the device class or memory headroom set the flag, the switch is not set.
 inline bool enabled() {
 #if defined(__linux__)
     return arena_cache_drop_flag().load(std::memory_order_relaxed) && !off_by_env();
 #else
+    return false;
+#endif
+}
+
+/// Enable arena page-cache drop on Linux when available host RAM cannot hold both the arena and the file cache
+/// (or is unknown / zero), or when unbuffered reads were requested, unless STRATA_NO_ARENA_CACHE_DROP is set.
+/// Returns whether enabled() is true afterward.
+inline bool enable_for_headroom(uint64_t avail_bytes, uint64_t arena_bytes, uint64_t read_bytes,
+                                bool unbuffered_requested) {
+#if defined(__linux__)
+    if (!off_by_env() &&
+        (unbuffered_requested || avail_bytes == 0 ||
+         !strata::platform::file_cache_keeps(avail_bytes, arena_bytes, read_bytes))) {
+        arena_cache_drop_flag().store(true, std::memory_order_relaxed);
+    }
+    return enabled();
+#else
+    (void) avail_bytes; (void) arena_bytes; (void) read_bytes; (void) unbuffered_requested;
     return false;
 #endif
 }

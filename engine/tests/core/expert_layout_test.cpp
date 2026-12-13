@@ -14,6 +14,7 @@
 #include "gguf_fixture.hpp"
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/page_cache_drop.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -190,9 +191,26 @@ void arena() {
     ok = strata::core::check_experts_gguf(A.string(), L, err);
     check(ok, "check_experts_gguf: every span is its tensor" + (ok ? "" : ": " + err));
     std::vector<uint8_t> dst((size_t) L.total, 0xEE);
+    const uint64_t advised_before_default = strata::core::page_cache_drop::advised_bytes().load();
     const strata::core::LoadStats st = strata::core::load_experts_gguf(A.string(), dst.data(), L, 3);
     check(st.ok && st.bytes == L.total && L.total == total, "load_experts_gguf reads the whole arena (" +
                                                                  std::to_string(L.total) + " B)");
+    check(strata::core::page_cache_drop::advised_bytes().load() == advised_before_default,
+          "load_experts_gguf with drop_behind=false does not advise page cache drop");
+#if defined(__linux__)
+    {
+        std::vector<uint8_t> dst_drop((size_t) L.total, 0xCC);
+        const uint64_t advised_before = strata::core::page_cache_drop::advised_bytes().load();
+        const strata::core::LoadStats st_drop =
+            strata::core::load_experts_gguf(A.string(), dst_drop.data(), L, 3, /*unbuffered=*/false,
+                                            /*ready=*/nullptr, /*pad=*/nullptr, /*drop_behind=*/true);
+        const uint64_t advised_after = strata::core::page_cache_drop::advised_bytes().load();
+        check(st_drop.ok && st_drop.bytes == L.total && dst_drop == dst,
+              "load_experts_gguf with drop_behind=true reads identical arena bytes");
+        check(advised_after == advised_before + L.total,
+              "load_experts_gguf with drop_behind=true increments advised_bytes by L.total");
+    }
+#endif
     // every byte: expert e's slice of role r comes from byte e * per[r] of that role's tensor
     bool exact = true;
     for (int64_t l = 0; l < 2 && exact; ++l) {
