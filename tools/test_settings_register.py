@@ -128,30 +128,30 @@ class SettingsRegister(unittest.TestCase):
             }), encoding="utf-8")
             self.assertEqual(sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs), [])
 
-            # 2. Stale reads line number -> caught
+            # 2. Only the line numbers moved (an unrelated edit above them) -> ok
             fork_path.write_text(json.dumps({
                 "version": 1,
                 "settings": [{
                     "name": "STRATA_DEMO_FORK",
                     "status": "opt-in",
                     "reads": [{"file": "engine/src/core/dflash2.cpp", "line": 866, "backend": "cuda-hip", "fn": "getenv"}],
-                    "doc_mentions": base_docs["STRATA_DEMO_FORK"],
+                    "doc_mentions": ["docs/QWEN4_8GB.md:124"],
                 }],
             }), encoding="utf-8")
-            problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs)
-            self.assertTrue(any("stale reads" in p for p in problems), problems)
+            self.assertEqual(sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs), [])
 
-            # 3. Stale doc_mentions -> caught
+            # 3. A read moved to another file, a mention to another doc -> caught
             fork_path.write_text(json.dumps({
                 "version": 1,
                 "settings": [{
                     "name": "STRATA_DEMO_FORK",
                     "status": "opt-in",
-                    "reads": base_reads["STRATA_DEMO_FORK"],
-                    "doc_mentions": ["docs/QWEN4_8GB.md:124"],
+                    "reads": [{"file": "engine/src/core/mtp.cpp", "line": 901, "backend": "cuda-hip", "fn": "getenv"}],
+                    "doc_mentions": ["docs/DETAILS.md:60"],
                 }],
             }), encoding="utf-8")
             problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs)
+            self.assertTrue(any("stale reads" in p for p in problems), problems)
             self.assertTrue(any("stale doc_mentions" in p for p in problems), problems)
 
             # 4. Empty doc_mentions on non-retired fork setting -> caught

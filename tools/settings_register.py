@@ -682,8 +682,11 @@ def settings_page_problems(entries, page_path: Path | None = None) -> list[str]:
 
 
 def fork_register_problems(fork_path: Path | None = None, *, engine_reads=None, doc_mentions=None) -> list[str]:
-    """Verify terminal/data/settings-register-fork.json reads and doc_mentions match a fresh --no-git scan,
-    and fail if any non-retired fork setting has empty doc_mentions. Upstream settings-register.json is untouched."""
+    """Verify terminal/data/settings-register-fork.json reads and doc_mentions name the same files as a fresh --no-git scan,
+    and fail if any non-retired fork setting has empty doc_mentions. Upstream settings-register.json is untouched.
+
+    Line numbers are compared by file only: an edit that moves a line in README.md or dflash2.cpp must not fail the docs
+    check. A read or a mention that moves to another file (or disappears) still does."""
     ov_path = FORK_REGISTER if fork_path is None else fork_path
     if not ov_path.exists():
         return []
@@ -699,13 +702,12 @@ def fork_register_problems(fork_path: Path | None = None, *, engine_reads=None, 
         name = e["name"]
         if e.get("status") == "retired":
             continue
-        expected_reads = [{"file": s["file"], "line": s["line"], "backend": s["backend"], "fn": s["fn"]}
-                          for s in reads_map.get(name, [])]
-        actual_reads = list(e.get("reads") or [])
+        expected_reads = sorted({(s["file"], s["backend"], s["fn"]) for s in reads_map.get(name, [])})
+        actual_reads = sorted({(s.get("file"), s.get("backend"), s.get("fn")) for s in (e.get("reads") or [])})
         if actual_reads != expected_reads:
             problems.append(f"{name}: stale reads in {label} (run: python tools/settings_register.py --fork --no-git)")
-        expected_docs = list(docs_map.get(name, []))
-        actual_docs = list(e.get("doc_mentions") or [])
+        expected_docs = sorted({m.rsplit(":", 1)[0] for m in docs_map.get(name, [])})
+        actual_docs = sorted({m.rsplit(":", 1)[0] for m in (e.get("doc_mentions") or [])})
         if not actual_docs:
             problems.append(f"{name}: non-retired fork setting has empty doc_mentions in {label}")
         if actual_docs != expected_docs:
