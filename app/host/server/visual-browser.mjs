@@ -11,11 +11,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { isIP, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
-import { extname, join, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
@@ -526,9 +526,128 @@ function keySpec(key) {
   return map[key] ?? { key: String(key), code: String(key), windowsVirtualKeyCode: String(key).toUpperCase().charCodeAt(0) || 0 };
 }
 
+function isWithinRoot(candidate, root) {
+  const c = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const r = process.platform === 'win32' ? root.toLowerCase() : root;
+  const prefix = r.endsWith(sep) ? r : r + sep;
+  return c === r || c.startsWith(prefix);
+}
+
+function normalizeBlockedPath(p) {
+  const s = String(p ?? '').replace(/\\/g, '/').toLowerCase();
+  if (s === '/') return '/';
+  return s.replace(/\/+$/, '');
+}
+
+function findBlockedFolderMatch(absPath, blockedFolders = []) {
+  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return null;
+  const norm = normalizeBlockedPath(absPath);
+  for (const entry of blockedFolders) {
+    const rawForms = Array.isArray(entry?.forms)
+      ? entry.forms
+      : typeof entry === 'string'
+        ? [entry]
+        : entry?.path
+          ? [entry.path]
+          : [];
+    const forms = new Set(rawForms);
+    const canonicalSource = typeof entry === 'string' ? entry : (entry?.path || entry?.shown || null);
+    if (canonicalSource) {
+      try { forms.add(realpathSync(canonicalSource)); } catch { /* folder may not exist yet */ }
+    }
+    for (const f of forms) {
+      const b = normalizeBlockedPath(f);
+      if (b && (b === '/' || norm === b || norm.startsWith(b + '/'))) {
+        return typeof entry === 'string' ? entry : (entry?.shown || entry?.path || f);
+      }
+    }
+  }
+  return null;
+}
+
+export function validateWorkspaceHtmlWriteTarget({ workspacePath, filePath, blockedFolders = [] }) {
+  const rawPath = String(filePath ?? '').trim();
+  if (!rawPath || rawPath.includes('\0') || /[\\/]$/.test(rawPath)) {
+    throw new Error('Invalid HTML file path.');
+  }
+  const root = realpathSync(workspacePath);
+  const full = resolve(root, rawPath);
+  if (full === root || !isWithinRoot(full, root)) {
+    throw new Error('HTML file path must stay inside the workspace.');
+  }
+  const base = basename(full);
+  if (!base || base === '.' || base === '..' || !/\.html?$/i.test(extname(base))) {
+    throw new Error('Only .html and .htm files can be written by browser_update_html.');
+  }
+  const parent = dirname(full);
+  let realParent;
+  try {
+    realParent = realpathSync(parent);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`Parent directory does not exist for HTML file: ${rawPath}`);
+    }
+    throw err;
+  }
+  if (!statSync(realParent).isDirectory()) {
+    throw new Error(`Parent path is not a directory: ${rawPath}`);
+  }
+  if (!isWithinRoot(realParent, root)) {
+    throw new Error('HTML file parent directory resolves outside the workspace.');
+  }
+  const target = join(realParent, base);
+  if (target === root || !isWithinRoot(target, root)) {
+    throw new Error('HTML file target resolves outside the workspace.');
+  }
+  const blocked = findBlockedFolderMatch(target, blockedFolders) || findBlockedFolderMatch(full, blockedFolders);
+  if (blocked) {
+    throw new Error(`Refusing to write inside blocked folder: ${blocked}`);
+  }
+  let st = null;
+  try {
+    st = lstatSync(target);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write to symbolic link: ${rawPath}`);
+    }
+    if (!st.isFile()) {
+      throw new Error(`Refusing to write to non-regular file: ${rawPath}`);
+    }
+  }
+  return { root, realParent, target, relative: rawPath };
+}
+
+export function writeWorkspaceHtmlFile({ workspacePath, filePath, content, blockedFolders = [] }) {
+  const { target, relative } = validateWorkspaceHtmlWriteTarget({ workspacePath, filePath, blockedFolders });
+  const noFollowFlag = typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | noFollowFlag;
+  let fd;
+  try {
+    fd = openSync(target, flags, 0o666);
+  } catch (err) {
+    if (err?.code === 'ELOOP' || err?.code === 'EMLINK') {
+      throw new Error(`Refusing to follow symbolic link when writing: ${relative}`);
+    }
+    throw err;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(`Refusing to write to non-regular file: ${relative}`);
+    }
+    writeFileSync(fd, content, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+  return { target, relative };
+}
+
 export function createVisualBrowserManager({
   hostPort = () => 8787,
   forbiddenPorts = () => [],
+  blockedFolders = () => [],
   publish = () => {},
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
@@ -1490,20 +1609,31 @@ export function createVisualBrowserManager({
       };
     },
 
-    async updateHtml(sessionId, { html, title = 'Improved Design', filePath = null, workspacePath = null, mode = 'manual' }) {
+    async updateHtml(sessionId, { html, title = 'Improved Design', filePath = null, workspacePath = null, mode = 'manual', blockedFolders: callBlockedFolders = null }) {
       const content = String(html ?? '');
       if (!content.trim()) throw new Error('Provide the updated HTML content.');
+      const requestedFilePath = filePath == null ? '' : String(filePath).trim();
+      const activeBlockedFolders = callBlockedFolders != null
+        ? callBlockedFolders
+        : (typeof blockedFolders === 'function' ? blockedFolders() : blockedFolders);
+      if (requestedFilePath && workspacePath && mode !== 'plan') {
+        validateWorkspaceHtmlWriteTarget({
+          workspacePath,
+          filePath: requestedFilePath,
+          blockedFolders: activeBlockedFolders,
+        });
+      }
       const sess = await ensureSession(sessionId);
       sess.status = 'updating';
       let savedRelative = null;
-      if (filePath && workspacePath && mode !== 'plan') {
-        const root = realpathSync(workspacePath);
-        const full = resolve(root, String(filePath));
-        const parent = resolve(full, '..');
-        if ((full === root || full.startsWith(root + sep)) && existsSync(parent)) {
-          writeFileSync(full, content, 'utf8');
-          savedRelative = String(filePath);
-        }
+      if (requestedFilePath && workspacePath && mode !== 'plan') {
+        const written = writeWorkspaceHtmlFile({
+          workspacePath,
+          filePath: requestedFilePath,
+          content,
+          blockedFolders: activeBlockedFolders,
+        });
+        savedRelative = written.relative;
       }
       const snap = await openStageHtml(sess, {
         html: content,
