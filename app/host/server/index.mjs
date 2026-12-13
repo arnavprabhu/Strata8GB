@@ -31,6 +31,7 @@ import { createVisualBrowserManager, stageResponseHeaders } from './visual-brows
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createCognitiveMemoryToolExecutor, resolveKnownWorkspacePath } from './cognitive-memory-tools.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 import { createFatalShutdown } from './fatal-handlers.mjs';
@@ -235,6 +236,7 @@ const visualBrowser = createVisualBrowserManager({
     ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
     ...(shellBridgePort ? [shellBridgePort] : []),
   ],
+  blockedFolders: () => agentTools.profileView().blockedFolders ?? [],
   publish: view => hub.send('browser-view', view),
 });
 const activeVisualTurns = new Map();
@@ -243,57 +245,17 @@ const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
 const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
 
-async function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
-  const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
-  if (name === 'memory_remember') {
-    const out = cognitiveMemoryStore.remember({
-      title: args.title,
-      content: args.content,
-      kind: args.kind ?? 'convention',
-      scope: args.scope ?? (wsPath ? 'workspace' : 'global'),
-      workspacePath: wsPath,
-      citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
-      source: 'tool',
-    });
-    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
-  }
-  if (name === 'memory_recall') {
-    const hits = cognitiveMemoryStore.recall({
-      query: args.query ?? '',
-      kind: args.kind ?? null,
-      workspacePath: wsPath,
-      limit: args.limit ?? 6,
-    });
-    if (!hits.length) return { text: 'No matching saved memories found.' };
-    const lines = hits.map(m => `[${m.id}] (${m.kind}, ${m.scope}${m.stale ? `, verify: ${m.staleFiles.join(', ')}` : ''}) ${m.title}\n  ${m.content}`);
-    return { text: lines.join('\n\n') };
-  }
-  if (name === 'memory_list') {
-    const items = cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
-    if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
-    return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
-  }
-  if (name === 'memory_forget') {
-    const res = cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
-    return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
-  }
-  if (name === 'workspace_search') {
-    const blockedFolders = agentTools.profileView().blockedFolders ?? [];
-    const { stats, results } = await workspaceIndexManager.searchWorkspace({
-      workspacePath: wsPath,
-      query: args.query,
-      pathFilter: args.path_filter ?? null,
-      limit: args.limit ?? 6,
-      blockedFolders,
-    });
-    if (!results.length) {
-      return { text: `No matching code excerpts in ${stats.indexedFiles} indexed files.` };
-    }
-    const formatted = results.map((r, idx) => `[#${idx + 1}] ${r.header} (score ${r.score})\n${r.snippet}`).join('\n\n---\n\n');
-    return { text: `Found ${results.length} hybrid match(es) across ${stats.indexedFiles} indexed files:\n\n${formatted}` };
-  }
-  throw new Error(`Unknown Strata memory tool: ${name}`);
+function resolveKnownWorkspace(wsId, wsPath, extraRoots = []) {
+  return resolveKnownWorkspacePath(wsId, wsPath, { defaultWorkspace: WORKSPACE, workspaces, extraRoots });
 }
+
+const executeCognitiveMemoryTool = createCognitiveMemoryToolExecutor({
+  resolveKnownWorkspace,
+  cognitiveMemoryStore,
+  workspaceIndexManager,
+  getBlockedFolders: () => agentTools.profileView().blockedFolders ?? [],
+  defaultWorkspace: WORKSPACE,
+});
 
 const agent = createAgentBridge({
   contextOptimizer: optimizerSettings,
@@ -1339,16 +1301,6 @@ async function api(req, res, path, method, url) {
       return error(res, 400, e.message ?? 'Memory tool failed.');
     }
   }
-  const resolveKnownWorkspace = (wsId, wsPath) => {
-    if (wsId) return workspaces.find(w => w.id === wsId)?.path ?? WORKSPACE;
-    if (typeof wsPath === 'string' && wsPath.trim()) {
-      const target = resolve(wsPath.trim());
-      const allowed = [resolve(WORKSPACE), ...workspaces.map(w => resolve(w.path))];
-      if (allowed.some(base => target === base || target.startsWith(base + sep))) return target;
-      return null;
-    }
-    return WORKSPACE;
-  };
   if (path === '/api/memory' && method === 'GET') {
     const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
@@ -1589,10 +1541,19 @@ async function api(req, res, path, method, url) {
       const size = measureFolder(workspace);
       if (size.tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
     }
+    let trustChecksDigest = null;
+    if (body.trustChecksDigest !== undefined && body.trustChecksDigest !== null && body.trustChecksDigest !== '') {
+      const candidate = typeof body.trustChecksDigest === 'string' ? body.trustChecksDigest.trim().toLowerCase() : '';
+      if (!/^[0-9a-f]{64}$/.test(candidate)) {
+        return error(res, 400, 'trustChecksDigest must be a 64-character SHA-256 hex digest.');
+      }
+      trustChecksDigest = candidate;
+    }
     const result = await timeskip.startDetached({
       workspace, prompt,
       attempts: body.attempts ?? 1,
       reviseCommand,
+      trustChecksDigest,
       extraEnv: { STRATA_HOST_URL: `http://127.0.0.1:${PORT}`, STRATA_INTERNAL_SECRET: INTERNAL_SECRET },
     });
     if (!result.ok) return error(res, result.code === 2 ? 400 : 502, result.error);

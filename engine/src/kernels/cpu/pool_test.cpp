@@ -15,6 +15,7 @@
 //      nothing and `n > workers` is the real case (10 experts, 5 workers).
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert.hpp"
+#include "synthetic_q2_blob.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -53,14 +54,16 @@ double now_ms() {
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool synthetic = false;
     const char* path = "pack/full/experts.bin";
     long long layer = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") selftest = true;
+        else if (a == "--synthetic") synthetic = true;
         else if (a == "--file" && i + 1 < argc) path = argv[++i];
         else if (a == "--layer" && i + 1 < argc) layer = std::atoll(argv[++i]);
-        else { std::fprintf(stderr, "usage: pool_test [--selftest] [--file P] [--layer N]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: pool_test [--selftest] [--synthetic] [--file P] [--layer N]\n"); return 2; }
     }
 
     const cpu::CpuFeatures feat = cpu::cpu_features();
@@ -76,11 +79,17 @@ int main(int argc, char** argv) {
     // ---- ten experts off one layer, which is exactly what a token uses
     const int NEXP = 10;
     std::vector<std::vector<uint8_t>> blobs((size_t) NEXP);
-    for (int e = 0; e < NEXP; ++e)
-        if (!read_blob(path, layer * 512 + e, blobs[(size_t) e])) {
-            std::fprintf(stderr, "cannot read expert %d of layer %lld from %s\n", e, layer, path);
-            return 2;
-        }
+    if (synthetic) {
+        for (int e = 0; e < NEXP; ++e)
+            blobs[(size_t) e] = cpu::test_util::make_synthetic_q2_blob(
+                0x51A7B001u + static_cast<uint32_t>(layer * 512 + e));
+    } else {
+        for (int e = 0; e < NEXP; ++e)
+            if (!read_blob(path, layer * 512 + e, blobs[(size_t) e])) {
+                std::fprintf(stderr, "cannot read expert %d of layer %lld from %s\n", e, layer, path);
+                return 2;
+            }
+    }
 
     std::mt19937 rng(99);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
@@ -190,7 +199,7 @@ int main(int argc, char** argv) {
     // machine at the time.  A mean over a contended machine measures the contention; a best-of measures the
     // instrument, and every other timing tool in this project already takes the best.  The spread is printed
     // so a contended run is visible rather than being read as a regression.
-    {
+    if (!(synthetic && selftest)) {
         const int REPS = 20;
         std::vector<double> t((size_t) REPS, 0.0);
         for (int r = 0; r < REPS; ++r) {

@@ -65,21 +65,44 @@ struct Dist {
     double tot = 0;
 };
 
+/// Strict weak ordering for logits: non-NaN beats NaN; among non-NaN, larger value first.
+inline bool logit_gt(float x, float y) {
+    const bool nx = std::isnan(x), ny = std::isnan(y);
+    if (nx != ny) return !nx;
+    return x > y;
+}
+
+/// NaN-safe argmax matching std::max_element on finite logits (first index wins ties; returns 0 if empty or all-NaN).
+inline int argmax_logit(const std::vector<float>& lg) {
+    if (lg.empty()) return 0;
+    size_t best = 0;
+    for (size_t i = 1; i < lg.size(); ++i) {
+        const float v = lg[i], b = lg[best];
+        if (!std::isnan(v) && (std::isnan(b) || v > b)) best = i;
+    }
+    return (int) best;
+}
+
 inline void top_ids(const std::vector<float>& lg, int kk, bool fast, std::vector<int>& idx) {
+    if (lg.empty() || kk <= 0) {
+        idx.clear();
+        return;
+    }
     if (!fast) {
         idx.resize(lg.size());
         for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-        std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(), [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
+        std::partial_sort(idx.begin(), idx.begin() + kk, idx.end(),
+                          [&](int a, int b) { return logit_gt(lg[(size_t) a], lg[(size_t) b]); });
         idx.resize((size_t) kk);
         return;
     }
     idx.resize((size_t) kk);
     for (int i = 0; i < kk; ++i) idx[(size_t) i] = i;
-    const auto above = [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; };
+    const auto above = [&](int a, int b) { return logit_gt(lg[(size_t) a], lg[(size_t) b]); };
     std::make_heap(idx.begin(), idx.end(), above);   // the lowest kept logit on top
     float thr = lg[(size_t) idx[0]];
     for (size_t i = (size_t) kk; i < lg.size(); ++i) {
-        if (!(lg[i] > thr)) continue;
+        if (!logit_gt(lg[i], thr)) continue;
         std::pop_heap(idx.begin(), idx.end(), above);
         idx.back() = (int) i;
         std::push_heap(idx.begin(), idx.end(), above);
@@ -87,18 +110,56 @@ inline void top_ids(const std::vector<float>& lg, int kk, bool fast, std::vector
     }
     std::sort(idx.begin(), idx.end(), [&](int a, int b) {
         const float x = lg[(size_t) a], y = lg[(size_t) b];
-        return x > y || (x == y && a < b);
+        if (logit_gt(x, y)) return true;
+        if (logit_gt(y, x)) return false;
+        return a < b;
     });
 }
 
 inline void filter_dist(const std::vector<float>& lg, const Sampling& s, bool fast, Dist& d) {
+    if (lg.empty()) {
+        d.idx.clear();
+        d.p.clear();
+        d.keep = 0;
+        d.tot = 0;
+        return;
+    }
     const int kk = std::max(1, std::min(s.top_k > 0 ? s.top_k : 64, (int) lg.size()));
     top_ids(lg, kk, fast, d.idx);
     std::vector<double>& p = d.p;
     p.resize(d.idx.size());
     const double mx = lg[(size_t) d.idx[0]];
     double sum = 0;
-    for (size_t i = 0; i < d.idx.size(); ++i) sum += (p[i] = std::exp((lg[(size_t) d.idx[i]] - mx) / s.temperature));
+    if (!(s.temperature > 0.f)) {
+        std::fill(p.begin(), p.end(), 0.0);
+        p[0] = 1.0;
+        d.keep = 1;
+        d.tot = 1.0;
+        return;
+    }
+    if (std::isinf(mx) && mx > 0.0) {
+        for (size_t i = 0; i < d.idx.size(); ++i) {
+            const float v = lg[(size_t) d.idx[i]];
+            p[i] = (std::isinf(v) && v > 0.f) ? 1.0 : 0.0;
+            sum += p[i];
+        }
+    } else if (!std::isfinite(mx)) {
+        std::fill(p.begin(), p.end(), 0.0);
+        p[0] = 1.0;
+        sum = 1.0;
+    } else {
+        for (size_t i = 0; i < d.idx.size(); ++i) {
+            const float v = lg[(size_t) d.idx[i]];
+            const double w = std::isnan(v) ? 0.0 : std::exp(((double) v - mx) / s.temperature);
+            p[i] = std::isfinite(w) ? w : 0.0;
+            sum += p[i];
+        }
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        std::fill(p.begin(), p.end(), 0.0);
+        p[0] = 1.0;
+        sum = 1.0;
+    }
     size_t keep = d.idx.size();
     double cum = 0;
     for (size_t i = 0; i < d.idx.size(); ++i) {
@@ -109,11 +170,18 @@ inline void filter_dist(const std::vector<float>& lg, const Sampling& s, bool fa
     d.keep = std::max<size_t>(1, keep);
     d.tot = 0;
     for (size_t i = 0; i < d.keep; ++i) d.tot += p[i];
+    if (!(d.tot > 0.0) || !std::isfinite(d.tot)) {
+        std::fill(p.begin(), p.end(), 0.0);
+        p[0] = 1.0;
+        d.keep = 1;
+        d.tot = 1.0;
+    }
 }
 
 inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+    if (lg.empty()) return 0;
     apply_penalties(lg, s, hist.data(), hist.size());
-    if (s.temperature <= 0.f) return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+    if (!(s.temperature > 0.f)) return argmax_logit(lg);
     Dist d;
     filter_dist(lg, s, false, d);
     std::uniform_real_distribution<double> u(0.0, d.tot);
@@ -132,7 +200,9 @@ inline int sample(std::vector<float>& lg, const Sampling& s, const std::vector<i
 /// distributed as p, and a returned token equals `draft` exactly when the draft is accepted.
 inline int spec_row(std::vector<float>& lg, const Sampling& s, const int32_t* h, size_t n, int draft,
                     std::mt19937_64& rng, Dist& d) {
+    if (lg.empty()) return 0;
     apply_penalties(lg, s, h, n);
+    if (!(s.temperature > 0.f)) return argmax_logit(lg);
     filter_dist(lg, s, true, d);
     double pd = 0;   // the draft's weight in p
     for (size_t i = 0; i < d.keep && draft >= 0; ++i)
