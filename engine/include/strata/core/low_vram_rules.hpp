@@ -147,7 +147,8 @@ inline bool l3_pf_static_slices(const char* static_env, bool pf_active) noexcept
     return pf_active;
 }
 
-/// What the CPU expert pool does with STRATA_L3_PF and STRATA_POOL_STATIC (generate.cpp reads both and follows this).
+/// What the CPU expert pool would do with STRATA_L3_PF and STRATA_POOL_STATIC before the prefetch's own checks (the RAM
+/// copy, AVX2, one GPU, BF16 routers).  generate.cpp decides static slices after those checks, with l3_pf_static_slices.
 /// `st_env`: STRATA_POOL_STATIC as read.  Set (non-empty), its std::atoi value decides: non-zero turns static row slices
 /// on, 0 (an unparseable value too, as before) turns them off; unset or empty: static slices with L3 prefetch, as always,
 /// on every CPU (hybrid ones included).  `pool_native`: the pool runs native packs (not --no-pool);

@@ -11333,7 +11333,8 @@ int main(int argc, char** argv) {
     // STRATA_L3_PF=1 (opt-in): static row slices per worker, and after each layer the workers read the next layer's
     // likely non-resident experts (its router on this layer's input, the top STRATA_L3_PF_TOP by votes, default 4) into
     // their caches while the GPU works.  STRATA_POOL_STATIC=1: the static slices alone (an A/B arm); STRATA_POOL_STATIC=0
-    // (opt-in): the prefetch without static slices, dynamic STRATA_POOL_DEP kept (core::l3_pf_static_plan).
+    // (opt-in): the prefetch without static slices, dynamic STRATA_POOL_DEP kept.  Unset, static slices follow the prefetch
+    // only once its checks pass (core::l3_pf_static_slices).
     {
         const char* pf_env = std::getenv("STRATA_L3_PF");
         const char* st_env = std::getenv("STRATA_POOL_STATIC");
