@@ -688,6 +688,11 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
 
+  # 8 GB VRAM reserve and 256K int8 KV sizing regression gate (header-only, no GPU, no weights)
+  add_executable(q4_8gb_budget_test tests/q4lite/q4_8gb_budget_test.cpp)
+  target_include_directories(q4_8gb_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+  add_test(NAME q4_8gb_budget_test COMMAND q4_8gb_budget_test)
+
   # Plan v0.3 P2: CPU-only PLE reader & PleTable selftest (no GPU runtime needed; GPU builds define ple_reader_test
   # in strata_gpu_engine.cmake). Opt-in: the selftest reads a synthetic table from disk and is the slowest CPU test.
   option(STRATA_CPU_PLE_SELFTEST "Build and register the CPU-only PLE reader selftest (slow; the GPU build already has it)" OFF)

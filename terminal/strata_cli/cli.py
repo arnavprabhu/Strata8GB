@@ -411,6 +411,10 @@ def parser() -> argparse.ArgumentParser:
     ts_run.add_argument("--state-dir", default=None,
                         help="where runs are recorded (default: $STRATA_TIMESKIP_DIR or "
                              "$XDG_STATE_HOME/strata/time-skip, %%LOCALAPPDATA%%\\Strata\\time-skip on Windows)")
+    ts_run.add_argument("--trust-checks", action="store_true",
+                        help="explicitly approve running command checks from .strata/checks.json for this workspace")
+    ts_run.add_argument("--trust-checks-digest", default=None,
+                        help="approve .strata/checks.json only when its SHA-256 matches this digest")
     ts_run.add_argument("--output", choices=("human", "json"), default="human")
 
     ts_status = timeskip_sp.add_parser("status", help="read a run's durable state and evidence")
@@ -1714,8 +1718,42 @@ def _timeskip(a: argparse.Namespace) -> int:
     workspace = Path(a.workspace)
     if not workspace.is_dir():
         return _error(f"workspace is not a directory: {workspace}", 2, a.output == "json")
+    trust_checks = bool(getattr(a, "trust_checks", False))
+    trust_digest = getattr(a, "trust_checks_digest", None)
     try:
-        checks = store.load_checks(workspace)
+        checks = store.load_checks(
+            workspace,
+            trusted=trust_checks,
+            approved_digest=trust_digest,
+            persist_trust=trust_checks,
+        )
+    except time_skip.UntrustedChecksError as e:
+        can_prompt = (
+            a.output != "json"
+            and not trust_checks
+            and trust_digest is None
+            and sys.stdin.isatty()
+            and sys.stderr.isatty()
+        )
+        if can_prompt:
+            print(f"strata: {e}", file=sys.stderr)
+            try:
+                answer = input("Approve and run these workspace check commands? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = ""
+            if answer in ("y", "yes"):
+                try:
+                    checks = store.load_checks(
+                        workspace,
+                        approved_digest=e.digest,
+                        persist_trust=True,
+                    )
+                except (time_skip.TimeSkipError, ValueError, OSError) as exc:
+                    return _error(f"could not read .strata/checks.json: {exc}", 2, False)
+            else:
+                return _error(str(e), 2, False)
+        else:
+            return _error(str(e), 2, a.output == "json")
     except (time_skip.TimeSkipError, ValueError, OSError) as e:
         return _error(f"could not read .strata/checks.json: {e}", 2, a.output == "json")
     if not checks:

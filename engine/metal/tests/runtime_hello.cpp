@@ -9,10 +9,12 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gpu = strata::gpu;
@@ -151,6 +153,104 @@ int main() {
             std::printf("4. 1000-dispatch window: replay (encode+commit) %.3f ms, until complete %.3f ms\n", t1 - t0, now_ms() - t0);
         }
     }
+    // ---- 5. event query and sync after stream_destroy()
+    {
+        gpu::Stream s_tmp = nullptr;
+        gpu::Event ev_tmp = nullptr;
+        CHECK(gpu::stream_create(&s_tmp, gpu::kStreamNonBlocking) == gpu::kSuccess, "tmp stream");
+        CHECK(gpu::event_create(&ev_tmp, gpu::kEventDisableTiming) == gpu::kSuccess, "tmp event");
+        Axpy w{(uint64_t) dx, (uint64_t) dy, 0.0f, 256};
+        CHECK(gpu::metal::dispatch(s_tmp, p_axpy, &w, sizeof w, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "tmp dispatch");
+        CHECK(gpu::event_record(ev_tmp, s_tmp) == gpu::kSuccess, "tmp event_record 1");
+        CHECK(gpu::event_record(ev_tmp, s_tmp) == gpu::kSuccess, "tmp event_record 2 (same stream)");
+        CHECK(gpu::stream_destroy(s_tmp) == gpu::kSuccess, "tmp stream_destroy");
+        CHECK(gpu::event_synchronize(ev_tmp) == gpu::kSuccess, "event_synchronize after stream_destroy");
+        CHECK(gpu::event_query(ev_tmp) == gpu::kSuccess, "event_query after stream_destroy");
+        CHECK(gpu::stream_wait_event(s, ev_tmp) == gpu::kSuccess, "stream_wait_event after stream_destroy");
+        CHECK(gpu::stream_synchronize(s) == gpu::kSuccess, "stream_synchronize after wait on destroyed stream event");
+        CHECK(gpu::event_destroy(nullptr) == gpu::kSuccess, "event_destroy(nullptr)");
+        CHECK(gpu::event_destroy(ev_tmp) == gpu::kSuccess, "tmp event_destroy");
+        std::printf("5. event query/sync after stream_destroy: OK\n");
+    }
+
+    // ---- 6. concurrent free_device() calls on the same pointer
+    {
+        int bad_races = 0;
+        for (int iter = 0; iter < 64; ++iter) {
+            void* tmp = nullptr;
+            CHECK(gpu::malloc_device(&tmp, 4096) == gpu::kSuccess, "concurrent free malloc %d", iter);
+            if (!tmp) break;
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            gpu::Error e1 = gpu::kErrorLaunchFailure, e2 = gpu::kErrorLaunchFailure;
+            auto worker = [&](gpu::Error* out) {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                *out = gpu::free_device(tmp);
+            };
+            std::thread t1(worker, &e1);
+            std::thread t2(worker, &e2);
+            while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+            go.store(true, std::memory_order_release);
+            t1.join();
+            t2.join();
+            const bool ok = (e1 == gpu::kSuccess && e2 == gpu::kErrorInvalidValue) ||
+                            (e2 == gpu::kSuccess && e1 == gpu::kErrorInvalidValue);
+            if (!ok) ++bad_races;
+        }
+        CHECK(bad_races == 0, "concurrent free_device: %d unexpected results", bad_races);
+        std::printf("6. concurrent free_device() race check (64 iters): %s\n", bad_races ? "FAIL" : "OK");
+    }
+
+    // ---- 7. worker-thread dispatch loop (no default autorelease pool)
+    {
+        std::atomic<int> worker_fail{0};
+        std::thread worker([&] {
+            gpu::DeviceProp prop{};
+            if (gpu::get_device_properties(&prop, 0) != gpu::kSuccess || prop.name[0] == '\0') {
+                worker_fail.fetch_add(1);
+            }
+            gpu::Stream ws = nullptr;
+            float* wb = nullptr;
+            if (gpu::stream_create(&ws, gpu::kStreamNonBlocking) != gpu::kSuccess ||
+                gpu::malloc_device((void**) &wb, 256 * sizeof(float)) != gpu::kSuccess) {
+                worker_fail.fetch_add(1);
+                if (wb) gpu::free_device(wb);
+                if (ws) gpu::stream_destroy(ws);
+                return;
+            }
+            if (gpu::memset_async(wb, 0, 256 * sizeof(float), ws) != gpu::kSuccess) worker_fail.fetch_add(1);
+            Axpy w{(uint64_t) dx, (uint64_t) wb, 1.0f, 256};
+            for (int iter = 0; iter < 200; ++iter) {
+                if (gpu::metal::dispatch(ws, p_axpy, &w, sizeof w, gpu::metal::Grid{1, 1, 1}, threads) != gpu::kSuccess) {
+                    worker_fail.fetch_add(1);
+                    break;
+                }
+                if ((iter % 10) == 9 && gpu::stream_synchronize(ws) != gpu::kSuccess) {
+                    worker_fail.fetch_add(1);
+                    break;
+                }
+            }
+            std::vector<float> out(256, -1.0f);
+            if (gpu::memcpy_async(out.data(), wb, 256 * sizeof(float), gpu::kDeviceToHost, ws) != gpu::kSuccess ||
+                gpu::stream_synchronize(ws) != gpu::kSuccess) {
+                worker_fail.fetch_add(1);
+            } else {
+                for (uint32_t i = 0; i < 256; ++i) {
+                    if (out[i] != 200.0f * x[i]) {
+                        worker_fail.fetch_add(1);
+                        break;
+                    }
+                }
+            }
+            if (gpu::free_device(wb) != gpu::kSuccess) worker_fail.fetch_add(1);
+            if (gpu::stream_destroy(ws) != gpu::kSuccess) worker_fail.fetch_add(1);
+        });
+        worker.join();
+        CHECK(worker_fail.load() == 0, "worker-thread dispatch loop: %d failures", worker_fail.load());
+        std::printf("7. worker-thread dispatch loop (200 iters): %s\n", worker_fail.load() ? "FAIL" : "OK");
+    }
+
     const auto st = gpu::metal::stats();
     std::printf("stats: %llu dispatches, %llu command buffers, %llu blits, %llu host syncs\n", (unsigned long long) st.dispatches,
                 (unsigned long long) st.command_buffers, (unsigned long long) st.blits, (unsigned long long) st.host_syncs);
