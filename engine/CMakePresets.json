@@ -23,7 +23,8 @@
       "inherits": "cpu-check",
       "cacheVariables": {
         "STRATA_NATIVE_EXPERTS": "ON",
-        "STRATA_PORTABLE": "ON"
+        "STRATA_PORTABLE": "ON",
+        "STRATA_CPU_PLE_SELFTEST": "ON"
       }
     },
     {
@@ -54,6 +55,30 @@
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "cpu-tsan-offload",
+      "displayName": "CPU offload pools and PLE build with ThreadSanitizer",
+      "description": "Targeted ThreadSanitizer build for CPU native expert pools and NVMe PLE paging selftest.",
+      "inherits": "cpu-tsan",
+      "cacheVariables": {
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_PORTABLE": "ON",
+        "STRATA_CPU_PLE_SELFTEST": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "cpu-asan-ubsan-offload",
+      "displayName": "CPU offload pools and PLE build with AddressSanitizer + UndefinedBehaviorSanitizer",
+      "description": "Targeted ASan+UBSan build for CPU native expert pools and NVMe PLE paging selftest.",
+      "inherits": "cpu-asan-ubsan",
+      "cacheVariables": {
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_PORTABLE": "ON",
+        "STRATA_CPU_PLE_SELFTEST": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
       }
     },
     {
@@ -132,6 +157,8 @@
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cpu-tsan", "configurePreset": "cpu-tsan", "jobs": 0 },
     { "name": "cpu-asan-ubsan", "configurePreset": "cpu-asan-ubsan", "jobs": 0 },
+    { "name": "cpu-tsan-offload", "configurePreset": "cpu-tsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "ple_reader_test"], "jobs": 0 },
+    { "name": "cpu-asan-ubsan-offload", "configurePreset": "cpu-asan-ubsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "ple_reader_test"], "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
     { "name": "cuda-test", "configurePreset": "cuda-test", "jobs": 0 },
     { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata", "q4_8gb_budget_parity_test"], "jobs": 0 },
@@ -199,6 +226,20 @@
         "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
       }
+    },
+    {
+      "name": "cpu-tsan-offload",
+      "configurePreset": "cpu-tsan-offload",
+      "inherits": "cpu-tsan",
+      "filter": { "include": { "label": "^offload-sanitizer$" } },
+      "execution": { "timeout": 1500, "noTestsAction": "error", "jobs": 4 }
+    },
+    {
+      "name": "cpu-asan-ubsan-offload",
+      "configurePreset": "cpu-asan-ubsan-offload",
+      "inherits": "cpu-asan-ubsan",
+      "filter": { "include": { "label": "^offload-sanitizer$" } },
+      "execution": { "timeout": 1500, "noTestsAction": "error", "jobs": 4 }
     }
   ]
 }
