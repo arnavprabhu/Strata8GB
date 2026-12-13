@@ -9,7 +9,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 866,
+     "line": 901,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56,9 +56,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1339",
     "docs/QWEN4_8GB.md:56",
-    "docs/QWEN4_8GB.md:124",
+    "docs/QWEN4_8GB.md:160",
+    "docs/DETAILS.md:1341",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
@@ -119,9 +119,42 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 278
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 278
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 306
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 323
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 323
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 356
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 367
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
+     "line": 367
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -137,6 +170,116 @@
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_PARALLEL_QUANT",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/pool.cpp",
+     "line": 1003,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 452
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 453
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 479
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 510
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 536
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 804
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1340"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "opt-in: parallelize intermediate activation quantization (modes 10/11) across the CPU expert pool on two-phase batches when workers > 1 and (nb > 1 || nt > 1); off by default, unmeasured on real-model GPU runs (engine/src/kernels/cpu/pool.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_STATIC_HOST",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/pool.cpp",
+     "line": 1002,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 452
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 453
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 478
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 509
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 535
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool_tasks_test.cpp",
+     "line": 803
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1339"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "opt-in: allow the host thread to execute slice n of n+1 in static-slice native phases (modes 5/6) when static_slices and host_works are on, aligning L3 prefetch row slices to n+1 only while static slices are active; off by default, unmeasured on real-model GPU runs (engine/src/kernels/cpu/pool.cpp)",
    "retire_after": "",
    "retired_in": ""
   }

@@ -248,9 +248,10 @@ public:
                                 NativeArithmetic arithmetic = NativeArithmetic::Default);
     static constexpr int kMaxSplitMulti = 96;
     /// STRATA_L3_PF / STRATA_POOL_STATIC (opt-in): the native row phases (modes 5/6) give worker j the rows
-    /// [per*j/T, per*(j+1)/T) of every expert of the phase, where T = n_ + (host_works_ ? 1 : 0) and the host executes
-    /// slice n_ when host_works_ is true, so the rows each worker computes are the exact rows `prefetch_next` had that
-    /// same worker read.  They take the two-phase batch, not STRATA_POOL_DEP's one batch.  Not with the NUMA split.
+    /// [per*j/T, per*(j+1)/T) of every expert of the phase, where T = n_ by default (host runs no static slice) or
+    /// T = n_ + 1 with opt-in STRATA_POOL_STATIC_HOST=1 and host_works_ (host executes slice n_), so the rows each
+    /// worker computes match the rows `prefetch_next` had that same worker read.  They take the two-phase batch, not
+    /// STRATA_POOL_DEP's one batch.  Not with the NUMA split.
     /// Whether the pool can run L3 prefetch (coupled with static slices or decoupled): requires no NUMA split and > 1 worker.
     bool l3_prefetch_ready() const { return numa_n_ == 0 && n_ > 1; }
     void set_static_slices(bool on) { static_slices_ = on && l3_prefetch_ready(); }
@@ -310,7 +311,7 @@ private:
     int tasks_ = 0;
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
-    /// per_worker: one static slice per participating thread (workers 0..n_-1, plus host as slice n_ when host_works_)
+    /// per_worker: one static slice per participating thread (workers 0..n_-1, plus host as slice n_ when static_host_active())
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
     void native_gu_rows_for(int e, int r0, int r1);
@@ -319,6 +320,9 @@ private:
     void native_quant_expert(int e);
     void native_rows(int e, int r0, int r1);
     bool static_slices_ = false;
+    bool static_host_ = false;               // STRATA_POOL_STATIC_HOST=1 (opt-in), read once in the constructor
+    bool parallel_quant_ = false;            // STRATA_POOL_PARALLEL_QUANT=1 (opt-in), read once in the constructor
+    bool static_host_active() const { return static_slices_ && static_host_ && host_works_; }
     // The epoch of the current per-worker batch, or kNoPerWorker.  The epoch is 32 bits and wraps, so after 2^32 batches 0 is a
     // real epoch: the tag is 64 bits wide and "no per-worker batch" is a value no epoch can take.  Atomic so a late-waking worker
     // never races with the next batch's setup (stored before the publish, read after it).

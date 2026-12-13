@@ -999,6 +999,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     scratch_.resize((size_t) n_);
     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
     diag_pool_ = [] { const char* v = std::getenv("STRATA_DIAG_POOL"); return v != nullptr && v[0] == '1'; }();
+    static_host_ = pool_env_is_int(std::getenv("STRATA_POOL_STATIC_HOST"), 1);
+    parallel_quant_ = pool_env_is_int(std::getenv("STRATA_POOL_PARALLEL_QUANT"), 1);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
     wack_.reset(new std::atomic<uint32_t>[(size_t) n_]);
@@ -1447,9 +1449,10 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             done_.fetch_add(1, std::memory_order_release);
             return;
         }
-        // static slices (modes 5/6): workers 0..n_-1 plus the host as slice n_ when host_works_ is true
-        if (id < 0 && !host_works_) return;
-        const int T = n_ + (host_works_ ? 1 : 0);
+        // static slices (modes 5/6): workers 0..n_-1, plus host as slice n_ when opt-in STRATA_POOL_STATIC_HOST=1 & host_works_
+        const bool with_host = static_host_active();
+        if (id < 0 && !with_host) return;
+        const int T = n_ + (with_host ? 1 : 0);
         const int slice_id = id >= 0 ? id : n_;
         if (slice_id < 0 || slice_id >= T) return;
         const bool dg_task = diag_pool_ && (mode_ == 5 || mode_ == 6);
@@ -1614,7 +1617,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     njobs_ = n_tasks;
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks, per_worker);
-    if (host_works_) drain(-1, host_scratch_, e);
+    if (host_works_ && (!per_worker || static_host_active())) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
     wait_parked("after a phase");
@@ -1680,7 +1683,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     mtasks_ = phase_tasks(mrows_);
     run_phase(3, mtasks_);
     const auto t1 = std::chrono::steady_clock::now();
-    if (n_ > 1 && (n > 1 || jobs[0].nt > 1)) {
+    if (parallel_quant_ && n_ > 1 && (n > 1 || jobs[0].nt > 1)) {
         mrows_ = n;
         run_phase(11, n > 1 ? n : jobs[0].nt);
     } else {
@@ -1727,13 +1730,13 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             if (diag_pool_) ++dg_batches_;
             continue;
         }
-        const int static_tasks = n_ + (host_works_ ? 1 : 0);
+        const int static_tasks = n_ + (static_host_active() ? 1 : 0);
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = static_slices_ ? static_tasks : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();
-        if (n_ > 1 && (nb > 1 || mjobs_[0].nt > 1)) {
+        if (parallel_quant_ && n_ > 1 && (nb > 1 || mjobs_[0].nt > 1)) {
             mrows_ = nb;
             run_phase(10, nb > 1 ? nb : mjobs_[0].nt);
         } else {
@@ -1870,9 +1873,11 @@ void ExpertPool::prefetch_task(int j) {
         votes[(size_t) best] = 0;
     }
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/S, ff*(j+1)/S), the down rows
-    // [embd*j/S, embd*(j+1)/S) - exactly the rows the static phases give this worker
+    // [embd*j/S, embd*(j+1)/S) - when static_slices_ & STRATA_POOL_STATIC_HOST=1 & host_works_, S = n_ + 1 so each
+    // worker prefetches the exact slice it computes; otherwise (including decoupled STRATA_POOL_STATIC=0) S = W = n_
+    // so the W workers cover 100% of every picked expert.
     const NativeFmt& f = q.fmt;
-    const int S = n_ + (host_works_ ? 1 : 0);
+    const int S = static_host_active() ? (n_ + 1) : W;
     const int64_t g0 = (int64_t) f.n_ff * j / S, g1 = (int64_t) f.n_ff * (j + 1) / S;
     const int64_t d0 = (int64_t) f.n_embd * j / S, d1 = (int64_t) f.n_embd * (j + 1) / S;
     uint64_t acc = 0;
