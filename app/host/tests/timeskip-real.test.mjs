@@ -166,3 +166,40 @@ test('the revision step reads the host\'s stream: a long silent turn is fine, a 
   const gone = await new Promise(resolve => { const child = spawn(process.execPath, [script], { env: { ...process.env, STRATA_HOST_URL: 'http://127.0.0.1:9', STRATA_INTERNAL_SECRET: 's', STRATA_TIMESKIP_PROMPT: 'x' } }); let err = ''; child.stderr.on('data', d => { err += d; }); child.on('close', code => resolve({ code, err })); });
   assert.equal(gone.code, 1); assert.match(gone.err, /could not be reached/);
 });
+
+test('startDetached refuses untrusted .strata/checks.json command checks unless the exact manifest digest is approved', { skip: !hasPython && 'no python on this machine', timeout: 60000 }, async () => {
+  const { createHash } = await import('node:crypto');
+  const dir = mkdtempSync(join(tmpdir(), 'ts-trust-'));
+  try {
+    const workspace = join(dir, 'work');
+    mkdirSync(join(workspace, '.strata'), { recursive: true });
+    writeFileSync(join(workspace, 'plan.md'), 'hello\n');
+    const checksPayload = JSON.stringify({
+      checks: [{ id: 'py-ok', kind: 'deterministic', command: [PYTHON, '-c', 'pass'] }],
+    });
+    writeFileSync(join(workspace, '.strata', 'checks.json'), checksPayload);
+    const digest = createHash('sha256').update(checksPayload, 'utf8').digest('hex');
+
+    const state = join(dir, 'state');
+    const ts = createTimeSkip({ repoRoot: REPO, python: PYTHON, env: { ...process.env, STRATA_TIMESKIP_DIR: state } });
+
+    const refused = await ts.startDetached({ workspace, prompt: 'check trust', attempts: 0 });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, 2);
+    assert.match(refused.error, /py-ok/);
+
+    const badDigest = await ts.startDetached({ workspace, prompt: 'check trust', attempts: 0, trustChecksDigest: 'not-a-digest' });
+    assert.equal(badDigest.ok, false);
+    assert.equal(badDigest.code, 2);
+
+    const wrongDigest = await ts.startDetached({ workspace, prompt: 'check trust', attempts: 0, trustChecksDigest: '0'.repeat(64) });
+    assert.equal(wrongDigest.ok, false);
+    assert.equal(wrongDigest.code, 2);
+
+    const allowed = await ts.startDetached({ workspace, prompt: 'check trust', attempts: 0, trustChecksDigest: digest });
+    assert.equal(allowed.ok, true, JSON.stringify(allowed));
+    let run;
+    for (let i = 0; i < 100; i++) { run = ts.status(allowed.run.id); if (['completed', 'failed'].includes(run.phase)) break; await sleep(100); }
+    assert.equal(run.phase, 'completed', JSON.stringify(run));
+  } finally { cleanup(dir); }
+});
