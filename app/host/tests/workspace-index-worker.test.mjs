@@ -247,3 +247,128 @@ test('regression guard: 500-file cold syncWorkspace keeps main-thread 10ms heart
     cleanup(root);
   }
 });
+
+test('regression guard: multi-thousand-chunk search preserves top-6 parity, bounds symbol-boost work, and isolates blocked folders', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-scale-'));
+  const ws = join(root, 'repo');
+  const blockedDir = join(ws, 'private_vault');
+  const syncDataDir = join(root, 'data-sync');
+  const workerDataDir = join(root, 'data-worker');
+  mkdirSync(blockedDir, { recursive: true });
+  writeFileSync(
+    join(blockedDir, 'secret_handler.mjs'),
+    'export function computeMetricSecret() { return "VAULT_ONLY_TOKEN"; }\n',
+  );
+
+  // 300 files x ~11 chunks/file => ~3,300 chunks with shared symbol prefixes
+  const fileCount = 300;
+  const fns = [
+    'computeMetric', 'runPipeline', 'batchProcessor', 'processChunk',
+    'handleRequest', 'validateToken', 'formatOutput', 'resolveIndex',
+    'dispatchEvent', 'serializePayload',
+  ];
+  for (let i = 0; i < fileCount; i++) {
+    const sub = join(ws, 'src', `pkg_${String(Math.floor(i / 50)).padStart(2, '0')}`);
+    mkdirSync(sub, { recursive: true });
+    const lines = [`// Multi-chunk synthetic module ${i}`, `export class HandlerService${i} {`];
+    for (let f = 0; f < fns.length; f++) {
+      lines.push(`  ${fns[f]}${i}(items, ctx) {`);
+      lines.push(`    let acc = ${i + f};`);
+      for (let k = 0; k < 36; k++) {
+        lines.push(`    acc += (items[${k % 8}]?.weight ?? ${k + 1}) * ${(i % 5) + 1}; // line_${f}_${k}`);
+      }
+      lines.push(`    return { id: ${i}, fn: '${fns[f]}', acc, ctx };`);
+      lines.push('  }');
+      lines.push('');
+    }
+    lines.push('}');
+    writeFileSync(join(sub, `module_${i}.mjs`), lines.join('\n') + '\n');
+  }
+
+  const blockedFolders = [{ path: blockedDir, forms: [blockedDir] }];
+  const query = 'computeMetric runPipeline HandlerService batchProcessor processChunk handleRequest validateToken formatOutput';
+
+  const syncCore = createWorkspaceIndexCore({ dataDir: syncDataDir });
+  const workerMgr = createWorkspaceIndexManager({ dataDir: workerDataDir });
+
+  try {
+    const coreRes = syncCore.searchWorkspace({ workspacePath: ws, query, limit: 6, blockedFolders });
+    const workerRes = await workerMgr.searchWorkspace({ workspacePath: ws, query, limit: 6, blockedFolders });
+
+    assert.ok(coreRes.stats.totalChunks >= 3000, `expected >= 3000 chunks, got ${coreRes.stats.totalChunks}`);
+    assert.equal(coreRes.results.length, 6);
+    assert.deepEqual(workerRes, coreRes, 'worker and core must return identical top-6 results and RRF scores');
+
+    // Bounded symbol-boost work: 8 tokens x <=25 hits x ~11 chunks/file (~2,200 checks),
+    // never quadratic O(200 * 3,300 = 660,000).
+    const symbolChecks = syncCore._lastSymbolBoostChecks();
+    assert.ok(symbolChecks > 0, 'symbol boost must execute for symbol-rich queries');
+    assert.ok(
+      symbolChecks <= 3500,
+      `expected bounded per-path symbol-boost checks <= 3500 on ${coreRes.stats.totalChunks} chunks, got ${symbolChecks}`,
+    );
+
+    // Filtered query parity
+    const filteredCore = syncCore.searchWorkspace({
+      workspacePath: ws,
+      query: 'computeMetric12',
+      pathFilter: 'module_12.mjs',
+      limit: 6,
+      blockedFolders,
+    });
+    const filteredWorker = await workerMgr.searchWorkspace({
+      workspacePath: ws,
+      query: 'computeMetric12',
+      pathFilter: 'module_12.mjs',
+      limit: 6,
+      blockedFolders,
+    });
+    assert.deepEqual(filteredWorker, filteredCore);
+    assert.equal(filteredCore.results[0]?.file, 'src/pkg_00/module_12.mjs');
+
+    // Blocked folder must return zero results and never leak paths
+    for (const r of coreRes.results) {
+      assert.ok(!r.file.includes('private_vault'), `blocked path leaked into results: ${r.file}`);
+    }
+    const secretFiltered = await workerMgr.searchWorkspace({
+      workspacePath: ws,
+      query: 'VAULT_ONLY_TOKEN computeMetricSecret',
+      pathFilter: 'private_vault',
+      limit: 6,
+      blockedFolders,
+    });
+    assert.equal(secretFiltered.results.length, 0, 'blocked folder must return zero results');
+
+    // Even if a folder was previously indexed without blockedFolders, querying with blockedFolders must filter it out
+    const unblockedCore = syncCore.searchWorkspace({
+      workspacePath: ws,
+      query: 'VAULT_ONLY_TOKEN',
+      pathFilter: 'private_vault',
+      limit: 6,
+      blockedFolders: [],
+    });
+    // Force sync without blockedFolders so private_vault enters the DB, then query with blockedFolders
+    syncCore.syncWorkspace(ws, { blockedFolders: [], force: true });
+    const preIndexedCheck = syncCore.searchWorkspace({
+      workspacePath: ws,
+      query: 'VAULT_ONLY_TOKEN',
+      pathFilter: 'private_vault',
+      limit: 6,
+      blockedFolders: [],
+    });
+    assert.equal(preIndexedCheck.results.length, 1);
+    assert.ok(unblockedCore.results.length === 0);
+    const blockedAfterIndex = syncCore.searchWorkspace({
+      workspacePath: ws,
+      query: 'VAULT_ONLY_TOKEN',
+      pathFilter: 'private_vault',
+      limit: 6,
+      blockedFolders,
+    });
+    assert.equal(blockedAfterIndex.results.length, 0, 'blocked folder must be filtered at query time even if pre-indexed');
+  } finally {
+    syncCore.close();
+    await workerMgr.close();
+    cleanup(root);
+  }
+});
