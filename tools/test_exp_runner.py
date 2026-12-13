@@ -168,12 +168,20 @@ class LaunchProfile(unittest.TestCase):
         for k in ER.MTP_CONFIG_KEYS:
             self.assertNotIn(k, cfg)
         self.assertEqual(cfg["env"]["MY_OWN"], "1")
-        self.assertEqual(cfg["env"]["STRATA_DF2_MAX_DRAFTS"], "5")
+        self.assertEqual(cfg["env"]["STRATA_DF2_GEMM_TC"], "1")
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", cfg["env"])
         self.assertTrue(Path(cfg["exe"]).is_absolute())
         self.assertEqual((cfg["port"], cfg["host"], cfg["log"], cfg["open_browser"]), (8123, "127.0.0.1", "/tmp/run/engine.log", False))
         self.assertEqual(self.BASE["args_written"], ["--pack", "/p/pack"])   # the person's config is not changed
         with self.assertRaises(ValueError):
             ER.build_launch_config({"exe": "x"})
+
+    def test_profile_constants_match_fork_profile(self):
+        sys.path.insert(0, str(ROOT / "terminal"))
+        from strata_control import fork_profile
+        self.assertEqual(ER.IQ4_256K_ENV, fork_profile.QWEN4_8GB_ENV)
+        self.assertEqual(ER.IQ4_256K_FLAGS, fork_profile.iq4_256k_flags(pool_cores=ER.DEFAULT_POOL_CORES))
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", ER.IQ4_256K_ENV)
 
     def test_server_command_uses_flags_server_py_has(self):
         cmd = ER.build_server_command("/usr/bin/python3", "/r/run-config.json", "127.0.0.1", 8123, "/r/ready.json")

@@ -32,13 +32,14 @@
 | Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **108.1–111.1 tok/s** *(max 137.2)* | **93.2 tok/s** *(205.6K)* | **1,970 / 2,084 tok/s** *(239K)* | **2,028 slots** (19.8%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
-| **Qwen3.6-35B-A3B `UD-Q4_K_XL`** ([`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb), MTP-3) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
+| **Qwen3.6-35B-A3B `UD-Q4_K_XL`** (`main` `k8v4` + `STRATA_Q36_MTP_SAMPLED`; 200K report on [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb)) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [docs/QWEN36.md](docs/QWEN36.md) · [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
 
 **What's added on `main` (over upstream `7f7dda380`):**
 - **AVX2 in-register scale broadcasts** (`dot_avx2.cpp`) — eliminates store-forwarding stalls on `IQ4_XS`/`Q4_K`/`Q5_K` CPU experts (bit-exact).
-- **Decoupled shared-L3 prefetch** (`STRATA_POOL_STATIC=0` + `STRATA_L3_PF=1` in `pool.cpp`/`generate.cpp`) — prevents P-cores from stalling behind E-cores on heterogeneous Intel CPUs.
-- **Serve-loop DFlash2 PLE prefetch overlap & partial-hit reuse** (`ngram.cpp`/`generate.cpp`) — matches `draft_conf` product and overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`).
-- **Draft-head trim** (`STRATA_DF2_MAX_DRAFTS=5` in `dflash2.cpp`) — trims unused draft rows on non-tree DFlash2 passes.
+- **Decoupled shared-L3 prefetch & hybrid worker opt-in** (`STRATA_POOL_STATIC=0` + `STRATA_L3_PF=1`, opt-in `STRATA_POOL_HYBRID_WORKERS=1` in `pool.cpp`/`pool_plan.hpp`/`generate.cpp`) — prevents P-cores from stalling behind E-cores on heterogeneous Intel CPUs and optionally counts all non-LP E-cores.
+- **Serve-loop DFlash2 PLE prefetch overlap, partial-hit reuse & token `madvise`** (`ngram.cpp`/`generate.cpp`, opt-in `STRATA_PLE_TOKEN_MADVISE=1`) — matches `draft_conf` product, overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`), and adds opt-in POSIX per-token `MADV_WILLNEED`.
+- **DFlash2 draft-head trim & mapped deferred-rows ring** (opt-in `STRATA_DF2_MAX_DRAFTS` and `STRATA_DF2_MAPPED_RING=1` in `dflash2.cpp`/`dflash2_draft_limit.hpp`) — trims unused draft rows on non-tree DFlash2 passes when set below `spec - 1`, and optionally replays a mapped pinned deferred-rows ring in batched runs.
+- **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
 
 See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
 

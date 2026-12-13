@@ -667,17 +667,32 @@ class SetupAgain(unittest.TestCase):
 
     def test_the_persons_values_survive(self):
         first = self.write(eight_gb_config(avail=31.0))
-        first["env"]["STRATA_DF2_MAX_DRAFTS"] = "4"                                   # edited by hand
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", first["env"])
+        first["env"]["STRATA_L2_PF_MIB"] = "32"                                       # edited by hand
+        first["env"]["STRATA_DF2_MAX_DRAFTS"] = "4"                                   # opt-in added by hand
         first["env"]["STRATA_PREFILL_CPU_SHARE"] = "auto"
         first[fork_profile.AUTO_KEY]["env"]["STRATA_PREFILL_CPU_SHARE"] = "0"         # ... over a value setup had written as 0
         first["args"][first["args"].index("--prefill") + 1] = "4096"
         self.path.write_text(json.dumps(first), encoding="utf-8")
         again = self.write(eight_gb_config(avail=10.0))
+        self.assertEqual(again["env"]["STRATA_L2_PF_MIB"], "32")
         self.assertEqual(again["env"]["STRATA_DF2_MAX_DRAFTS"], "4")
         self.assertEqual(again["env"]["STRATA_PREFILL_CPU_SHARE"], "auto")
         self.assertEqual(flag(again["args"], "--prefill"), "4096")
-        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", again[fork_profile.AUTO_KEY]["env"])   # the person's value, not this run's 5
+        self.assertNotIn("STRATA_L2_PF_MIB", again[fork_profile.AUTO_KEY]["env"])     # the person's value, not this run's 24
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", again[fork_profile.AUTO_KEY]["env"])
         self.assertNotIn("STRATA_PREFILL_CPU_SHARE", again[fork_profile.AUTO_KEY]["env"])
+
+    def test_iq4_256k_flags_and_no_noop_df2_max_drafts(self):
+        self.assertNotIn("STRATA_DF2_MAX_DRAFTS", fork_profile.QWEN4_8GB_ENV)
+        flags = fork_profile.iq4_256k_flags(pool_cores=POOL)
+        self.assertIn("--pool-cores", flags)
+        self.assertEqual(flags[flags.index("--pool-cores") + 1], POOL)
+        self.assertEqual(flags[flags.index("--spec") + 1], fork_profile.DFLASH2_SPEC)
+        self.assertEqual(flags[flags.index("--max-context") + 1], str(fork_profile.QWEN4_8GB_CONTEXT))
+        no_df2 = fork_profile.iq4_256k_flags(include_dflash2=False)
+        self.assertNotIn("--draft", no_df2)
+        self.assertNotIn("--pool-cores", no_df2)
 
     def test_a_hand_set_pool_cores_survives_a_run_again(self):
         first = self.write(eight_gb_config(avail=31.0))

@@ -27,6 +27,35 @@ cmake --build --preset q4lite-sm89-check
 ctest --preset q4lite-sm89-check
 ```
 
+- `cuda_spill_guard`: CUDA 13.1.115 builds 15 `sm_89` kernels. A new spill, or one of the 15 with more bytes, still fails.
+- The 15 were measured only with this preset.
+
+### 3. Production Launch Settings (`iq4-256k`, 8 GB VRAM + 30 GB RAM)
+
+Key engine flags:
+```text
+--expert-cache auto --vram-reserve-mib 64 --kv int8 --max-context 262144 --kv-resident 16384
+--prefill 8192 --pool-cores 2,4,6 --pcie-frac 0.0
+--ple-inflight 512 --ple-row-cache 4194304 --draft dflash2 --draft-tap block-input
+--spec 6 --draft-conf 0.25
+```
+
+Key environment variables:
+```bash
+STRATA_ADAPT_FETCH=0
+STRATA_L3_PF=1
+STRATA_POOL_STATIC=0
+STRATA_L3_PF_TOP=8
+STRATA_DF2_GEMM_TC=1
+STRATA_L2_PF=1
+STRATA_L2_PF_MIB=24
+STRATA_PREFILL_CPU_SHARE=auto
+STRATA_PREFILL_CPU_SHARE_MAX=16384
+STRATA_PREFILL_CPU_SHARE_NT=256
+```
+
+### 4. Two-Tier Regression Gate
+
 - **Tier 1:** the `{v}` version metadata
 """
 README = "**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `{v}`) with.\n"
@@ -34,11 +63,17 @@ ASSETS = ["strata-control-{v}-linux-aarch64.tar.gz", "strata-control-{v}-linux-x
           "strata-control-{v}-macos-arm64.tar.gz", "strata-control-{v}-windows-x86_64.zip",
           "strata-engine-0.1.74-linux-x86_64-cuda-cuda13.tar.gz"]
 
+FORK_PROFILE_SRC = (ROOT / "terminal" / "strata_control" / "fork_profile.py").read_text(encoding="utf-8")
 
-def write_repo(r: Path, cmake=V, control=V, asset_v=V, doc_v=V, readme_v=V, doc=DOC, readme=README, parity=True):
+
+def write_repo(r: Path, cmake=V, control=V, asset_v=V, doc_v=V, readme_v=V, doc=DOC, readme=README, parity=True,
+               fork_profile_src=FORK_PROFILE_SRC, sm89_131_count=15):
     (r / "engine").mkdir()
     (r / "docs" / "data").mkdir(parents=True)
     (r / "tools").mkdir()
+    (r / "terminal" / "strata_control").mkdir(parents=True)
+    (r / "terminal" / "strata_control" / "__init__.py").write_text("", encoding="utf-8")
+    (r / "terminal" / "strata_control" / "fork_profile.py").write_text(fork_profile_src, encoding="utf-8")
     (r / "engine" / "CMakeLists.txt").write_text(f"project(strata VERSION {cmake} LANGUAGES CXX)\n", encoding="utf-8")
     (r / "docs" / "QWEN4_8GB.md").write_text(doc.format(v=doc_v), encoding="utf-8")
     (r / "README.md").write_text(readme.format(v=readme_v), encoding="utf-8")
@@ -53,7 +88,12 @@ def write_repo(r: Path, cmake=V, control=V, asset_v=V, doc_v=V, readme_v=V, doc=
         "testPresets": [{"name": M.PRESET, "filter": {"include": {"name": "cuda_spill_guard|check_cuda_spills_unit" +
                                                                    ("|q4_8gb_budget_parity_test" if parity else "")}}}],
     }), encoding="utf-8")
-    (r / "tools" / "cuda_spill_baseline.json").write_text(json.dumps({"sm_89": {"instances": []}}), encoding="utf-8")
+    (r / "tools" / "cuda_spill_baseline.json").write_text(json.dumps({
+        "sm_89": {
+            "instances": [],
+            "toolkits": {"13.1.115": {"instances": [{"name": f"k{i}", "stack": 16, "local": 0} for i in range(sm89_131_count)]}},
+        }
+    }), encoding="utf-8")
     (r / "tools" / "exp_runner.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
 
 
@@ -128,6 +168,35 @@ class Check8GbMetadata(unittest.TestCase):
             self.skipTest(why)
         self.assertEqual(v, M.parse_cmake_version((ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")))
         self.assertEqual(M.upstream_cmake_version(ROOT, "0000000000")[0], None)
+
+    def test_profile_flag_drift_is_caught(self):
+        problems = self.check(doc=DOC.replace("--prefill 8192", "--prefill 4096"))
+        self.assertTrue(any("profile flag drift" in p and "--prefill" in p for p in problems), problems)
+
+    def test_profile_env_drift_is_caught(self):
+        problems = self.check(doc=DOC.replace("STRATA_L2_PF_MIB=24", "STRATA_L2_PF_MIB=32"))
+        self.assertTrue(any("profile env drift" in p and "STRATA_L2_PF_MIB" in p for p in problems), problems)
+
+    def test_noop_df2_max_drafts_is_rejected(self):
+        # 1. Injected into docs/QWEN4_8GB.md alongside --spec 6
+        bad_doc = DOC.replace("STRATA_DF2_GEMM_TC=1", "STRATA_DF2_GEMM_TC=1\nSTRATA_DF2_MAX_DRAFTS=5")
+        problems = self.check(doc=bad_doc)
+        self.assertTrue(any("STRATA_DF2_MAX_DRAFTS=5 is a no-op with --spec 6" in p for p in problems), problems)
+
+        # 2. Injected into fork_profile.py alongside DFLASH2_SPEC = "6"
+        bad_fp = FORK_PROFILE_SRC.replace('"STRATA_DF2_GEMM_TC": "1",', '"STRATA_DF2_GEMM_TC": "1",\n    "STRATA_DF2_MAX_DRAFTS": "5",')
+        problems = self.check(doc=bad_doc, fork_profile_src=bad_fp)
+        self.assertTrue(any("fork_profile.py: STRATA_DF2_MAX_DRAFTS=5 is a no-op with --spec 6" in p for p in problems), problems)
+
+        # 3. Valid cap below spec - 1 is allowed by check_noop_df2_max_drafts
+        self.assertEqual(M.check_noop_df2_max_drafts({"STRATA_DF2_MAX_DRAFTS": "4"}, "6", "test"), [])
+        self.assertTrue(M.check_noop_df2_max_drafts({"STRATA_DF2_MAX_DRAFTS": "6"}, "6", "test"))
+
+    def test_stale_sm89_spill_count_is_caught(self):
+        problems = self.check(doc=DOC.replace("one of the 15 with more bytes", "one of the 14 with more bytes"))
+        self.assertTrue(any("documents 14 sm_89 spill kernels for CUDA 13.1.115" in p for p in problems), problems)
+        problems = self.check(sm89_131_count=16)
+        self.assertTrue(any("baseline.json lists 16" in p for p in problems), problems)
 
 
 if __name__ == "__main__":
