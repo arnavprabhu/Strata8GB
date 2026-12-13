@@ -2584,9 +2584,9 @@ struct Engine {
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
                 std::exit(1);
             }
-            if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
-                const size_t shared_tok = kv_stream_on ? 0 : (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
-                const size_t kv_tok = kv_stream_on ? 0 : kv_tok_1;
+            if (n_sess == 1 && !kv_stream_on) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
+                const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
+                const size_t kv_tok = kv_tok_1;
                 const size_t fixed_state = per - kv_tok * (size_t) ctx;
                 const size_t splitk_chunk_bytes = (size_t) strata::qwen35::splitk_attn_partial_bytes(
                     kChunkCells, (size_t) g.n_head, (size_t) g.head_dim, (int) std::min<int64_t>((int64_t) T, kGemmT));
@@ -6362,10 +6362,9 @@ int strata::qwen35::run(int argc, char** argv) {
             const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
             const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
             const auto kvp_chunk = strata::qwen35::plan_kv_resident(
-                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode,
-                (size_t) m.g.n_head);
+                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
             const double kv_vram_now = (double) kvp_chunk.vram_kv_bytes * ns + (double) kvp_chunk.scratch16_bytes +
-                                       (double) kvp_chunk.stage_bytes + (double) kvp_chunk.splitk_partial_bytes;
+                                       (double) kvp_chunk.stage_bytes;
             const double sess_extra = std::max(0.0, kv_vram_now - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})
