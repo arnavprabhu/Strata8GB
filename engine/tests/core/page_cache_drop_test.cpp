@@ -24,6 +24,22 @@ namespace {
 int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
+// portable environment edits for the non-Linux branch (MSVC has no setenv/unsetenv)
+[[maybe_unused]] void set_env(const char *k, const char *v) {
+#if defined(_WIN32)
+    _putenv_s(k, v);
+#else
+    ::setenv(k, v, 1);
+#endif
+}
+[[maybe_unused]] void unset_env(const char *k) {
+#if defined(_WIN32)
+    _putenv_s(k, "");
+#else
+    ::unsetenv(k);
+#endif
+}
+
 #if defined(__linux__)
 // a temporary file of `bytes` bytes of a pattern, written through, flushed and read back once (so its pages are clean and cached); "" on failure
 std::string make_file(size_t bytes) {
@@ -143,9 +159,9 @@ int main() {
         arena_cache_drop_flag().store(true);
         CHECK(!pcd::enabled());   // never off Linux
         CHECK(!pcd::enable_for_headroom(0, 32ull << 30, 32ull << 30));
-        ::setenv("STRATA_ARENA_CACHE_DROP_HEADROOM", "1", 1);
+        set_env("STRATA_ARENA_CACHE_DROP_HEADROOM", "1");
         CHECK(!pcd::arm_for_arena(0, 32ull << 30, 32ull << 30) && !pcd::gguf_drop_behind());
-        ::unsetenv("STRATA_ARENA_CACHE_DROP_HEADROOM");
+        unset_env("STRATA_ARENA_CACHE_DROP_HEADROOM");
 #endif
         arena_cache_drop_flag().store(false);
     }
