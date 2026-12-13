@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -243,6 +243,100 @@ test('regression guard: 500-file cold syncWorkspace keeps main-thread 10ms heart
     assert.ok(maxGap < 50, `expected main-thread heartbeat max tick gap < 50ms, got ${maxGap.toFixed(1)}ms`);
   } finally {
     clearInterval(timer);
+    await mgr.close();
+    cleanup(root);
+  }
+});
+
+test('canonical symlink checks: searchWorkspace and syncWorkspace reject symlinks targeting Blocked Folders', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-symblock-'));
+  const ws = join(root, 'workspace');
+  const validSub = join(ws, 'src');
+  const blockedOutside = join(root, 'blocked-outside');
+  const blockedInside = join(ws, 'blocked-inside');
+  const blockedByLinkTarget = join(root, 'blocked-real-target');
+  mkdirSync(validSub, { recursive: true });
+  mkdirSync(blockedOutside, { recursive: true });
+  mkdirSync(blockedInside, { recursive: true });
+  mkdirSync(blockedByLinkTarget, { recursive: true });
+
+  writeFileSync(join(validSub, 'ok.mjs'), 'export const VALID_SYMLINK_SYMBOL = 1;\n');
+  writeFileSync(join(blockedOutside, 'secret.mjs'), 'export const INERT_CANARY_BLOCKED_4721 = "secret";\n');
+  writeFileSync(join(blockedInside, 'inner.mjs'), 'export const INERT_CANARY_INNER_4722 = "secret";\n');
+  writeFileSync(join(blockedByLinkTarget, 'target.mjs'), 'export const INERT_CANARY_REAL_4723 = "secret";\n');
+
+  const linkToOutsideBlocked = join(ws, 'link-to-blocked');
+  const linkToInsideBlocked = join(ws, 'link-to-inside-blocked');
+  const linkAsBlockedEntry = join(root, 'blocked-alias-link');
+  const linkToValidSub = join(ws, 'link-to-valid');
+  try {
+    symlinkSync(blockedOutside, linkToOutsideBlocked);
+    symlinkSync(blockedInside, linkToInsideBlocked);
+    symlinkSync(blockedByLinkTarget, linkAsBlockedEntry);
+    symlinkSync(validSub, linkToValidSub);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      cleanup(root);
+      t.skip('symlink creation requires elevated privileges on this system');
+      return;
+    }
+    cleanup(root);
+    throw err;
+  }
+
+  const syncCore = createWorkspaceIndexCore({ dataDir: join(root, 'data-sync') });
+  const mgr = createWorkspaceIndexManager({ dataDir: join(root, 'data-worker') });
+  const blockedFolders = [
+    { path: blockedOutside, forms: [blockedOutside] },
+    { path: blockedInside, forms: [blockedInside] },
+    { path: linkAsBlockedEntry, forms: [linkAsBlockedEntry] },
+  ];
+
+  try {
+    // 1. Symlinked workspacePath pointing to an outside Blocked Folder is rejected
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: linkToOutsideBlocked, query: 'INERT_CANARY_BLOCKED_4721', blockedFolders }),
+      { message: 'This folder is blocked in Settings → Tools.' },
+    );
+    await assert.rejects(
+      () => mgr.syncWorkspace(linkToOutsideBlocked, { blockedFolders }),
+      { message: 'This folder is blocked in Settings → Tools.' },
+    );
+    assert.throws(
+      () => syncCore.searchWorkspace({ workspacePath: linkToOutsideBlocked, query: 'INERT_CANARY_BLOCKED_4721', blockedFolders }),
+      { message: 'This folder is blocked in Settings → Tools.' },
+    );
+
+    // 2. Symlinked workspacePath pointing to an inside-workspace Blocked Folder is rejected
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: linkToInsideBlocked, query: 'INERT_CANARY_INNER_4722', blockedFolders }),
+      { message: 'This folder is blocked in Settings → Tools.' },
+    );
+
+    // 3. Real target of a symlinked Blocked Folder entry is also rejected
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: blockedByLinkTarget, query: 'INERT_CANARY_REAL_4723', blockedFolders }),
+      { message: 'This folder is blocked in Settings → Tools.' },
+    );
+
+    // 4. Searching the workspace root never returns content from blocked or symlinked-blocked folders
+    const rootSearch = await mgr.searchWorkspace({ workspacePath: ws, query: 'INERT_CANARY_BLOCKED_4721', blockedFolders });
+    assert.ok(
+      rootSearch.results.every(r =>
+        !r.snippet.includes('INERT_CANARY_BLOCKED_4721')
+        && !r.snippet.includes('INERT_CANARY_INNER_4722')
+        && !r.file.includes('blocked')
+        && !r.file.includes('secret'),
+      ),
+      `blocked folder content must never be returned: ${JSON.stringify(rootSearch.results)}`,
+    );
+
+    // 5. Searching a valid non-blocked symlinked subdirectory still succeeds
+    const validRes = await mgr.searchWorkspace({ workspacePath: linkToValidSub, query: 'VALID_SYMLINK_SYMBOL', blockedFolders });
+    assert.equal(validRes.results.length, 1);
+    assert.equal(validRes.results[0].file, 'ok.mjs');
+  } finally {
+    syncCore.close();
     await mgr.close();
     cleanup(root);
   }

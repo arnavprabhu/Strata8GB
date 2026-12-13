@@ -416,6 +416,170 @@ test('headless CDP visual browser intercepts and blocks HTTP 302 redirects to fo
   }
 });
 
+test('validateBrowserTarget and validateBrowserTargetWithDns block RFC1918, CGNAT, reserved/multicast, and IPv6 ULA ranges', async () => {
+  const opts = { hostPort: 18791, forbiddenPorts: [18500] };
+
+  for (const url of [
+    'http://10.0.0.1/status',
+    'http://10.255.255.254/internal',
+    'http://172.16.0.1/metrics',
+    'http://172.31.255.254/metrics',
+    'http://192.168.1.1/admin',
+    'http://100.64.0.1/internal',
+    'http://100.127.255.254/internal',
+    'http://192.0.0.1/ietf',
+    'http://198.18.0.1/bench',
+    'http://224.0.0.1/multicast',
+    'http://240.0.0.1/reserved',
+    'http://[fc00::1]/admin',
+    'http://[fd12:3456:789a::1]/admin',
+    'http://[fec0::1]/site-local',
+    'http://[ff02::1]/multicast',
+    'http://[::ffff:10.0.0.1]/admin',
+    'http://[::ffff:172.16.0.1]/admin',
+    'http://[::ffff:192.168.1.1]/admin',
+    'http://[::ffff:100.64.0.1]/admin',
+    'http://[64:ff9b::10.0.0.1]/admin',
+  ]) {
+    assert.throws(() => validateBrowserTarget(url, opts), /private or reserved/i, `expected private/reserved block for ${url}`);
+  }
+
+  // Cloud metadata addresses inside CGNAT/ULA still report metadata error.
+  assert.throws(() => validateBrowserTarget('http://100.100.100.200/latest/meta-data', opts), /metadata/i);
+  assert.throws(() => validateBrowserTarget('http://[fd00:ec2::254]/latest/meta-data', opts), /metadata/i);
+
+  // Public boundary IPs remain allowed.
+  assert.equal(validateBrowserTarget('http://172.15.0.1/ok', opts).url, 'http://172.15.0.1/ok');
+  assert.equal(validateBrowserTarget('http://172.32.0.1/ok', opts).url, 'http://172.32.0.1/ok');
+  assert.equal(validateBrowserTarget('http://100.63.0.1/ok', opts).url, 'http://100.63.0.1/ok');
+  assert.equal(validateBrowserTarget('http://100.128.0.1/ok', opts).url, 'http://100.128.0.1/ok');
+
+  // Dual-stack DNS responses must reject if any returned record is private or ULA.
+  await assert.rejects(
+    () => validateBrowserTargetWithDns('https://dualstack-private.example/status', {
+      ...opts,
+      lookup: async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ],
+    }),
+    /private or reserved/i,
+  );
+  await assert.rejects(
+    () => validateBrowserTargetWithDns('https://dualstack-ula.example/status', {
+      ...opts,
+      lookup: async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: 'fd00::1', family: 6 },
+      ],
+    }),
+    /private or reserved/i,
+  );
+
+  // Public-page loopback policy blocks even non-forbidden localhost ports, while explicit navigation allows them.
+  assert.throws(
+    () => validateBrowserTarget('http://127.0.0.1:3000/dev', { ...opts, loopbackPolicy: 'none' }),
+    /loopback addresses from public pages/i,
+  );
+  assert.throws(
+    () => validateBrowserTarget('http://localhost:3000/dev', { ...opts, loopbackPolicy: 'none' }),
+    /loopback addresses from public pages/i,
+  );
+  assert.equal(validateBrowserTarget('http://localhost:3000/dev', opts).isLoopback, true);
+});
+
+test('host server registers sharePort and tunnelPort in visualBrowser forbiddenPorts', () => {
+  const indexSrc = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
+  const vbStart = indexSrc.indexOf('const visualBrowser = createVisualBrowserManager(');
+  assert.ok(vbStart !== -1, 'createVisualBrowserManager call exists in index.mjs');
+  const vbBlock = indexSrc.slice(vbStart, vbStart + 500);
+  assert.match(vbBlock, /sharePortRef/, 'forbiddenPorts must include sharePortRef');
+  assert.match(vbBlock, /tunnelPortRef/, 'forbiddenPorts must include tunnelPortRef');
+  assert.match(indexSrc, /sharePortRef\s*=\s*sharePort;/, 'sharePortRef is updated after sharePort is bound');
+  assert.match(indexSrc, /tunnelPortRef\s*=\s*tunnelPort;/, 'tunnelPortRef is updated after tunnelPort is bound');
+});
+
+test('headless CDP visual browser pins DNS via local proxy so DNS rebinding cannot reach forbidden loopback port', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const http = await import('node:http');
+  let canaryHits = 0;
+  let devHits = 0;
+
+  const canaryServer = http.createServer((_req, res) => {
+    canaryHits++;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('SECRET_CANARY_V6');
+  });
+
+  const devServer = http.createServer((_req, res) => {
+    devHits++;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><head><title>Local Dev</title></head><body><h1>Dev Server OK</h1></body></html>');
+  });
+
+  let listenHost = '::1';
+  try {
+    await new Promise((resolve, reject) => {
+      canaryServer.once('error', reject);
+      canaryServer.listen(0, '::1', resolve);
+    });
+  } catch {
+    listenHost = '127.0.0.1';
+    await new Promise(resolve => canaryServer.listen(0, '127.0.0.1', resolve));
+  }
+  await new Promise(resolve => devServer.listen(0, '127.0.0.1', resolve));
+
+  const forbiddenPort = canaryServer.address().port;
+  const devPort = devServer.address().port;
+
+  const manager = createVisualBrowserManager({
+    hostPort: () => 18791,
+    forbiddenPorts: () => [forbiddenPort],
+    lookupImpl: async (host) => {
+      if (host === 'ip6-localhost') {
+        return [{ address: '93.184.216.34', family: 4 }];
+      }
+      return [{ address: '127.0.0.1', family: 4 }];
+    },
+    proxyConnectTimeoutMs: 1200,
+    animationDelayMs: 10,
+    sweepOnInit: false,
+  });
+
+  try {
+    // 1. DNS rebinding TOCTOU: ip6-localhost resolves to ::1 in OS/Chromium, but lookupImpl pins it to 93.184.216.34.
+    // Chromium must use the pinned proxy and never hit the canary server bound on [::1]:<forbiddenPort>.
+    try {
+      await executeVisualBrowserTool(manager, {
+        sessionId: 's_ssrf_rebind',
+        name: 'browser_open',
+        args: { url: `http://ip6-localhost:${forbiddenPort}/canary` },
+      });
+    } catch {
+      // Failing due to blocked/unreachable pinned IP is expected and acceptable.
+    }
+    assert.equal(canaryHits, 0, `canary server on ${listenHost}:${forbiddenPort} must receive 0 hits`);
+
+    // 2. Explicit user-initiated navigation to a local dev server still works through the proxy.
+    const devResult = await executeVisualBrowserTool(manager, {
+      sessionId: 's_ssrf_rebind',
+      name: 'browser_open',
+      args: { url: `http://127.0.0.1:${devPort}/` },
+    });
+    assert.match(devResult.text, /Dev Server OK/);
+    assert.ok(devHits >= 1, 'local dev server should still be reachable for explicit navigation');
+  } finally {
+    await manager.close();
+    await new Promise(r => devServer.close(r));
+    await new Promise(r => canaryServer.close(r));
+  }
+});
+
 function createMockBrowserExecutable(dir, name, mjsSource) {
   const mjsPath = join(dir, `${name}.mjs`);
   writeFileSync(mjsPath, mjsSource, 'utf8');
