@@ -10260,7 +10260,10 @@ int main(int argc, char** argv) {
     uint64_t per_layer_bytes = 0;
     if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
         const size_t free_b = strata::core::device_free_bytes();
-        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        // only the reserve here, on purpose: this check picks per-layer slots over uniform slots of the largest blob, and the
+        // per-layer sizing below keeps pipe_first and the post-cache figures free itself.  A stricter test here would fall back
+        // to a uniform cache of n_layers * n_expert largest blobs (the auto sizing priced them at the mean), which cannot fit.
+        const uint64_t free_room = strata::core::sized_cache_free_room_bytes((uint64_t) free_b, (int64_t) o.vram_reserve_mib, 0, 0, false);
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
         uint64_t min_b = max_b, sum_b = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -10268,7 +10271,7 @@ int main(int argc, char** argv) {
             sum_b += lb;
             if (lb < min_b) min_b = lb;
         }
-        if (min_b < max_b && sum_b * (uint64_t) g.n_expert <= (uint64_t) free_room) {
+        if (min_b < max_b && sum_b * (uint64_t) g.n_expert <= free_room) {
             o.expert_cache_per_layer = true;
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
@@ -10282,8 +10285,8 @@ int main(int argc, char** argv) {
         const auto& lay = strata::kernels::cpu::expert_layout();
         const int asked = o.expert_cache;
         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
-        size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
-        const uint64_t cap = std::min<uint64_t>(budget, (uint64_t) free_room);
+        const uint64_t cap = strata::core::sized_cache_cap_bytes(
+            (uint64_t) free_b, budget, (int64_t) o.vram_reserve_mib, pipe_first, cache_budget.post_cache_extra_b, auto_cache);
         uint64_t sum = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             sum += (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
@@ -10311,10 +10314,8 @@ int main(int argc, char** argv) {
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
-                                 (auto_cache && cache_budget.post_cache_extra_b > 0 ? (size_t) cache_budget.post_cache_extra_b : 0);
-        size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
-        const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
+        const uint64_t cap = strata::core::sized_cache_cap_bytes(
+            (uint64_t) free_b, budget, (int64_t) o.vram_reserve_mib, pipe_first, cache_budget.post_cache_extra_b, auto_cache);
         for (const auto& pr : profile) {
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
