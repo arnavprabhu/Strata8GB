@@ -44,8 +44,9 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 
 All changes are either bit-exact or opt-in behind environment variables, leaving upstream defaults unchanged:
 
-1. **AVX2 in-register scale broadcasts (`engine/src/quant/x86/dot_avx2.cpp`)**
-   - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
+1. **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels (`engine/src/quant/x86/dot_avx2.cpp`, `engine/src/kernels/cpu/kq_dots_avx2.cpp`, `engine/src/kernels/cpu/kq_avx2.cpp`, `engine/src/kernels/cpu/native_expert.cpp`)**
+   - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` single-token CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
+   - Replaces `kq_dots_avx2.cpp` with zero-spill compile-time `NT=1..4` register-tiled multi-token AVX2 kernels covering all five formats (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_1`, `Q8_0`), active by default for `nt >= STRATA_KQ256_MIN` (default `2`; set `STRATA_KQ256=0` to fall back to single-token `dot_x4`/`dot.dot`, 100% bit-exact).
 2. **Decoupled shared-L3 prefetch (`engine/src/kernels/cpu/pool.cpp`, `engine/src/program/generate.cpp`)**
    - Allows `STRATA_POOL_STATIC=0` with `STRATA_L3_PF=1` so all 14 physical cores (including host P-core 0) run dynamic `STRATA_POOL_DEP` without fast P-cores stalling behind E-cores on static slices.
 3. **PLE partial-hit reuse (`engine/src/kernels/ngram.cpp`)**

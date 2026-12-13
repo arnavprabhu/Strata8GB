@@ -15,7 +15,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -58,7 +58,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:60",
+    "docs/QWEN4_8GB.md:61",
     "README.md:41"
    ],
    "first_commit": "5eb6212f7b",
@@ -95,8 +95,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1345",
-    "docs/QWEN4_8GB.md:56",
-    "docs/QWEN4_8GB.md:168",
+    "docs/QWEN4_8GB.md:57",
+    "docs/QWEN4_8GB.md:169",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
@@ -107,6 +107,43 @@
    "status": "opt-in",
    "owner": "",
    "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQ256_MIN",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 717,
+     "backend": "cpu",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 864,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:49",
+    "README.md:38"
+   ],
+   "status": "default",
+   "owner": "kernels/cpu",
+   "note": "minimum token batch size for register-tiled multi-token AVX2 K-quant/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 disables and falls back to single-token dot_x4/dot.dot) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -132,7 +169,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:62",
+    "docs/QWEN4_8GB.md:63",
     "README.md:40"
    ],
    "first_commit": "c376c45c04",
@@ -202,7 +239,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1344",
-    "docs/QWEN4_8GB.md:58",
+    "docs/QWEN4_8GB.md:59",
     "README.md:39"
    ],
    "first_commit": "4d447e1e77",
