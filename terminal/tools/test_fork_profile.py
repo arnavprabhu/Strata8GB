@@ -1035,6 +1035,7 @@ class UpstreamFeedAndComponentNotices(unittest.TestCase):
         self.assertIn("--update", out.getvalue())
 
     def test_engine_component_notices_mention_fork_source_build(self):
+        self.assertTrue(fork_profile.is_fork_checkout())         # this test runs from a Strata8GB checkout
         wrong = engine_component.wrong_make_notice("hip", ("gfx1201",), "cuda")
         self.assertIn(engine_component.RELEASES_URL, wrong)
         self.assertIn("docs/FORK_INSTALL.md", wrong)
@@ -1042,6 +1043,28 @@ class UpstreamFeedAndComponentNotices(unittest.TestCase):
         missing = engine_component.EngineMissing("no engine", Path("/tmp/c"))
         self.assertIn("docs/FORK_INSTALL.md", str(missing))
         self.assertIn("strata components add-build", str(missing))
+
+    def test_engine_component_notices_skip_source_build_outside_a_fork_checkout(self):
+        """An app or release install (no Strata8GB checkout) is never told to run setup.sh / START-HERE.bat."""
+        with mock.patch.object(fork_profile, "is_fork_checkout", return_value=False):
+            wrong = engine_component.wrong_make_notice("hip", ("gfx1201",), "cuda")
+            missing = str(engine_component.EngineMissing("no engine", Path("/tmp/c")))
+        for text in (wrong, missing):
+            self.assertNotIn("--build", text)
+            self.assertNotIn("setup.sh", text)
+            self.assertNotIn(".bat", text)
+            self.assertNotIn("docs/FORK_INSTALL.md", text)
+        self.assertIn(engine_component.RELEASES_URL, wrong)
+        self.assertIn("strata update", missing)
+
+    def test_build_engine_stand_ins_with_the_old_signature_still_work(self):
+        """build_engine passes install= to install_build_tools; the setup tests' (gpu, yes) stand-ins must accept it."""
+        import inspect
+        tools = Path(__file__).resolve().parent
+        for name in ("test_setup_stale_stamp.py", "test_setup_choices.py"):
+            src = (tools / name).read_text(encoding="utf-8")
+            self.assertNotIn('"install_build_tools", lambda gpu, yes:', src, name)
+        self.assertIn("install", inspect.signature(setup.install_build_tools).parameters)
 
 
 class DynamicPoolCores(unittest.TestCase):

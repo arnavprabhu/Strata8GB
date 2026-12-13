@@ -1267,8 +1267,11 @@ MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel"}
 
 
 def _fork_source_note() -> str:
+    """The Strata8GB source-build hint, only from a Strata8GB source checkout (an app or release user never sees a setup.sh/.bat step)."""
     try:
         from strata_control import fork_profile
+        if not fork_profile.is_fork_checkout():
+            return ""
         return " " + fork_profile.fork_source_build_note()
     except Exception:                                        # noqa: BLE001
         return ""
