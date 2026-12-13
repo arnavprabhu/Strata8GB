@@ -40,7 +40,16 @@
 - **Serve-loop DFlash2 PLE prefetch overlap & partial-hit reuse** (`ngram.cpp`/`generate.cpp`) — matches `draft_conf` product and overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`).
 - **Draft-head trim** (`STRATA_DF2_MAX_DRAFTS=5` in `dflash2.cpp`) — trims unused draft rows on non-tree DFlash2 passes.
 
-See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
+### Install & Update Strata8GB (Required for 8 GB Optimizations)
+
+> **Note:** The upstream desktop app installers and one-line `install.sh` / `install.ps1` commands in the [Install](#install) section below download unoptimized `Niko1221/Strata` binaries and **omit Strata8GB's 8 GB engine patches**. Clone this fork and run its source setup scripts instead:
+
+- **Install (Linux):** `git clone https://github.com/arnavprabhu/Strata8GB.git && cd Strata8GB && ./setup.sh`
+- **Install (Windows):** `git clone https://github.com/arnavprabhu/Strata8GB.git && cd Strata8GB && START-HERE.bat`
+- **Update:** `./setup.sh --update` (Linux) or `UPDATE.bat` (Windows) — pulls from `arnavprabhu/Strata8GB` and rebuilds stale local fork engines.
+- **Fork guide & `strata launch`:** See **[docs/FORK_INSTALL.md](docs/FORK_INSTALL.md)** for Qwen4 `UD-IQ4_XS` & Qwen3.6 `UD-Q4_K_XL` auto-builds, `--build`, `--use-upstream-prebuilt`, and `strata components add-build`.
+- **Benchmarks & 8 GB tuning:** See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
+- **Report Strata8GB issues:** [arnavprabhu/Strata8GB/issues](https://github.com/arnavprabhu/Strata8GB/issues).
 
 ---
 

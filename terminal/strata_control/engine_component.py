@@ -83,7 +83,7 @@ class EngineMissing(acquisition.AcquisitionRefused):
             self,
             (f"{notice} (" if notice else "") + f"No engine for this PC was found{where}: {reason}" + (")" if notice else "") + ". The app never downloads an engine while it "
             f"starts or serves. Download the engine for your GPU with Update engine in the app's Settings, or with "
-            f"`strata update` (or `strata install`) in the Terminal, or copy an engine package into the component folder.")
+            f"`strata update` (or `strata install`) in the Terminal, or copy an engine package into the component folder." + _fork_source_note())
         self.what = "the engine component"
         self.command = "strata install"
 
@@ -1266,12 +1266,20 @@ RELEASES_URL = "https://github.com/Niko1221/Strata/releases"
 MAKE_NAMES = {"cuda": "NVIDIA", "hip": "AMD", "sycl": "Intel"}
 
 
+def _fork_source_note() -> str:
+    try:
+        from strata_control import fork_profile
+        return " " + fork_profile.fork_source_build_note()
+    except Exception:                                        # noqa: BLE001
+        return ""
+
+
 def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
     """The plain sentence for a build made for another make of graphics card than this computer has (an AMD build on an NVIDIA PC)."""
     families = sorted({hip_family(a) for a in archs if any(a in group for _, group in HIP_FAMILIES)})
     built_for = f"AMD {' and '.join(families)}" if built == "hip" and families else MAKE_NAMES.get(built, built)
     make = MAKE_NAMES.get(here, here)
-    return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}"
+    return f"This Strata is for {built_for} cards. Your PC has an {make} card: download the {make} version from {RELEASES_URL}" + _fork_source_note()
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,

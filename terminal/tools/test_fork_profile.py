@@ -170,8 +170,11 @@ class AutomaticBuildTools(unittest.TestCase):
         self.assertIs(try_build.call_args.kwargs.get("install_tools"), False)
         with mock.patch.dict(setup.SHAPE_ENGINE, state, clear=True), mock.patch.object(setup, "fork_q4_lite_fresh", return_value=None), \
                 mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=["CUDA toolkit 13.0 or newer (found 12.8)"]), \
-                mock.patch.object(setup, "fork_q4_lite_try_build") as try_build, contextlib.redirect_stdout(io.StringIO()):
-            self.assertIsNone(setup.fork_q4_lite_engine(ns(), GPU_8GB, False))
+                mock.patch.object(setup, "fork_interactive", return_value=False), \
+                mock.patch.object(setup, "fork_q4_lite_try_build") as try_build, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                setup.fork_q4_lite_engine(ns(), GPU_8GB, False)
         try_build.assert_not_called()
 
 
@@ -232,29 +235,58 @@ class ShapeEngineRouting(unittest.TestCase):
         _got, _exe, bmock3, _f, _ = self.step(ns(build=True), state)                 # --build compiles it again
         bmock3.assert_called_once()
 
-    def test_automatic_compile_without_tools_falls_back_to_the_signed_component(self):
+    def test_automatic_compile_without_tools_guards_fallback(self):
         state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-IQ4_XS"}
-        _got, exe, bmock, fmock, out = self.step(ns(), state, missing=["nvcc (NVIDIA CUDA toolkit)"])
+        # Non-interactive without --use-upstream-prebuilt: stops rather than silently falling back
+        buf = io.StringIO()
+        with mock.patch.object(setup, "fork_interactive", return_value=False), mock.patch.dict(setup.SHAPE_ENGINE, state, clear=True), \
+                mock.patch.object(setup, "home", return_value=self.home), mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=["nvcc (NVIDIA CUDA toolkit)"]), \
+                contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit):
+                setup.fork_q4_lite_engine(ns(), GPU_8GB, False)
+        self.assertIn("nvcc", buf.getvalue())
+        self.assertIn("--use-upstream-prebuilt", buf.getvalue())
+        # Interactive choice 3: explicit confirmation falls back to upstream signed component
+        with mock.patch.object(setup, "fork_interactive", return_value=True), mock.patch.object(setup, "ask", return_value="3") as ask:
+            _got, exe, bmock, fmock, out = self.step(ns(yes=False), state, missing=["nvcc (NVIDIA CUDA toolkit)"])
+        ask.assert_called_once()
         bmock.assert_not_called()
         fmock.assert_called_once()
         self.assertEqual(exe, "component:strata-q4-lite")
         self.assertIn("nvcc", out)
         self.assertIn("--build", out)
+        # Interactive choice 2 (default): exits cleanly so user can install tools manually
+        with mock.patch.object(setup, "fork_interactive", return_value=True), mock.patch.object(setup, "ask", return_value="2"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.step(ns(yes=False), state, missing=["nvcc (NVIDIA CUDA toolkit)"])
+        # Interactive choice 1: installs tools and compiles locally
+        with mock.patch.object(setup, "fork_interactive", return_value=True), mock.patch.object(setup, "ask", return_value="1"):
+            _got, exe, bmock, fmock, _out = self.step(ns(yes=False), state, missing=["nvcc (NVIDIA CUDA toolkit)"])
+        bmock.assert_called_once()
+        fmock.assert_not_called()
+        self.assertEqual(exe, str(self.home / fork_profile.ENGINE_DIR_NAME / shape_engine.exe_name("q4_lite")))
 
-    def test_automatic_compile_failure_falls_back_to_the_signed_component(self):
+    def test_automatic_compile_failure_guards_fallback(self):
         state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-IQ4_XS"}
 
         def broken_build(*_args, **_kw):
             setup.fail("nvcc exited 1 while compiling the q4_lite engine")
 
-        _got, exe, bmock, fmock, out = self.step(ns(), state, build_side_effect=broken_build)
+        # Non-interactive without --use-upstream-prebuilt: stops rather than silently falling back
+        with mock.patch.object(setup, "fork_interactive", return_value=False), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.step(ns(), state, build_side_effect=broken_build)
+        # Interactive choice 2: explicit confirmation falls back to upstream signed component
+        with mock.patch.object(setup, "fork_interactive", return_value=True), mock.patch.object(setup, "ask", return_value="2") as ask:
+            _got, exe, bmock, fmock, out = self.step(ns(yes=False), state, build_side_effect=broken_build)
+        ask.assert_called_once()
         bmock.assert_called_once()
         fmock.assert_called_once()
         self.assertEqual(exe, "component:strata-q4-lite")
         self.assertIn("could not be compiled automatically", out)
         self.assertIn("nvcc exited 1", out)
-        self.assertIn("signed ready-made engine", out)
-        self.assertNotIn("Setup stopped", out)                       # the fallback is not a stopped setup
+        self.assertIn("--use-upstream-prebuilt", out)
 
     def test_explicit_build_failure_still_stops_setup(self):
         state = {"shape": "q4_lite", "title": "Qwen4-35B-A3B", "build": "UD-IQ4_XS"}
@@ -799,6 +831,167 @@ class UpdateLocalEngine(unittest.TestCase):
         rc, calls, out = self.update(ns(yes=False, build=True))
         self.assertEqual(calls, [])
         self.assertIn("Strata is updated", out)
+
+
+class Qwen36AutoBuildAndOrigin(unittest.TestCase):
+    """Qwen3.6 UD-Q4_K_XL automatic local builds, fallback guard, engine_origin, and --update rebuilds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "terminal"
+        self.home.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_engine_local_build_mode_for_qwen36_ud_q4_k_xl(self):
+        mode = fork_profile.engine_local_build_mode
+        self.assertEqual(mode(ns(), GPU_8GB, family="qwen36", build="UD-Q4_K_XL", platform_name="linux"), "auto")
+        self.assertIsNone(mode(ns(), GPU_8GB, family="qwen36", build="UD-Q6_K_XL", platform_name="linux"))
+        self.assertIsNone(mode(ns(), GPU_24GB, family="qwen36", build="UD-Q4_K_XL", platform_name="linux"))
+        self.assertIsNone(mode(ns(), {**GPU_8GB, "uma": True}, family="qwen36", build="UD-Q4_K_XL", platform_name="linux"))
+        self.assertIsNone(mode(ns(), GPU_8GB, family="qwen36", build="UD-Q4_K_XL", hip=True, platform_name="linux"))
+        self.assertIsNone(mode(ns(use_upstream_prebuilt=True), GPU_8GB, family="qwen36", build="UD-Q4_K_XL", platform_name="linux"))
+        self.assertIsNone(mode(ns(), GPU_8GB, family="qwen36", build="UD-Q4_K_XL", control=True, platform_name="linux"))
+        self.assertIsNone(mode(ns(build=True), GPU_8GB, family="qwen36", build="UD-Q4_K_XL", control=True, platform_name="linux"))
+        self.assertEqual(mode(ns(build=True), GPU_24GB, family="qwen36", build="UD-Q6_K_XL", platform_name="linux"), "explicit")
+
+    def _fake_main_build(self, gpu, vision, yes, llama, toolkit=None, *, install_tools=True):
+        eng = self.home / ("engine-cuda12" if toolkit == 12 else "engine")
+        eng.mkdir(parents=True, exist_ok=True)
+        (eng / setup.EXE).write_text("", encoding="utf-8")
+        (eng / "BUILD.json").write_text(json.dumps({
+            "source": "local", "version": setup.source_version(), "archs": [89], "vision": vision,
+            "src": setup.source_hash(setup.ENGINE_SOURCES), "vision_src": None,
+        }), encoding="utf-8")
+        return eng
+
+    def _fake_prebuilt(self, prebuilt, gpu, vision, **kw):
+        eng = self.home / "engine"
+        eng.mkdir(parents=True, exist_ok=True)
+        (eng / setup.EXE).write_text("", encoding="utf-8")
+        (eng / "BUILD.json").write_text(json.dumps({"source": "prebuilt", "version": "0.1.75.2"}), encoding="utf-8")
+        return eng
+
+    def test_engine_step_auto_compiles_and_reuses_qwen36_local_build(self):
+        bmock = mock.Mock(side_effect=self._fake_main_build)
+        pmock = mock.Mock(side_effect=self._fake_prebuilt)
+        a = ns(family="qwen36", model="UD-Q4_K_XL")
+        with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.dict(setup.FORK_ENGINE_TARGET, {"family": "qwen36", "model": "UD-Q4_K_XL"}, clear=True), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), \
+                mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=[]), \
+                mock.patch.object(setup, "stale_binary", return_value=False), \
+                mock.patch.object(setup, "build_engine", bmock), mock.patch.object(setup, "get_prebuilt", pmock), \
+                mock.patch.object(setup, "cuda_lib_dirs", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+            _llama, eng, meta, _libs, _gpu, _vis = setup.engine_step(a, GPU_8GB, False, False, 13, "none")
+        bmock.assert_called_once()
+        self.assertIs(bmock.call_args.kwargs.get("install_tools"), False)
+        pmock.assert_not_called()
+        self.assertEqual(fork_profile.engine_origin_for(eng / setup.EXE, meta), fork_profile.ENGINE_ORIGIN_FORK_LOCAL)
+        # Second call reuses fresh build without needing build tools
+        bmock.reset_mock()
+        with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.dict(setup.FORK_ENGINE_TARGET, {"family": "qwen36", "model": "UD-Q4_K_XL"}, clear=True), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), \
+                mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=["cmake"]), \
+                mock.patch.object(setup, "stale_binary", return_value=False), \
+                mock.patch.object(setup, "build_engine", bmock), mock.patch.object(setup, "get_prebuilt", pmock), \
+                mock.patch.object(setup, "cuda_lib_dirs", return_value=[]), contextlib.redirect_stdout(io.StringIO()) as out:
+            setup.engine_step(a, GPU_8GB, False, False, 13, "none")
+        bmock.assert_not_called()
+        self.assertIn("built from this source", out.getvalue())
+
+    def test_engine_step_qwen36_missing_tools_prompts_and_records_origin(self):
+        bmock = mock.Mock(side_effect=self._fake_main_build)
+        pmock = mock.Mock(side_effect=self._fake_prebuilt)
+        a = ns(family="qwen36", model="UD-Q4_K_XL", yes=False)
+        with mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.dict(setup.FORK_ENGINE_TARGET, {"family": "qwen36", "model": "UD-Q4_K_XL"}, clear=True), \
+                mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), \
+                mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=["cmake", "nvcc (NVIDIA CUDA toolkit)"]), \
+                mock.patch.object(setup, "fork_interactive", return_value=True), mock.patch.object(setup, "ask", return_value="3") as ask, \
+                mock.patch.object(setup, "pip_cuda_libs"), mock.patch.object(setup, "prebuilt_vision", return_value="none"), \
+                mock.patch.object(setup, "build_engine", bmock), mock.patch.object(setup, "get_prebuilt", pmock), \
+                mock.patch.object(setup, "cuda_lib_dirs", return_value=[]), contextlib.redirect_stdout(io.StringIO()):
+            _llama, eng, meta, _libs, _gpu, _vis = setup.engine_step(a, GPU_8GB, False, False, 13, "none")
+        ask.assert_called_once()
+        bmock.assert_not_called()
+        pmock.assert_called_once()
+        self.assertEqual(fork_profile.engine_origin_for(eng / setup.EXE, meta), fork_profile.ENGINE_ORIGIN_UPSTREAM_PREBUILT)
+        self.assertIn(fork_profile.ENGINE_ORIGIN_KEY, setup.SETUP_KEYS)
+
+    def test_update_rebuilds_stale_qwen36_local_engine(self):
+        eng = self.home / "engine"
+        eng.mkdir(parents=True)
+        exe = eng / setup.EXE
+        exe.write_text("", encoding="utf-8")
+        (eng / "BUILD.json").write_text(json.dumps({"source": "local", "version": "0.1.75.0", "src": "stale-hash", "vision": "none"}), encoding="utf-8")
+        cfg_path = self.home / "strata-qwen36-ud-q4_k_xl.json"
+        cfg_path.write_text(json.dumps({"exe": str(exe), "args": [], "model_name": "qwen3.6-35b-a3b-ud-q4_k_xl",
+                                        fork_profile.ENGINE_ORIGIN_KEY: fork_profile.ENGINE_ORIGIN_FORK_LOCAL}), encoding="utf-8")
+        calls = []
+
+        def fake_build(gpu, vision, yes, llama, toolkit=None, *, install_tools=True):
+            calls.append((toolkit, install_tools))
+            return self._fake_main_build(gpu, vision, yes, llama, toolkit=toolkit, install_tools=install_tools)
+
+        out = io.StringIO()
+        with mock.patch.object(setup, "ROOT", self.home), mock.patch.object(setup, "home", return_value=self.home), mock.patch.object(setup, "update_engine_gpu", return_value=dict(GPU_8GB)), \
+                mock.patch.object(setup, "fork_q4_lite_missing_tools", return_value=[]), \
+                mock.patch.object(setup, "llama_override", return_value=Path("/tmp/llama")), \
+                mock.patch.object(setup, "stale_binary", return_value=False), \
+                mock.patch.object(setup, "build_engine", side_effect=fake_build), contextlib.redirect_stdout(out):
+            problems = setup.fork_q4_lite_update([cfg_path], ns(yes=False))
+        self.assertEqual(problems, [])
+        self.assertEqual(calls, [(13, False)])
+
+
+class UpstreamFeedAndComponentNotices(unittest.TestCase):
+    """`strata update --check` upstream feed notice and `engine_component` fork source-build note."""
+
+    def test_upstream_feed_notice_for_fork_checkout(self):
+        note = fork_profile.upstream_feed_notice(update_cmd.DEFAULT_FEED, is_windows=False)
+        self.assertIsNotNone(note)
+        self.assertIn("Niko1221/Strata", note)
+        self.assertIn("./setup.sh --update", note)
+        self.assertIn("strata components add-build", note)
+        win_note = fork_profile.upstream_feed_notice(update_cmd.DEFAULT_FEED, is_windows=True)
+        self.assertIn("UPDATE.bat", win_note)
+        self.assertIsNone(fork_profile.upstream_feed_notice("https://example.invalid/feed.json", is_windows=False))
+
+    def test_update_cmd_check_prints_upstream_feed_notice_in_human_mode(self):
+        fake_report = {
+            "feed": {"sequence": 1, "channel": "stable", "key_id": "k1", "trusted_by": "built-in"},
+            "engine": {"installed": {"version": "0.1.75.2"}, "offered": {"version": "0.1.75.2"}, "status": "current", "download_bytes": 0},
+            "control": {"installed": "0.1.75.2", "offered": None, "status": "current"},
+            "app": {"status": "not-in-feed"},
+        }
+        a = argparse.Namespace(
+            feed=None, components_dir=None, backend=None, wait=None, force=False, model_config=None,
+            output="human", check=True, app=False, app_version=None, no_engine=False, want_engine=False,
+            no_control=False, yes=False, stop_model=False, start_again=False, components_command=None,
+        )
+        out = io.StringIO()
+        with mock.patch("strata_control.acquisition.require"), mock.patch("strata_control.signing.load_trusted_keys", return_value={}), \
+                mock.patch("strata_control.signing.extra_keys_in_effect", return_value=False), \
+                mock.patch("strata_control.updater.detect_hardware", return_value={}), \
+                mock.patch("strata_control.updater.check", return_value=fake_report), \
+                mock.patch.object(update_cmd, "_feed_source", return_value=update_cmd.DEFAULT_FEED), \
+                contextlib.redirect_stdout(out):
+            rc = update_cmd.run(a)
+        self.assertEqual(rc, 0)
+        self.assertIn("Niko1221/Strata", out.getvalue())
+        self.assertIn("--update", out.getvalue())
+
+    def test_engine_component_notices_mention_fork_source_build(self):
+        wrong = engine_component.wrong_make_notice("hip", ("gfx1201",), "cuda")
+        self.assertIn(engine_component.RELEASES_URL, wrong)
+        self.assertIn("docs/FORK_INSTALL.md", wrong)
+        self.assertIn("--build", wrong)
+        missing = engine_component.EngineMissing("no engine", Path("/tmp/c"))
+        self.assertIn("docs/FORK_INSTALL.md", str(missing))
+        self.assertIn("strata components add-build", str(missing))
 
 
 class DynamicPoolCores(unittest.TestCase):
