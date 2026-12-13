@@ -4,7 +4,7 @@ import { Btn, Dialog, Select } from './ui';
 import { TuneRunView, TuneOutcomeCard } from './TuneRunView';
 import { failureDetails, readOutcome } from '../lib/tune-outcome';
 import { go } from '../lib/store';
-import { nativeAction, useNative, type NativeJob } from '../lib/native';
+import { nativeAction, selectNativeStructural, useNative, type NativeJob } from '../lib/native';
 import { TUNE_BLOCK_TEXT, answerNotice, tunePresetAction, tuneStartBlock, tuneStatus, tuneUndo, type TuneProgress, type TunePreset, type TuneResult, type TuneStatus } from '../lib/native-tune';
 
 type Phase = 'idle' | 'running' | 'result';
@@ -23,7 +23,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
     /** The engine has no picture reader: the run goes without pictures and the model's own setting is left as it is. */
     visionUnavailable?: boolean;
 }) {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [status, setStatus] = useState<TuneStatus | null>(null), [error, setError] = useState(''), [busy, setBusy] = useState(false);
     const [mode, setMode] = useState<'quick' | 'thorough'>('quick'), [use, setUse] = useState<'chat' | 'coding'>('chat'), [allowSmall, setAllowSmall] = useState(false);
     const [jobId, setJobId] = useState(''), [renaming, setRenaming] = useState<TunePreset | null>(null), [name, setName] = useState('');

@@ -9,13 +9,36 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 
 namespace strata::qwen35 {
 
 constexpr int kKvChunkCells = 256;          // attention split-K chunk width
+constexpr int kSplitKMaxTokens = 8;         // max query tokens per split-K attention batch (matches kGemmT / kVerify)
 constexpr int kKvDefaultTileCells = 4096;   // max cells per host-streamed KV tile (bounds k16/v16 scratch)
+
+/// Bytes of the engine-wide split-K attention partial buffers (pacc + pm + pl) for `ctx` cells,
+/// `n_head` query heads, `head_dim` head dimension, and up to `max_tokens` query tokens per batch.
+inline uint64_t splitk_attn_partial_bytes(int ctx,
+                                          size_t n_head,
+                                          size_t head_dim,
+                                          int max_tokens = kSplitKMaxTokens) {
+    if (ctx <= 0 || n_head == 0 || head_dim == 0 || max_tokens <= 0) return 0;
+    const uint64_t n_chunk = ((uint64_t) ctx + (uint64_t) kKvChunkCells - 1u) / (uint64_t) kKvChunkCells;
+    const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    auto mul_sat = [max_u64](uint64_t a, uint64_t b) -> uint64_t {
+        if (a == 0 || b == 0) return 0;
+        return a > max_u64 / b ? max_u64 : a * b;
+    };
+    const uint64_t vals_per_row = (uint64_t) head_dim > max_u64 - 2u ? max_u64 : (uint64_t) head_dim + 2u;
+    uint64_t bytes = mul_sat((uint64_t) n_head, (uint64_t) max_tokens);
+    bytes = mul_sat(bytes, n_chunk);
+    bytes = mul_sat(bytes, vals_per_row);
+    bytes = mul_sat(bytes, sizeof(float));
+    return bytes;
+}
 
 // ---- --kv: the width of the K / V cache.
 //   KV_FP32: 32-bit K and V (default, bit-compatible)
@@ -193,13 +216,14 @@ inline GdnCkptPlan plan_gdn_checkpoints(int requested_n,
 // ---- --kv-resident streaming geometry & VRAM/host sizing
 
 struct KvResidentPlan {
-    bool stream_on = false;      // true when kv_resident > 0 && aligned_resident < ctx
-    int vram_cells = 0;          // cells stored per KV head in VRAM (ctx when !stream_on)
-    int tile_cells = 0;          // cells per streamed tile (bounds k16/v16 scratch when stream_on)
-    uint64_t vram_kv_bytes = 0;  // per-session VRAM KV bytes across all attention layers
-    uint64_t host_kv_bytes = 0;  // per-session host KV bytes across all attention layers (0 when !stream_on)
-    uint64_t stage_bytes = 0;    // double-buffered VRAM staging bytes (0 when !stream_on)
-    uint64_t scratch16_bytes = 0;// k16 + v16 FP16 scratch bytes
+    bool stream_on = false;           // true when kv_resident > 0 && aligned_resident < ctx
+    int vram_cells = 0;               // cells stored per KV head in VRAM (ctx when !stream_on)
+    int tile_cells = 0;               // cells per streamed tile (bounds k16/v16 scratch when stream_on)
+    uint64_t vram_kv_bytes = 0;       // per-session VRAM KV bytes across all attention layers
+    uint64_t host_kv_bytes = 0;       // per-session host KV bytes across all attention layers (0 when !stream_on)
+    uint64_t stage_bytes = 0;         // double-buffered VRAM staging bytes (0 when !stream_on)
+    uint64_t scratch16_bytes = 0;     // k16 + v16 FP16 scratch bytes
+    uint64_t splitk_partial_bytes = 0;// split-K attention partial buffers (pacc + pm + pl)
 };
 
 inline KvResidentPlan plan_kv_resident(int ctx,
@@ -207,8 +231,10 @@ inline KvResidentPlan plan_kv_resident(int ctx,
                                        size_t n_head_kv,
                                        size_t head_dim,
                                        size_t n_attn,
-                                       int kv_mode) {
+                                       int kv_mode,
+                                       size_t n_head = 0) {
     KvResidentPlan p;
+    p.splitk_partial_bytes = splitk_attn_partial_bytes(ctx, n_head, head_dim);
     const size_t layer_tok = kv_layer_tok_bytes(n_head_kv, head_dim, kv_mode);
     const size_t all_tok = layer_tok * n_attn;
     const size_t fp16_pair_tok = n_head_kv * head_dim * 2 * 2; // k16 + v16

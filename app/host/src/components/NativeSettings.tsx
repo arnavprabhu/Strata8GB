@@ -4,7 +4,7 @@ import {nativeSettingsResponse,nativeSettingsValues} from '../lib/native-setting
 import { describeChange, type TunedChange } from '../lib/tune-values';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
-import { refreshNative, useNative, type NativeField } from '../lib/native';
+import { refreshNative, selectNativeStructural, useNative, type NativeField } from '../lib/native';
 import { Btn, ErrorNotice, Icon, Select } from './ui';
 import { draftingChoices } from '../lib/drafting';
 import { NativeMcpEditor } from './NativeMcpEditor';
@@ -42,7 +42,7 @@ const switchIsOn = (sw: SpeedSwitch, env: Record<string, string> | undefined) =>
 export function NativeSettings({ model }: {
     model: string;
 }) {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [revision,setRevision]=useState(0);
     const [hints, setHints] = useState<Record<string, string>>({});   // a field's hint worded for this model (the Drafting size)
     const [switches, setSwitches] = useState<SpeedSwitch[]>([]);   // the speed switches that apply to this model on this PC

@@ -2,7 +2,7 @@ import { tr, localeTag } from '../lib/i18n';
 import { useEffect, useMemo, useState } from 'react';
 import { Bar, Btn, Dialog, Icon } from './ui';
 import { api, ApiError } from '../lib/client';
-import { nativeAction, refreshNative, useNative, type NativeJob, type NativeState } from '../lib/native';
+import { nativeAction, refreshNative, selectNativeStructural, useNative, type NativeJob, type NativeState } from '../lib/native';
 import { nativeShortName } from '../lib/native-names';
 import { sizeGb } from '../lib/format';
 
@@ -43,7 +43,7 @@ function Failure({ message, next, details }: { message: string; next?: string; d
 
 /** Settings > Storage > Models folder: the card, the folder dialog with its three choices, the progress of a move and what came of it. */
 export function ModelsFolderCard({ blocked }: { blocked: boolean }) {
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [plan, setPlan] = useState<Plan | null>(null);
     const [stage, setStage] = useState<'issue' | 'drive' | 'choose' | null>(null);
     const [choice, setChoice] = useState<Choice>('move');

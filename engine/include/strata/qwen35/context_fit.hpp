@@ -13,6 +13,8 @@
 // is not refused here (no sentence for it): the engine goes on as before.
 #pragma once
 
+#include "strata/qwen35/memory_policy.hpp"
+
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -23,7 +25,7 @@ struct OneSessionInput {
     size_t ctx;            // --max-context
     size_t kv_tok;         // the session's fp32 K / V per token (the attention layers and the MTP block)
     size_t shared_tok;     // the fp16 K / V copy per token (already allocated, inside fr0)
-    size_t state;          // the session's recurrent state
+    size_t state;          // the session's recurrent state (plus fixed VRAM KV when --kv-resident is active)
     size_t fr0;            // free VRAM before the session
     size_t total_main;     // the main layers' routed experts in VRAM, with their tails
     size_t packed;         // the packed Q8_0 decode copies place_experts may give back
@@ -31,6 +33,7 @@ struct OneSessionInput {
     size_t staging;        // the hybrid mode's staging pair (0 without the MMQ prompt path)
     size_t outputs;        // the hybrid mode's CPU part outputs (T x top_k x n_embd floats + T x top_k)
     size_t headroom = 0;   // optional driver / pinned-mapping / slot-table headroom (e.g. --peer-device)
+    size_t splitk_chunk_bytes = 0;   // split-K attention partial bytes per kKvChunkCells chunk (pending, allocated after fr0)
 };
 
 struct OneSessionFit {
@@ -49,19 +52,25 @@ inline bool one_session_staging_counted(bool use_mmq, bool any_i8, bool use_pf, 
 
 inline OneSessionFit one_session_fit(const OneSessionInput& in) {
     OneSessionFit f;
+    const size_t n_chunk = in.ctx > 0 ? (in.ctx - 1) / (size_t) kKvChunkCells + 1 : 0;
+    const size_t splitk = n_chunk * in.splitk_chunk_bytes;
     const size_t session = in.kv_tok * in.ctx + in.state;
-    const size_t after = in.fr0 > session ? in.fr0 - session : 0;
+    const size_t pending = session + splitk;
+    const size_t after = in.fr0 > pending ? in.fr0 - pending : 0;
     // every main layer's experts could still fit (the all-in-VRAM or MTP-on-CPU placements): no hybrid minimum is asked here
     const bool hybrid = in.total_main + ((size_t) 64 << 20) > after + in.packed + in.att_save;
     const size_t floor = hybrid ? in.staging + in.outputs + in.headroom : 0;
     const size_t shared = in.shared_tok * in.ctx;
     const double GiB = (double) (1ull << 30);
-    f.x_gib = (double) (session + shared) / GiB;
+    f.x_gib = (double) (pending + shared) / GiB;
     const size_t y = in.fr0 + shared > floor ? in.fr0 + shared - floor : 0;
     f.y_gib = (double) y / GiB;
-    const size_t per_tok = in.kv_tok + in.shared_tok;
-    f.fit = y > in.state && per_tok ? (long long) (((y - in.state) / per_tok) / 1024 * 1024) : 0;
-    f.refuse = session + floor > in.fr0 && f.fit >= 1024 && (size_t) f.fit < in.ctx;
+    constexpr size_t kStepTok = 1024;
+    static_assert(kStepTok % kKvChunkCells == 0, "fit step must be a multiple of kKvChunkCells");
+    const size_t per_step =
+        kStepTok * (in.kv_tok + in.shared_tok) + (kStepTok / (size_t) kKvChunkCells) * in.splitk_chunk_bytes;
+    f.fit = y > in.state && per_step ? (long long) (((y - in.state) / per_step) * kStepTok) : 0;
+    f.refuse = pending + floor > in.fr0 && f.fit >= 1024 && (size_t) f.fit < in.ctx;
     return f;
 }
 
