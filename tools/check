@@ -3,7 +3,12 @@
 
 Runs, each in its own step with its own timeout, in a scratch folder (build trees, temp files, logs):
 
-  cmake-cpu       CMake preset `cpu-check` (engine/CMakePresets.json): configure, build, CTest. No GPU, no model, no network.
+  cmake-cpu       CMake preset `cpu-check-native` (engine/CMakePresets.json): configure, build, CTest (with vendored native expert oracle). No GPU, no model, no network.
+  cmake-cuda      (opt-in, --only) CMake preset `cuda-test` (needs `nvcc`): configure, build every CUDA test, run the `host-guard` tests.
+  cmake-hip       (opt-in, --only) CMake preset `hip-test` (needs `hipcc`): configure, build every HIP test, run the `host-guard` tests.
+                  With --device-tests both run every test instead, after the GPU runtime itself (the build's
+                  `strata-device --list-devices`, which honors CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES)
+                  reports a usable device; with none the step is "not run".  A card nvidia-smi or rocminfo lists is not enough.
   cmake-tsan      (opt-in, --only) CMake preset `cpu-tsan`: ThreadSanitizer configure, build, CTest.
   cmake-asan-ubsan (opt-in, --only) CMake preset `cpu-asan-ubsan`: AddressSanitizer + UBSan configure, build, CTest.
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
@@ -20,9 +25,11 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
 A step that cannot run because a tool is missing (Node, cmake, a compiler, pytest, torch) is "not run" and says which tool;
 it is never reported as a pass.  The exit code is 1 when anything failed or timed out, and 0 otherwise; --strict makes a
-"not run" step exit 2 too.  Nothing here needs a GPU, a model or the real Strata install.
+"not run" step exit 2 too.  The default steps need no GPU, no model and no real Strata install; an opt-in step runs only
+when --only names it, and then --strict holds it to the same rule (a missing toolkit exits 2).
 
-    python tools/check                      everything above
+    python tools/check                      every step above but the opt-in ones
+    python tools/check --only cmake-cuda --device-tests   the CUDA tests on the GPU the runtime can use
     python tools/check --only cmake-cpu,py-tools
     python tools/check --skip host-build --json result.json
     python tools/check --list
@@ -49,10 +56,15 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
-            "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
-            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
-OPT_IN_STEPS = {"cmake-tsan", "cmake-asan-ubsan"}
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-cuda": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
+            "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900, "host-typecheck": 600, "host-test": 1800,
+            "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
+# opt-in steps run only when --only names them: a plain `python tools/check` (and its --strict) never needs a GPU toolkit
+# or a sanitizer build.  The sanitizer steps run in the fork's hosted CI (.github/workflows/ci.yml); the GPU steps need a
+# toolkit (and for --device-tests a device) that a GitHub-hosted runner does not have, so they run on a developer's machine.
+GPU_STEPS = {"cmake-cuda", "cmake-hip"}
+SANITIZER_STEPS = {"cmake-tsan", "cmake-asan-ubsan"}
+OPT_IN_STEPS = GPU_STEPS | SANITIZER_STEPS
 STEPS = list(TIMEOUTS)
 DEFAULT_STEPS = [s for s in STEPS if s not in OPT_IN_STEPS]
 
@@ -129,6 +141,18 @@ def run_cmd(cmd, cwd, env, timeout, logfile, shell=False):
             log.write(("\n[tools/check: timed out after %d s, killed]\n" % timeout).encode())
             return None, time.time() - t0
     return rc, time.time() - t0
+
+
+def fresh(path):
+    """Remove a file a previous run left at this path (a reused --scratch keeps its logs and result files), so this run
+    reads back only what it writes itself.  Returns "" or, when the old file cannot be removed, why."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return "cannot remove %s left by an earlier run (%s)" % (path, e)
+    return ""
 
 
 def tail(logfile, n=25):
@@ -242,11 +266,87 @@ def finish(res, rc, timed_out, log):
 
 # ---------------------------------------------------------------------------------------------------------- steps
 
-def step_cmake(name="cmake-cpu", preset="cpu-check", ctest_timeout=120, extra_env=None, unix_only=False):
+# The runtime's own device masks: a card they hide is not there for the tests, whatever nvidia-smi or rocminfo list.
+GPU_MASKS = {"cuda-test": ("CUDA_VISIBLE_DEVICES",),
+             "hip-test": ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")}
+
+
+def gpu_masks(preset, env):
+    """The device masks set in env for this preset's runtime, as 'NAME=value' (for the reason of a "not run")."""
+    return ["%s=%r" % (k, env[k]) for k in GPU_MASKS.get(preset, ()) if k in env]
+
+
+def parse_device_list(text):
+    """strata-device --list-devices -> (usable, unusable): 'N: name' and 'N: name (why)' per device the runtime enumerates.
+    A device the runtime cannot describe or that this build cannot run (its 'cannot run:' line) is not usable."""
+    devices = []
+    for line in text.splitlines():
+        m = re.match(r"^device (\d+): (.*)$", line.rstrip())
+        if m:
+            name = m.group(2).strip()
+            why = "the runtime cannot describe it" if name.startswith("(the runtime cannot describe it") else ""
+            devices.append([m.group(1), name, why])
+        elif devices and line.strip().startswith("cannot run:"):
+            devices[-1][2] = line.strip()[len("cannot run:"):].strip() or "cannot run"
+    usable = ["%s: %s" % (o, n) for o, n, why in devices if not why]
+    unusable = ["%s: %s (%s)" % (o, n, why) for o, n, why in devices if why]
+    return usable, unusable
+
+
+def find_program(build, name):
+    exe = name + (".exe" if WIN else "")
+    for cand in [os.path.join(build, exe)] + sorted(glob.glob(os.path.join(build, "*", exe))):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def probe_gpu_devices(ctx, name, build, env, timeout, cmake, log):
+    """Ask the GPU runtime itself, through the strata-device program this build tree made, which devices it can use.
+    Returns (usable list, reason when there is none).  Inventory tools (nvidia-smi -L, rocminfo) are not asked: they list
+    cards the runtime may not reach (a mask, a container without the device nodes, a driver/runtime mismatch, an arch this
+    build has no code for).
+
+    Only this invocation's answer counts.  A reused --scratch still holds the earlier run's device log and build tree, so
+    the log is removed before the probe writes it, and strata-device must be a target of the build configured now
+    (`cmake --build --target strata-device`): a program or a device list an earlier run left never authorizes the device
+    tests."""
+    plog = ctx.scratch.path(name + "-devices.log")
+    why = fresh(plog)
+    if why:
+        return [], why
+    t0 = time.time()
+    rc, _ = run_cmd([cmake, "--build", build, "--target", "strata-device"], ENGINE, env, timeout, log)
+    if rc != 0:
+        return [], "this build has no strata-device program to ask the GPU runtime (cmake --build --target strata-device %s)" % (
+            "timed out" if rc is None else "exited %s" % rc)
+    exe = find_program(build, "strata-device")
+    if not exe:
+        return [], "the build has no strata-device program to ask the GPU runtime"
+    rc, _ = run_cmd([exe, "--list-devices"], build, env, max(10, timeout - (time.time() - t0)), plog)
+    text = "\n".join(tail(plog, 10000))
+    if rc is None:
+        return [], "strata-device --list-devices timed out after %d s" % timeout
+    if rc != 0:
+        return [], "strata-device --list-devices exited %s" % rc
+    usable, unusable = parse_device_list(text)
+    if usable:
+        return usable, ""
+    return [], "the GPU runtime has no usable device" + ("; " + "; ".join(unusable) if unusable else "")
+
+
+def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, extra_env=None, unix_only=False,
+               toolkit=None, host_label=None):
+    """A CMake preset's configure, build and CTest.  For a GPU preset, toolkit=(program, label) must be on PATH and
+    host_label names the CTest label that runs without a device: only those tests run unless --device-tests asks for all
+    of them, and then only when the GPU runtime itself reports a usable device (probe_gpu_devices)."""
     def run(ctx):
         r = Result(name)
         if unix_only and WIN:
             r.reason = "%s is only supported on Linux/macOS (GCC/Clang)" % name
+            return r
+        if toolkit and not shutil.which(toolkit[0]):
+            r.reason = "%s is not installed (%s toolkit not on PATH)" % toolkit
             return r
         cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
         if not cmake:
@@ -269,6 +369,14 @@ def step_cmake(name="cmake-cpu", preset="cpu-check", ctest_timeout=120, extra_en
             return r
         build = ctx.scratch.path("build-" + preset)
         log = ctx.scratch.path(name + ".log")
+        junit = ctx.scratch.path(name + ".xml")
+        for old in (log, junit):         # a reused --scratch: this run's reason and counts come from this run's files only
+            why = fresh(old)
+            if why:
+                r.reason = why
+                r.failures.append(why)
+                r.status = "failed"
+                return r
         t = ctx.timeout(name)
         t0 = time.time()
         for label, cmd in (("configure", [cmake, "--preset", preset, "-B", build]),
@@ -279,9 +387,23 @@ def step_cmake(name="cmake-cpu", preset="cpu-check", ctest_timeout=120, extra_en
                 r.failures.append("cmake " + label + (" (timed out)" if rc is None else ""))
                 r.reason = " | ".join(l.strip() for l in tail(log, 4))[:300]
                 return finish(r, rc if rc is not None else 1, rc is None, log)
-        junit = ctx.scratch.path(name + ".xml")
+        mode = ""
+        ctest_filter = []
+        if host_label:
+            if getattr(ctx, "device_tests", False):
+                usable, why = probe_gpu_devices(ctx, name, build, env, max(30, min(120, t - (time.time() - t0))), cmake, log)
+                if not usable:
+                    masks = gpu_masks(preset, env)
+                    r.seconds, r.log = time.time() - t0, log
+                    r.reason = "--device-tests asked for the device tests, but %s%s" % (why, " (" + ", ".join(masks) + ")" if masks else "")
+                    return r          # "not run": never a pass, and exit 2 under --strict
+                mode = "all tests (--device-tests; runtime devices: %s)" % ", ".join(usable)
+            else:
+                ctest_filter = ["-L", host_label]
+                mode = "%s tests only (device tests need --device-tests)" % host_label.strip("^$")
         rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
-                         "--timeout", str(ctest_timeout), "--no-tests=error", "--output-junit", junit], ROOT, env, max(30, t - (time.time() - t0)), log)
+                         "--timeout", str(ctest_timeout), "--no-tests=error", "--output-junit", junit] + ctest_filter,
+                        ROOT, env, max(30, t - (time.time() - t0)), log)
         r.seconds = time.time() - t0
         if rc is None:
             return finish(r, 1, True, log)
@@ -289,10 +411,13 @@ def step_cmake(name="cmake-cpu", preset="cpu-check", ctest_timeout=120, extra_en
             r.failures.append("ctest wrote no result file")
             return finish(r, 1, False, log)
         # the one-line summary the CMakeLists prints at configure time (which kinds of test were registered)
-        for line in open(log, "rb").read().decode("utf-8", "replace").splitlines():
-            if "strata tests:" in line:
-                r.reason = line.split("-- ", 1)[-1].strip()
-                break
+        with open(log, "rb") as f:
+            for line in f.read().decode("utf-8", "replace").splitlines():
+                if "strata tests:" in line:
+                    r.reason = line.split("-- ", 1)[-1].strip()
+                    break
+        if mode:
+            r.reason = "%s; %s" % (r.reason, mode) if r.reason else mode
         return finish(r, rc, False, log)
     return run
 
@@ -332,6 +457,11 @@ def step_pytest(name, targets, extra=(), need_node=False, cwd=None):
                 return r
         junit = ctx.scratch.path(name + ".xml")
         log = ctx.scratch.path(name + ".log")
+        why = fresh(junit)               # a reused --scratch: never count an earlier run's results
+        if why:
+            r.status, r.reason = "failed", why
+            r.failures.append(why)
+            return r
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-o", "junit_family=xunit2",
                "--junitxml=" + junit, "--maxfail=1000000", "--durations=25", "--durations-min=2", *extra, *paths]
         rc, secs = run_cmd(cmd, cwd or ROOT, ctx.scratch.env(), ctx.timeout(name), log)
@@ -390,6 +520,11 @@ def step_npm(name, script, args=()):
             return r
         log = ctx.scratch.path(name + ".log")
         junit = ctx.scratch.path(name + ".xml")
+        why = fresh(junit)               # a reused --scratch: never count an earlier run's results
+        if why:
+            r.status, r.reason = "failed", why
+            r.failures.append(why)
+            return r
         cmd = [npm_cmd(), "run", script]
         if name == "host-test":
             # the junit file gives the counts and the skip reasons; spec goes to the log
@@ -416,6 +551,7 @@ def step_docs(ctx):
     log = ctx.scratch.path("docs.log")
     r.log = log
     for label, script, args in (("links", "check_links.py", ()), ("release manifest", "release_manifest.py", ("--check",)),
+                                ("8gb metadata", "check_8gb_metadata.py", ()),
                                 ("capability table", "capability_table.py", ("--check",)), ("bench results index", "bench_results_index.py", ("--check",)), ("settings register", "settings_register.py", ("--check",)),
                                 ("vendored ggml and gguf-py (engine/third_party/strata-ggml, strata-gguf-py)", "check_vendored.py", ()),
                                 ("no new ggml / llama.cpp provenance without an allowlist entry (tools/no_ggml_allowlist.txt)", "check_no_ggml.py", ("--sources",))):
@@ -462,7 +598,9 @@ def step_app_gate(ctx):
 
 STEP_FUNCS = {
     "app-gate": step_app_gate,
-    "cmake-cpu": step_cmake("cmake-cpu", "cpu-check", ctest_timeout=120),
+    "cmake-cpu": step_cmake("cmake-cpu", "cpu-check-native", ctest_timeout=120),
+    "cmake-cuda": step_cmake("cmake-cuda", "cuda-test", ctest_timeout=300, toolkit=("nvcc", "CUDA"), host_label="^host-guard$"),
+    "cmake-hip": step_cmake("cmake-hip", "hip-test", ctest_timeout=300, toolkit=("hipcc", "ROCm HIP"), host_label="^host-guard$"),
     "cmake-tsan": step_cmake("cmake-tsan", "cpu-tsan", ctest_timeout=300,
                              extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True),
     "cmake-asan-ubsan": step_cmake("cmake-asan-ubsan", "cpu-asan-ubsan", ctest_timeout=300,
@@ -481,8 +619,9 @@ STEP_FUNCS = {
 
 
 class Ctx:
-    def __init__(self, scratch, scale, jobs, shard=None):
+    def __init__(self, scratch, scale, jobs, shard=None, device_tests=False):
         self.scratch, self.scale, self.jobs, self.npm_ready, self.shard = scratch, scale, jobs, False, shard
+        self.device_tests = device_tests
 
     def timeout(self, name):
         return int(TIMEOUTS[name] * self.scale)
@@ -510,20 +649,24 @@ def main(argv=None):
     ap.add_argument("--keep", action="store_true", help="keep the scratch folder (logs, build tree)")
     ap.add_argument("--json", help="also write the result to this file")
     ap.add_argument("--strict", action="store_true", help="exit 2 when a step could not run")
+    ap.add_argument("--device-tests", action="store_true",
+                    help="cmake-cuda / cmake-hip: run every test, the GPU ones included, when the GPU runtime reports a usable "
+                         "device (default: the host-guard tests only); \"not run\" when it reports none")
     ap.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every step's timeout")
     ap.add_argument("--shard", help="I/N: run every N-th test file of the Python steps (e.g. 1/4), for a machine with short job limits")
     ap.add_argument("--jobs", type=int, default=max(2, min(16, (os.cpu_count() or 4) // 2)), help="build/test parallelism")
     a = ap.parse_args(argv)
     if a.list:
         for s in STEPS:
-            tag = " (opt-in)" if s in OPT_IN_STEPS else ""
-            print("%-16s timeout %ds%s" % (s, TIMEOUTS[s], tag))
+            print("%-16s timeout %ds%s" % (s, TIMEOUTS[s], " (opt-in: --only)" if s in OPT_IN_STEPS else ""))
         return 0
     want = [s.strip() for s in a.only.split(",")] if a.only else list(DEFAULT_STEPS)
     for s in want + [x.strip() for x in (a.skip or "").split(",") if x.strip()]:
         if s not in STEPS:
             ap.error("unknown step %r (try --list)" % s)
     want = [s for s in want if s not in [x.strip() for x in (a.skip or "").split(",")]]
+    if a.device_tests and not GPU_STEPS.intersection(want):
+        ap.error("--device-tests needs a GPU step: --only %s" % ",".join(sorted(GPU_STEPS)))
     scratch = Scratch(a.scratch, a.keep)
     shard = None
     if a.shard:
@@ -531,7 +674,7 @@ def main(argv=None):
         if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
             ap.error("--shard wants I/N with 1 <= I <= N, for example 2/4")
         shard = (int(m.group(1)), int(m.group(2)))
-    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard)
+    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, device_tests=a.device_tests)
     results = []
     print("tools/check: %s, python %s, scratch %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir), flush=True)
     try:
@@ -543,7 +686,7 @@ def main(argv=None):
                 r = Result(s)
                 r.status, r.reason = "failed", "tools/check itself failed: %r" % (e,)
                 r.failures.append(r.reason)
-            print("    %s %s" % (s, r.status), flush=True)
+            print("    %s %s%s" % (s, r.status, " (%s)" % r.reason if s in GPU_STEPS and r.reason else ""), flush=True)
             results.append(r)
         print()
         print(table(results))
