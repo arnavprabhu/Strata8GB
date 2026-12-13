@@ -628,6 +628,7 @@ if(STRATA_BUILD_TESTS)
   # #4005: which streamed expert copies get a copied event (header-only, CPU)
   add_executable(copy_events_test src/prefill/copy_events_test.cpp)
   target_include_directories(copy_events_test PRIVATE include)
+  target_link_libraries(copy_events_test PRIVATE Threads::Threads)
   add_test(NAME copy_events_test COMMAND copy_events_test)
   # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
