@@ -2018,17 +2018,20 @@ class OutputParser:
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._reset_scan()
         self._reset_rcall()
+        self._reset_json()
+        self._reset_invoke()
 
     @property
     def clean(self) -> bool:
         """Nothing is held back: a clean point to stop the thinking at (a parser that rewrites the model's text also counts
         what it holds; #4686: so does a call body moved out of the buffer while it streams)."""
-        return not self.buf and not self._held and not self._scan_parts and not self._rcall_parts
+        return (not self.buf and not self._held and not self._scan_parts
+                and not self._rcall_parts and not self._json_parts and not self._invoke_parts)
 
     def _ok_at(self, p: int) -> bool:
         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
         snap = self._snap()
-        self._track(self.buf[:p])
+        self._track(self._json_invoke_prefix() + self.buf[:p])
         ok = self._opener_ok()
         self._restore(snap)
         return ok
@@ -2039,10 +2042,15 @@ class OutputParser:
         if self.state == "reasoning":
             return self._ok_at(p)
         snap = self._snap()
-        self._track(self.buf[:p])
+        self._track(self._json_invoke_prefix() + self.buf[:p])
         ok = not self._in_code()
         self._restore(snap)
         return ok
+
+    def _json_invoke_prefix(self) -> str:
+        """A json/invoke call body moved out of self.buf while it streams: the code-fence and line state at a point in
+        self.buf is read with it, as it was before the body was compacted."""
+        return "".join(self._json_parts) + "".join(self._invoke_parts)
 
     def _callable(self, name: str) -> bool:
         """#3075: may a call for `name` be a call?  A tool the request declared (or its Responses spelling); with
@@ -2365,6 +2373,60 @@ class OutputParser:
         if self._rcall_think_checked >= 0:
             self._rcall_think_checked = max(0, self._rcall_think_checked - cut)
 
+    def _reset_json(self):
+        self._json_end_checked = 0
+        self._json_parts: list[str] = []
+
+    def _restore_json_body(self) -> int:
+        """Put compacted JSON call text back before parsing or finish."""
+        if not self._json_parts:
+            return 0
+        prefix = "".join(self._json_parts)
+        shift = len(prefix)
+        self.buf = prefix + self.buf
+        if self._json_end_checked >= 0:
+            self._json_end_checked += shift
+        self._json_parts.clear()
+        return shift
+
+    def _compact_json_body(self) -> None:
+        """Move scanned JSON call prefix out of self.buf while keeping tag overlap and lookback."""
+        keep = max(_PREFIX_LOOKBACK, len(CALL_END), len("</invoke>"))
+        cut = len(self.buf) - keep
+        if cut < 4096:
+            return
+        self._json_parts.append(self.buf[:cut])
+        self.buf = self.buf[cut:]
+        if self._json_end_checked >= 0:
+            self._json_end_checked = max(0, self._json_end_checked - cut)
+
+    def _reset_invoke(self):
+        self._invoke_end_checked = 0
+        self._invoke_parts: list[str] = []
+
+    def _restore_invoke_body(self) -> None:
+        """Put compacted invoke call text back before end matching, parsing, or finish."""
+        if not self._invoke_parts:
+            return
+        prefix = "".join(self._invoke_parts)
+        shift = len(prefix)
+        self.buf = prefix + self.buf
+        if self._invoke_end_checked >= 0:
+            self._invoke_end_checked += shift
+        self._invoke_parts.clear()
+
+    def _compact_invoke_body(self) -> None:
+        """Move scanned invoke call prefix out of self.buf while keeping tag overlap and lookback."""
+        if self._invoke_end_checked < 0:
+            return
+        keep = max(_PREFIX_LOOKBACK, len(CALL_END), len("</invoke>"))
+        cut = len(self.buf) - keep
+        if cut < 4096:
+            return
+        self._invoke_parts.append(self.buf[:cut])
+        self.buf = self.buf[cut:]
+        self._invoke_end_checked = max(0, self._invoke_end_checked - cut)
+
     def _clamp_cursors(self, pos: int) -> None:
         """Keep incremental scan cursors at or before a buffer rewrite/hold point."""
         if self._call_end_checked > pos:
@@ -2379,6 +2441,10 @@ class OutputParser:
             self._rcall_func_end_checked = pos
         if self._rcall_think_checked > pos:
             self._rcall_think_checked = pos
+        if self._json_end_checked > pos:
+            self._json_end_checked = pos
+        if self._invoke_end_checked > pos:
+            self._invoke_end_checked = pos
 
     def _reset_scan(self):
         self._call_end_checked = 0   # closing-tag search progress for the current wrapped call
@@ -3048,6 +3114,7 @@ class OutputParser:
                             out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
                         self.buf = self.buf[i + len(CALL_START):]
                         self.state = "invoke"
+                        self._reset_invoke()
                         continue
                     if not m and _INVOKE_PART.match(after) and "\n" not in after:
                         j = i
@@ -3093,6 +3160,8 @@ class OutputParser:
                         rest = rest[:at] + FUNC_START + match.group(1) + ">" + after[match.end():]
                     self.buf = rest
                     self.state = "json" if kind == "json" else "call"
+                    if kind == "json":
+                        self._reset_json()
                     continue
                 if kind == "wait":
                     after = ""
@@ -3148,9 +3217,13 @@ class OutputParser:
             elif self.state == "json":
                 # recover: `{"name": ..., "arguments": {...}}` inside the wrapper is the call once its </tool_call> has
                 # arrived and it names a declared tool; anything else is the text it is
-                i = self.buf.find(CALL_END)
+                start = max(0, self._json_end_checked - len(CALL_END) + 1)
+                i = self.buf.find(CALL_END, start)
                 if i < 0:
+                    self._json_end_checked = len(self.buf)
+                    self._compact_json_body()
                     return out
+                i += self._restore_json_body()
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
                 lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
                 if call is None:
@@ -3159,19 +3232,31 @@ class OutputParser:
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]
+                self._reset_json()
                 self.state, self.lead = "content", call is not None
             elif self.state == "invoke":
                 # #5969 (recover): `<invoke name="T">` + `<parameter name="K">V</parameter>` ... `</invoke>`, its
                 # `</tool_call>` after it or left out at the end of the output: read in the template's form; a body that
                 # does not read, or one the output ends inside, is the text it is
+                if self._invoke_end_checked >= 0:
+                    start = max(0, self._invoke_end_checked - len("</invoke>") + 1)
+                    if self.buf.find("</invoke>", start) < 0:
+                        self._invoke_end_checked = len(self.buf)
+                        self._compact_invoke_body()
+                        return out
+                    self._restore_invoke_body()
                 m = _INVOKE_END.search(self.buf)
                 if m is None:
+                    self._invoke_end_checked = len(self.buf)
+                    self._compact_invoke_body()
                     return out                          # not whole yet; at the end, finish() returns it as text
                 rest = self.buf[m.end():]
                 tail = rest.lstrip()
                 if not tail and not self._final:
+                    self._invoke_end_checked = -1
                     return out                          # its `</tool_call>` may still come
                 if tail and (CALL_END.startswith(tail) or FUNCTION_CALLS_END.startswith(tail)) and not self._final:
+                    self._invoke_end_checked = -1
                     return out
                 closer = CALL_END if tail.startswith(CALL_END) else FUNCTION_CALLS_END if tail.startswith(FUNCTION_CALLS_END) else None   # #6022: `</function_calls>` too
                 drop = len(rest) - len(tail) + len(closer) if closer else 0
@@ -3189,6 +3274,7 @@ class OutputParser:
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[m.end() + drop:]
+                self._reset_invoke()
                 self.state, self.lead = "content", call is not None
             else:
                 drop = None
@@ -3244,6 +3330,8 @@ class OutputParser:
         out = []
         self._restore_scan_body()               # #4686: the call body moved out while it streamed comes back first
         self._restore_rcall_body()
+        self._restore_json_body()
+        self._restore_invoke_body()
         if self._held:
             self.buf, self._held = self.buf + self._held, ""
         if self.buf and self.state in ("call", "rcall", "invoke"):
@@ -3252,6 +3340,8 @@ class OutputParser:
         # The final feed may compact a still-incomplete streamed call again.
         self._restore_scan_body()
         self._restore_rcall_body()
+        self._restore_json_body()
+        self._restore_invoke_body()
         if self.state == "rcall" and reason in (None, "stop"):
             # #4427: a call in the reasoning whose `</function>` is the end of the output (the `</tool_call>` left out)
             # is as whole as one in the answer: it waits for the turn's end like the others
@@ -3307,6 +3397,10 @@ class OutputParser:
             self.buf = ""
             if self.state == "rcall":
                 self._reset_rcall()
+            elif self.state == "json":
+                self._reset_json()
+            elif self.state == "invoke":
+                self._reset_invoke()
         return out
 
     def _finish_call(self, body: str) -> list[Event]:
