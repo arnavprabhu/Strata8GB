@@ -47,6 +47,7 @@ import { createFatalShutdown } from './fatal-handlers.mjs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { access as fsAccess } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -958,16 +959,23 @@ function dropTrial(id, timer) {
 function watchTrial(id) {
   const trial = trials.get(id);
   if (!trial) return;
-  const timer = setInterval(() => {
-    const run = timeskip.status(id);
-    // The run's record is gone (its folder was deleted, or another program removed it): the trial is over, so it
-    // goes with everything keyed on its id - clearing only the timer left the entry, the chat's pointer and the
-    // model choice held until the host restarted.
-    if (!run) { dropTrial(id, timer); return; }
-    const activity = trialActivity(run);
-    const key = JSON.stringify([run.phase, activity]);
-    if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
-    if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const run = await timeskip.status(id);
+      // The run's record is gone (its folder was deleted, or another program removed it): the trial is over, so it
+      // goes with everything keyed on its id - clearing only the timer left the entry, the chat's pointer and the
+      // model choice held until the host restarted.
+      if (!run) { dropTrial(id, timer); return; }
+      const activity = trialActivity(run);
+      const key = JSON.stringify([run.phase, activity]);
+      if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
+      if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+    } finally {
+      busy = false;
+    }
   }, 2000);
   timer.unref?.();
   trial.timer = timer;
@@ -1510,12 +1518,13 @@ async function api(req, res, path, method, url) {
   // These routes only start it, follow it and apply its result; they never compute a status or a
   // score of their own, so the UI cannot show progress the job did not report.
   if (path === '/api/timeskip' && method === 'GET') {
-    return json(res, 200, { runs: [...forkTs.list(), ...timeskip.list()], stateDir: timeskip.stateDir() });
+    const [forkRuns, cliRuns] = await Promise.all([forkTs.list(), timeskip.list()]);
+    return json(res, 200, { runs: [...forkRuns, ...cliRuns], stateDir: timeskip.stateDir() });
   }
   if (path === '/api/timeskip/status' && method === 'GET') {
     const id = url.searchParams.get('id');
-    if (id && forkTs.has(id)) return json(res, 200, { run: forkTs.status(id) });
-    const run = id ? timeskip.status(id) : null;
+    if (id && await forkTs.has(id)) return json(res, 200, { run: await forkTs.status(id) });
+    const run = id ? await timeskip.status(id) : null;
     if (!run) return error(res, 404, 'No such Time-skip run.');
     return json(res, 200, { run: { ...run, activity: trialActivity(run) } });
   }
@@ -1526,10 +1535,11 @@ async function api(req, res, path, method, url) {
     const prompt = String(body.prompt ?? '').trim().slice(0, 4000);
     if (body.legacy !== true) {
       if (!prompt) return error(res, 400, 'Say what you want made or improved after /time-skip.');
-      if (!existsSync(workspace)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
+      const wsExists = await fsAccess(workspace).then(() => true, () => false);
+      if (!wsExists) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
       const cwd = chatFolders.get(typeof body.sessionId === 'string' ? body.sessionId : '') ?? workspace;
       if (resolve(cwd) === resolve(ROOT) || resolve(cwd).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
-      if (measureFolder(cwd).tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
+      if ((await measureFolder(cwd)).tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
       let choice, slots = 1;
       if (body.remoteModel?.connectionId && body.remoteModel?.modelId) { choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
         { const own = modelProviders.withSecrets().find(c => c.id === choice.connectionId); if (own && own.protocol === 'openai-chat') await visionProbe.check(own, choice.modelId); } slots = Number(body.slots) >= 1 ? Math.floor(Number(body.slots)) : 1; }
@@ -1543,8 +1553,8 @@ async function api(req, res, path, method, url) {
     // The folder of the app itself is never a person's work: "Keep the update" would write into the installation.
     if (resolve(workspace) === resolve(ROOT) || resolve(workspace).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
     // A trial copies the folder (twice), so a huge folder is refused in plain words instead of filling the disk.
-    if (existsSync(workspace)) {
-      const size = measureFolder(workspace);
+    if (await fsAccess(workspace).then(() => true, () => false)) {
+      const size = await measureFolder(workspace);
       if (size.tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
     }
     let trustChecksDigest = null;
@@ -1577,14 +1587,20 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/files' && method === 'GET') {
     const fid = url.searchParams.get('id');
-    const found = forkTs.has(fid) ? forkTs.files(fid) : timeskip.files(fid);
+    const found = await forkTs.has(fid) ? await forkTs.files(fid) : await timeskip.files(fid);
     if (!found) return error(res, 404, 'No such Time-skip run.');
     return json(res, 200, found);
   }
   /* One picture of a run, original or updated, for the Compare view. Only pictures inside the run's own folders; served as an image and nothing else. */
   if (path === '/api/timeskip/file' && method === 'GET') {
     const iid = url.searchParams.get('id');
-    const found = forkTs.has(iid) ? (() => { const p = forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version')); return p ? { path: p, type: imageTypeOf(p) } : null; })() : timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
+    let found;
+    if (await forkTs.has(iid)) {
+      const p = await forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
+      found = p ? { path: p, type: imageTypeOf(p) } : null;
+    } else {
+      found = await timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
+    }
     if (!found) return error(res, 404, 'No such picture in this Time-skip run.');
     streamFile(res, found.path, {
       status: 200,
@@ -1594,7 +1610,7 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/stop' && method === 'POST') {
     const body = await readBody(req);
-    if (forkTs.has(String(body.id ?? ''))) return json(res, 200, { stopped: await forkTs.stop(String(body.id)) });
+    if (await forkTs.has(String(body.id ?? ''))) return json(res, 200, { stopped: await forkTs.stop(String(body.id)) });
     return json(res, 200, { stopped: await stopTrial(String(body.id ?? '')) });
   }
   // One revision attempt for a job this host started: the app's assistant works inside the candidate folder.
@@ -1637,8 +1653,8 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/apply' && method === 'POST') {
     const body = await readBody(req);
-    if (forkTs.has(String(body.id ?? ''))) {
-      try { return json(res, 200, { apply: forkTs.apply({ id: String(body.id), which: body.which === 'a' ? 'a' : 'b', restore: Boolean(body.restore) }) }); }
+    if (await forkTs.has(String(body.id ?? ''))) {
+      try { return json(res, 200, { apply: await forkTs.apply({ id: String(body.id), which: body.which === 'a' ? 'a' : 'b', restore: Boolean(body.restore) }) }); }
       catch (e) { return error(res, 400, e.message); }
     }
     const result = await timeskip.apply({
