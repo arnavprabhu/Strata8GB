@@ -55,22 +55,45 @@ void verify_x4_type(Type wt, Type at, int n) {
     std::vector<uint8_t> a(a_row);
 
     std::mt19937 rng(0x57A7A000u ^ static_cast<uint32_t>(wt) ^ static_cast<uint32_t>(n));
-    constexpr int kTrials = 20;
+    constexpr int kNormalTrials = 20;
+    constexpr int kTrials = 26;
     for (int trial = 0; trial < kTrials; ++trial) {
+        const bool edge_trial = (trial >= kNormalTrials);
         for (auto& b : w) b = static_cast<uint8_t>(rng() & 0xFFu);
         for (auto& b : a) b = static_cast<uint8_t>(rng() & 0xFFu);
+        if (trial == 21 || trial == 24 || trial == 25) {
+            for (auto& b : w) b = (rng() & 1u) ? 0xFFu : 0x00u;
+        } else if (trial == 22) {
+            std::fill(w.begin(), w.end(), static_cast<uint8_t>(0x00u));
+        } else if (trial == 23) {
+            std::fill(w.begin(), w.end(), static_cast<uint8_t>(0xFFu));
+        }
 
-        auto make_small_half = [&](uint8_t* p) {
-            // Valid normal fp16 in +/- [0.0078, 2.0) (exponent 8..15 -> bits 8..15 << 10)
-            const uint16_t sign = static_cast<uint16_t>((rng() & 1u) << 15);
-            const uint16_t exp  = static_cast<uint16_t>((8u + (rng() % 8u)) << 10);
-            const uint16_t man  = static_cast<uint16_t>(rng() & 0x03FFu);
-            const uint16_t h = static_cast<uint16_t>(sign | exp | man);
+        auto make_half = [&](uint8_t* p) {
+            uint16_t h = 0;
+            if (!edge_trial) {
+                // Valid normal fp16 in +/- [0.0078, 2.0) (exponent 8..15 -> bits 8..15 << 10)
+                const uint16_t sign = static_cast<uint16_t>((rng() & 1u) << 15);
+                const uint16_t exp  = static_cast<uint16_t>((8u + (rng() % 8u)) << 10);
+                const uint16_t man  = static_cast<uint16_t>(rng() & 0x03FFu);
+                h = static_cast<uint16_t>(sign | exp | man);
+            } else if (trial == 24) {
+                static const uint16_t kExtreme[] = {0x7bff, 0xfbff};
+                h = kExtreme[rng() % 2u];
+            } else if (trial == 25) {
+                static const uint16_t kTiny[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff};
+                h = kTiny[rng() % (sizeof(kTiny) / sizeof(kTiny[0]))];
+            } else {
+                static const uint16_t kEdge[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x7bff, 0xfbff, 0x3c00, 0xbc00};
+                h = kEdge[rng() % (sizeof(kEdge) / sizeof(kEdge[0]))];
+            }
             std::memcpy(p, &h, 2);
         };
-        // Trials 0..11: standard [-127, 127]; trials 12..15: full int8 [-128, 127]; trials 16..19: all -128 activations.
+        // Trials 0..11: standard [-127, 127]; trials 12..15: full int8 [-128, 127]; trials 16..19: all -128 activations;
+        // trials 20..25: edge fp16 scales (0, -0, subnormals, max) and 0x00/0xff weight patterns.
         auto make_act_q = [&]() -> int8_t {
-            if (trial >= 16) return static_cast<int8_t>(-128);
+            if (trial >= 16 && trial < kNormalTrials) return static_cast<int8_t>(-128);
+            if (trial == 21 || trial == 22 || trial == 24 || trial == 25) return static_cast<int8_t>(-128);
             if (trial >= 12) return static_cast<int8_t>(static_cast<int>(rng() % 256) - 128);
             return static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
         };
@@ -79,7 +102,7 @@ void verify_x4_type(Type wt, Type at, int n) {
         for (int i = 0; i < nb_a; ++i) {
             uint8_t* bp = a.data() + i * bs_a;
             if (at == Type::Q8_0) {
-                make_small_half(bp);
+                make_half(bp);
                 int8_t* qs = reinterpret_cast<int8_t*>(bp + 2);
                 for (int k = 0; k < 32; ++k) qs[k] = make_act_q();
             } else if (at == Type::Q8_K) {
@@ -102,14 +125,24 @@ void verify_x4_type(Type wt, Type at, int n) {
             for (int i = 0; i < nb_w; ++i) {
                 uint8_t* bp = rowp + i * bs_w;
                 if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::Q8_0 || wt == Type::IQ4_XS || wt == Type::IQ3_XXS) {
-                    make_small_half(bp);
+                    make_half(bp);
                 } else if (wt == Type::Q4_K || wt == Type::Q5_K) {
-                    make_small_half(bp);
-                    make_small_half(bp + 2);
+                    make_half(bp);
+                    make_half(bp + 2);
                 } else if (wt == Type::Q6_K) {
-                    make_small_half(bp + 208);
+                    make_half(bp + 208);
                 } else if (wt == Type::MXFP4) {
                     bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
+                } else if (wt == Type::IQ1_M) {
+                    uint16_t h = 0;
+                    make_half(reinterpret_cast<uint8_t*>(&h));
+                    uint16_t sc[4];
+                    std::memcpy(sc, bp + 48, sizeof(sc));
+                    sc[0] = static_cast<uint16_t>((sc[0] & 0x0FFFu) | ((h & 0x000Fu) << 12));
+                    sc[1] = static_cast<uint16_t>((sc[1] & 0x0FFFu) | ((h & 0x00F0u) << 8));
+                    sc[2] = static_cast<uint16_t>((sc[2] & 0x0FFFu) | ((h & 0x0F00u) << 4));
+                    sc[3] = static_cast<uint16_t>((sc[3] & 0x0FFFu) | (h & 0xF000u));
+                    std::memcpy(bp + 48, sc, sizeof(sc));
                 }
             }
         }
@@ -137,7 +170,9 @@ void verify_x4_type(Type wt, Type at, int n) {
                 float got[4] = {};
                 k4->fn(n, got, c.ptr, c.stride, a.data());
                 for (int r = 0; r < 4; ++r) {
-                    if (std::isnan(got[r]) || std::memcmp(&got[r], &ref[r], sizeof(float)) != 0) {
+                    const bool both_nan = std::isnan(got[r]) && std::isnan(ref[r]);
+                    const bool nan_allowed = edge_trial && both_nan;
+                    if (!nan_allowed && (std::isnan(got[r]) || std::isnan(ref[r]) || std::memcmp(&got[r], &ref[r], sizeof(float)) != 0)) {
                         std::fprintf(stderr,
                                      "dot_x4_test FAIL: %s (%s vs %s) [%s] trial=%d row=%d ref=%.9g (%08x) got=%.9g (%08x)\n",
                                      wi->name, k4->name, k1->name, c.label, trial, r, ref[r], float_bits(ref[r]), got[r],
@@ -158,6 +193,8 @@ void verify_x4_type(Type wt, Type at, int n) {
 int main() {
     verify_x4_type(Type::Q2_0,    Type::Q8_0, 2048);
     verify_x4_type(Type::Q2_0,    Type::Q8_0, 1152);
+    verify_x4_type(Type::Q2_0,    Type::Q8_0, 64);
+    verify_x4_type(Type::Q2_0,    Type::Q8_0, 192);
     verify_x4_type(Type::Q4_0,    Type::Q8_0, 2048);
     verify_x4_type(Type::Q8_0,    Type::Q8_0, 2048);
     verify_x4_type(Type::MXFP4,   Type::Q8_0, 2048);
@@ -166,6 +203,7 @@ int main() {
     verify_x4_type(Type::Q6_K,    Type::Q8_K, 2048);
     verify_x4_type(Type::IQ4_XS,  Type::Q8_K, 2048);
     verify_x4_type(Type::IQ3_XXS, Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ1_M,   Type::Q8_K, 2048);
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }

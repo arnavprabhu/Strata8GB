@@ -36,7 +36,7 @@ type Issue = {
 type RunStage = 'idle' | 'checking' | 'loading' | 'ready';
 export function ModelRunScreen() {
     const native = useNative(selectNativeStructural);
-    const settled = useSyncExternalStore(subscribeNative, nativeSettled);
+    const settled = useSyncExternalStore(subscribeNative, nativeSettled, nativeSettled);
     const location = parseLocation(window.location.hash), entry = location.param;
     const [other, setOther] = useState(entry === 'local' || entry === 'local-import'), [importFirst, setImportFirst] = useState(entry === 'local-import');
     // Before the engine's answer arrives the page would show the bundled Starter and then jump to the installed model (#3740): show a neutral placeholder instead.

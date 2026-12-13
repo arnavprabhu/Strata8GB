@@ -17,6 +17,7 @@ using strata::qwen35::mtp_fallback_flushes;
 using strata::qwen35::mtp_flush_fix_count;
 using strata::qwen35::mtp_has_room;
 using strata::qwen35::mtp_verify_staging_needs_drain;
+using strata::qwen35::mtp_window_slot_eligible;
 
 namespace {
 int g_fails = 0;
@@ -416,6 +417,225 @@ int main() {
         kv_flush(kv, pos, kv.want[(size_t) pos], fix);     // the flush the fallback makes: redo 7 .. 9 and x 10
         ++pos;
         check(kv.holds(pos), "the fallback flush fills exactly that hole");
+    }
+
+    // ---- batched MTP (Serve::window / Serve::window_mtp) context-bounds guard ----------------------------------
+    check(mtp_window_slot_eligible(false, false, 62, 64), "window_mtp eligible: greedy at ctx - 2");
+    check(!mtp_window_slot_eligible(false, false, 63, 64), "window_mtp ineligible: greedy at ctx - 1");
+    check(!mtp_window_slot_eligible(false, false, 64, 64), "window_mtp ineligible: greedy at ctx");
+    check(!mtp_window_slot_eligible(false, false, -1, 64), "window_mtp ineligible: negative pos");
+    check(!mtp_window_slot_eligible(true, false, 10, 64), "window_mtp ineligible: sampled without mtp_sampled");
+    check(mtp_window_slot_eligible(true, true, 62, 64), "window_mtp eligible: sampled with mtp_sampled at ctx - 2");
+    check(!mtp_window_slot_eligible(true, true, 63, 64), "window_mtp ineligible: sampled with mtp_sampled at ctx - 1");
+
+    // Model of Serve::window, Serve::window_mtp, and Serve::window_plain from src/qwen35/q36_engine.cu.
+    struct BatchSlot {
+        bool active = false;
+        bool needs_logits = false;
+        int64_t pos = 0;
+        int64_t produced = 1;
+        int64_t max_new = 100;
+        bool draft_ready = false;
+        bool accept_next = false;   // whether y0 == sl.draft in the next verify window
+    };
+    struct WindowTrace {
+        bool used_mtp = false;
+        int64_t max_staged_cell = -1;
+        std::vector<int> rows_per_slot;
+        std::vector<bool> queued_nx;
+    };
+    struct BatchServeModel {
+        int kVerify = 8;
+        int64_t ctx = 64;
+        bool bmtp = true;
+        int mtp_d = 1;
+        bool mtp_sampled = false;
+        int mtp_turn = 0;
+        std::vector<BatchSlot> slots;
+
+        WindowTrace step() {
+            WindowTrace tr;
+            tr.rows_per_slot.assign(slots.size(), 0);
+            tr.queued_nx.assign(slots.size(), false);
+            if (bmtp && mtp_d > 0) {
+                int act = 0, elig = 0;
+                for (const BatchSlot& sl : slots) {
+                    if (sl.active) {
+                        ++act;
+                        elig += mtp_window_slot_eligible(sl.needs_logits, mtp_sampled, sl.pos, ctx);
+                    }
+                }
+                if (elig > 0 && kVerify - act > 0) {
+                    tr.used_mtp = true;
+                    window_mtp(tr);
+                    return tr;
+                }
+            }
+            window_plain(tr);
+            return tr;
+        }
+
+        void window_mtp(WindowTrace& tr) {
+            std::vector<int> act;
+            for (int b = 0; b < (int) slots.size(); ++b)
+                if (slots[(size_t) b].active) act.push_back(b);
+            const int S = (int) act.size();
+            if (S == 0) return;
+            const int room = kVerify - S;
+            std::vector<char> cand((size_t) S, 0);
+            int nc = 0;
+            for (int k = 0; k < S && nc < room; ++k) {
+                const int i = (mtp_turn + k) % S;
+                const int b = act[(size_t) i];
+                if (mtp_window_slot_eligible(slots[(size_t) b].needs_logits, mtp_sampled, slots[(size_t) b].pos, ctx)) {
+                    cand[(size_t) i] = 1;
+                    ++nc;
+                }
+            }
+            ++mtp_turn;
+            std::vector<int> keep((size_t) S, 1);
+            std::vector<char> alive((size_t) S, 0);
+            for (int i = 0; i < S; ++i) {
+                const int b = act[(size_t) i];
+                BatchSlot& sl = slots[(size_t) b];
+                const int n = cand[(size_t) i] ? 2 : 1;
+                tr.rows_per_slot[(size_t) b] = n;
+                const int64_t last_cell = sl.pos + n - 1;
+                if (last_cell > tr.max_staged_cell) tr.max_staged_cell = last_cell;
+                const bool two = n == 2 && sl.accept_next && sl.produced + 2 <= sl.max_new && sl.pos + 3 <= ctx;
+                keep[(size_t) i] = two ? 2 : 1;
+                bool done = false;
+                for (int j = 0; j < keep[(size_t) i]; ++j) {
+                    ++sl.produced;
+                    if (sl.produced >= sl.max_new || sl.pos + j + 2 > ctx) {
+                        sl.active = false;
+                        done = true;
+                        break;
+                    }
+                }
+                alive[(size_t) i] = !done;
+            }
+            for (int i = 0; i < S; ++i) slots[(size_t) act[(size_t) i]].pos += keep[(size_t) i];
+            for (int i = 0; i < S; ++i) {
+                const int b = act[(size_t) i];
+                BatchSlot& sl = slots[(size_t) b];
+                sl.draft_ready = false;
+                if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
+                const int64_t p_new = sl.pos;
+                if (!mtp_has_room(p_new, 1, ctx)) continue;
+                sl.draft_ready = true;
+                tr.queued_nx[(size_t) b] = true;
+            }
+        }
+
+        void window_plain(WindowTrace& tr) {
+            for (int b = 0; b < (int) slots.size(); ++b) {
+                BatchSlot& sl = slots[(size_t) b];
+                if (!sl.active) continue;
+                tr.rows_per_slot[(size_t) b] = 1;
+                if (sl.pos > tr.max_staged_cell) tr.max_staged_cell = sl.pos;
+                sl.pos += 1;
+                sl.draft_ready = false;
+                ++sl.produced;
+                if (sl.produced >= sl.max_new || sl.pos + 1 > ctx) sl.active = false;
+            }
+        }
+    };
+
+    // Slot at ctx - 2: eligible for 2-row verify (cells [ctx-2, ctx-1]); if rejected (keep=1 -> pos=ctx-1),
+    // skips queueing nx, and the next step falls back to window_plain without ever staging cell ctx.
+    {
+        BatchServeModel m;
+        m.ctx = 64;
+        m.slots = {{/*active=*/true, /*needs_logits=*/false, /*pos=*/62, 1, 100, false, /*accept_next=*/false}};
+        const WindowTrace t1 = m.step();
+        check(t1.used_mtp && t1.rows_per_slot[0] == 2 && t1.max_staged_cell == 63,
+              "window_mtp: slot at ctx - 2 runs 2-row verify inside [0, ctx)");
+        check(m.slots[0].active && m.slots[0].pos == 63 && !t1.queued_nx[0] && !m.slots[0].draft_ready,
+              "window_mtp: advancing to ctx - 1 skips next-proposal queueing");
+        const WindowTrace t2 = m.step();
+        check(!t2.used_mtp && t2.rows_per_slot[0] == 1 && t2.max_staged_cell == 63 && !m.slots[0].active,
+              "window: lone slot at ctx - 1 falls back to window_plain and finishes inside ctx");
+    }
+
+    // Slot admitted at prompt length ctx - 1: falls back immediately to window_plain, never stages cell ctx.
+    {
+        BatchServeModel m;
+        m.ctx = 64;
+        m.slots = {{true, false, 63, 1, 100, false, true}};
+        const WindowTrace t = m.step();
+        check(!t.used_mtp && t.rows_per_slot[0] == 1 && t.max_staged_cell == 63 && !m.slots[0].active,
+              "window: slot admitted at ctx - 1 runs window_plain and never stages ctx");
+    }
+
+    // Slot at ctx - 3 accepting proposal (keep=2 -> p_new=ctx-1): skips queueing nx, next step uses window_plain.
+    {
+        BatchServeModel m;
+        m.ctx = 64;
+        m.slots = {{true, false, 61, 1, 100, false, true}};
+        const WindowTrace t1 = m.step();
+        check(t1.used_mtp && t1.rows_per_slot[0] == 2 && t1.max_staged_cell == 62,
+              "window_mtp: slot at ctx - 3 runs 2-row verify");
+        check(m.slots[0].active && m.slots[0].pos == 63 && !t1.queued_nx[0],
+              "window_mtp: keep=2 landing at ctx - 1 skips next-proposal queueing");
+        const WindowTrace t2 = m.step();
+        check(!t2.used_mtp && t2.rows_per_slot[0] == 1 && t2.max_staged_cell == 63 && !m.slots[0].active,
+              "window: slot at ctx - 1 after keep=2 falls back to window_plain");
+    }
+
+    // Mixed batch: slot 0 in-bounds greedy, slot 1 at ctx - 1 greedy, slot 2 in-bounds sampled (mtp_sampled=false).
+    // window_mtp runs 2 rows for slot 0 and 1 row for slots 1 and 2; slot 1 never stages cell ctx.
+    {
+        BatchServeModel m;
+        m.ctx = 64;
+        m.mtp_sampled = false;
+        m.slots = {
+            {true, false, 10, 1, 100, false, true},
+            {true, false, 63, 1, 100, false, true},
+            {true, true, 10, 1, 100, false, true},
+        };
+        const WindowTrace t = m.step();
+        check(t.used_mtp && t.rows_per_slot[0] == 2 && t.rows_per_slot[1] == 1 && t.rows_per_slot[2] == 1,
+              "mixed batch: only in-bounds greedy slot gets 2 rows; ctx - 1 and sampled slots get 1 row");
+        check(t.max_staged_cell == 63 && !m.slots[1].active,
+              "mixed batch: slot at ctx - 1 stays inside [0, ctx) and finishes");
+        check(t.queued_nx[0] && !t.queued_nx[1] && !t.queued_nx[2],
+              "mixed batch: next proposal queued only for eligible surviving slot");
+    }
+
+    // Mixed batch transitioning across ctx - 2 -> ctx - 1 beside an in-bounds slot.
+    {
+        BatchServeModel m;
+        m.ctx = 64;
+        m.slots = {
+            {true, false, 62, 1, 100, false, false},
+            {true, false, 10, 1, 100, false, true},
+        };
+        const WindowTrace t1 = m.step();
+        check(t1.used_mtp && t1.rows_per_slot[0] == 2 && t1.rows_per_slot[1] == 2 && t1.max_staged_cell == 63,
+              "transition batch step 1: both slots at ctx - 2 and 10 verify 2 rows inside ctx");
+        check(!t1.queued_nx[0] && t1.queued_nx[1] && m.slots[0].pos == 63 && m.slots[1].pos == 12,
+              "transition batch step 1: slot reaching ctx - 1 skips nx while in-bounds slot queues nx");
+        const WindowTrace t2 = m.step();
+        check(t2.used_mtp && t2.rows_per_slot[0] == 1 && t2.rows_per_slot[1] == 2 && t2.max_staged_cell == 63,
+              "transition batch step 2: slot at ctx - 1 runs 1 row beside in-bounds 2-row slot");
+        check(!m.slots[0].active && m.slots[1].active,
+              "transition batch step 2: boundary slot finishes cleanly");
+    }
+
+    // All active slots at ctx - 1: window() falls back to window_plain instead of launching a 1-row verify window.
+    {
+        BatchServeModel m;
+        m.ctx = 64;
+        m.slots = {
+            {true, false, 63, 1, 100, false, true},
+            {true, false, 63, 1, 100, false, true},
+        };
+        const WindowTrace t = m.step();
+        check(!t.used_mtp && t.rows_per_slot[0] == 1 && t.rows_per_slot[1] == 1 && t.max_staged_cell == 63,
+              "window: all active slots at ctx - 1 fall back to window_plain");
+        check(!m.slots[0].active && !m.slots[1].active,
+              "window: both boundary slots finish cleanly");
     }
 
     if (g_fails == 0) std::printf("q36_mtp_bounds_test: ok\n");

@@ -209,3 +209,39 @@ test('an HTTP caller cannot supply an arbitrary revision command', { timeout: 30
     await rm('/tmp/strata-should-not-exist', { force: true });
   }
 });
+
+test('legacy /api/timeskip/start refuses untrusted .strata/checks.json and malformed trustChecksDigest', { timeout: 30000 }, async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'ts-http-trust-'));
+  const workspace = join(dir, 'work');
+  const canary = join(dir, 'canary.txt');
+  mkdirSync(join(workspace, '.strata'), { recursive: true });
+  writeFileSync(join(workspace, 'doc.txt'), 'hi\n');
+  writeFileSync(join(workspace, '.strata', 'checks.json'), JSON.stringify({
+    checks: [{ id: 'cmd-check', kind: 'deterministic', command: `printf 'CANARY' > '${canary}'` }],
+  }));
+  const { child, base } = await startHost();
+  try {
+    const r1 = await fetch(`${base}/api/timeskip/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ legacy: true, useAgent: false, workspace, prompt: 'test', attempts: 0 }),
+    });
+    assert.equal(r1.status, 400);
+    const body1 = await r1.json();
+    assert.match(String(body1.error ?? ''), /cmd-check|unapproved/i);
+    assert.equal(existsSync(canary), false);
+
+    const r2 = await fetch(`${base}/api/timeskip/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ legacy: true, useAgent: false, workspace, prompt: 'test', attempts: 0, trustChecksDigest: 'bad' }),
+    });
+    assert.equal(r2.status, 400);
+    assert.equal(existsSync(canary), false);
+  } finally {
+    child.kill('SIGKILL');
+    await rm(dir, { recursive: true, force: true });
+  }
+});

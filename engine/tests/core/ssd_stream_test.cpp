@@ -174,6 +174,123 @@ void test_promote_to_demand() {
     std::printf("ssd_stream_test: promote_to_demand deduplication PASS\n");
 }
 
+void test_cancel_slot_synchronizes_late_bind() {
+    constexpr size_t kBlob = 64 * 1024;
+    std::vector<uint8_t> slot_mem(2 * kBlob, 0);
+
+    std::atomic<int> target_slot{0};
+    std::atomic<bool> bind_entered{false};
+    std::atomic<bool> allow_bind_finish{false};
+    std::atomic<bool> allow_read_finish{true};
+    std::atomic<int> read_calls{0};
+    std::atomic<int> complete_calls{0};
+    std::atomic<bool> last_complete_ok{true};
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(
+        1, 2,
+        [&](int /*file_idx*/, uint64_t /*off*/, uint8_t* dst, size_t len) -> bool {
+            read_calls.fetch_add(1, std::memory_order_release);
+            while (!allow_read_finish.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            std::memset(dst, 0x7E, len);
+            return true;
+        },
+        [&](const StreamExpertReq& req, int& out_slot, uint8_t*& out_dst) -> bool {
+            bind_entered.store(true, std::memory_order_release);
+            while (!allow_bind_finish.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            const int s = target_slot.load(std::memory_order_acquire);
+            // Simulate caller bind_fn_ calling reset_for_load (like InkColdStore / hy4_cpu_experts).
+            if (auto* st = sched.slot_state(s)) st->reset_for_load(req.key);
+            out_slot = s;
+            out_dst = slot_mem.data() + static_cast<size_t>(s) * kBlob;
+            return true;
+        },
+        [&](const StreamExpertReq& /*req*/, bool ok, bool was_pf) {
+            CHECK(was_pf);
+            last_complete_ok.store(ok, std::memory_order_release);
+            complete_calls.fetch_add(1, std::memory_order_release);
+        });
+
+    // Case 1: cancel_slot(0) while late-bound prefetch is paused inside bind_fn_ targeting slot 0.
+    auto pf0 = StreamExpertReq::make_contiguous_split(10, 1, 1, -1, nullptr, 0, 0, kBlob, 0);
+    CHECK(sched.enqueue_prefetch(pf0));
+    while (!bind_entered.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    std::atomic<bool> cancel_returned{false};
+    std::thread cancel_thr([&]() {
+        sched.cancel_slot(0);
+        cancel_returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // cancel_slot(0) MUST wait until the unbound prefetch finishes binding or aborts.
+    CHECK(!cancel_returned.load(std::memory_order_acquire));
+
+    allow_bind_finish.store(true, std::memory_order_release);
+    cancel_thr.join();
+    CHECK(cancel_returned.load(std::memory_order_acquire));
+
+    // Immediately reuse slot 0 buffer after cancel_slot(0) returns; worker must not clobber it.
+    std::memset(slot_mem.data(), 0xCC, kBlob);
+    sched.wait_all();
+
+    CHECK(read_calls.load(std::memory_order_acquire) == 0);
+    CHECK(complete_calls.load(std::memory_order_acquire) == 1);
+    CHECK(!last_complete_ok.load(std::memory_order_acquire));
+    for (size_t i = 0; i < kBlob; ++i) {
+        CHECK(slot_mem[i] == 0xCC);
+    }
+    CHECK(sched.stats().prefetch_dropped >= 1);
+
+    // Case 2: cancel_slot(0) while late-bound prefetch binds unrelated slot 1.
+    // cancel_slot(0) must wait until slot 1 is committed, then return without waiting for slot 1's I/O.
+    target_slot.store(1, std::memory_order_release);
+    bind_entered.store(false, std::memory_order_release);
+    allow_bind_finish.store(false, std::memory_order_release);
+    allow_read_finish.store(false, std::memory_order_release);
+    complete_calls.store(0, std::memory_order_release);
+    last_complete_ok.store(false, std::memory_order_release);
+    cancel_returned.store(false, std::memory_order_release);
+
+    auto pf1 = StreamExpertReq::make_contiguous_split(20, 2, 1, -1, nullptr, 0, kBlob, kBlob, 0);
+    CHECK(sched.enqueue_prefetch(pf1));
+    while (!bind_entered.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    std::thread cancel_unrelated_thr([&]() {
+        sched.cancel_slot(0);
+        cancel_returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(!cancel_returned.load(std::memory_order_acquire));
+
+    allow_bind_finish.store(true, std::memory_order_release);
+    cancel_unrelated_thr.join();
+    CHECK(cancel_returned.load(std::memory_order_acquire));
+    // Prefetch for slot 1 must still be running (blocked in read_fn_), not aborted!
+    CHECK(complete_calls.load(std::memory_order_acquire) == 0);
+
+    allow_read_finish.store(true, std::memory_order_release);
+    sched.wait_all();
+
+    CHECK(read_calls.load(std::memory_order_acquire) >= 1);
+    CHECK(complete_calls.load(std::memory_order_acquire) == 1);
+    CHECK(last_complete_ok.load(std::memory_order_acquire));
+    for (size_t i = 0; i < kBlob; ++i) {
+        CHECK(slot_mem[i] == 0xCC);
+        CHECK(slot_mem[kBlob + i] == 0x7E);
+    }
+
+    sched.stop();
+    std::printf("ssd_stream_test: cancel_slot late-bind synchronization PASS\n");
+}
+
 void test_moe_wave_plan_pe128() {
     // Prompt of T=512 tokens, top_k=2, 32 experts; cache S=12 slots, 4 already resident.
     constexpr int T = 512, K = 2, E = 32;
@@ -274,9 +391,10 @@ int main() {
     test_proj_ready_overlap_and_slot_reuse();
     test_demand_preempts_chunked_prefetch_and_drop_stale();
     test_promote_to_demand();
+    test_cancel_slot_synchronizes_late_bind();
     test_moe_wave_plan_pe128();
     test_copyback_and_idle_preloader();
     test_router_lookahead_v2();
-    std::printf("ssd_stream_test: ALL 6 SUITES PASSED\n");
+    std::printf("ssd_stream_test: ALL 7 SUITES PASSED\n");
     return 0;
 }

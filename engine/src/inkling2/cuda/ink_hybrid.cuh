@@ -25,6 +25,7 @@
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ink_expert_policy.hpp"
 #include "strata/core/ink_pin_rule.hpp"
+#include "strata/kernels/cpu/cgroup_cpu.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/dot.hpp"
@@ -122,25 +123,23 @@ inline int ink_logical_cpus() noexcept {
 // A spin-waiting worker pool that is larger than the quota is throttled by the kernel in whole scheduling periods: on a rented box with 15.36 CPUs of quota on 32 visible CPUs the CPU lane
 // of the hybrid load read 68 ms per token in one start and 145 ms in the next (the pool of 16 plus the main thread against the quota).
 inline int ink_cgroup_cpu_quota() noexcept {
-#ifdef _WIN32
-    return 0;
-#else
-    long long q_us = -1, p_us = 100000;
-    if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
-        char buf[64] = {};
-        if (std::fgets(buf, sizeof(buf), f) && buf[0] >= '0' && buf[0] <= '9') (void)std::sscanf(buf, "%lld %lld", &q_us, &p_us);
-        std::fclose(f);
-    } else if (FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
-        if (std::fscanf(fq, "%lld", &q_us) == 1 && q_us > 0) {
-            if (FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
-                if (std::fscanf(fp, "%lld", &p_us) != 1) p_us = 100000;
-                std::fclose(fp);
-            }
+#if defined(__linux__)
+    try {
+        std::string self;
+        if (FILE* f = std::fopen("/proc/self/cgroup", "r")) {
+            char buf[512];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) self.append(buf, n);
+            std::fclose(f);
         }
-        std::fclose(fq);
+        const double q = strata::kernels::cpu::cgroup_cpu_quota_at("/sys/fs/cgroup", self);
+        if (q <= 0.0) return 0;
+        return std::max(1, (int)q);
+    } catch (...) {
+        return 0;
     }
-    if (q_us <= 0 || p_us <= 0) return 0;
-    return std::max(1, (int)(q_us / p_us));
+#else
+    return 0;
 #endif
 }
 
@@ -1670,6 +1669,8 @@ struct InkHybridEngine {
     float rtx5060ti_pcie_share = 0.28f;
     bool l3_pf_enabled = true;    // STRATA_L3_PF: idle-worker next-layer L3 prefetch
     std::atomic<uint32_t> pf_gen{0};
+    std::atomic<bool> pf_abort{false};
+    std::atomic<int> pf_active{0};
     int pf_layer = -1, pf_n = 0;
     int32_t pf_eids[32] = {};
     int32_t prev_cpu_eids[24][32] = {};
@@ -1806,10 +1807,13 @@ struct InkHybridEngine {
     void kick_l3_prefetch(int layer, const int32_t* eids, int n) noexcept {
         if (!l3_pf_enabled || !active || !eids || n <= 0 || layer < 0 || layer >= n_layers) return;
         const int take = std::min(n, 32);
+        pf_abort.store(true, std::memory_order_seq_cst);
+        while (pf_active.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
         pf_layer = layer;
         pf_n = take;
         for (int i = 0; i < take; ++i) pf_eids[i] = eids[i];
         pf_gen.fetch_add(1, std::memory_order_release);
+        pf_abort.store(false, std::memory_order_release);
     }
 
     // Dynamic Decayed-Frequency Promotion Ring in VRAM (optional when host experts exist!)
@@ -2138,35 +2142,9 @@ struct InkHybridEngine {
     void start_workers(int num_threads = 0) {
         if (active) return;
         const int hw = ink_logical_cpus();
-        int eff_hw = hw;
-#ifndef _WIN32
-        if (rtx5060ti_opt) {
-            // Respect container cgroup v1/v2 CPU quota so spin-wait workers NEVER trigger CFS throttling stalls!
-            long long q_us = -1, p_us = 100000;
-            if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
-                char buf[64] = {};
-                if (std::fgets(buf, sizeof(buf), f) && buf[0] >= '0' && buf[0] <= '9') {
-                    (void)std::sscanf(buf, "%lld %lld", &q_us, &p_us);
-                }
-                std::fclose(f);
-            } else if (FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
-                if (std::fscanf(fq, "%lld", &q_us) == 1 && q_us > 0) {
-                    if (FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
-                        if (std::fscanf(fp, "%lld", &p_us) != 1) p_us = 100000;
-                        std::fclose(fp);
-                    }
-                }
-                std::fclose(fq);
-            }
-            if (q_us > 0 && p_us > 0) {
-                const int quota_cpus = std::max(2, (int)(q_us / p_us));
-                eff_hw = std::min(eff_hw, std::max(2, quota_cpus - 1));
-            }
-        }
-#endif
-        n_threads = (num_threads > 0) ? num_threads : (rtx5060ti_opt ? std::min(24, std::max(2, eff_hw)) : std::min(16, std::max(2, hw / 2)));
-        // every card: the pool stays below the container's CPU quota (one CPU is left for the main thread), as the 5060 Ti rule above does; no quota (a PC) changes nothing
-        if (num_threads <= 0 && !rtx5060ti_opt && !std::getenv("STRATA_INK_THREADS")) {
+        n_threads = (num_threads > 0) ? num_threads : (rtx5060ti_opt ? std::min(24, std::max(2, hw)) : std::min(16, std::max(2, hw / 2)));
+        // every card: the pool stays below the container's CPU quota (one CPU is left for the main thread); no quota (a PC) changes nothing
+        if (num_threads <= 0 && !std::getenv("STRATA_INK_THREADS")) {
             const int quota = ink_cgroup_cpu_quota();
             if (quota > 0 && n_threads > std::max(2, quota - 1)) {
                 const int capped = std::max(2, quota - 1);
@@ -2231,24 +2209,35 @@ struct InkHybridEngine {
                     if (g == seen) {
                         if (l3_pf_enabled) {
                             const uint32_t pg = pf_gen.load(std::memory_order_acquire);
-                            if (pg != pf_seen) {
-                                pf_seen = pg;
-                                const int pl = pf_layer, pn = pf_n;
-                                for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
-                                    if (work_gen.load(std::memory_order_acquire) != seen || stop_flag.load(std::memory_order_relaxed)) break;
-                                    const int key = pl * n_experts + pf_eids[i];
-                                    if (key >= 0 && key < (int)host_meta.size() && host_meta[key].body) {
-                                        const char* ptr = reinterpret_cast<const char*>(host_meta[key].body);
-                                        const size_t len = host_meta[key].body_bytes;
-                                        for (size_t o = 0; o < len; o += 64) {
-                                            if ((o & 16383u) == 0 && work_gen.load(std::memory_order_acquire) != seen) break;
+                            if (pg != pf_seen && !pf_abort.load(std::memory_order_acquire)) {
+                                pf_active.fetch_add(1, std::memory_order_seq_cst);
+                                if (pf_abort.load(std::memory_order_seq_cst)) {
+                                    pf_active.fetch_sub(1, std::memory_order_acq_rel);
+                                } else {
+                                    pf_seen = pf_gen.load(std::memory_order_acquire);
+                                    const int pl = pf_layer, pn = pf_n;
+                                    for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
+                                        if (work_gen.load(std::memory_order_acquire) != seen ||
+                                            stop_flag.load(std::memory_order_relaxed) ||
+                                            pf_abort.load(std::memory_order_acquire)) break;
+                                        const int key = pl * n_experts + pf_eids[i];
+                                        if (key >= 0 && key < (int)host_meta.size() && host_meta[key].body) {
+                                            const char* ptr = reinterpret_cast<const char*>(host_meta[key].body);
+                                            const size_t len = host_meta[key].body_bytes;
+                                            for (size_t o = 0; o < len; o += 64) {
+                                                if ((o & 16383u) == 0 &&
+                                                    (work_gen.load(std::memory_order_acquire) != seen ||
+                                                     stop_flag.load(std::memory_order_relaxed) ||
+                                                     pf_abort.load(std::memory_order_acquire))) break;
 #if defined(__GNUC__) || defined(__clang__)
-                                            __builtin_prefetch(ptr + o, 0, 2);
+                                                __builtin_prefetch(ptr + o, 0, 2);
 #endif
+                                            }
                                         }
                                     }
+                                    pf_active.fetch_sub(1, std::memory_order_acq_rel);
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                         auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_t).count();

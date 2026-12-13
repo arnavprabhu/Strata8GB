@@ -173,9 +173,10 @@ option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
 function(strata_add_pack_test name needs)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${needs}")
     add_test(NAME ${name} COMMAND ${ARGN} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
   else()
     add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -E echo "SKIPPED: ${name} needs ${needs} (a Q2_0 expert pack, a model file), which is not in this tree")
-    set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: ")
+    set_tests_properties(${name} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED: " SKIP_RETURN_CODE 77)
   endif()
 endfunction()
 option(STRATA_BUILD_CONVERSATION_TESTS "Build standalone conversation cache tests" OFF)
@@ -241,6 +242,15 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     target_link_libraries(batch_ram_and_raii_kv_test PRIVATE Threads::Threads)
     add_test(NAME batch_ram_and_raii_kv_test COMMAND batch_ram_and_raii_kv_test)
     set_tests_properties(batch_ram_and_raii_kv_test PROPERTIES TIMEOUT 60)
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/qi21_dit_alloc_test.cpp")
+    add_executable(qi21_dit_alloc_test
+      tests/cuda/qi21_dit_alloc_test.cpp
+      src/image/dit/qi21_rope.cpp
+      src/image/te/te_dequant_host.cpp)
+    target_include_directories(qi21_dit_alloc_test PRIVATE tests/core/mock_cuda tests/core src/image/dit include)
+    add_test(NAME qi21_dit_alloc_test COMMAND qi21_dit_alloc_test)
+    set_tests_properties(qi21_dit_alloc_test PROPERTIES TIMEOUT 60)
   endif()
   # The production session code (layer.cpp, session.cpp) against a pinned-memory ceiling, CUDA mocked: a --batch slot
   # never spends the pinned headroom, a session copy's release never frees the original's layer state.  The kernel

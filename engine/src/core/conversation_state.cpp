@@ -407,6 +407,18 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
+    struct AsyncGuard {
+        ConversationCheckpoint& c;
+        bool& staged;
+        bool active;
+        ~AsyncGuard() {
+            if (active && staged) {
+                conversation_checkpoint_join(c.gdn.data());
+                staged = false;
+                c.dev_tag = 0;
+            }
+        }
+    } async_guard{c, staged, staged};
     if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
@@ -426,6 +438,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
     }();
     if (atr) std::fprintf(stderr, "strata parktrace: save small copies %.2f ms\n",
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count());
+    if (ok) async_guard.active = false;
     return ok;
 }
 }  // namespace

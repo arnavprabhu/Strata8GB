@@ -17,6 +17,7 @@
 // finite, non-zero scales, and the blob at a DIFFERENT layer must be different data - which is what a wrong
 // stride would break.
 #include "strata/kernels/cpu/expert.hpp"
+#include "synthetic_q2_blob.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -80,15 +81,17 @@ float f16_at(const std::vector<uint8_t>& b, size_t off) {
 
 int main(int argc, char** argv) {
     bool selftest = false;
+    bool synthetic = false;
     const char* path = "pack/full/experts.bin";
     long long layer = 0, expert = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") selftest = true;
+        else if (a == "--synthetic") synthetic = true;
         else if (a == "--file" && i + 1 < argc) path = argv[++i];
         else if (a == "--layer" && i + 1 < argc) layer = std::atoll(argv[++i]);
         else if (a == "--expert" && i + 1 < argc) expert = std::atoll(argv[++i]);
-        else { std::fprintf(stderr, "usage: expert_parity [--selftest] [--file P] [--layer N] [--expert N]\n");
+        else { std::fprintf(stderr, "usage: expert_parity [--selftest] [--synthetic] [--file P] [--layer N] [--expert N]\n");
                return 2; }
     }
 
@@ -102,15 +105,25 @@ int main(int argc, char** argv) {
         std::printf("      the VNNI path cannot run here; only the scalar oracle can be exercised.\n");
         std::printf("      P2.S3's kernel check is SKIPPED, not passed.\n");
         std::printf("\nexpert_parity: 0 failures, 1 SKIPPED\n");
-        return 0;
+        return 77;
     }
 
-    // ---- a real blob out of the pack: layer stride is 512 experts
+    // ---- a real blob out of the pack (layer stride is 512 experts) or two deterministic synthetic blobs
     const long long idx = layer * 512 + expert;
     std::vector<uint8_t> blob;
-    if (!read_blob(path, idx, blob)) {
-        std::fprintf(stderr, "cannot read expert %lld (layer %lld) from %s\n", expert, layer, path);
-        return 2;
+    std::vector<uint8_t> other;
+    bool has_other = false;
+    if (synthetic) {
+        const uint32_t seed = 0x51A7A001u + static_cast<uint32_t>(idx);
+        blob = cpu::test_util::make_synthetic_q2_blob(seed);
+        other = cpu::test_util::make_synthetic_q2_blob(seed + 1u);
+        has_other = true;
+    } else {
+        if (!read_blob(path, idx, blob)) {
+            std::fprintf(stderr, "cannot read expert %lld (layer %lld) from %s\n", expert, layer, path);
+            return 2;
+        }
+        has_other = read_blob(path, idx + 1, other);
     }
 
     // ---- structural sanity, because the agreement checks below are self-consistent and would pass on the
@@ -130,17 +143,14 @@ int main(int argc, char** argv) {
                     ok ? "yes" : "*** NO ***", nonzero, cpu::SC_GU, (double) smin, (double) smax);
         if (!ok) ++bad;
     }
-    {
-        std::vector<uint8_t> other;
-        if (read_blob(path, (layer * 512 + expert) + 1, other)) {
-            long long diff = 0;
-            for (size_t i = 0; i < blob.size(); ++i) if (blob[i] != other[i]) ++diff;
-            const double frac = (double) diff / (double) blob.size();
-            const bool ok = frac > 0.1;
-            std::printf("  %-44s %s (%.1f%% of bytes differ)\n", "the next expert is different data",
-                        ok ? "yes" : "*** NO ***", frac * 100);
-            if (!ok) ++bad;
-        }
+    if (has_other) {
+        long long diff = 0;
+        for (size_t i = 0; i < blob.size(); ++i) if (blob[i] != other[i]) ++diff;
+        const double frac = (double) diff / (double) blob.size();
+        const bool ok = frac > 0.1;
+        std::printf("  %-44s %s (%.1f%% of bytes differ)\n", "the next expert is different data",
+                    ok ? "yes" : "*** NO ***", frac * 100);
+        if (!ok) ++bad;
     }
 
     // ---- a realistic activation
@@ -177,7 +187,10 @@ int main(int argc, char** argv) {
     std::printf("  %-44s rel %.3e   (the cost of the contract, REPORTED)\n",
                 "VNNI vs scalar (FP32 acts)", rel_contract);
 
-    std::printf("\nexpert_parity: %d failures (layer %lld expert %lld of %s)\n", bad, layer, expert, path);
+    if (synthetic)
+        std::printf("\nexpert_parity: %d failures (synthetic layer %lld expert %lld)\n", bad, layer, expert);
+    else
+        std::printf("\nexpert_parity: %d failures (layer %lld expert %lld of %s)\n", bad, layer, expert, path);
     if (bad) return 1;
     if (selftest) std::printf("expert_parity OK\n");
     return 0;

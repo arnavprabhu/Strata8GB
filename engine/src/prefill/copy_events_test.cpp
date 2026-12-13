@@ -1,8 +1,11 @@
 // Host test for include/strata/prefill/copy_events.hpp (#4005): the copied-event rules of the streamed prompt walk.
 #include "strata/prefill/copy_events.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 using namespace strata::prefill;
@@ -146,6 +149,110 @@ int main() {
         bool caught = false;
         for (int ring : {17, 18, 20, 24, 32}) for (unsigned seed = 1; seed <= 600 && !caught; ++seed) caught = !simulate(ring, 16, true, seed);
         check(caught, "the model finds the stale-event race in the rule 'idx >= ring'");
+    }
+
+    // IssuerJoin unwind lifetime: issuer and IssuerJoin must be declared after rec_of, a_rec, iss_waits, and
+    // iss_dedup so reverse destruction joins the thread before any captured local is destroyed on early return or
+    // exception unwind.
+    {
+        bool join_before_locals = true;
+        bool wrote_locals = false;
+        auto run_unwind = [&](int ring, int every, size_t total, bool wait_full, bool throw_exit) {
+            std::atomic<bool> thread_exited{false};
+            std::atomic<size_t> a_issued{0}, a_consumed{0};
+            std::atomic<bool> a_stop{false};
+            const bool sparse_copied = every > 1;
+            std::vector<std::atomic<int64_t>> rec_of(sparse_copied ? (size_t) ring : 0);
+            for (auto& r : rec_of) r.store(-1, std::memory_order_relaxed);
+            std::atomic<size_t> a_rec{0};
+            int64_t iss_waits = 0, iss_dedup = 0;
+
+            // Destroyed right after issuer_join; if issuer were still running, thread_exited could be false.
+            struct OrderGuard {
+                const std::atomic<bool>* exited;
+                bool* ok;
+                const std::atomic<size_t>* rec;
+                const int64_t* waits;
+                const int64_t* dedup;
+                bool* wrote;
+                ~OrderGuard() {
+                    if (!exited->load(std::memory_order_acquire)) *ok = false;
+                    if (rec->load(std::memory_order_acquire) > 0 && (*waits > 0 || *dedup > 0)) *wrote = true;
+                }
+            } order_guard{&thread_exited, &join_before_locals, &a_rec, &iss_waits, &iss_dedup, &wrote_locals};
+
+            std::thread issuer;
+            struct IssuerJoin {
+                std::atomic<bool>* stop;
+                std::thread* t;
+                ~IssuerJoin() { if (t->joinable()) { stop->store(true); t->join(); } }
+            } issuer_join{&a_stop, &issuer};
+
+            issuer = std::thread([&] {
+                struct ExitMark {
+                    std::atomic<bool>* flag;
+                    ~ExitMark() { flag->store(true, std::memory_order_release); }
+                } exit_mark{&thread_exited};
+
+                int64_t last_rec = -1;
+                int prev_rel = -1;
+                auto record = [&](size_t i) {
+                    rec_of[i % (size_t) ring].store((int64_t) i, std::memory_order_release);
+                    a_rec.store(i + 1, std::memory_order_release);
+                    last_rec = (int64_t) i;
+                };
+                auto cover = [&](size_t idx) { if (sparse_copied && idx > 0 && last_rec < (int64_t) idx - 1) record(idx - 1); };
+
+                for (size_t idx = 0; idx < total; ++idx) {
+                    if (a_stop.load(std::memory_order_acquire)) return;
+                    while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) ring) {
+                        if (a_stop.load(std::memory_order_acquire)) return;
+                        cover(idx);
+                        std::this_thread::yield();
+                    }
+                    if (idx >= (size_t) ring) {
+                        const int rel = (int) ((idx / 4) % (size_t) ring);
+                        if (copy_wait_dedupe_ok(idx, ring, 16, rel, prev_rel)) ++iss_dedup;
+                        else ++iss_waits;
+                        prev_rel = rel;
+                    } else {
+                        prev_rel = -1;
+                    }
+                    if (sparse_copied && copy_event_due(idx, total, every)) record(idx);
+                    a_issued.store(idx + 1, std::memory_order_release);
+                }
+            });
+
+            // Advance consumer across at least one ring wrap so issuer writes rec_of, a_rec, iss_waits, and iss_dedup.
+            const size_t target_consume = (size_t) ring + 8;
+            while (a_issued.load(std::memory_order_acquire) < target_consume) {
+                const size_t cur = a_issued.load(std::memory_order_acquire);
+                if (cur > a_consumed.load(std::memory_order_relaxed))
+                    a_consumed.store(cur, std::memory_order_release);
+                std::this_thread::yield();
+            }
+            if (wait_full) {
+                const size_t full_at = a_consumed.load(std::memory_order_relaxed) + (size_t) ring;
+                while (a_issued.load(std::memory_order_acquire) < full_at) std::this_thread::yield();
+            }
+            if (throw_exit) throw std::runtime_error("simulated prefill failure");
+            return;   // early error return without manual issuer.join()
+        };
+
+        int caught_exc = 0;
+        for (int iter = 0; iter < 32; ++iter) {
+            const int ring = (iter % 2 == 0) ? 24 : 32;
+            const int every = (iter % 3 == 0) ? 2 : 4;
+            const bool wait_full = (iter % 2 == 0);
+            run_unwind(ring, every, 4096, wait_full, false);
+            try {
+                run_unwind(ring, every, 4096, !wait_full, true);
+            } catch (const std::runtime_error&) {
+                ++caught_exc;
+            }
+        }
+        check(join_before_locals && caught_exc == 32 && wrote_locals,
+              "IssuerJoin joins issuer thread before rec_of/a_rec/iss_waits/iss_dedup unwind on early return and exception");
     }
 
     if (g_fail == 0) std::printf("copy_events_test: all checks passed\n");
