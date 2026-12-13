@@ -164,8 +164,15 @@ class CheckWorkflow(unittest.TestCase):
         for tool in ("cmake", "ninja"):
             self.assertRegex((REPO / "terminal" / "requirements-build.txt").read_text(encoding="utf-8"), rf"(?m)^{tool}==")
         self.assertRegex((REPO / "terminal" / "requirements-dev.txt").read_text(encoding="utf-8"), r"(?m)^pytest==")
-        # the docs step is standard library only; every other step needs the packages
-        self.assertEqual(pip.get("if"), "${{ matrix.only != 'docs' }}")
+        # the docs and upstream-diff steps are standard library only; every other step needs the packages
+        self.assertEqual(pip.get("if"), "${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' }}")
+
+    def test_upstream_diff_step_gets_full_git_history(self):
+        self.assertTrue(any(e["only"] == "upstream-diff" for e in self.matrix), "upstream-diff missing from check.yml matrix")
+        checkout = next(s for s in steps(self.job) if str(s.get("uses", "")).startswith("actions/checkout@"))
+        fetch_depth = str((checkout.get("with") or {}).get("fetch-depth", ""))
+        self.assertIn("upstream-diff", fetch_depth)
+        self.assertIn("0", fetch_depth)
 
     def test_node_is_set_up_for_every_entry_that_needs_it(self):
         node = next(s for s in steps(self.job) if str(s.get("uses", "")).startswith("actions/setup-node@"))

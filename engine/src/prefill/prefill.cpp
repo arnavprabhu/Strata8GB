@@ -45,7 +45,7 @@
 #include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/mtp.hpp"
-#include "strata/core/pin_budget.hpp"
+#include "strata/fork/prefill_share_adapter.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
@@ -2818,122 +2818,24 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // this class): the activations, the rows and their scales at the sizes the first CPU-sharing layer asks for, for the largest chunk
     // that shares (below cpu_share_max(), the floor of the full stream on an integrated GPU).  The prompt path keeps a buffer that is
     // large enough and regrows one that is not, as before; a failure here leaves it to the prompt path.
-    auto cpu_share_off = [&](const char* what) {
-        m.cpu_dead = true;
-        if (m.cpu_x != nullptr) { strata::core::host_free_tracked(m.cpu_x); m.cpu_x = nullptr; m.cpu_x_n = 0; }
-        if (m.cpu_rows != nullptr) { strata::core::host_free_tracked(m.cpu_rows); m.cpu_rows = nullptr; m.cpu_rows_n = 0; }
-        if (m.cpu_ones != nullptr) { strata::core::host_free_tracked(m.cpu_ones); m.cpu_ones = nullptr; m.cpu_ones_n = 0; }
-        std::fprintf(stderr, "prefill: the CPU share is off for this run: the host could not give %s "
-                             "(pinned memory budget or RAM is short); the GPU streams every expert\n", what);
-    };
     if (strata::core::rdna23_active() && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
         const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
         const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, nt_cap * g.n_expert, share_rows_max()});
-        const char* failed_what = nullptr;
-        auto pin = [&](float*& p, size_t& n, size_t want, const char* what) -> bool {
-            if (p != nullptr && n >= want) return true;
-            if (p != nullptr) { strata::core::host_free_tracked(p); p = nullptr; n = 0; }
-            if (strata::core::host_alloc_optional((void**) &p, want * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
-                n = want;
-                return true;
-            }
-            p = nullptr;
-            n = 0;
-            failed_what = what;
-            return false;
-        };
-        const bool ok_x = pin(m.cpu_x, m.cpu_x_n, ts * N, "the activation buffer");
-        const bool ok_rows = ok_x && pin(m.cpu_rows, m.cpu_rows_n, rows * N, "the rows buffer");
-        const bool ones_new = m.cpu_ones == nullptr || m.cpu_ones_n < rows;
-        const bool ok_ones = ok_rows && pin(m.cpu_ones, m.cpu_ones_n, rows, "the row scales buffer");
-        if (ok_ones) {
-            if (ones_new && m.cpu_ones != nullptr) std::fill(m.cpu_ones, m.cpu_ones + rows, 1.0f);
-            if (!m.cpu_x_stream) {
-                if (cudaStreamCreateWithFlags(&m.cpu_x_stream, cudaStreamNonBlocking) != cudaSuccess ||
-                    cudaEventCreateWithFlags(&m.cpu_x_ready, cudaEventDisableTiming) != cudaSuccess ||
-                    cudaEventCreateWithFlags(&m.cpu_x_done, cudaEventDisableTiming) != cudaSuccess) {
-                    if (m.cpu_x_stream) { (void) cudaStreamDestroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
-                    if (m.cpu_x_ready) { (void) cudaEventDestroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
-                    if (m.cpu_x_done) { (void) cudaEventDestroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
-                    (void) cudaGetLastError();
-                }
-            }
-        } else {
-            cpu_share_off(failed_what);
-        }
+        strata::fork::prepin_cpu_share_buffers(m, ts * N, rows * N, rows, /*allow_grow=*/true, /*init_stream=*/true);
     } else if (strata::core::kfd_quiet::load_moves().cpu_share_buffers && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
         const size_t rows = (size_t) std::min<int64_t>((int64_t) ts * K, (int64_t) strata::kernels::cpu::MAXT * g.n_expert);
-        const char* failed_what = nullptr;
-        auto pin = [&](float*& p, size_t& n, size_t want, const char* what) -> bool {
-            if (p != nullptr) return true;
-            if (strata::core::host_alloc_optional((void**) &p, want * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
-                n = want;
-                return true;
-            }
-            p = nullptr;
-            n = 0;
-            failed_what = what;
-            return false;
-        };
-        const bool ok_x = pin(m.cpu_x, m.cpu_x_n, ts * N, "the activation buffer");
-        const bool ok_rows = ok_x && pin(m.cpu_rows, m.cpu_rows_n, rows * N, "the rows buffer");
-        const bool ones_new = m.cpu_ones == nullptr;
-        const bool ok_ones = ok_rows && pin(m.cpu_ones, m.cpu_ones_n, rows, "the row scales buffer");
-        if (ok_ones) {
-            if (ones_new && m.cpu_ones != nullptr) std::fill(m.cpu_ones, m.cpu_ones + rows, 1.0f);
-        } else {
-            cpu_share_off(failed_what);
-        }
+        strata::fork::prepin_cpu_share_buffers(m, ts * N, rows * N, rows, /*allow_grow=*/false, /*init_stream=*/false);
     }
 #elif !defined(STRATA_GPU_METAL)
     // Pre-pin the CPU prompt share buffers + async D2H stream at init time on CUDA so Layer 0 never pays a 30-40 ms
     // cudaHostAlloc stall inside kPfHostGroup and wide cpu_share_nt never reallocates mid-prompt.
     if (T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
-        auto cpu_share_off = [&](const char* what) {
-            m.cpu_dead = true;
-            if (m.cpu_x != nullptr) { strata::core::host_free_tracked(m.cpu_x); m.cpu_x = nullptr; m.cpu_x_n = 0; }
-            if (m.cpu_rows != nullptr) { strata::core::host_free_tracked(m.cpu_rows); m.cpu_rows = nullptr; m.cpu_rows_n = 0; }
-            if (m.cpu_ones != nullptr) { strata::core::host_free_tracked(m.cpu_ones); m.cpu_ones = nullptr; m.cpu_ones_n = 0; }
-            std::fprintf(stderr, "prefill: the CPU share is off for this run: the host could not give %s "
-                                 "(pinned memory budget or RAM is short); the GPU streams every expert\n", what);
-        };
         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
         const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
         const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, nt_cap * g.n_expert, share_rows_max()});
-        const char* failed_what = nullptr;
-        auto pin = [&](float*& p, size_t& n, size_t want, const char* what) -> bool {
-            if (p != nullptr && n >= want) return true;
-            if (p != nullptr) { strata::core::host_free_tracked(p); p = nullptr; n = 0; }
-            if (strata::core::host_alloc_optional((void**) &p, want * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
-                n = want;
-                return true;
-            }
-            p = nullptr;
-            n = 0;
-            failed_what = what;
-            return false;
-        };
-        const bool ok_x = pin(m.cpu_x, m.cpu_x_n, ts * N, "the activation buffer");
-        const bool ok_rows = ok_x && pin(m.cpu_rows, m.cpu_rows_n, rows * N, "the rows buffer");
-        const bool ones_new = m.cpu_ones == nullptr || m.cpu_ones_n < rows;
-        const bool ok_ones = ok_rows && pin(m.cpu_ones, m.cpu_ones_n, rows, "the row scales buffer");
-        if (ok_ones) {
-            if (ones_new && m.cpu_ones != nullptr) std::fill(m.cpu_ones, m.cpu_ones + rows, 1.0f);
-            if (!m.cpu_x_stream) {
-                if (cudaStreamCreateWithFlags(&m.cpu_x_stream, cudaStreamNonBlocking) != cudaSuccess ||
-                    cudaEventCreateWithFlags(&m.cpu_x_ready, cudaEventDisableTiming) != cudaSuccess ||
-                    cudaEventCreateWithFlags(&m.cpu_x_done, cudaEventDisableTiming) != cudaSuccess) {
-                    if (m.cpu_x_stream) { (void) cudaStreamDestroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
-                    if (m.cpu_x_ready) { (void) cudaEventDestroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
-                    if (m.cpu_x_done) { (void) cudaEventDestroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
-                    (void) cudaGetLastError();
-                }
-            }
-        } else {
-            cpu_share_off(failed_what);
-        }
+        strata::fork::prepin_cpu_share_buffers(m, ts * N, rows * N, rows, /*allow_grow=*/true, /*init_stream=*/true);
     }
 #endif
     pf_mark("init: host buffers, PLE rows, identity table", tr_last);
@@ -6476,22 +6378,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // here: this layer's is not started yet and the previous layer's was joined (cpu_fut.get()).
                         // If a wait fails they stay held, as before, and Prefill::release frees them.
                         auto cpu_share_off = [&](const char* what) {
-                            m.cpu_dead = true;
-                            cpu_maybe = false;
-                            const bool freed = strata::prefill::share_rules::release_share_pinned(
-                                m.cpu_x, m.cpu_x_n, m.cpu_rows, m.cpu_rows_n, m.cpu_ones, m.cpu_ones_n,
-                                [&]() -> bool {
-                                    bool ok = true;
-                                    if (m.cpu_x_stream != nullptr && cudaStreamSynchronize(m.cpu_x_stream) != cudaSuccess) ok = false;
-                                    if (m.cs != nullptr && cudaStreamSynchronize(m.cs) != cudaSuccess) ok = false;
-                                    if (!ok) (void) cudaGetLastError();
-                                    return ok;
-                                },
-                                [](float* p) { strata::core::host_free_tracked(p); });
-                            std::fprintf(stderr, "prefill: the CPU share is off for this run: the host could not give %s "
-                                                 "(pinned memory budget or RAM is short); the GPU streams every expert%s\n", what,
-                                         freed ? "" : " (its other pinned buffers are kept until the prompt path is released: "
-                                                      "a copy could not be confirmed done)");
+                            strata::fork::disable_cpu_share_runtime(m, cpu_maybe, what);
                         };
                         // auto shares only while the layers that share cost less per non-resident expert than their
                         // neighbours that do not.  #1282 (RX 7900 GRE + 5700X3D): every share lost, auto's 0.47 by
@@ -6516,15 +6403,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const size_t want = (size_t) T * N;
                             if (m.cpu_x_n < want) {
                                 cpu_cold = true;
-                                if (m.cpu_x) strata::core::host_free_tracked(m.cpu_x);
-                                m.cpu_x = nullptr;
-                                m.cpu_x_n = 0;
-                                if (strata::core::host_alloc_optional((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-                                    m.cpu_x = nullptr;
-                                    cpu_share_off("the activation buffer");
-                                } else {
-                                    m.cpu_x_n = want;
-                                }
+                                strata::fork::ensure_cpu_share_buf(m, cpu_maybe, m.cpu_x, m.cpu_x_n, want, "the activation buffer");
                             }
                             if (cpu_maybe) {
                                 if (m.cpu_x_stream != nullptr && m.cpu_x_ready != nullptr && m.cpu_x_done != nullptr) {
@@ -6548,30 +6427,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (cpu_maybe) {   // the rows and ones buffers, once, at their largest for this chunk
                             const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
                             const size_t cap_rows = (size_t) std::min<int64_t>({T * K, nt_cap * m.g->n_expert, share_rows_max()});
-                            const size_t cap = cap_rows * N;
-                            if (m.cpu_rows_n < cap) {
-                                if (m.cpu_rows) strata::core::host_free_tracked(m.cpu_rows);
-                                m.cpu_rows = nullptr;
-                                m.cpu_rows_n = 0;
-                                if (strata::core::host_alloc_optional((void**) &m.cpu_rows, cap * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-                                    m.cpu_rows = nullptr;
-                                    cpu_share_off("the rows buffer");
-                                } else {
-                                    m.cpu_rows_n = cap;
-                                }
-                            }
-                            if (cpu_maybe && m.cpu_ones_n < cap_rows) {
-                                if (m.cpu_ones) strata::core::host_free_tracked(m.cpu_ones);
-                                m.cpu_ones = nullptr;
-                                m.cpu_ones_n = 0;
-                                if (strata::core::host_alloc_optional((void**) &m.cpu_ones, cap_rows * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-                                    m.cpu_ones = nullptr;
-                                    cpu_share_off("the row scales buffer");
-                                } else {
-                                    std::fill(m.cpu_ones, m.cpu_ones + cap_rows, 1.0f);
-                                    m.cpu_ones_n = cap_rows;
-                                }
-                            }
+                            strata::fork::ensure_cpu_share_buf(m, cpu_maybe, m.cpu_rows, m.cpu_rows_n, cap_rows * N, "the rows buffer");
+                            if (cpu_maybe) strata::fork::ensure_cpu_share_buf(m, cpu_maybe, m.cpu_ones, m.cpu_ones_n, cap_rows, "the row scales buffer", /*fill_ones=*/true);
                         }
                         if (m.cpu_pend) {   // the measured share: the last CPU-sharing layer's GPU time is final now
                             m.cpu_pend = false;

@@ -30,6 +30,7 @@ jobs:
       matrix:
         include:
           - { name: docs, only: docs }
+          - { name: upstream-diff budget, only: upstream-diff }
           - { name: cpu CMake preset, only: cmake-cpu }
           - { name: Python tests/, only: py-tests }
           - { name: Python terminal/serve/, only: py-serve }
@@ -41,10 +42,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.only == 'upstream-diff' && 0 || 1 }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: ${{ matrix.only != 'docs' && 'pip' || '' }}
+          cache: ${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' && 'pip' || '' }}
           cache-dependency-path: terminal/requirements*.txt
       - uses: actions/setup-node@v4
         if: ${{ startsWith(matrix.only, 'host') }}
@@ -53,7 +55,7 @@ jobs:
           cache: npm
           cache-dependency-path: app/host/package-lock.json
       - name: Python packages
-        if: ${{ matrix.only != 'docs' }}
+        if: ${{ matrix.only != 'docs' && matrix.only != 'upstream-diff' }}
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
         run: python tools/check --strict --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"

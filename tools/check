@@ -21,6 +21,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   snapshot        pytest terminal/tests/snapshot (the config snapshot of the four entry points; needs Node 24)
   app-gate        tools/release/app_mode_install_gate.py: the desktop app's install mode (setup.CONTROL) for every family, source and machine profile with the app's own settings; no download
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
+  upstream-diff   ratcheting upstream-diff budget gate for engine/ (tools/check_upstream_diff.py vs tools/upstream_diff_baseline.json)
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
 A step that cannot run because a tool is missing (Node, cmake, a compiler, pytest, torch) is "not run" and says which tool;
@@ -58,7 +59,7 @@ NODE_MIN = (24, 12)
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
 TIMEOUTS = {"cmake-cpu": 1800, "cmake-cuda": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
             "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900, "host-typecheck": 600, "host-test": 1800,
-            "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
+            "host-build": 600, "snapshot": 900, "docs": 300, "upstream-diff": 120, "app-gate": 900}
 # opt-in steps run only when --only names them: a plain `python tools/check` (and its --strict) never needs a GPU toolkit
 # or a sanitizer build.  The sanitizer steps run in the fork's hosted CI (.github/workflows/ci.yml); the GPU steps need a
 # toolkit (and for --device-tests a device) that a GitHub-hosted runner does not have, so they run on a developer's machine.
@@ -596,6 +597,28 @@ def step_app_gate(ctx):
     return finish(r, rc, rc is None, log)
 
 
+def step_upstream_diff(ctx):
+    """Ratcheting upstream-diff budget gate for engine/ (tools/check_upstream_diff.py); stdlib + git only."""
+    r = Result("upstream-diff")
+    script = os.path.join(ROOT, "tools", "check_upstream_diff.py")
+    if not os.path.exists(script):
+        r.reason = "tools/check_upstream_diff.py is not in this checkout"
+        return r
+    if not shutil.which("git"):
+        r.reason = "git is not installed"
+        return r
+    log = ctx.scratch.path("upstream-diff.log")
+    r.log = log
+    rc, secs = run_cmd([sys.executable, script, "--json", ctx.scratch.path("upstream-diff.json")],
+                       ROOT, ctx.scratch.env(), ctx.timeout("upstream-diff"), log)
+    r.seconds = secs
+    if rc == 0:
+        r.passed = 1
+    elif rc is not None:
+        r.failed = 1
+    return finish(r, rc, rc is None, log)
+
+
 STEP_FUNCS = {
     "app-gate": step_app_gate,
     "cmake-cpu": step_cmake("cmake-cpu", "cpu-check-native", ctest_timeout=120),
@@ -615,6 +638,7 @@ STEP_FUNCS = {
     "host-build": step_npm("host-build", "build"),
     "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL),
     "docs": step_docs,
+    "upstream-diff": step_upstream_diff,
 }
 
 
