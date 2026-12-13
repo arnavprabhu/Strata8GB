@@ -110,6 +110,16 @@ void verify_x4_type(Type wt, Type at, int n) {
                     make_small_half(bp + 208);
                 } else if (wt == Type::MXFP4) {
                     bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
+                } else if (wt == Type::IQ1_M) {
+                    uint16_t h = 0;
+                    make_small_half(reinterpret_cast<uint8_t*>(&h));
+                    uint16_t sc[4];
+                    std::memcpy(sc, bp + 48, sizeof(sc));
+                    sc[0] = static_cast<uint16_t>((sc[0] & 0x0FFFu) | ((h & 0x000Fu) << 12));
+                    sc[1] = static_cast<uint16_t>((sc[1] & 0x0FFFu) | ((h & 0x00F0u) << 8));
+                    sc[2] = static_cast<uint16_t>((sc[2] & 0x0FFFu) | ((h & 0x0F00u) << 4));
+                    sc[3] = static_cast<uint16_t>((sc[3] & 0x0FFFu) | (h & 0xF000u));
+                    std::memcpy(bp + 48, sc, sizeof(sc));
                 }
             }
         }
@@ -166,6 +176,7 @@ int main() {
     verify_x4_type(Type::Q6_K,    Type::Q8_K, 2048);
     verify_x4_type(Type::IQ4_XS,  Type::Q8_K, 2048);
     verify_x4_type(Type::IQ3_XXS, Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ1_M,   Type::Q8_K, 2048);
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }
