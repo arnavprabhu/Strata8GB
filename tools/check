@@ -5,6 +5,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
 
   cmake-cpu       CMake preset `cpu-check-native` (engine/CMakePresets.json): configure, build, CTest (with vendored native expert oracle). No GPU, no model, no network.
   cmake-cuda      (opt-in, --only) CMake preset `cuda-test` (needs `nvcc`): configure, build every CUDA test, run the `host-guard` tests.
+  cmake-q4lite-sm89 (opt-in, --only) CMake preset `q4lite-sm89-check` (needs `nvcc`, no GPU): configure, build `strata` and `q4_8gb_budget_parity_test`, run `cuda_spill_guard`, `check_cuda_spills_unit`, and `q4_8gb_budget_parity_test`.
   cmake-hip       (opt-in, --only) CMake preset `hip-test` (needs `hipcc`): configure, build every HIP test, run the `host-guard` tests.
                   With --device-tests both run every test instead, after the GPU runtime itself (the build's
                   `strata-device --list-devices`, which honors CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES)
@@ -56,15 +57,16 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "cmake-cuda": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-cuda": 3600, "cmake-q4lite-sm89": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
             "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900, "host-typecheck": 600, "host-test": 1800,
             "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
 # opt-in steps run only when --only names them: a plain `python tools/check` (and its --strict) never needs a GPU toolkit
 # or a sanitizer build.  The sanitizer steps run in the fork's hosted CI (.github/workflows/ci.yml); the GPU steps need a
 # toolkit (and for --device-tests a device) that a GitHub-hosted runner does not have, so they run on a developer's machine.
 GPU_STEPS = {"cmake-cuda", "cmake-hip"}
+GPU_HOST_STEPS = {"cmake-q4lite-sm89"}
 SANITIZER_STEPS = {"cmake-tsan", "cmake-asan-ubsan"}
-OPT_IN_STEPS = GPU_STEPS | SANITIZER_STEPS
+OPT_IN_STEPS = GPU_STEPS | GPU_HOST_STEPS | SANITIZER_STEPS
 STEPS = list(TIMEOUTS)
 DEFAULT_STEPS = [s for s in STEPS if s not in OPT_IN_STEPS]
 
@@ -336,10 +338,11 @@ def probe_gpu_devices(ctx, name, build, env, timeout, cmake, log):
 
 
 def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, extra_env=None, unix_only=False,
-               toolkit=None, host_label=None):
+               toolkit=None, host_label=None, targets=None, ctest_regex=None):
     """A CMake preset's configure, build and CTest.  For a GPU preset, toolkit=(program, label) must be on PATH and
     host_label names the CTest label that runs without a device: only those tests run unless --device-tests asks for all
-    of them, and then only when the GPU runtime itself reports a usable device (probe_gpu_devices)."""
+    of them, and then only when the GPU runtime itself reports a usable device (probe_gpu_devices).  targets limits
+    `cmake --build` to specific targets; ctest_regex filters CTest with `-R`."""
     def run(ctx):
         r = Result(name)
         if unix_only and WIN:
@@ -379,8 +382,11 @@ def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, e
                 return r
         t = ctx.timeout(name)
         t0 = time.time()
+        build_cmd = [cmake, "--build", build, "--parallel", str(ctx.jobs)]
+        if targets:
+            build_cmd += ["--target", *targets]
         for label, cmd in (("configure", [cmake, "--preset", preset, "-B", build]),
-                           ("build", [cmake, "--build", build, "--parallel", str(ctx.jobs)])):
+                           ("build", build_cmd)):
             rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
             if rc is None or rc != 0:
                 r.seconds = time.time() - t0
@@ -401,6 +407,8 @@ def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, e
             else:
                 ctest_filter = ["-L", host_label]
                 mode = "%s tests only (device tests need --device-tests)" % host_label.strip("^$")
+        if ctest_regex:
+            ctest_filter += ["-R", ctest_regex]
         rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
                          "--timeout", str(ctest_timeout), "--no-tests=error", "--output-junit", junit] + ctest_filter,
                         ROOT, env, max(30, t - (time.time() - t0)), log)
@@ -600,6 +608,9 @@ STEP_FUNCS = {
     "app-gate": step_app_gate,
     "cmake-cpu": step_cmake("cmake-cpu", "cpu-check-native", ctest_timeout=120),
     "cmake-cuda": step_cmake("cmake-cuda", "cuda-test", ctest_timeout=300, toolkit=("nvcc", "CUDA"), host_label="^host-guard$"),
+    "cmake-q4lite-sm89": step_cmake("cmake-q4lite-sm89", "q4lite-sm89-check", ctest_timeout=600, toolkit=("nvcc", "CUDA"),
+                                    targets=("strata", "q4_8gb_budget_parity_test"),
+                                    ctest_regex="^(cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test)$"),
     "cmake-hip": step_cmake("cmake-hip", "hip-test", ctest_timeout=300, toolkit=("hipcc", "ROCm HIP"), host_label="^host-guard$"),
     "cmake-tsan": step_cmake("cmake-tsan", "cpu-tsan", ctest_timeout=300,
                              extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True),
@@ -686,7 +697,7 @@ def main(argv=None):
                 r = Result(s)
                 r.status, r.reason = "failed", "tools/check itself failed: %r" % (e,)
                 r.failures.append(r.reason)
-            print("    %s %s%s" % (s, r.status, " (%s)" % r.reason if s in GPU_STEPS and r.reason else ""), flush=True)
+            print("    %s %s%s" % (s, r.status, " (%s)" % r.reason if s in (GPU_STEPS | GPU_HOST_STEPS) and r.reason else ""), flush=True)
             results.append(r)
         print()
         print(table(results))

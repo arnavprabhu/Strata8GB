@@ -27,7 +27,16 @@ static void expect_eq(uint64_t mirror, uint64_t production, const char* what, in
     ++g_bad;
 }
 
-int main() {
+int main(int argc, char** argv) {
+    bool require_q4_lite = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--require-q4-lite") == 0) {
+            require_q4_lite = true;
+        } else {
+            std::printf("q4_8gb_budget_parity_test: unknown argument '%s'\n", argv[i]);
+            return 2;
+        }
+    }
     // The production plan reads A/B switches and a floor override from the environment; the mirror models the defaults.
     for (const char* e : {"STRATA_KV_RING_OFF", "STRATA_KV_MAIN_OFF", "STRATA_KV_RESIDENT_MIN"}) {
         if (std::getenv(e) != nullptr) {
@@ -52,6 +61,13 @@ int main() {
             std::printf("FAIL q4_lite_geometry() differs from the compiled q4_lite geometry\n");
             ++g_bad;
         }
+    } else if (require_q4_lite) {
+        std::printf("FAIL q4_8gb_budget_parity_test: --require-q4-lite requires compiled geometry 'q4_lite', got '%s'\n",
+                    kGeometryName);
+        return 1;
+    } else {
+        std::printf("note: compiled geometry is '%s' (not 'q4_lite'); skipping kCompiledGeometry == q4_lite_geometry() check\n",
+                    kGeometryName);
     }
     const QsaShapes s = qsa_shapes(g);
 

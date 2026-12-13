@@ -436,16 +436,49 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
     def test_sanitizer_and_gpu_steps_are_both_opt_in(self):
         self.assertEqual(self.check.SANITIZER_STEPS, {"cmake-tsan", "cmake-asan-ubsan"})
         self.assertEqual(self.check.GPU_STEPS, {"cmake-cuda", "cmake-hip"})
-        self.assertEqual(self.check.OPT_IN_STEPS, self.check.SANITIZER_STEPS | self.check.GPU_STEPS)
+        self.assertEqual(self.check.GPU_HOST_STEPS, {"cmake-q4lite-sm89"})
+        self.assertEqual(self.check.OPT_IN_STEPS, self.check.SANITIZER_STEPS | self.check.GPU_STEPS | self.check.GPU_HOST_STEPS)
         rc, called = self.run_main(["--strict"], {s: "not run" for s in self.check.OPT_IN_STEPS})
         self.assertEqual((rc, called), (0, self.check.DEFAULT_STEPS))
-        for only in ("cmake-tsan", "cmake-asan-ubsan", "cmake-tsan,cmake-cuda"):
+        for only in ("cmake-tsan", "cmake-asan-ubsan", "cmake-q4lite-sm89", "cmake-tsan,cmake-cuda"):
             rc, called = self.run_main(["--strict", "--only", only], {})
             self.assertEqual((rc, called), (0, only.split(",")), only)
             rc, _ = self.run_main(["--strict", "--only", only], {only.split(",")[0]: "not run"})
             self.assertEqual(rc, 2, only)
         with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
             self.check.main(["--device-tests", "--only", "cmake-tsan", "--scratch", os.path.join(self.tmp.name, "m")])
+        with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            self.check.main(["--device-tests", "--only", "cmake-q4lite-sm89", "--scratch", os.path.join(self.tmp.name, "m")])
+
+    def test_q4lite_sm89_step_list_toolkit_and_preset_commands(self):
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            rc = self.check.main(["--list"])
+        self.assertEqual(rc, 0)
+        self.assertRegex(out.getvalue(), r"cmake-q4lite-sm89\s+timeout \d+s \(opt-in: --only\)")
+
+        with mock.patch.object(self.check.shutil, "which", return_value=None):
+            res = self.check.STEP_FUNCS["cmake-q4lite-sm89"](self.ctx())
+        self.assertEqual(res.status, "not run")
+        self.assertIn("nvcc", res.reason)
+
+        seen, fake = self.fake_gpu_run(None)
+        with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
+             mock.patch.object(self.check, "run_cmd", side_effect=fake):
+            res = self.check.STEP_FUNCS["cmake-q4lite-sm89"](self.ctx())
+        self.assertEqual(res.status, "passed")
+        self.assertIn(["/usr/bin/cmake", "--preset", "q4lite-sm89-check"], [c[:3] for c in seen])
+        builds = [c for c in seen if "--build" in c]
+        self.assertEqual(len(builds), 1)
+        self.assertIn("--target", builds[0])
+        t_idx = builds[0].index("--target")
+        self.assertEqual(builds[0][t_idx + 1:], ["strata", "q4_8gb_budget_parity_test"])
+        ctests = [c for c in seen if "--output-junit" in c]
+        self.assertEqual(len(ctests), 1)
+        self.assertNotIn("-L", ctests[0])
+        self.assertIn("-R", ctests[0])
+        r_idx = ctests[0].index("-R")
+        self.assertEqual(ctests[0][r_idx + 1], "^(cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test)$")
+        self.assertFalse(self.probed(seen))
 
     def test_sanitizer_steps_keep_their_presets_and_options(self):
         seen, fake = self.fake_gpu_run(None)

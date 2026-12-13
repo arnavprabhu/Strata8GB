@@ -215,6 +215,9 @@ if(STRATA_ENABLE_CUDA)
     ${CMAKE_CURRENT_SOURCE_DIR}/hybrid_doorbell.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/ep_dual_gpu.cu
   )
+  if(COMMAND strata_register_cuda_spill_target)
+    strata_register_cuda_spill_target(strata_inkling_ep_cuda inkling)
+  endif()
   target_include_directories(strata_inkling_ep_cuda PUBLIC
     ${_ink_engine_root}/include
     ${CMAKE_CURRENT_SOURCE_DIR}
