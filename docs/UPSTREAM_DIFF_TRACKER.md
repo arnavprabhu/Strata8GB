@@ -6,14 +6,14 @@ This tracker audits every upstream-tracked file under `engine/` modified or dele
 
 | Metric (`engine/` vs `7f7dda380`) | Pre-Isolation | Post-Isolation | Delta |
 |---|---:|---:|---:|
-| Modified / deleted upstream-tracked files | 96 | 92 | -4 |
+| Modified / deleted upstream-tracked files | 97 | 93 | -4 |
 | Deleted upstream-tracked files | 4 | 0 | -4 |
-| Total diff lines (`+` + `-`) | 12861 (+8511/-4350) | 10305 (+7910/-2395) | -2556 |
-| Total `-U0` hunks | 1295 | 1241 | -54 |
+| Total diff lines (`+` + `-`) | 13357 (+8955/-4402) | 10801 (+8354/-2447) | -2556 |
+| Total `-U0` hunks | 1339 | 1286 | -53 |
 
-### Classification Breakdown (96 audited files)
+### Classification Breakdown (97 audited files)
 - `upstream-candidate`: **30** files
-- `fork-only`: **61** files
+- `fork-only`: **62** files
 - `removable-drift`: **5** files (4 deleted `hy4flash_gguf/cpu/pool*` files restored + CMake option gate)
 
 ## Standalone Upstream PR Branches (rooted at `7f7dda380`)
@@ -34,25 +34,25 @@ Two fork-neutral refactors have been packaged onto clean local branches rooted d
 Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been moved into inline/header-only modules under `engine/include/strata/fork/` (zero hot-loop overhead; new files are not penalized by the upstream-diff budget):
 
 - `engine/include/strata/fork/pool_8gb_adapter.hpp` -> isolates hybrid affinity & pool sizing glue from `engine/src/kernels/cpu/pool.cpp` (54 -> 40 hunks, +150 -> +73 lines).
-- `engine/include/strata/fork/prefill_share_adapter.hpp` -> isolates prefill CPU-share pre-pinning & runtime buffer adapters from `engine/src/prefill/prefill.cpp` (45 -> 24 hunks, +155 -> +47 lines).
+- `engine/include/strata/fork/prefill_share_adapter.hpp` -> isolates prefill CPU-share pre-pinning & runtime buffer adapters from `engine/src/prefill/prefill.cpp` (50 -> 29 hunks, +164 -> +56 lines).
 - `engine/include/strata/fork/generate_8gb_adapter.hpp` -> isolates batch slot RAM planning, unified startup adaptive cache policy, CPU-share host-memory gate, and DFlash2 PLE prefetch / draft-limit includes from `engine/src/program/generate.cpp` (90 -> 81 hunks, +354 -> +203 lines).
 - `engine/include/strata/fork/q36_k8v4_kernels.cuh` -> isolates ring-buffer modulo helpers and the 6 fork-only Q36 CUDA kernels (`k_attn_prep_k8v4`, `k_attn_part_k8v4`, `k_kv_h_f16`, `k_kv_k8v4_f16`, `k_attn_tile_softmax16`, `k_attn_tile_norm_gate`), included inside `q36_engine.cu`'s anonymous namespace so `{anonymous}::k_attn_prep_k8v4` retains its exact symbol and object file for `tools/cuda_spill_baseline.json`.
-- `engine/include/strata/fork/q36_kv_adapter.cuh` -> isolates Q36 guarded host alloc, GDN checkpoint planning, `--memory-limit-mib` setup, and exact spec-sampling repick closures from `engine/src/qwen35/q36_engine.cu` (161 -> 154 hunks, +1,172 -> +903 lines).
+- `engine/include/strata/fork/q36_kv_adapter.cuh` -> isolates Q36 guarded host alloc, GDN checkpoint planning, `--memory-limit-mib` setup, and exact spec-sampling repick closures from `engine/src/qwen35/q36_engine.cu` (164 -> 158 hunks, +1,188 -> +919 lines).
 
 ## Ratcheting CI Diff-Budget Gate
 
 - Checker: `tools/check_upstream_diff.py` (stdlib + git only; exit 0 pass, 1 budget exceeded, 2 config/git error)
-- Baseline: `tools/upstream_diff_baseline.json` (`max_deleted_files: 0`, `max_modified_files: 92`, `max_total_hunks: 1241`, `max_total_diff_lines: 10305`)
+- Baseline: `tools/upstream_diff_baseline.json` (`max_deleted_files: 0`, `max_modified_files: 93`, `max_total_hunks: 1286`, `max_total_diff_lines: 10801`)
 - Unit tests: `tools/test_check_upstream_diff.py`
 - Wired into `tools/check` (`--only upstream-diff`) and `.github/workflows/check.yml` (`upstream-diff budget` job with `fetch-depth: 0`), pinned by `terminal/tests/terminal/test_fork_ci_contract.py`.
 
-## Full File Audit (96 Upstream-Tracked Files)
+## Full File Audit (97 Upstream-Tracked Files)
 
 | File | Classification | Pre-Isolation (hunks / lines) | Post-Isolation (hunks / lines) | Target Disposition |
 |---|---|---:|---:|---|
 | `engine/CMakeLists.txt` | `upstream-candidate` | 23 / 119 (+109/-10) | 23 / 119 (+109/-10) | Packaged in `upstream/pr45-raii-gpu-handles` + `upstream/pr36-host-memory-raii-kv` |
-| `engine/CMakePresets.json` | `fork-only` | 8 / 133 (+129/-4) | 8 / 133 (+129/-4) | Fork test registration / preset wiring / sanitizer & CI target coverage |
-| `engine/cmake/backends/cpu.cmake` | `fork-only` | 8 / 55 (+51/-4) | 8 / 55 (+51/-4) | Fork-scoped engine extension |
+| `engine/CMakePresets.json` | `fork-only` | 9 / 136 (+131/-5) | 9 / 136 (+131/-5) | Fork test registration / preset wiring / sanitizer & CI target coverage |
+| `engine/cmake/backends/cpu.cmake` | `fork-only` | 9 / 63 (+59/-4) | 9 / 63 (+59/-4) | Fork-scoped engine extension |
 | `engine/cmake/backends/cuda.cmake` | `fork-only` | 38 / 99 (+66/-33) | 38 / 99 (+66/-33) | Fork-scoped engine extension |
 | `engine/cmake/backends/hip.cmake` | `fork-only` | 14 / 28 (+14/-14) | 14 / 28 (+14/-14) | Fork-scoped engine extension |
 | `engine/cmake/backends/quant.cmake` | `fork-only` | 2 / 7 (+6/-1) | 2 / 7 (+6/-1) | Fork-scoped engine extension |
@@ -78,7 +78,7 @@ Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been mov
 | `engine/include/strata/program/gpu_report.hpp` | `fork-only` | 14 / 79 (+57/-22) | 14 / 79 (+57/-22) | Fork 8GB/256K memory-budget, pin-reserve, or low-VRAM policy integration |
 | `engine/include/strata/quant/dot.hpp` | `fork-only` | 1 / 3 (+3/-0) | 1 / 3 (+3/-0) | Fork-scoped engine extension |
 | `engine/include/strata/quant/selfcheck.hpp` | `fork-only` | 2 / 3 (+3/-0) | 2 / 3 (+3/-0) | Fork-scoped engine extension |
-| `engine/include/strata/qwen35/sampling.hpp` | `fork-only` | 7 / 128 (+119/-9) | 7 / 128 (+119/-9) | Fork Qwen3.6 K8V4 / KV-resident / MTP sampling & memory-policy extension |
+| `engine/include/strata/qwen35/sampling.hpp` | `fork-only` | 7 / 198 (+189/-9) | 7 / 198 (+189/-9) | Fork Qwen3.6 K8V4 / KV-resident / MTP sampling & memory-policy extension |
 | `engine/metal/src/engine/dflash2.inc` | `fork-only` | 1 / 4 (+4/-0) | 1 / 4 (+4/-0) | Fork-scoped engine extension |
 | `engine/metal/src/gpu/runtime.cpp` | `fork-only` | 27 / 103 (+78/-25) | 27 / 103 (+78/-25) | Fork-scoped engine extension |
 | `engine/metal/tests/runtime_hello.cpp` | `fork-only` | 3 / 100 (+100/-0) | 3 / 100 (+100/-0) | Fork test registration / preset wiring / sanitizer & CI target coverage |
@@ -114,8 +114,9 @@ Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been mov
 | `engine/src/kernels/ngram.cpp` | `fork-only` | 29 / 235 (+148/-87) | 29 / 235 (+148/-87) | Fork 8GB/256K memory-budget, pin-reserve, or low-VRAM policy integration |
 | `engine/src/ngram/ple_reader.cpp` | `fork-only` | 28 / 121 (+93/-28) | 28 / 121 (+93/-28) | Fork-scoped engine extension |
 | `engine/src/ngram/ple_reader_stress_test.cpp` | `fork-only` | 7 / 25 (+23/-2) | 7 / 25 (+23/-2) | Fork-scoped engine extension |
-| `engine/src/ngram/ple_reader_test.cpp` | `fork-only` | 10 / 623 (+620/-3) | 10 / 623 (+620/-3) | Fork-scoped engine extension |
-| `engine/src/prefill/prefill.cpp` | `fork-only` | 45 / 232 (+155/-77) | 24 / 159 (+47/-112) | Isolated into `engine/include/strata/fork/`; remaining hooks budgeted in baseline |
+| `engine/src/ngram/ple_reader_test.cpp` | `fork-only` | 38 / 812 (+781/-31) | 38 / 812 (+781/-31) | Fork-scoped engine extension |
+| `engine/src/prefill/copy_events_test.cpp` | `fork-only` | 3 / 107 (+107/-0) | 3 / 107 (+107/-0) | Fork prefill issuer join-order regression test coverage |
+| `engine/src/prefill/prefill.cpp` | `fork-only` | 50 / 248 (+164/-84) | 29 / 175 (+56/-119) | Isolated into `engine/include/strata/fork/`; remaining hooks budgeted in baseline |
 | `engine/src/program/batch_groups_test.cpp` | `fork-only` | 1 / 6 (+6/-0) | 1 / 6 (+6/-0) | Fork DFlash2 reduced `effective_drafts()` batch-group test coverage |
 | `engine/src/program/generate.cpp` | `upstream-candidate` | 90 / 666 (+354/-312) | 81 / 540 (+203/-337) | Packaged in `upstream/pr36-host-memory-raii-kv` (Host-memory service + RAII pinned KV) |
 | `engine/src/q4lite/q4_mtp.cu` | `fork-only` | 7 / 19 (+7/-12) | 7 / 19 (+7/-12) | Fork-scoped engine extension |
@@ -126,7 +127,7 @@ Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been mov
 | `engine/src/quant/x86/dot_avx2.cpp` | `fork-only` | 19 / 282 (+239/-43) | 19 / 282 (+239/-43) | Fork-scoped engine extension |
 | `engine/src/quant/x86/dot_avx512.cpp` | `fork-only` | 3 / 174 (+174/-0) | 3 / 174 (+174/-0) | Fork-scoped engine extension |
 | `engine/src/quant/x86/x86_dots.inc` | `fork-only` | 2 / 4 (+2/-2) | 2 / 4 (+2/-2) | Fork-scoped engine extension |
-| `engine/src/qwen35/q36_engine.cu` | `fork-only` | 161 / 1473 (+1172/-301) | 154 / 1204 (+903/-301) | Isolated into `engine/include/strata/fork/`; remaining hooks budgeted in baseline |
+| `engine/src/qwen35/q36_engine.cu` | `fork-only` | 164 / 1493 (+1188/-305) | 158 / 1224 (+919/-305) | Isolated into `engine/include/strata/fork/`; remaining hooks budgeted in baseline |
 | `engine/sycl/CMakeLists.txt` | `upstream-candidate` | 1 / 4 (+4/-0) | 1 / 4 (+4/-0) | Packaged in `upstream/pr45-raii-gpu-handles` (RAII GPU/USM handles) |
 | `engine/sycl/include/strata/core/dflash2.hpp` | `upstream-candidate` | 2 / 13 (+13/-0) | 2 / 13 (+13/-0) | Packaged in `upstream/pr45-raii-gpu-handles` (RAII GPU/USM handles) |
 | `engine/sycl/include/strata/core/mtp.hpp` | `upstream-candidate` | 3 / 47 (+45/-2) | 3 / 47 (+45/-2) | Packaged in `upstream/pr45-raii-gpu-handles` (RAII GPU/USM handles) |
@@ -137,8 +138,8 @@ Fork-only 8GB, low-VRAM, DFlash2, and Qwen3.6 K8V4/KV-resident glue has been mov
 | `engine/sycl/src/core/verify.cpp` | `upstream-candidate` | 43 / 183 (+101/-82) | 43 / 183 (+101/-82) | Packaged in `upstream/pr45-raii-gpu-handles` (RAII GPU/USM handles) |
 | `engine/sycl/src/ngram/ple_reader.cpp` | `upstream-candidate` | 26 / 121 (+93/-28) | 26 / 121 (+93/-28) | SYCL backend hardening / pin-budget / RAII alignment candidate |
 | `engine/sycl/src/program/generate.cpp` | `upstream-candidate` | 109 / 361 (+251/-110) | 109 / 361 (+251/-110) | Packaged in `upstream/pr45-raii-gpu-handles` (RAII GPU/USM handles) |
-| `engine/tests/clean_p2/dot_avx2_verify.cpp` | `fork-only` | 8 / 45 (+36/-9) | 8 / 45 (+36/-9) | Fork test registration / preset wiring / sanitizer & CI target coverage |
-| `engine/tests/core/dot_x4_test.cpp` | `fork-only` | 23 / 108 (+79/-29) | 23 / 108 (+79/-29) | Fork test registration / preset wiring / sanitizer & CI target coverage |
+| `engine/tests/clean_p2/dot_avx2_verify.cpp` | `fork-only` | 11 / 81 (+70/-11) | 11 / 81 (+70/-11) | Fork test registration / preset wiring / sanitizer & CI target coverage |
+| `engine/tests/core/dot_x4_test.cpp` | `fork-only` | 23 / 155 (+116/-39) | 23 / 155 (+116/-39) | Fork test registration / preset wiring / sanitizer & CI target coverage |
 | `engine/tests/core/file_expert_source_test.cpp` | `upstream-candidate` | 2 / 6 (+6/-0) | 2 / 6 (+6/-0) | Packaged in `upstream/pr36-host-memory-raii-kv` (Host-memory service + RAII pinned KV) |
 | `engine/tests/core/memory_guard_test.cpp` | `upstream-candidate` | 3 / 66 (+66/-0) | 3 / 66 (+66/-0) | Packaged in `upstream/pr36-host-memory-raii-kv` (Host-memory service + RAII pinned KV) |
 | `engine/tests/prefill/share_rules_test.cpp` | `fork-only` | 2 / 226 (+226/-0) | 2 / 226 (+226/-0) | Fork test registration / preset wiring / sanitizer & CI target coverage |

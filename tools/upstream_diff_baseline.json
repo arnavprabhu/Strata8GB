@@ -2,10 +2,10 @@
   "version": 1,
   "upstream_base": "7f7dda380ce302f21439c5ad7f94d854f6048afd",
   "path_prefix": "engine/",
-  "max_modified_files": 92,
+  "max_modified_files": 93,
   "max_deleted_files": 0,
-  "max_total_diff_lines": 10305,
-  "max_total_hunks": 1241,
+  "max_total_diff_lines": 10801,
+  "max_total_hunks": 1286,
   "files": {
     "engine/CMakeLists.txt": {
       "hunks": 23,
@@ -14,15 +14,15 @@
       "deleted": 10
     },
     "engine/CMakePresets.json": {
-      "hunks": 8,
-      "lines": 133,
-      "added": 129,
-      "deleted": 4
+      "hunks": 9,
+      "lines": 136,
+      "added": 131,
+      "deleted": 5
     },
     "engine/cmake/backends/cpu.cmake": {
-      "hunks": 8,
-      "lines": 55,
-      "added": 51,
+      "hunks": 9,
+      "lines": 63,
+      "added": 59,
       "deleted": 4
     },
     "engine/cmake/backends/cuda.cmake": {
@@ -171,8 +171,8 @@
     },
     "engine/include/strata/qwen35/sampling.hpp": {
       "hunks": 7,
-      "lines": 128,
-      "added": 119,
+      "lines": 198,
+      "added": 189,
       "deleted": 9
     },
     "engine/metal/src/engine/dflash2.inc": {
@@ -368,16 +368,22 @@
       "deleted": 2
     },
     "engine/src/ngram/ple_reader_test.cpp": {
-      "hunks": 10,
-      "lines": 623,
-      "added": 620,
-      "deleted": 3
+      "hunks": 38,
+      "lines": 812,
+      "added": 781,
+      "deleted": 31
+    },
+    "engine/src/prefill/copy_events_test.cpp": {
+      "hunks": 3,
+      "lines": 107,
+      "added": 107,
+      "deleted": 0
     },
     "engine/src/prefill/prefill.cpp": {
-      "hunks": 24,
-      "lines": 159,
-      "added": 47,
-      "deleted": 112
+      "hunks": 29,
+      "lines": 175,
+      "added": 56,
+      "deleted": 119
     },
     "engine/src/program/batch_groups_test.cpp": {
       "hunks": 1,
@@ -440,10 +446,10 @@
       "deleted": 2
     },
     "engine/src/qwen35/q36_engine.cu": {
-      "hunks": 154,
-      "lines": 1204,
-      "added": 903,
-      "deleted": 301
+      "hunks": 158,
+      "lines": 1224,
+      "added": 919,
+      "deleted": 305
     },
     "engine/sycl/CMakeLists.txt": {
       "hunks": 1,
@@ -506,16 +512,16 @@
       "deleted": 110
     },
     "engine/tests/clean_p2/dot_avx2_verify.cpp": {
-      "hunks": 8,
-      "lines": 45,
-      "added": 36,
-      "deleted": 9
+      "hunks": 11,
+      "lines": 81,
+      "added": 70,
+      "deleted": 11
     },
     "engine/tests/core/dot_x4_test.cpp": {
       "hunks": 23,
-      "lines": 108,
-      "added": 79,
-      "deleted": 29
+      "lines": 155,
+      "added": 116,
+      "deleted": 39
     },
     "engine/tests/core/file_expert_source_test.cpp": {
       "hunks": 2,
