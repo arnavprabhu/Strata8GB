@@ -39,6 +39,13 @@ inline bool mtp_has_room(int64_t pos, int mtp_d, int64_t ctx) {
     return mtp_d > 0 && pos >= 0 && pos + static_cast<int64_t>(mtp_d) + 1 <= ctx;
 }
 
+/// True when an active batch slot at `pos` is eligible to verify a 1-draft (2-row) MTP proposal in
+/// `Serve::window_mtp`: it must either be greedy or have `STRATA_Q36_MTP_SAMPLED=1`, and both rows
+/// `[pos, pos + 1]` must fit inside `[0, ctx)`.
+inline bool mtp_window_slot_eligible(bool needs_logits, bool mtp_sampled, int64_t pos, int64_t ctx) {
+    return (!needs_logits || mtp_sampled) && mtp_has_room(pos, 1, ctx);
+}
+
 /// True when a single-token fallback of the Serve loop runs `Engine::flush_mtp` before `E.process`: only for a request
 /// that drafts (`spec`: greedy, or sampled with STRATA_Q36_MTP_SAMPLED=1) with the MTP block loaded and drafts on.  Its
 /// fallbacks (beside batch slots, near ctx) keep the MTP cells below the position written for its own later steps.  A
