@@ -21,15 +21,18 @@
 
 #include <sys/sysctl.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace strata::gpu {
@@ -93,6 +96,7 @@ struct GraphExecImpl {
 };
 
 struct StreamImpl {
+    std::mutex mu;
     MTL::CommandQueue* q = nullptr;
     MTL::CommandBuffer* cb = nullptr;
     MTL::ComputeCommandEncoder* enc = nullptr;
@@ -100,9 +104,15 @@ struct StreamImpl {
     uint64_t submitted = 0;   // the timeline value the last committed command buffer signals
     int pending = 0;          // dispatches in the open command buffer
     GraphImpl* rec = nullptr;
+    std::vector<MTL::SharedEvent*> pending_waits;                      // retained events waited by open cb
+    std::deque<std::pair<uint64_t, MTL::SharedEvent*>> inflight_waits; // retained events tagged by committed seq
 };
 
 namespace {
+
+struct AtomicStats {
+    std::atomic<uint64_t> dispatches{0}, command_buffers{0}, blits{0}, host_syncs{0};
+};
 
 struct Runtime {
     MTL::Device* dev = nullptr;
@@ -111,9 +121,10 @@ struct Runtime {
     std::map<uint64_t, Alloc> by_gpu;   // gpuAddress -> allocation
     std::map<uintptr_t, uint64_t> by_cpu;   // contents() -> gpuAddress
     StreamImpl* legacy = nullptr;
+    std::vector<StreamImpl*> streams;
     std::map<std::string, MTL::ComputePipelineState*> pipes;
     std::map<std::string, MTL::Library*> libs;
-    metal::Stats stats;
+    AtomicStats stats;
 };
 
 Runtime& rt() {
@@ -148,7 +159,10 @@ StreamImpl* S(Stream s) {
     if (s) return s;
     Runtime& r = rt();
     std::lock_guard<std::mutex> lk(r.mu);
-    if (!r.legacy) r.legacy = make_stream();
+    if (!r.legacy) {
+        r.legacy = make_stream();
+        r.streams.push_back(r.legacy);
+    }
     return r.legacy;
 }
 
@@ -178,18 +192,19 @@ std::optional<Alloc> find(const void* p, size_t* off) {
     return find_locked(r, p, off);
 }
 
-// The pools below wrap only the calls that create or end Metal objects: encoder() runs on every dispatch, and its
+// The pools below wrap only the calls that create or end Metal objects: encoder_locked() runs on every dispatch, and its
 // common path (the encoder is already open) autoreleases nothing, so it pushes no pool.
-MTL::CommandBuffer* open_cb(StreamImpl* s) {
+// All *_locked helpers require s->mu to be held and must never acquire r.mu (strict lock order: r.mu before s->mu).
+MTL::CommandBuffer* open_cb_locked(StreamImpl* s) {
     if (!s->cb) {
         AutoreleaseScope pool;
         s->cb = s->q->commandBufferWithUnretainedReferences();
         s->cb->retain();
-        ++rt().stats.command_buffers;
+        rt().stats.command_buffers.fetch_add(1, std::memory_order_relaxed);
     }
     return s->cb;
 }
-void end_encoder(StreamImpl* s) {
+void end_encoder_locked(StreamImpl* s) {
     if (s->enc) {
         AutoreleaseScope pool;
         s->enc->endEncoding();
@@ -197,19 +212,33 @@ void end_encoder(StreamImpl* s) {
         s->enc = nullptr;
     }
 }
-MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
+MTL::ComputeCommandEncoder* encoder_locked(StreamImpl* s) {
     if (!s->enc) {
         AutoreleaseScope pool;
-        s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+        s->enc = open_cb_locked(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
         if (s->enc) s->enc->retain();
     }
     return s->enc;
 }
-void flush(StreamImpl* s) {
+void drain_completed_waits_locked(StreamImpl* s) {
+    if (s->inflight_waits.empty()) return;
+    const uint64_t done = s->tl->signaledValue();
+    while (!s->inflight_waits.empty() && s->inflight_waits.front().first <= done) {
+        s->inflight_waits.front().second->release();
+        s->inflight_waits.pop_front();
+    }
+}
+void flush_locked(StreamImpl* s) {
+    drain_completed_waits_locked(s);
     if (!s->cb) return;
     AutoreleaseScope pool;
-    end_encoder(s);
-    s->cb->encodeSignalEvent(s->tl, ++s->submitted);
+    end_encoder_locked(s);
+    const uint64_t seq = ++s->submitted;
+    s->cb->encodeSignalEvent(s->tl, seq);
+    for (MTL::SharedEvent* ev : s->pending_waits) {
+        s->inflight_waits.emplace_back(seq, ev);
+    }
+    s->pending_waits.clear();
     s->cb->commit();
     s->cb->release();
     s->cb = nullptr;
@@ -217,7 +246,7 @@ void flush(StreamImpl* s) {
 }
 Error wait_value(MTL::SharedEvent* ev, uint64_t v) {
     while (ev->signaledValue() < v) std::this_thread::yield();
-    ++rt().stats.host_syncs;
+    rt().stats.host_syncs.fetch_add(1, std::memory_order_relaxed);
     return kSuccess;
 }
 
@@ -239,17 +268,27 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     check_purged(ad, "copy");
     check_purged(as, "copy");
     if (ad && as) {   // buffer to buffer: a blit, in stream order
-        end_encoder(s);
-        MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+        std::lock_guard<std::mutex> lk(s->mu);
+        end_encoder_locked(s);
+        MTL::BlitCommandEncoder* b = open_cb_locked(s)->blitCommandEncoder();
         b->copyFromBuffer(as->buf, os, ad->buf, od, n);
         b->endEncoding();
-        ++rt().stats.blits;
+        rt().stats.blits.fetch_add(1, std::memory_order_relaxed);
         return kSuccess;
     }
     // ordinary host memory on one side: the stream's earlier work must be complete first (the conservative CUDA
     // pageable-memory semantics: the call returns when the copy is done)
-    flush(s);
-    wait_value(s->tl, s->submitted);
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        flush_locked(s);
+        target = s->submitted;
+    }
+    wait_value(s->tl, target);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        drain_completed_waits_locked(s);
+    }
     uint8_t* d = ad ? ad->cpu + od : (uint8_t*) dst;
     const uint8_t* sp = as ? as->cpu + os : (const uint8_t*) src;
     std::memcpy(d, sp, n);
@@ -262,42 +301,54 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
     const std::optional<Alloc> a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
     check_purged(a, "fill");
-    end_encoder(s);
-    MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+    std::lock_guard<std::mutex> lk(s->mu);
+    end_encoder_locked(s);
+    MTL::BlitCommandEncoder* b = open_cb_locked(s)->blitCommandEncoder();
     b->fillBuffer(a->buf, NS::Range::Make(off, n), (uint8_t) value);
     b->endEncoding();
-    ++rt().stats.blits;
+    rt().stats.blits.fetch_add(1, std::memory_order_relaxed);
     return kSuccess;
 }
 
 Error encode_dispatch(StreamImpl* s, const Op& o) {
-    MTL::ComputeCommandEncoder* e = encoder(s);
+    std::lock_guard<std::mutex> lk(s->mu);
+    MTL::ComputeCommandEncoder* e = encoder_locked(s);
     e->setComputePipelineState(o.pipe);
     if (o.big_args.empty()) e->setBytes(o.args, o.arg_bytes, 0);
     else e->setBytes(o.big_args.data(), o.big_args.size(), 0);
     if (o.tg_bytes) e->setThreadgroupMemoryLength(o.tg_bytes, 0);
     e->dispatchThreadgroups(MTL::Size(o.groups.x, o.groups.y, o.groups.z), MTL::Size(o.threads.x, o.threads.y, o.threads.z));
-    ++rt().stats.dispatches;
-    if (++s->pending >= kFlushEvery) flush(s);
+    rt().stats.dispatches.fetch_add(1, std::memory_order_relaxed);
+    if (++s->pending >= kFlushEvery) flush_locked(s);
     return kSuccess;
 }
 
 Error record_event(EventImpl* e, StreamImpl* s) {
     if (!e) return fail(kErrorInvalidValue);
-    flush(s);   // CUDA submits on launch: a recorded event must become complete without a further call
-    if (e->ev != s->tl) {
+    uint64_t seq = 0;
+    MTL::SharedEvent* tl = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        flush_locked(s);   // CUDA submits on launch: a recorded event must become complete without a further call
+        tl = s->tl;
+        seq = s->submitted;
+    }
+    if (e->ev != tl) {
         MTL::SharedEvent* old = e->ev;
-        e->ev = s->tl;
+        e->ev = tl;
         if (e->ev) e->ev->retain();
         if (old) old->release();
     }
-    e->value = s->submitted;
+    e->value = seq;
     return kSuccess;
 }
 Error wait_event(StreamImpl* s, EventImpl* e) {
-    if (!e || e->value == 0) return kSuccess;
-    end_encoder(s);
-    open_cb(s)->encodeWait(e->ev, e->value);
+    if (!e || !e->ev || e->value == 0) return kSuccess;
+    std::lock_guard<std::mutex> lk(s->mu);
+    end_encoder_locked(s);
+    e->ev->retain();
+    open_cb_locked(s)->encodeWait(e->ev, e->value);
+    s->pending_waits.push_back(e->ev);
     return kSuccess;
 }
 
@@ -409,10 +460,24 @@ Error set_device(int dev) { return dev == 0 ? kSuccess : fail(kErrorInvalidValue
 Error device_count(int* n) { *n = rt().dev ? 1 : 0; return kSuccess; }
 Error device_synchronize() {
     Runtime& r = rt();
-    StreamImpl* s = S(nullptr);
-    flush(s);
-    return wait_value(s->tl, s->submitted);
-    (void) r;
+    std::vector<std::pair<MTL::SharedEvent*, uint64_t>> targets;
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        targets.reserve(r.streams.size());
+        for (StreamImpl* s : r.streams) {
+            std::lock_guard<std::mutex> slk(s->mu);
+            flush_locked(s);
+            s->tl->retain();
+            targets.emplace_back(s->tl, s->submitted);
+        }
+    }
+    Error err = kSuccess;
+    for (auto& [tl, target] : targets) {
+        const Error e = wait_value(tl, target);
+        if (e != kSuccess && err == kSuccess) err = e;
+        tl->release();
+    }
+    return err;
 }
 Error mem_get_info(size_t* free_b, size_t* total_b) {
     // the GPU's budget is the working set the OS grants this process; what is free is that minus what is allocated
@@ -481,8 +546,17 @@ Error host_device_pointer_raw(void** dev, void* host) {
 Error memset_device(void* p, int value, size_t bytes) {
     StreamImpl* s = S(nullptr);
     const Error e = encode_fill(s, p, value, bytes);
-    flush(s);
-    wait_value(s->tl, s->submitted);
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        flush_locked(s);
+        target = s->submitted;
+    }
+    wait_value(s->tl, target);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        drain_completed_waits_locked(s);
+    }
     return e;
 }
 Error memset_async(void* p, int value, size_t bytes, Stream st) {
@@ -499,8 +573,17 @@ Error memset_async(void* p, int value, size_t bytes, Stream st) {
 Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
     StreamImpl* s = S(nullptr);
     const Error e = encode_copy(s, dst, src, bytes);
-    flush(s);
-    wait_value(s->tl, s->submitted);
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        flush_locked(s);
+        target = s->submitted;
+    }
+    wait_value(s->tl, target);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        drain_completed_waits_locked(s);
+    }
     return e;
 }
 Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyKind k, Stream st) {
@@ -525,11 +608,43 @@ Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind, Stream st
     return encode_copy(s, dst, src, bytes);
 }
 
-Error stream_create(Stream* s, unsigned) { *s = make_stream(); return kSuccess; }
+Error stream_create(Stream* s, unsigned) {
+    if (!s) return fail(kErrorInvalidValue);
+    StreamImpl* st = make_stream();
+    {
+        Runtime& r = rt();
+        std::lock_guard<std::mutex> lk(r.mu);
+        r.streams.push_back(st);
+    }
+    *s = st;
+    return kSuccess;
+}
 Error stream_destroy(Stream s) {
     if (!s) return kSuccess;
-    flush(s);
-    wait_value(s->tl, s->submitted);
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        flush_locked(s);
+        target = s->submitted;
+    }
+    wait_value(s->tl, target);
+    {
+        Runtime& r = rt();
+        std::lock_guard<std::mutex> lk(r.mu);
+        auto it = std::find(r.streams.begin(), r.streams.end(), s);
+        if (it != r.streams.end()) r.streams.erase(it);
+    }
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (auto& [seq, ev] : s->inflight_waits) ev->release();
+        s->inflight_waits.clear();
+        for (MTL::SharedEvent* ev : s->pending_waits) ev->release();
+        s->pending_waits.clear();
+        if (s->rec) {
+            delete s->rec;
+            s->rec = nullptr;
+        }
+    }
     s->tl->release();
     s->q->release();
     delete s;
@@ -537,12 +652,23 @@ Error stream_destroy(Stream s) {
 }
 Error stream_synchronize(Stream st) {
     StreamImpl* s = S(st);
-    flush(s);
-    return wait_value(s->tl, s->submitted);
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        flush_locked(s);
+        target = s->submitted;
+    }
+    const Error e = wait_value(s->tl, target);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        drain_completed_waits_locked(s);
+    }
+    return e;
 }
 Error stream_query(Stream st) {
     StreamImpl* s = S(st);
-    flush(s);
+    std::lock_guard<std::mutex> lk(s->mu);
+    flush_locked(s);
     return s->tl->signaledValue() >= s->submitted ? kSuccess : kNotReady;
 }
 Error stream_wait_event(Stream st, Event e, unsigned) {
@@ -559,9 +685,18 @@ Error launch_host_func(Stream st, HostFn fn, void* arg) {
     // skeleton: in stream order by completing the stream first (the engine's uses are rare; Phase 2 replaces this by a
     // completion handler + a shared-event wait so the host thread does not block)
     StreamImpl* s = S(st);
-    if (s->rec) return fail(kErrorUnsupported);
-    flush(s);
-    wait_value(s->tl, s->submitted);
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        if (s->rec) return fail(kErrorUnsupported);
+        flush_locked(s);
+        target = s->submitted;
+    }
+    wait_value(s->tl, target);
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        drain_completed_waits_locked(s);
+    }
     fn(arg);
     return kSuccess;
 }
@@ -588,13 +723,15 @@ Error event_elapsed_ms(float* ms, Event, Event) { *ms = 0.0f; return fail(kError
 
 Error begin_capture(Stream st) {
     StreamImpl* s = S(st);
+    std::lock_guard<std::mutex> lk(s->mu);
     if (s->rec) return fail(kErrorInvalidValue);
-    flush(s);
+    flush_locked(s);
     s->rec = new GraphImpl;
     return kSuccess;
 }
 Error end_capture(Stream st, Graph* g) {
     StreamImpl* s = S(st);
+    std::lock_guard<std::mutex> lk(s->mu);
     if (!s->rec) { *g = nullptr; return fail(kErrorInvalidValue); }
     *g = s->rec;
     s->rec = nullptr;
@@ -690,7 +827,15 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     return encode_dispatch(s, o);
 }
 
-Stats stats() { return rt().stats; }
+Stats stats() {
+    const auto& s = rt().stats;
+    return Stats{
+        s.dispatches.load(std::memory_order_relaxed),
+        s.command_buffers.load(std::memory_order_relaxed),
+        s.blits.load(std::memory_order_relaxed),
+        s.host_syncs.load(std::memory_order_relaxed),
+    };
+}
 
 }  // namespace metal
 }  // namespace strata::gpu

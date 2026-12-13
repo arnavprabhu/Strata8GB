@@ -170,7 +170,61 @@ int main() {
         CHECK(gpu::stream_synchronize(s) == gpu::kSuccess, "stream_synchronize after wait on destroyed stream event");
         CHECK(gpu::event_destroy(nullptr) == gpu::kSuccess, "event_destroy(nullptr)");
         CHECK(gpu::event_destroy(ev_tmp) == gpu::kSuccess, "tmp event_destroy");
-        std::printf("5. event query/sync after stream_destroy: OK\n");
+
+        // 5b. destroy waited event and its recording stream BEFORE the waiting stream synchronizes
+        {
+            gpu::Stream s_rec = nullptr;
+            gpu::Event ev_wait = nullptr;
+            float* d_buf = nullptr;
+            CHECK(gpu::stream_create(&s_rec, gpu::kStreamNonBlocking) == gpu::kSuccess, "5b stream_create");
+            CHECK(gpu::event_create(&ev_wait, gpu::kEventDisableTiming) == gpu::kSuccess, "5b event_create");
+            CHECK(gpu::malloc_device((void**) &d_buf, 256 * sizeof(float)) == gpu::kSuccess, "5b malloc");
+            CHECK(gpu::memset_async(d_buf, 0, 256 * sizeof(float), s_rec) == gpu::kSuccess, "5b memset");
+            Axpy w1{(uint64_t) dx, (uint64_t) d_buf, 2.0f, 256};
+            CHECK(gpu::metal::dispatch(s_rec, p_axpy, &w1, sizeof w1, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "5b dispatch 1");
+            CHECK(gpu::event_record(ev_wait, s_rec) == gpu::kSuccess, "5b event_record");
+            CHECK(gpu::stream_wait_event(s, ev_wait) == gpu::kSuccess, "5b stream_wait_event");
+            Axpy w2{(uint64_t) dx, (uint64_t) d_buf, 3.0f, 256};
+            CHECK(gpu::metal::dispatch(s, p_axpy, &w2, sizeof w2, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "5b dispatch 2");
+            CHECK(gpu::event_destroy(ev_wait) == gpu::kSuccess, "5b event_destroy before sync");
+            CHECK(gpu::stream_destroy(s_rec) == gpu::kSuccess, "5b stream_destroy before sync");
+            CHECK(gpu::stream_synchronize(s) == gpu::kSuccess, "5b stream_synchronize");
+            const float* hv = (const float*) gpu::host_view(d_buf);
+            int wrong = 0;
+            for (uint32_t i = 0; i < 256; ++i) wrong += hv[i] != 5.0f * x[i];
+            CHECK(wrong == 0, "5b waited event destroy before sync: %d wrong", wrong);
+            CHECK(gpu::free_device(d_buf) == gpu::kSuccess, "5b free");
+        }
+
+        // 5c. re-record waited event on a different stream and destroy original stream BEFORE the waiting stream synchronizes
+        {
+            gpu::Stream s_rec1 = nullptr, s_rec2 = nullptr;
+            gpu::Event ev_reuse = nullptr;
+            float* d_buf = nullptr;
+            CHECK(gpu::stream_create(&s_rec1, gpu::kStreamNonBlocking) == gpu::kSuccess, "5c stream_create 1");
+            CHECK(gpu::stream_create(&s_rec2, gpu::kStreamNonBlocking) == gpu::kSuccess, "5c stream_create 2");
+            CHECK(gpu::event_create(&ev_reuse, gpu::kEventDisableTiming) == gpu::kSuccess, "5c event_create");
+            CHECK(gpu::malloc_device((void**) &d_buf, 256 * sizeof(float)) == gpu::kSuccess, "5c malloc");
+            CHECK(gpu::memset_async(d_buf, 0, 256 * sizeof(float), s_rec1) == gpu::kSuccess, "5c memset");
+            Axpy w1{(uint64_t) dx, (uint64_t) d_buf, 1.0f, 256};
+            CHECK(gpu::metal::dispatch(s_rec1, p_axpy, &w1, sizeof w1, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "5c dispatch 1");
+            CHECK(gpu::event_record(ev_reuse, s_rec1) == gpu::kSuccess, "5c event_record 1");
+            CHECK(gpu::stream_wait_event(s, ev_reuse) == gpu::kSuccess, "5c stream_wait_event");
+            Axpy w2{(uint64_t) dx, (uint64_t) d_buf, 4.0f, 256};
+            CHECK(gpu::metal::dispatch(s, p_axpy, &w2, sizeof w2, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "5c dispatch 2");
+            CHECK(gpu::event_record(ev_reuse, s_rec2) == gpu::kSuccess, "5c event_record 2 (re-record before sync)");
+            CHECK(gpu::stream_destroy(s_rec1) == gpu::kSuccess, "5c stream_destroy 1 before sync");
+            CHECK(gpu::stream_synchronize(s) == gpu::kSuccess, "5c stream_synchronize");
+            const float* hv = (const float*) gpu::host_view(d_buf);
+            int wrong = 0;
+            for (uint32_t i = 0; i < 256; ++i) wrong += hv[i] != 5.0f * x[i];
+            CHECK(wrong == 0, "5c waited event re-record before sync: %d wrong", wrong);
+            CHECK(gpu::event_destroy(ev_reuse) == gpu::kSuccess, "5c event_destroy");
+            CHECK(gpu::stream_destroy(s_rec2) == gpu::kSuccess, "5c stream_destroy 2");
+            CHECK(gpu::free_device(d_buf) == gpu::kSuccess, "5c free");
+        }
+
+        std::printf("5. event query/sync/wait lifetimes (destroy & re-record before sync): OK\n");
     }
 
     // ---- 6. concurrent free_device() calls on the same pointer
@@ -249,6 +303,33 @@ int main() {
         worker.join();
         CHECK(worker_fail.load() == 0, "worker-thread dispatch loop: %d failures", worker_fail.load());
         std::printf("7. worker-thread dispatch loop (200 iters): %s\n", worker_fail.load() ? "FAIL" : "OK");
+    }
+
+    // ---- 8. non-default stream drained by device_synchronize() and free_device()
+    {
+        gpu::Stream s_nd = nullptr;
+        float* d_nd = nullptr;
+        CHECK(gpu::stream_create(&s_nd, gpu::kStreamNonBlocking) == gpu::kSuccess, "8 stream_create");
+        CHECK(gpu::malloc_device((void**) &d_nd, 256 * sizeof(float)) == gpu::kSuccess, "8 malloc");
+        CHECK(gpu::memset_async(d_nd, 0, 256 * sizeof(float), s_nd) == gpu::kSuccess, "8 memset");
+        Axpy w{(uint64_t) dx, (uint64_t) d_nd, 1.0f, 256};
+        for (int iter = 0; iter < 16; ++iter) {
+            CHECK(gpu::metal::dispatch(s_nd, p_axpy, &w, sizeof w, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "8 dispatch %d", iter);
+        }
+        // Do NOT call stream_synchronize(s_nd): device_synchronize() must flush and wait on s_nd.
+        CHECK(gpu::device_synchronize() == gpu::kSuccess, "8 device_synchronize");
+        const float* hv = (const float*) gpu::host_view(d_nd);
+        int wrong = 0;
+        for (uint32_t i = 0; i < 256; ++i) wrong += hv[i] != 16.0f * x[i];
+        CHECK(wrong == 0, "8 device_synchronize non-default stream: %d wrong", wrong);
+
+        // Enqueue more work on s_nd and free_device() directly without stream_synchronize(s_nd).
+        for (int iter = 0; iter < 16; ++iter) {
+            CHECK(gpu::metal::dispatch(s_nd, p_axpy, &w, sizeof w, gpu::metal::Grid{1, 1, 1}, threads) == gpu::kSuccess, "8 dispatch2 %d", iter);
+        }
+        CHECK(gpu::free_device(d_nd) == gpu::kSuccess, "8 free_device after non-default stream work");
+        CHECK(gpu::stream_destroy(s_nd) == gpu::kSuccess, "8 stream_destroy");
+        std::printf("8. non-default stream drained by device_synchronize() and free_device(): %s\n", wrong ? "FAIL" : "OK");
     }
 
     const auto st = gpu::metal::stats();
