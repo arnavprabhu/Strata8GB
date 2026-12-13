@@ -86,7 +86,7 @@ struct DirectFile::Impl {
     std::mutex mu;                      // everything below
     std::deque<Req*> free_reqs;
     std::vector<Req*> all_reqs;
-    std::deque<Completion> immediate;   // requests that completed without a port packet (EOF) or failed
+    std::deque<Completion> immediate;   // requests that completed without a port packet (EOF), failed, or overflowed wait()
     std::deque<Pending> queue;          // submitted, not yet issued
     std::condition_variable cv;
     bool stop = false;
@@ -255,6 +255,7 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0 || out == nullptr) return 0;
     int n = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
@@ -286,7 +287,8 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         c.bytes = entries[i].dwNumberOfBytesTransferred;
         // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
-        out[n++] = c;
+        if (n < max) out[n++] = c;
+        else impl_->immediate.push_back(c);
         impl_->free_reqs.push_back(r);
     }
     return n;

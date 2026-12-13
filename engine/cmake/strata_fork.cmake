@@ -17,6 +17,15 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     add_test(NAME batch_ram_and_raii_kv_test COMMAND batch_ram_and_raii_kv_test)
     set_tests_properties(batch_ram_and_raii_kv_test PROPERTIES TIMEOUT 60)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/qi21_dit_alloc_test.cpp" AND NOT TARGET qi21_dit_alloc_test)
+    add_executable(qi21_dit_alloc_test
+      tests/cuda/qi21_dit_alloc_test.cpp
+      src/image/dit/qi21_rope.cpp
+      src/image/te/te_dequant_host.cpp)
+    target_include_directories(qi21_dit_alloc_test PRIVATE tests/core/mock_cuda tests/core src/image/dit include)
+    add_test(NAME qi21_dit_alloc_test COMMAND qi21_dit_alloc_test)
+    set_tests_properties(qi21_dit_alloc_test PROPERTIES TIMEOUT 60)
+  endif()
   # The production session code (layer.cpp, session.cpp) against a pinned-memory ceiling, CUDA mocked: a --batch slot
   # never spends the pinned headroom, a session copy's release never frees the original's layer state.  The kernel
   # entry points session_init does not reach stay unresolved (GNU ld), so Linux only.
@@ -236,5 +245,12 @@ foreach(_t IN LISTS _strata_fork_dir_tests)
          OR _t MATCHES "^prefill_fused_iq_down$"
          OR _t MATCHES "^prefill_fused_q36_test")
     set_tests_properties(${_t} PROPERTIES LABELS "gpu-device")
+  endif()
+endforeach()
+
+# Pack tests return 77 when skipped at runtime (e.g., unsupported ISA or missing pack fixture).
+foreach(_t expert_parity pool_test)
+  if(TEST ${_t})
+    set_tests_properties(${_t} PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endforeach()

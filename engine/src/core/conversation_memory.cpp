@@ -82,9 +82,10 @@ uint64_t cache_credit_for_limit(const CacheCredit& credit, uint64_t limit, std::
 ArenaCgroupRoom arena_cgroup_room(uint64_t limit, uint64_t current, const std::string& stat_text, std::optional<uint64_t> mem_total,
                                   bool inactive_only) {
     ArenaCgroupRoom r;
-    if (inactive_only || !mem_total || limit >= *mem_total) return r;
+    if (!inactive_only && (!mem_total || limit >= *mem_total)) return r;
     r.applies = true;
-    uint64_t credit = cache_credit_from_stat(stat_text, current, false).lists;   // <= current
+    const CacheCredit c = cache_credit_from_stat(stat_text, current, false);
+    uint64_t credit = inactive_only ? c.inactive : c.lists;   // <= current
     credit -= std::min(credit / 2, limit / 64);
     r.credit = credit;
     const uint64_t used = current - credit;
@@ -452,52 +453,69 @@ bool sample_startup_linux(const MemoryProbePaths& paths, uint64_t explicit_limit
         if (!fs::is_directory(path)) path = root;
         v2 = true;
         while (path.string().rfind(root.string(), 0) == 0) {
-            if (!fs::exists(path / "memory.max")) {
+            const Value max_val = read_value(path / "memory.max");
+            const Value high_val = read_value(path / "memory.high");
+            if (max_val.kind == Value::bad) {
+                m.why = "a cgroup's memory.max cannot be read or parsed";
+                return false;
+            }
+            if (high_val.kind == Value::bad) {
+                m.why = "a cgroup's memory.high cannot be read or parsed";
+                return false;
+            }
+            if (max_val.kind == Value::absent && high_val.kind == Value::absent) {
                 if (path == root) break;
                 path = path.parent_path();
                 continue;
             }
-            std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
-            std::string limit;
-            uint64_t current = 0;
-            const bool readable = bool(limit_file >> limit) && bool(current_file >> current);
-            if (!readable) { m.why = "a cgroup's memory.max or memory.current cannot be read"; return false; }
+            const Value current_val = read_value(path / "memory.current");
+            const bool has_finite_limit = max_val.kind == Value::number || high_val.kind == Value::number;
+            if (current_val.kind == Value::bad || current_val.kind == Value::max ||
+                (current_val.kind == Value::absent && has_finite_limit)) {
+                m.why = "a cgroup's memory.current cannot be read";
+                return false;
+            }
+            if (current_val.kind == Value::absent) {
+                if (path == root) break;
+                path = path.parent_path();
+                continue;
+            }
+            const uint64_t current = current_val.n;
             if (path == root) {
                 root_current = current;
                 root_credit = reclaimable_cache(path, current, false).inactive;
             }
-            if (limit != "max") {
-                uint64_t cap = 0;
-                const auto parsed = std::from_chars(limit.data(), limit.data() + limit.size(), cap);
-                if (parsed.ec != std::errc{} || parsed.ptr != limit.data() + limit.size()) {
-                    m.why = "a cgroup's memory.max is not a number";
-                    return false;
-                }
+            if (has_finite_limit) {
                 StartupCgroupStat stat;
                 std::string stat_text;
                 if (!read_startup_cgroup_stat(path, current, stat, stat_text)) {
                     m.why = "a cgroup's memory.stat has no counters";
                     return false;
                 }
-                uint64_t cgroup_available = 0;
-                uint64_t credit = 0;
-                if (!startup_cgroup_fallback_room(cap, stat, cgroup_available, credit)) {
-                    m.why = "a cgroup's counters do not add up";
-                    return false;
-                }
-                const ArenaCgroupRoom room = arena_cgroup_room(cap, current, stat_text, mem_total, inactive_only);
-                if (room.applies) {
-                    cgroup_available = room.room;
-                    credit = room.credit;
-                }
-                if (cgroup_available < m.available) {
-                    m.available = cgroup_available;
-                    m.source = MemorySource::cgroup;
-                    m.limit = cap;
-                    m.current = current;
-                    m.credit = credit;
-                }
-                m.cgroup_limit = std::min(m.cgroup_limit, cap);
+                auto apply_limit = [&](uint64_t cap, bool is_hard) -> bool {
+                    uint64_t cgroup_available = 0;
+                    uint64_t credit = 0;
+                    if (!startup_cgroup_fallback_room(cap, stat, cgroup_available, credit)) {
+                        m.why = "a cgroup's counters do not add up";
+                        return false;
+                    }
+                    const ArenaCgroupRoom room = arena_cgroup_room(cap, current, stat_text, mem_total, inactive_only);
+                    if (room.applies) {
+                        cgroup_available = room.room;
+                        credit = room.credit;
+                    }
+                    if (cgroup_available < m.available) {
+                        m.available = cgroup_available;
+                        m.source = MemorySource::cgroup;
+                        m.limit = cap;
+                        m.current = current;
+                        m.credit = credit;
+                    }
+                    if (is_hard) m.cgroup_limit = std::min(m.cgroup_limit, cap);
+                    return true;
+                };
+                if (max_val.kind == Value::number && !apply_limit(max_val.n, true)) return false;
+                if (high_val.kind == Value::number && !apply_limit(high_val.n, false)) return false;
             }
             if (path == root) break;
             path = path.parent_path();

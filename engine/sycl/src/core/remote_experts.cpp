@@ -143,10 +143,11 @@ void RemoteExperts::close() {
         if (h_x_) sycl::free(h_x_, dpct::get_in_order_queue());
         if (h_out_) sycl::free(h_out_, dpct::get_in_order_queue());
         if (h_meta_) sycl::free(h_meta_, dpct::get_in_order_queue());
-        if (stream_) dpct::get_current_device().destroy_queue(stream_);
+        if (stream_ && stream_ != &dpct::get_in_order_queue())
+            dpct::get_current_device().destroy_queue(stream_);
     }
     device_ = -1;
-    stream_ = &dpct::get_in_order_queue();
+    stream_ = nullptr;
     h_x_ = h_out_ = d_x_ = d_out_ = nullptr;
     h_meta_ = d_meta_ = nullptr;
     d_q8_ = nullptr;
@@ -357,7 +358,7 @@ bool RemoteExperts::begin(int64_t layer, const float *x, const int32_t *ids,
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
     if (n <= 0 || n > CAP || n_tok > strata::kernels::cpu::MAXT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
-        (size_t) layer >= layers_present_.size() || device_ < 0) {
+        (size_t) layer >= layers_present_.size() || device_ < 0 || !stream_) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }

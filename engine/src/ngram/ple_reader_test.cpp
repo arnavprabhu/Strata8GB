@@ -1,6 +1,7 @@
 // src/ngram/ple_reader_test.cpp - plan v0.3 P2: the direct SSD row reader against ground truth.
 //
 //   ple_reader_test --selftest [--dir D]        synthetic table file; CPU and disk only, no model, no GPU
+//   ple_reader_test --selftest-fast [--dir D]   bounded fast selftest for CPU presets and CI
 //   ple_reader_test --gguf SHARD2 [--rows N]    the real table: Direct vs Mmap bytes for N random rows (+ the
 //                                               16 rows of every token in --tokens FILE), with read latencies
 //
@@ -8,9 +9,17 @@
 // dedup slot mixed up shows as a mismatch rather than as plausible data.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -170,14 +179,15 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
     return out ? path : std::string();
 }
 
-void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows) {
+void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, bool fast = false) {
     CHECK(gguf_type_id(f.name) != 0xFFFFFFFFu, "%s: no GGUF type id in this test", f.name);
     CHECK(f.row_bytes > 0 && f.row_bytes <= (uint32_t) k::PLE_ROW_BYTES_MAX, "%s: row_bytes %u out of range", f.name, f.row_bytes);
     const std::string path = write_format_table(dir, f, rows);
     if (path.empty()) { CHECK(false, "%s: no table was written", f.name); return; }
     std::mt19937 rng(13);
-    std::vector<uint32_t> want(rows);
-    for (uint32_t i = 0; i < rows; ++i) want[i] = rng() % rows;
+    const uint32_t n_check = fast ? std::min(rows, 64u) : rows;
+    std::vector<uint32_t> want(n_check);
+    for (uint32_t i = 0; i < n_check; ++i) want[i] = rng() % rows;
     want[0] = 0;
     want[1] = rows - 1;
     for (k::PleIo mode : {k::PleIo::Direct, k::PleIo::Mmap}) {
@@ -219,7 +229,8 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
         }
         // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
-            const size_t nt = 700, nr = nt * 16;     // 11200 rows, three windows
+            const size_t nt = (fast && mode == k::PleIo::Direct) ? 64u : 700u;
+            const size_t nr = nt * 16;               // 11200 rows (3 windows) in mmap/full; 1024 rows in fast direct
             std::vector<uint32_t> br(nr);
             for (size_t i = 0; i < nr; ++i) br[i] = want[i % want.size()];
             if (mode == k::PleIo::Mmap) br[5000] = rows + 7;   // out of range (mapped): zeros, as read_row gives
@@ -365,12 +376,15 @@ void prefetched_keys_are_reused(const std::string& dir) {
 /// thread of their own, as prefill's std::async does), the decode window (prefetch_rows for each token, then
 /// gather_batch of the window) and the single-token gather, all at once, with a row cache that evicts all the time
 /// and one in-flight slot. Every float must equal what the mapped reader returns for the same rows.
-void table_is_consistent_under_concurrent_use(const std::string& dir) {
+void table_is_consistent_under_concurrent_use(const std::string& dir, bool fast = false) {
     const k::PleFormatInfo* fmt = nullptr;
     for (int i = 0; i < k::ple_format_count(); ++i)
         if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
     if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
-    const uint32_t rows = 30000;
+    const uint32_t rows = fast ? 8192u : 30000u;
+    const int prompt_iters = fast ? 2 : 12;
+    const int decode_iters = fast ? 20 : 300;
+    const int single_iters = fast ? 20 : 300;
     const std::string path = write_format_table(dir, *fmt, rows);
     if (path.empty()) { CHECK(false, "cannot write the concurrency table"); return; }
     k::PleTable mapped;
@@ -427,8 +441,8 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
         };
         std::thread prompt([&] { try {   // prefill: chunks of tokens, gathered on a thread
             std::mt19937 rng(5);
-            for (int i = 0; i < 12 && bad == 0; ++i) {
-                static const size_t sizes[4] = {17, 300, 700, 64};
+            for (int i = 0; i < prompt_iters && bad == 0; ++i) {
+                const size_t sizes[4] = {17, fast ? (size_t) 64 : (size_t) 300, fast ? (size_t) 140 : (size_t) 700, 64};
                 const size_t nt = sizes[rng() % 4];
                 const auto r = pick_rows(rng, nt * k::PLE_N_HEADS);
                 std::vector<float> out(nt * tok, -7.0f);
@@ -439,7 +453,7 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
         } catch (const std::exception& e) { ++bad; CHECK(false, "prompt thread: exception %s", e.what()); } });
         std::thread decode([&] { try {   // verify windows: prefetch each token's rows, then gather the window
             std::mt19937 rng(6);
-            for (int i = 0; i < 300 && bad == 0; ++i) {
+            for (int i = 0; i < decode_iters && bad == 0; ++i) {
                 const size_t T = 1 + rng() % 8;
                 const auto r = pick_rows(rng, T * k::PLE_N_HEADS);
                 for (size_t j = 0; j < T; ++j) t.prefetch_rows(r.data() + j * k::PLE_N_HEADS);
@@ -455,7 +469,7 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
         } catch (const std::exception& e) { ++bad; CHECK(false, "decode thread: exception %s", e.what()); } });
         std::thread single([&] { try {   // the single-token gather
             std::mt19937 rng(7);
-            for (int i = 0; i < 300 && bad == 0; ++i) {
+            for (int i = 0; i < single_iters && bad == 0; ++i) {
                 const auto r = pick_rows(rng, k::PLE_N_HEADS);
                 std::vector<float> out(tok, -7.0f);
                 t.gather(r.data(), out.data());
@@ -473,8 +487,9 @@ void table_is_consistent_under_concurrent_use(const std::string& dir) {
     if (g_fail == 0) std::printf("ple table shared by a prompt thread, a decode window and a single gather, 9 reader configurations, vs the mapped reader: OK\n");
 }
 
-void table_close_drains_inflight_and_syncs_reopen(const std::string& dir) {
+void table_close_drains_inflight_and_syncs_reopen(const std::string& dir, bool fast = false) {
     const int fail_before = g_fail;
+    const int lifecycle_iters = fast ? 10 : 30;
     const k::PleFormatInfo* fmt = nullptr;
     for (int i = 0; i < k::ple_format_count(); ++i)
         if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
@@ -619,7 +634,7 @@ void table_close_drains_inflight_and_syncs_reopen(const std::string& dir) {
             } catch (const std::exception& e) { ++bad; CHECK(false, "reader_batch exception: %s", e.what()); } });
 
             std::thread lifecycle_a([&] { try {
-                for (int iter = 0; iter < 30 && bad.load(std::memory_order_relaxed) == 0; ++iter) {
+                for (int iter = 0; iter < lifecycle_iters && bad.load(std::memory_order_relaxed) == 0; ++iter) {
                     t.close();
                     std::string e;
                     const k::PleIoOptions& opt = (iter % 2 == 0) ? dio : mio;
@@ -655,7 +670,7 @@ void table_close_drains_inflight_and_syncs_reopen(const std::string& dir) {
             } catch (const std::exception& e) { ++bad; CHECK(false, "reader_issue exception: %s", e.what()); } });
 
             std::thread lifecycle_b([&] { try {
-                for (int iter = 0; iter < 30 && bad.load(std::memory_order_relaxed) == 0; ++iter) {
+                for (int iter = 0; iter < lifecycle_iters && bad.load(std::memory_order_relaxed) == 0; ++iter) {
                     t.close();
                     std::string e;
                     const k::PleIoOptions& opt = (iter % 2 == 0) ? dio : mio;
@@ -694,7 +709,7 @@ void table_close_drains_inflight_and_syncs_reopen(const std::string& dir) {
 /// reports in a loop and the issuing thread reports between issue and collect; every report must parse, the cache
 /// must stay within its bound and never shrink while the table is open, and every gathered row must match the
 /// mapped reader. Run under ThreadSanitizer to check the locking itself.
-void io_report_during_active_prefetch(const std::string& dir) {
+void io_report_during_active_prefetch(const std::string& dir, bool fast = false) {
     const int fail_before = g_fail;
     const k::PleFormatInfo* fmt = nullptr;
     for (int i = 0; i < k::ple_format_count(); ++i)
@@ -705,7 +720,7 @@ void io_report_during_active_prefetch(const std::string& dir) {
     if (path.empty()) { CHECK(false, "cannot write the io_report test table"); return; }
 
     constexpr size_t kTokens = 4;            // prefetched tokens per round, all reused by one gather_batch
-    constexpr int kRounds = 60;
+    const int kRounds = fast ? 20 : 60;
     const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
     std::vector<uint32_t> keys((size_t) kRounds * kTokens * k::PLE_N_HEADS);
     std::mt19937 rng(4242);
@@ -889,6 +904,7 @@ void ple_files_are_told_from_model_shards(const std::string& dir) {
 }
 
 void ram_decode_batch_matches_mmap(const std::string& dir) {
+    const int fail_before = g_fail;
     const k::PleFormatInfo* fmt = nullptr;
     for (int i = 0; i < k::ple_format_count(); ++i)
         if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
@@ -907,9 +923,18 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
     const bool ok_r = ram.open(path, err, rio);
     CHECK(ok_r, "ram open: %s", err.c_str());
     if (ok_m && ok_r) {
+#if !defined(_WIN32)
+        struct rlimit rl {};
+        const uint64_t need = (uint64_t) rows * fmt->row_bytes;
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 &&
+            (rl.rlim_max == RLIM_INFINITY || (uint64_t) rl.rlim_max >= need + 2ull * 65536ull)) {
+            CHECK(ram.locked(), "ram table (%llu B) not locked despite RLIMIT_MEMLOCK (cur=%llu, max=%llu)",
+                  (unsigned long long) need, (unsigned long long) rl.rlim_cur, (unsigned long long) rl.rlim_max);
+        }
+#endif
         const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
         std::mt19937 rng(42);
-        for (size_t nt : {(size_t) 0, (size_t) 1, (size_t) 5, (size_t) 16}) {
+        for (size_t nt : {(size_t) 0, (size_t) 1, (size_t) 5, (size_t) 16, (size_t) 128, (size_t) 256}) {
             std::vector<uint32_t> req(nt * k::PLE_N_HEADS);
             for (size_t i = 0; i < req.size(); ++i)
                 req[i] = (i % 11 == 0) ? (rows + (uint32_t) (i % 5)) : (uint32_t) (rng() % rows);
@@ -922,11 +947,92 @@ void ram_decode_batch_matches_mmap(const std::string& dir) {
                   "ram bytes_read (%llu) != mapped (%llu) at nt=%zu",
                   (unsigned long long) ram.bytes_read(), (unsigned long long) mapped.bytes_read(), nt);
         }
+        if (g_fail == fail_before)
+            std::printf("ple ram decode batch vs mmap (locked=%d, up to nt=256 / 4096 rows): OK\n", (int) ram.locked());
     }
     ram.close();
     mapped.close();
     std::error_code rm_ec;
     std::filesystem::remove(path, rm_ec);
+}
+
+void rdna23_direct_dedup_and_parallel_matches_mmap(const std::string& dir) {
+    if (!strata::core::rdna23_cpu_active()) return;
+    const int fail_before = g_fail;
+    const k::PleFormatInfo* fmt = nullptr;
+    for (int i = 0; i < k::ple_format_count(); ++i)
+        if (std::string(k::ple_formats()[i].name) == "IQ4_NL") fmt = &k::ple_formats()[i];
+    if (fmt == nullptr) { CHECK(false, "no IQ4_NL format"); return; }
+    const uint32_t rows = 2048;
+    const std::string path = write_format_table(dir, *fmt, rows);
+    if (path.empty()) { CHECK(false, "cannot write rdna23 dedup table"); return; }
+
+    k::PleTable mapped;
+    std::string err;
+    k::PleIoOptions mio;
+    mio.mode = k::PleIo::Mmap;
+    if (!mapped.open(path, err, mio)) { CHECK(false, "rdna23 mapped open: %s", err.c_str()); return; }
+
+    const size_t tok = (size_t) k::PLE_N_HEADS * k::PLE_HEAD_DIM;
+    std::mt19937 rng(7331);
+    for (bool worker : {false, true}) {
+        k::PleTable direct;
+        k::PleIoOptions dio;
+        dio.mode = k::PleIo::Direct;
+        dio.cache_rows = 0;
+        dio.max_inflight = 16;
+        dio.io_thread = worker;
+        dio.keepalive_ms = 0;
+        if (!direct.open(path, err, dio)) {
+            CHECK(false, "rdna23 direct open (worker=%d): %s", (int) worker, err.c_str());
+            continue;
+        }
+        // nt=40 -> n=640 (>= 512, serial dedup decode); nt=140 -> n=2240 (>= 2048, parallel dedup decode)
+        for (size_t nt : {(size_t) 40, (size_t) 140}) {
+            const size_t n = nt * k::PLE_N_HEADS;
+            std::vector<uint32_t> req(n);
+            std::set<uint32_t> uniq;
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t r;
+                if (i % 19 == 0) r = 0xFFFFFFFFu;                       // sentinel (repeated, including i == 0)
+                else if (i % 23 == 0) r = rows + (uint32_t) (i % 5);    // out-of-range (repeated)
+                else r = (uint32_t) (rng() % 64u) * 29u;                // heavy duplicates across valid rows
+                req[i] = r;
+                uniq.insert(r);
+            }
+            CHECK(uniq.size() < n, "rdna23 test batch should contain duplicates");
+            std::vector<float> ref(nt * tok, -1.0f), got(nt * tok, -2.0f);
+            CHECK(mapped.gather_batch(req.data(), nt, ref.data(), err), "rdna23 mapped gather_batch(%zu): %s", nt, err.c_str());
+            const uint64_t bytes_before = direct.bytes_read();
+            CHECK(direct.gather_batch(req.data(), nt, got.data(), err), "rdna23 direct gather_batch(%zu, worker=%d): %s",
+                  nt, (int) worker, err.c_str());
+            const uint64_t delta_bytes = direct.bytes_read() - bytes_before;
+            const uint64_t want_bytes = (uint64_t) uniq.size() * fmt->row_bytes;
+            CHECK(delta_bytes == want_bytes,
+                  "rdna23 direct bytes_read delta (%llu) != unique_rows (%zu) * %u (%llu) at nt=%zu (worker=%d)",
+                  (unsigned long long) delta_bytes, uniq.size(), fmt->row_bytes,
+                  (unsigned long long) want_bytes, nt, (int) worker);
+            size_t bad = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const float* rrow = ref.data() + i * k::PLE_HEAD_DIM;
+                const float* grow = got.data() + i * k::PLE_HEAD_DIM;
+                if (req[i] < rows) {
+                    if (std::memcmp(rrow, grow, (size_t) k::PLE_HEAD_DIM * sizeof(float)) != 0) ++bad;
+                } else {
+                    for (int d = 0; d < k::PLE_HEAD_DIM; ++d) {
+                        if (rrow[d] != 0.0f || grow[d] != 0.0f) { ++bad; break; }
+                    }
+                }
+            }
+            CHECK(bad == 0, "rdna23 direct gather_batch(%zu, worker=%d) differs from mmap in %zu rows", nt, (int) worker, bad);
+        }
+        direct.close();
+    }
+    mapped.close();
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+    if (g_fail == fail_before)
+        std::printf("ple rdna23 direct dedup (n=640) and parallel decode (n=2240) vs mmap: OK\n");
 }
 
 void priority_and_cancel_tests(const std::string& dir) {
@@ -1202,17 +1308,18 @@ void cancelled_inflight_then_close_does_not_hang(const std::string& dir) {
     if (g_fail == 0) std::printf("ple close after a cancelled in-flight ticket (both I/O modes, reader and table): OK\n");
 }
 
-void all_formats_round_trip(const std::string& dir) {
+void all_formats_round_trip(const std::string& dir, bool fast = false) {
     ram_decode_batch_matches_mmap(dir);
+    rdna23_direct_dedup_and_parallel_matches_mmap(dir);
     priority_and_cancel_tests(dir);
     cancelled_inflight_then_close_does_not_hang(dir);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
     prefetched_keys_are_reused(dir);
-    table_is_consistent_under_concurrent_use(dir);
-    table_close_drains_inflight_and_syncs_reopen(dir);
-    io_report_during_active_prefetch(dir);
+    table_is_consistent_under_concurrent_use(dir, fast);
+    table_close_drains_inflight_and_syncs_reopen(dir, fast);
+    io_report_during_active_prefetch(dir, fast);
     CHECK(k::ple_format_count() > 0, "no formats");
     for (int i = 0; i < k::ple_format_count(); ++i) {
         const k::PleFormatInfo& f = k::ple_formats()[i];
@@ -1220,7 +1327,7 @@ void all_formats_round_trip(const std::string& dir) {
         // NVFP4 and F8_E4M3 are both I8 bytes: the type finds the FP8 entry, `strata.ple.format` picks NVFP4 in PleTable::open
         const k::PleFormatInfo* want = f.id == k::PleFormat::NVFP4 ? &k::ple_format_info(k::PleFormat::F8_E4M3) : &f;
         CHECK(k::ple_format_for_type(f.gguf_type) == want, "%s: type lookup", f.name);
-        format_round_trip(dir, f, 2000);
+        format_round_trip(dir, f, fast ? 512u : 2000u, fast);
     }
     CHECK(k::ple_format_for_type("Q6_K") == nullptr, "Q6_K must not be a PLE format");
     if (g_fail == 0) {
@@ -1233,8 +1340,12 @@ void all_formats_round_trip(const std::string& dir) {
 // row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (#296, OrcaRouter's Q5_0 PLE rows) is
 // run too, through the exact same generic row_bytes path -- nothing here is IQ4_NL-specific, so a second row
 // size run here is the correctness evidence for lifting ngram.cpp's "Q5_0 PLE requires --ple-io mmap" refusal.
-int selftest(const std::string& dir, uint32_t rb) {
-    const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
+int selftest(const std::string& dir, uint32_t rb, bool fast = false) {
+    const uint32_t N = fast ? 32768u : 500000u;         // 3 MB fast / 45 MB full: thousands of distinct pages
+    const int decode_tickets = fast ? 16 : 200;
+    const size_t bulk_rows = fast ? 1024u : 20000u;
+    const size_t max_straddle = fast ? 16u : 64u;
+    const size_t max_straddle_dup = fast ? 40u : 140u;
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
@@ -1245,14 +1356,14 @@ int selftest(const std::string& dir, uint32_t rb) {
             std::string err;
             CHECK(rd.open(path, HEADER, N, inflight, cache, err, thr, rb), "open: %s", err.c_str());
             // decode-shaped tickets: 16 random rows
-            for (int t = 0; t < 200; ++t) {
+            for (int t = 0; t < decode_tickets; ++t) {
                 std::vector<uint32_t> rows(16);
                 for (auto& r : rows) r = rng() % N;
                 check_rows(rd, rows, N, rb, "decode");
             }
             // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
             std::vector<uint32_t> straddle;
-            for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
+            for (uint32_t r = 0; r < N && straddle.size() < max_straddle; ++r) {
                 const uint64_t a = HEADER + (uint64_t) r * rb;
                 if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
             }
@@ -1262,9 +1373,10 @@ int selftest(const std::string& dir, uint32_t rb) {
             if (cache == 0) {
                 // batch sizes around the small-buffer bound (64), empty, one, and well above it; each shape twice, big and
                 // small alternating so the reusable overflow vector is reused at a smaller size too
-                for (size_t n : {(size_t) 0, (size_t) 1, (size_t) 2, (size_t) 15, (size_t) 16, (size_t) 63, (size_t) 64,
-                                 (size_t) 65, (size_t) 66, (size_t) 127, (size_t) 128, (size_t) 129, (size_t) 1000, (size_t) 4096,
-                                 (size_t) 65, (size_t) 1, (size_t) 300}) {
+                const std::vector<size_t> sizes = fast
+                    ? std::vector<size_t>{0, 1, 16, 63, 64, 65, 128, 65, 1}
+                    : std::vector<size_t>{0, 1, 2, 15, 16, 63, 64, 65, 66, 127, 128, 129, 1000, 4096, 65, 1, 300};
+                for (size_t n : sizes) {
                     std::vector<uint32_t> rows(n);
                     for (auto& r : rows) r = rng() % N;
                     check_coalescing(rd, rows, N, rb, "random");
@@ -1278,14 +1390,14 @@ int selftest(const std::string& dir, uint32_t rb) {
                     check_coalescing(rd, rows, N, rb, "out of range mix");
                 }
                 std::vector<uint32_t> straddle_dup;                        // rows that cross a page, each twice, interleaved
-                for (uint32_t r = 0; r < N && straddle_dup.size() < 140; ++r) {
+                for (uint32_t r = 0; r < N && straddle_dup.size() < max_straddle_dup; ++r) {
                     const uint64_t at = HEADER + (uint64_t) r * rb;
                     if (at / 4096 != (at + rb - 1) / 4096) { straddle_dup.push_back(r); straddle_dup.push_back(r); }
                 }
                 check_coalescing(rd, straddle_dup, N, rb, "straddle twice");
             }
             // a prefill-shaped ticket much larger than the in-flight window
-            std::vector<uint32_t> bulk(20000);
+            std::vector<uint32_t> bulk(bulk_rows);
             for (auto& r : bulk) r = rng() % N;
             check_rows(rd, bulk, N, rb, "bulk");
             // two tickets in flight at once, collected in reverse order
@@ -1464,10 +1576,12 @@ int main(int argc, char** argv) {
     bool direct_only = false;
     bool sync_submit = false;
     bool self = false;
+    bool self_fast = false;
     std::string make_path, make_fmt, ram_path;   // --make-table PATH FORMAT (uses --rows), --ram-time PATH
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
+        else if (a == "--selftest-fast") self_fast = true;
         else if (a == "--make-table" && i + 2 < argc) { make_path = argv[i + 1]; make_fmt = argv[i + 2]; i += 2; }
         else if (a == "--ram-time" && i + 1 < argc) ram_path = argv[++i];
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
@@ -1478,15 +1592,34 @@ int main(int argc, char** argv) {
         else if (a == "--direct-first") direct_first = true;
         else if (a == "--direct-only") direct_only = true;
         else if (a == "--sync") sync_submit = true;
-        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: ple_reader_test --selftest|--selftest-fast [--dir D] | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
     }
-    if (self) {
+    if (self || self_fast) {
+        const bool fast = self_fast && !self;
+        // Isolate temp files per process so parallel CTest runs (e.g. standard + STRATA_RDNA23=1) never collide.
+#if defined(_WIN32)
+        const long pid = (long) _getpid();
+#else
+        const long pid = (long) getpid();
+#endif
+        const std::filesystem::path run_dir = std::filesystem::path(dir) / ("ple_reader_test_" + std::to_string(pid));
+        std::error_code dir_ec;
+        std::filesystem::create_directories(run_dir, dir_ec);
+        if (dir_ec) {
+            std::fprintf(stderr, "cannot create temp dir %s: %s\n", run_dir.string().c_str(), dir_ec.message().c_str());
+            return 2;
+        }
+        struct DirGuard {
+            std::filesystem::path p;
+            ~DirGuard() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } guard{run_dir};
+        const std::string work_dir = run_dir.string();
         // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
         // same generic row_bytes path -- see the comment on selftest().
-        all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
+        all_formats_round_trip(work_dir, fast);    // every format of k::ple_formats(), both readers, vs its dequantizer
         if (g_fail != 0) return 1;
-        const int r90 = selftest(dir, ng::ROW_BYTES);
-        const int r110 = selftest(dir, 110);
+        const int r90 = selftest(work_dir, ng::ROW_BYTES, fast);
+        const int r110 = selftest(work_dir, 110, fast);
         return r90 != 0 ? r90 : r110;
     }
     if (!make_path.empty()) {                      // a big synthetic table, for timing --ple-io ram's fault-in

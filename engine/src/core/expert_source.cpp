@@ -408,7 +408,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
     m.cgroup_limit = reading.cgroup_limit;
     m.commit = reading.commit;
     m.why = reading.why;
-    return m.available > 0 || strata::core::memory_limit_bytes() > 0 || m.cgroup_limit != ~uint64_t{0};
+    return m.available > 0 || reading.source == strata::core::MemorySource::cgroup ||
+           strata::core::memory_limit_bytes() > 0 || m.cgroup_limit != ~uint64_t{0};
 }
 
 }  // namespace detail

@@ -161,6 +161,12 @@ std::string upload(Qi21Dit* d, uint8_t* dst, const uint8_t* src, size_t n, uint8
     return std::string();
 }
 
+struct CudaDeleter {
+    void operator()(uint8_t* p) const noexcept {
+        if (p) cudaFree(p);
+    }
+};
+
 // QI21_DIT_F16_RESIDENT (a measurement for cards with room, not a memory plan): every 2-D weight decoded once to f16
 // into its own buffer (the same f16 values dit_gemm decodes on every call), the raw blocks freed; the GEMMs then
 // read the f16 weights in place.
@@ -181,23 +187,21 @@ std::string to_f16_resident(Qi21Dit* d) {
         ws.push_back(w);
     size_t total = 0;
     for (const W2* w : ws) total += ((size_t) w->K * (size_t) w->N * sizeof(uint16_t) + 255) / 256 * 256;
-    uint8_t* f16 = nullptr;
-    DIT_CUDA(cudaMalloc((void**) &f16, total));
+    uint8_t* f16_raw = nullptr;
+    DIT_CUDA(cudaMalloc((void**) &f16_raw, total));
+    std::unique_ptr<uint8_t, CudaDeleter> f16(f16_raw);
     size_t off = 0;
     for (W2* w : ws) {
         const std::string e = te_dequant_f16(w->type, d->d_w + w->off, w->K, w->N,
-                                             reinterpret_cast<uint16_t*>(f16 + off), d->stream);
-        if (!e.empty()) {
-            cudaFree(f16);
-            return "qi21_dit: " + e;
-        }
+                                             reinterpret_cast<uint16_t*>(f16.get() + off), d->stream);
+        if (!e.empty()) return "qi21_dit: " + e;
         w->type = TE_F16;
         w->off = off;
         off += ((size_t) w->K * (size_t) w->N * sizeof(uint16_t) + 255) / 256 * 256;
     }
     DIT_CUDA(cudaStreamSynchronize(d->stream));
     DIT_CUDA(cudaFree(d->d_w));
-    d->d_w = f16;
+    d->d_w = f16.release();
     d->weight_bytes = total;
     d->decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return std::string();
@@ -294,20 +298,36 @@ std::string open_impl(Qi21Dit* d, const std::string& path, int device) {
     return err;
 }
 
-std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
-    if (T <= d->t_cap && L <= d->l_cap) return std::string();
+void free_work(Qi21Dit* d) {
     for (void* p : d->work) cudaFree(p);
     d->work.clear();
     d->work_bytes = 0;
-    d->t_cap = std::max(T, d->t_cap);
-    d->l_cap = std::max(L, d->l_cap);
-    d->prefix_len = -1;                               // the cache lived in the old buffers
-    const int64_t R = std::max(d->t_cap, d->l_cap), Lc = std::max<int64_t>(d->l_cap, 1);
+    d->t_cap = 0;
+    d->l_cap = 0;
+    d->prefix_len = -1;
+    d->x = d->h = d->gu = d->q16 = nullptr;
+    d->h16 = d->a16 = d->m16 = nullptr;
+    d->kw = d->vw = d->pk = d->pv = nullptr;
+    d->pe_img = d->pe_txt = d->latent = d->outp = d->ctx_in = nullptr;
+    d->tin = d->emb = d->te1 = d->te2 = d->mod = d->scale = nullptr;
+}
+
+std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
+    if (T <= d->t_cap && L <= d->l_cap) return std::string();
+    const int64_t new_t_cap = std::max(T, d->t_cap);
+    const int64_t new_l_cap = std::max(L, d->l_cap);
+    free_work(d);                                     // the cache lived in the old buffers
+    d->work.reserve(22);
+    const int64_t R = std::max(new_t_cap, new_l_cap), Lc = std::max<int64_t>(new_l_cap, 1);
     const int64_t C = d->C, F = d->F, H = d->H;
     auto get = [&](auto*& p, size_t bytes) -> std::string {
         bytes = (bytes + 255) / 256 * 256;
         void* q = nullptr;
-        DIT_CUDA(cudaMalloc(&q, bytes));
+        const cudaError_t e = cudaMalloc(&q, bytes);
+        if (e != cudaSuccess) {
+            free_work(d);
+            return std::string("qi21_dit: cudaMalloc(&q, bytes): ") + cudaGetErrorString(e);
+        }
         d->work.push_back(q);
         d->work_bytes += bytes;
         p = static_cast<std::remove_reference_t<decltype(p)>>(q);
@@ -321,14 +341,14 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
     DIT_TRY(get(d->a16, R * C * h2));
     DIT_TRY(get(d->m16, R * F * h2));
     DIT_TRY(get(d->q16, H * R * HD * f4));
-    DIT_TRY(get(d->kw, H * (d->l_cap + d->t_cap) * HD * h2));
-    DIT_TRY(get(d->vw, H * (d->l_cap + d->t_cap) * HD * h2));
+    DIT_TRY(get(d->kw, H * (new_l_cap + new_t_cap) * HD * h2));
+    DIT_TRY(get(d->vw, H * (new_l_cap + new_t_cap) * HD * h2));
     DIT_TRY(get(d->pk, (size_t) d->n_layer * H * Lc * HD * h2));
     DIT_TRY(get(d->pv, (size_t) d->n_layer * H * Lc * HD * h2));
-    DIT_TRY(get(d->pe_img, d->t_cap * (HD / 2) * 4 * f4));
+    DIT_TRY(get(d->pe_img, new_t_cap * (HD / 2) * 4 * f4));
     DIT_TRY(get(d->pe_txt, Lc * (HD / 2) * 4 * f4));
-    DIT_TRY(get(d->latent, d->t_cap * d->in_ch * f4));
-    DIT_TRY(get(d->outp, d->t_cap * d->out_ch * f4));
+    DIT_TRY(get(d->latent, new_t_cap * d->in_ch * f4));
+    DIT_TRY(get(d->outp, new_t_cap * d->out_ch * f4));
     DIT_TRY(get(d->ctx_in, Lc * d->ctx_dim * f4));
     DIT_TRY(get(d->tin, 2 * f4));
     DIT_TRY(get(d->emb, 2 * d->t_dim * f4));
@@ -336,6 +356,8 @@ std::string alloc(Qi21Dit* d, int64_t T, int64_t L) {
     DIT_TRY(get(d->te2, 2 * C * f4));
     DIT_TRY(get(d->mod, 2 * 4 * C * f4));
     DIT_TRY(get(d->scale, C * f4));
+    d->t_cap = new_t_cap;
+    d->l_cap = new_l_cap;
     return std::string();
 }
 
@@ -544,7 +566,7 @@ std::string qi21_dit_open_report(const Qi21Dit* d) {
 
 void qi21_dit_close(Qi21Dit* d) {
     if (!d) return;
-    for (void* p : d->work) cudaFree(p);
+    free_work(d);
     if (d->d_w) cudaFree(d->d_w);
     if (d->d_norm) cudaFree(d->d_norm);
     for (auto& e : d->ev)

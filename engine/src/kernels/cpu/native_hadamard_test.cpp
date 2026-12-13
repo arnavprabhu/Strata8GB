@@ -298,17 +298,24 @@ int fwht_check() {
 
 int main(int argc, char** argv) {
     if (!native_experts_available()) { std::fprintf(stderr, "built without native experts\n"); return 1; }
-    int rc = fwht_check();
     if (argc >= 5 && std::strcmp(argv[1], "--pack") == 0 && std::strcmp(argv[3], "--gguf") == 0) {
+        int rc = fwht_check();
         for (int i = 5; i + 1 < argc || i == 5; i += 2) {   // [layer expert]...
             const int layer = argc > i ? std::atoi(argv[i]) : 0, expert = argc > i + 1 ? std::atoi(argv[i + 1]) : 0;
             rc |= real(argv[2], argv[4], layer, expert);
         }
         return rc;
     }
+    const bool q8_only = argc >= 2 && std::strcmp(argv[1], "--q8_0") == 0;
+    const bool trellis_only = argc >= 2 && std::strcmp(argv[1], "--trellis") == 0;
+    int rc = 0;
+    if (!trellis_only) {
+        rc |= fwht_check();
+        rc |= synthetic(8, 8);       // Q8_0: the fold's convention, against the unrotated float expert
+        if (q8_only || rc != 0) return rc;
+    }
     // ggml type ids of the agention fork: 144 TQ2_T, 145 TQK6, 146 TQK7
     if (GGML_TYPE_COUNT <= 146) { std::fprintf(stderr, "this ggml has no trellis types (build with STRATA_ORACLE_GGML_DIR = the agention fork): skipped\n"); return 77; }   // 77: ctest SKIP_RETURN_CODE (#3358)
-    rc |= synthetic(8, 8);       // Q8_0: the fold's convention, against the unrotated float expert
     rc |= synthetic(145, 146);   // Gyro-S
     rc |= synthetic(144, 144);   // Gyro-M
     return rc;
