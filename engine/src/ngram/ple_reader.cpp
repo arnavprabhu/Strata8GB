@@ -17,6 +17,7 @@ namespace strata::ngram {
 
 using platform::Completion;
 using platform::DirectFile;
+using platform::ReadRequest;
 using platform::now_us;
 
 double ReaderStats::percentile(double q) const {
@@ -139,6 +140,8 @@ struct PleReader::Impl {
     std::condition_variable cv_work;      // worker: there is something to submit
     std::condition_variable cv_done;      // collectors: a ticket may have completed
     std::thread worker;
+    std::vector<uint32_t> batch_slots;
+    std::vector<ReadRequest> batch_reqs;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
@@ -169,6 +172,9 @@ struct PleReader::Impl {
     }
 
     bool pump() {
+        batch_slots.clear();
+        batch_reqs.clear();
+        const double t0 = now_us();
         while (has_queued() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
@@ -176,26 +182,35 @@ struct PleReader::Impl {
             inflight[s] = std::move(src_q.front());
             src_q.pop_front();
             Job& j = inflight[s];
-            j.issued_us = now_us();
-            std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
-            if (!file.submit(j.offset, slot_buf(s), j.length, s, j.keepalive ? kerr : error)) {
-                if (j.keepalive) {                 // no more of them: the SSD may sleep as before
-                    keep_us = 0;
+            j.issued_us = t0;
+            if (j.keepalive) {
+                std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
+                if (!file.submit(j.offset, slot_buf(s), j.length, s, kerr)) {
+                    keep_us = 0;              // no more of them: the SSD may sleep as before
                     j.keepalive = false;
                     free_slots.push_back(s);
                     continue;
                 }
-                j.uses.clear();
-                decrement_ticket(j.ticket);
-                free_slots.push_back(s);
+                last_read_us = j.issued_us;
+                continue;
+            }
+            batch_slots.push_back(s);
+            batch_reqs.push_back(ReadRequest{j.offset, slot_buf(s), j.length, s});
+        }
+        if (!batch_reqs.empty()) {
+            if (!file.submit_batch(batch_reqs.data(), batch_reqs.size(), error)) {
+                for (uint32_t s : batch_slots) {
+                    Job& j = inflight[s];
+                    j.uses.clear();
+                    decrement_ticket(j.ticket);
+                    free_slots.push_back(s);
+                }
                 cancel_queued();
                 return false;
             }
-            last_read_us = j.issued_us;
-            if (!j.keepalive) {                    // a keep-alive read counts when it completes (`finish`)
-                stats.submit_us += now_us() - j.issued_us;
-                ++stats.reads;
-            }
+            last_read_us = t0;
+            stats.submit_us += now_us() - t0;
+            stats.reads += batch_slots.size();
         }
         return true;
     }

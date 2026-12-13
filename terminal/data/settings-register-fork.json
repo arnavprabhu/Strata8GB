@@ -111,6 +111,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DIRECT_FILE_AIO",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/direct_file.cpp",
+     "line": 86,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/platform/direct_file.cpp",
+     "line": 85,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1346"
+   ],
+   "status": "opt-in",
+   "owner": "platform",
+   "note": "opt-in: on Linux, use native kernel AIO (io_setup/io_submit/io_getevents/io_destroy + eventfd) instead of the blocking pread thread pool in DirectFile, with automatic fallback to the POSIX thread pool if io_setup fails with EAGAIN or ENOSYS (engine/src/platform/direct_file.cpp, engine/sycl/src/platform/direct_file.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_TOKEN_MADVISE",
    "backends": [
     "cuda-hip"
