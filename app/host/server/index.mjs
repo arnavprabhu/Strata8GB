@@ -1590,10 +1590,19 @@ async function api(req, res, path, method, url) {
       const size = measureFolder(workspace);
       if (size.tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
     }
+    let trustChecksDigest = null;
+    if (body.trustChecksDigest !== undefined && body.trustChecksDigest !== null && body.trustChecksDigest !== '') {
+      const candidate = typeof body.trustChecksDigest === 'string' ? body.trustChecksDigest.trim().toLowerCase() : '';
+      if (!/^[0-9a-f]{64}$/.test(candidate)) {
+        return error(res, 400, 'trustChecksDigest must be a 64-character SHA-256 hex digest.');
+      }
+      trustChecksDigest = candidate;
+    }
     const result = await timeskip.startDetached({
       workspace, prompt,
       attempts: body.attempts ?? 1,
       reviseCommand,
+      trustChecksDigest,
       extraEnv: { STRATA_HOST_URL: `http://127.0.0.1:${PORT}`, STRATA_INTERNAL_SECRET: INTERNAL_SECRET },
     });
     if (!result.ok) return error(res, result.code === 2 ? 400 : 502, result.error);
