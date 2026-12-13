@@ -31,21 +31,23 @@ test('an event stream client that does not read cannot grow the host without bou
   const { hub, res } = await stalled(t);
   let peak = 0;
   for (let i = 0; i < 400; i += 1) {                      // 400 frames of ~100 KB: 40 MB offered to a client that reads nothing
-    hub.send('native', FRAME);                            // an event that is not a replaceable snapshot
+    hub.send('chats', FRAME);                             // an event that is not a replaceable snapshot
     peak = Math.max(peak, res.writableLength);
   }
   assert.ok(peak <= EVENT_BACKLOG_MAX + 200 * 1024, `the unsent queue of one stalled client reached ${(peak / 1048576).toFixed(1)} MB`);
   assert.equal(hub.size, 0, 'a client that has fallen this far behind is let go (the page reconnects by itself)');
 });
 
-test('while a client is behind, a monitor snapshot is skipped (the next one replaces it) and the queue stays short', { timeout: 30000 }, async t => {
-  const { hub, res } = await stalled(t);
-  for (let i = 0; i < 50; i += 1) hub.send('monitor', FRAME);
-  const queued = res.writableLength;
-  for (let i = 0; i < 20; i += 1) hub.send('monitor', FRAME);
-  assert.equal(res.writableLength, queued, 'no monitor frame is added to a queue that has not drained');
-  assert.ok(queued < 1024 * 1024, `${(queued / 1048576).toFixed(1)} MB queued`);
-  assert.equal(hub.size, 1, 'a client that only misses snapshots stays connected');
+test('while a client is behind, monitor, native, and native-metrics snapshots are skipped and the queue stays short', { timeout: 30000 }, async t => {
+  for (const eventName of ['monitor', 'native', 'native-metrics']) {
+    const { hub, res } = await stalled(t);
+    for (let i = 0; i < 50; i += 1) hub.send(eventName, FRAME);
+    const queued = res.writableLength;
+    for (let i = 0; i < 20; i += 1) hub.send(eventName, FRAME);
+    assert.equal(res.writableLength, queued, `no ${eventName} frame is added to a queue that has not drained`);
+    assert.ok(queued < 1024 * 1024, `${eventName}: ${(queued / 1048576).toFixed(1)} MB queued`);
+    assert.equal(hub.size, 1, `a client that only misses ${eventName} snapshots stays connected`);
+  }
 });
 
 test('a client that reads is not touched: every frame arrives, in order', { timeout: 30000 }, async t => {

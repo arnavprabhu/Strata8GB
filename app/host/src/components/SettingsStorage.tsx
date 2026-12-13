@@ -4,13 +4,13 @@ import { Btn, Dialog, ErrorNotice, Field, Icon } from './ui';
 import { changeModelDirectory, getState, lifecycleStatus, removeVariant, runtimeModelAction, unloadModel, useStore } from '../lib/store';
 import { pickerGroups, pickerVersionState } from '../lib/model-picker';
 import { sizeGb } from '../lib/format';
-import { useNative } from '../lib/native';
+import { selectNativeStructural, useNative } from '../lib/native';
 import { NativeDeleteDialog } from './NativeDelete';
 import { ModelsFolderCard } from './ModelsFolderDialog';
 import { nativeShortName } from '../lib/native-names';
 export function SettingsStorage() {
     const state = useStore(s => s);
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const [selected, setSelected] = useState<string | null>(null);
     const [nativeDeleting, setNativeDeleting] = useState<string | null>(null);
     const [pending, setPending] = useState(false), [error, setError] = useState('');

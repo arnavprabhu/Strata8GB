@@ -3,7 +3,7 @@ import { CopyBtn } from '../components/CopyBtn';
 import { tr } from '../lib/i18n';
 import { appBaseUrl } from '../lib/connect-urls';
 import { deviceLabel, instanceLabel } from '../lib/runtime-models';
-import { nativeRouting, useNative } from '../lib/native';
+import { nativeRouting, selectNativePhaseStructural, useNative } from '../lib/native';
 /** Connection facts first. Instructions and request details open only on demand. */
 import { CloudflareDialog } from '../components/CloudflareDialog';
 import { useEffect, useRef, useState } from 'react';
@@ -15,7 +15,7 @@ import { mcpToolsSwitch } from '../lib/mcp-tools-switch';
 export function ServingScreen() {
     const serving = useStore(s => s.serving);
     const storedRuntime = useStore(s => s.runtime), hardware = useStore(s => s.hardware);
-    const native = useNative();
+    const native = useNative(selectNativePhaseStructural);
     const runtime = nativeRouting(native, hardware) ?? storedRuntime;
     const [modelFilter, setModelFilter] = useState('all'), [guideModel, setGuideModel] = useState('');
     const [selectedId, setSelectedId] = useState<string | null>(null);

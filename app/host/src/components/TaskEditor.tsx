@@ -2,7 +2,7 @@ import { tr } from '../lib/i18n';
 import { useState } from 'react';
 import { Btn, Dialog, Icon, Select, ErrorNotice } from './ui';
 import { api } from '../lib/client';
-import { useNative } from '../lib/native';
+import { selectNativeStructural, useNative } from '../lib/native';
 import { useStore } from '../lib/store';
 import type { Task } from '../lib/tasks';
 export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
@@ -15,7 +15,7 @@ export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
     const [step, setStep] = useState<0 | 1>(0), [ai, setAi] = useState(assistant);
     const [description, setDescription] = useState(''), [suggestion, setSuggestion] = useState(false), [pending, setPending] = useState(false), [error, setError] = useState('');
     const library = useStore(s => s.library);
-    const native = useNative();
+    const native = useNative(selectNativeStructural);
     const nativeReady = !!native?.instances.some(i => i.status === 'ready');
     const canDraft = !!library?.loaded || nativeReady;
     const valid = !!editor.title.trim() && !!editor.prompt.trim();

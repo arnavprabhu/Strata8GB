@@ -36,6 +36,8 @@ const ssrStubs = {
     nativeSettled: '() => globalThis.__nativeSettled ?? true',
     subscribeNative: '() => () => {}',
     nativeRouting: '() => null',
+    selectNativeStructural: 's => s',
+    selectNativePhaseStructural: 's => s',
   }),
   store: stubFor('store.ts', {
     useStore: 'sel => sel(globalThis.__store)',
