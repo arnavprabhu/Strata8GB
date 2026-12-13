@@ -1942,7 +1942,7 @@ class OutputParser:
     def _ok_at(self, p: int) -> bool:
         """self.buf[p] would open a call: at the start of a line, outside a code fence and inline code."""
         snap = self._snap()
-        self._track(self.buf[:p])
+        self._track(self._json_invoke_prefix() + self.buf[:p])
         ok = self._opener_ok()
         self._restore(snap)
         return ok
@@ -1953,10 +1953,15 @@ class OutputParser:
         if self.state == "reasoning":
             return self._ok_at(p)
         snap = self._snap()
-        self._track(self.buf[:p])
+        self._track(self._json_invoke_prefix() + self.buf[:p])
         ok = not self._in_code()
         self._restore(snap)
         return ok
+
+    def _json_invoke_prefix(self) -> str:
+        """A json/invoke call body moved out of self.buf while it streams: the code-fence and line state at a point in
+        self.buf is read with it, as it was before the body was compacted."""
+        return "".join(self._json_parts) + "".join(self._invoke_parts)
 
     def _callable(self, name: str) -> bool:
         """#3075: may a call for `name` be a call?  A tool the request declared (or its Responses spelling); with

@@ -344,6 +344,25 @@ class CallScanTests(unittest.TestCase):
                 self.assertTrue(p.clean, f"clean step={step} text={text[:60]!r}")
                 self.assertEqual(p._invoke_end_checked, 0)
 
+    def test_compacted_body_keeps_code_fence_state_for_misspelt_opener(self):
+        # A json/invoke call body moved out of self.buf still counts for the code-fence state a misspelt opener
+        # after it is read in: an odd fence inside the body leaves `<toolcall>` as it was, as with the whole text.
+        tools = [{"name": "write", "parameters": {"properties": {"text": {"type": "string"}}}}]
+        follower = "</tool_call><toolcall><function=write><parameter=text>n</parameter></function></tool_call>"
+        cases = [
+            '<tool_call>\n{"name": "other", "arguments": {"text": "```\n' + "c" * 6000 + '"}}\n' + follower,
+            '<tool_call>\n<invoke name="other">\n<parameter name="text">```\n' + "c" * 6000
+            + "</parameter>\n</invoke>\n" + follower,
+        ]
+        for text in cases:
+            for make in (lambda: frontend.JsonOutputParser(thinking=False, tools=tools),
+                         lambda: frontend.OutputParser(thinking=False, tools=tools, recover=True)):
+                ref = make()
+                want = coalesce_events(ref.feed(text) + ref.finish("stop"))
+                p = make()
+                got = p.feed(text[:-120]) + p.feed(text[-120:]) + p.finish("stop")
+                self.assertEqual(coalesce_events(got), want, text[:60])
+
 
 if __name__ == "__main__":
     unittest.main()
