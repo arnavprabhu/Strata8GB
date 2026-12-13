@@ -124,7 +124,8 @@ void verify_x4_type(Type wt, Type at, int n) {
             uint8_t* rowp = w.data() + r * w_row;
             for (int i = 0; i < nb_w; ++i) {
                 uint8_t* bp = rowp + i * bs_w;
-                if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::Q8_0 || wt == Type::IQ4_XS || wt == Type::IQ3_XXS) {
+                if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::Q8_0 || wt == Type::IQ4_XS || wt == Type::IQ3_XXS ||
+                    wt == Type::IQ1_S || wt == Type::IQ2_XXS || wt == Type::IQ2_XS) {
                     make_half(bp);
                 } else if (wt == Type::Q4_K || wt == Type::Q5_K) {
                     make_half(bp);
@@ -203,7 +204,10 @@ int main() {
     verify_x4_type(Type::Q6_K,    Type::Q8_K, 2048);
     verify_x4_type(Type::IQ4_XS,  Type::Q8_K, 2048);
     verify_x4_type(Type::IQ3_XXS, Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ1_S,   Type::Q8_K, 2048);
     verify_x4_type(Type::IQ1_M,   Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ2_XXS, Type::Q8_K, 2048);
+    verify_x4_type(Type::IQ2_XS,  Type::Q8_K, 2048);
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }
