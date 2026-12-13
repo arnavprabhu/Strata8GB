@@ -6244,7 +6244,8 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // `unbuffered` (Windows, experts_unbuffered): each chunk's 4 KiB-aligned window is read with FILE_FLAG_NO_BUFFERING into
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
-                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad) {
+                            int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
+                            bool drop_behind) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -6350,6 +6351,9 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
 #else
     (void) unbuffered;
 #endif
+#if !defined(__linux__)
+    (void) drop_behind;
+#endif
     auto worker = [&]() {
         // #230: `fread` on a `FILE*`, as load_experts_ranges (#89): MSVC's `std::ifstream::read` splits a request
         // into 4095-byte freads, which took this path to 0.02 GiB/s on a Windows install without experts.bin.
@@ -6391,6 +6395,10 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    // this chunk is in the arena now: its file-cache pages are only a second copy.  Advice; a failure is ignored.
+                    if (drop_behind) (void) strata::core::page_cache_drop::drop_range(::fileno(f), src + done, n);
+#endif
                 }
             }
         }
@@ -6722,6 +6730,17 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #else
     const bool deferred = false;
 #endif
+#if defined(__linux__)
+    // Opt-in (STRATA_ARENA_CACHE_DROP_HEADROOM=1): sample available host RAM before reserving/pinning the arena so
+    // file_cache_keeps checks whether host RAM can hold both the arena and the file cache without double-counting the
+    // arena allocation.  Off by default: the default path does not read /proc/meminfo here.
+    const bool headroom_drop = strata::core::page_cache_drop::headroom_on_by_env();
+    uint64_t host_avail = 0;
+    if (headroom_drop) {
+        const auto host_mem = strata::core::sample_host_memory();
+        host_avail = host_mem ? host_mem->available : 0;
+    }
+#endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
                    : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
@@ -6747,6 +6766,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     } else {
         files.push_back(path);
     }
+#if defined(__linux__)
+    if (headroom_drop) strata::core::page_cache_drop::arm_for_arena(host_avail, arena_bytes + (uint64_t) blob, want);
+#endif
     std::string why;
     const bool unbuffered = experts_unbuffered(files, want + (uint64_t) blob, why);
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
@@ -6805,7 +6827,8 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
-        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
+        st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
+                               /*drop_behind=*/strata::core::page_cache_drop::gguf_drop_behind());   // opt-in only
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
