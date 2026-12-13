@@ -3,7 +3,7 @@
 // What is here: the registration table of the Avx2 contract (the plain kernels `avx2::dot_<N>` come from x86_dots.inc, which is included below
 // and is also each optimised kernel's bit oracle) and Strata's optimised kernels
 //
-//     dot_{q8_0_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq3_xxs_q8_K, iq4_xs_q8_K}_opt     one weight row x one activation row
+//     dot_{q8_0_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq3_xxs_q8_K, iq3_s_q8_K, iq4_xs_q8_K}_opt  one weight row x one activation row
 //     dot_{q8_0_q8_0, q4_K_q8_K, iq4_xs_q8_K}_x4_avx2                                      four weight rows x one activation row
 //
 // All of them compute the same bits as the plain kernel of the same name.  What was measured on the plain kernels (probe_*.cpp / model_*.cpp in
@@ -619,6 +619,53 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     *s = d2_::tree8(acc);
 }
 
+// ============================================================================================================================================
+// IQ3_S x Q8_K : 110-byte blocks: d half, qs[64] low grid bytes, qh[8] high grid bits, signs[32], scales[4]
+// ============================================================================================================================================
+void dot_iq3_s_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    const uint8_t* x = (const uint8_t*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / 256;
+    const __m256i mask1 = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i mask2 = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, (char)0x80, 1, 2, 4, 8, 16, 32, 64, (char)0x80,
+        1, 2, 4, 8, 16, 32, 64, (char)0x80, 1, 2, 4, 8, 16, 32, 64, (char)0x80);
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = x + (size_t)i * 110;
+        const uint8_t* yb = y + (size_t)i * 292;
+        d2_::prefetch2(xb + 3 * 110);
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+        D2_UNROLL8
+        for (int g = 0; g < 8; ++g) {
+            const uint8_t* ps = xb + 2 + 8 * g;
+            const uint32_t h = xb[66 + g];
+            const __m128i g0 = _mm_set_epi32(
+                (int)iq3s_grid[ps[3] | ((h << 5) & 256u)],
+                (int)iq3s_grid[ps[2] | ((h << 6) & 256u)],
+                (int)iq3s_grid[ps[1] | ((h << 7) & 256u)],
+                (int)iq3s_grid[ps[0] | ((h << 8) & 256u)]);
+            const __m128i g1 = _mm_set_epi32(
+                (int)iq3s_grid[ps[7] | ((h << 1) & 256u)],
+                (int)iq3s_grid[ps[6] | ((h << 2) & 256u)],
+                (int)iq3s_grid[ps[5] | ((h << 3) & 256u)],
+                (int)iq3s_grid[ps[4] | ((h << 4) & 256u)]);
+            const __m256i grid = _mm256_set_m128i(g1, g0);
+            const __m256i sm = _mm256_set1_epi32((int)d2_::ld32(xb + 74 + 4 * g));
+            const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(sm, mask1), mask2), mask2);
+            const __m256i sy = _mm256_sub_epi8(_mm256_xor_si256(d2_::ld256(yb + 4 + 32 * g), neg), neg);
+            const uint8_t sb = xb[106 + (g >> 1)];
+            const uint16_t ls = (g & 1) ? (sb >> 4) : (sb & 0xf);
+            const __m256i t = d2_::madd_group(grid, sy, _mm256_set1_epi16((short)(2 * ls + 1)));
+            if (g & 1) s1 = _mm256_add_epi32(s1, t); else s0 = _mm256_add_epi32(s0, t);
+        }
+        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb), _mm256_add_epi32(s0, s1));
+    }
+    *s = d2_::tree8(acc);
+}
+
 }  // namespace avx2
 
 namespace {
@@ -647,7 +694,7 @@ const DotKernel kTable[] = {
     ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K),
     ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
     ENTRY_OPT(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
-    ENTRY(IQ3_S, Q8_K, iq3_s_q8_K),
+    ENTRY_OPT(IQ3_S, Q8_K, iq3_s_q8_K),
     ENTRY_OPT(IQ4_XS, Q8_K, iq4_xs_q8_K),
     ENTRY(Q2_0, Q8_0, q2_0_q8_0),
 };
