@@ -1683,6 +1683,9 @@ struct Drive {
     strata::core::FileExpertSource* l3_src = nullptr;
     const strata::core::ArenaExpertSource* l3_arena = nullptr;
     int l3_top = 4;
+    ~Drive() {
+        if (d.pool != nullptr) d.pool->drain_prefetch();
+    }
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -16219,6 +16222,7 @@ int main(int argc, char** argv) {
                 }
             for (auto& st : stages) st->adapt_live = false;
             unpin_blobs(pin_live);
+            pool.drain_prefetch();
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;
@@ -16912,6 +16916,8 @@ int main(int argc, char** argv) {
                     std::fill(a_ram_due.begin(), a_ram_due.end(), (uint8_t) 0);
                     astate = AState::Commit;
                     if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
+                    pool.drain_prefetch();
+                    src.unpublish_staged_evictions();
                     ajob->post([&] { src.commit_copies(); });
                     if (!drain) return true;
                     continue;
@@ -23587,6 +23593,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> pl_landed;
                 auto pl_release = [&]() {
                     unpin_blobs(pin_live);
+                    pool.drain_prefetch();
                     src.commit_exchanges();
                     for (const int32_t i : pl_landed) srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     pl_landed.clear();
@@ -24469,6 +24476,7 @@ int main(int argc, char** argv) {
                     // a drive read, one in the page cache STRATA_RAM_ADAPT_CACHED_W of that), against what the evicted
                     // one is expected to cost; up to STRATA_RAM_ADAPT_PER_LAYER pairs a layer.  The reads run on the
                     // source's I/O thread, not here.
+                    pool.drain_prefetch();
                     ram_adapt2.installed += src.ram_install(host_res.data(), g.n_expert);
                     for (float& x : ram_adapt2.seed) x *= 0.95f;
                     struct Cand { float score; int32_t e; };
@@ -24566,6 +24574,7 @@ int main(int argc, char** argv) {
                     // the incoming expert was usually just read for the window before: a pair whose `in` still sits in that
                     // read's stage buffer moves with a copy out of it (no file read); n caps only the pairs that need the file read
                     int file_left = ram_adapt_n;
+                    if (!swaps.empty()) pool.drain_prefetch();
                     for (const RamSwap& x : swaps) {
                         if (src.replace_resident_staged(x.layer, x.in, x.out)) continue;
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
@@ -26389,6 +26398,7 @@ int main(int argc, char** argv) {
             if (trace_pending)
                 std::fprintf(stderr, "strata: PENDING landed, %zu experts become resident\n", pending.size());
             unpin_blobs(pin_live);
+            pool.drain_prefetch();
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
                 host_res[(size_t) i] = slot;

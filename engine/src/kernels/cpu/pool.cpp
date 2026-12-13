@@ -1743,6 +1743,11 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
     pf_epoch_ = begin_batch(n_, true);   // not waited for: the next batch of any kind stops it (wait_parked), which also waits for every worker to have finished it
 }
 
+void ExpertPool::drain_prefetch() {
+    if (!pf_inflight_) return;
+    wait_parked("before draining prefetch");
+}
+
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;

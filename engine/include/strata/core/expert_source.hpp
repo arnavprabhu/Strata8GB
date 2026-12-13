@@ -164,6 +164,10 @@ bool make_cache_complement_plan(
 const uint8_t* cache_complement_blob_or_fallback(
     size_t index, const std::vector<uint64_t>& offsets, const uint8_t* complement_host,
     const uint8_t* mapped_fallback);
+/// Atomic overload for lock-free concurrent readers (prefetch_task, io_worker).
+const uint8_t* cache_complement_blob_or_fallback(
+    size_t index, const std::atomic<uint64_t>* offsets, size_t count, const uint8_t* complement_host,
+    const uint8_t* mapped_fallback);
 
 /// The resident RAM mode: which GPU-cache slots' experts are kept in RAM too.  The prompt path lends the cache's
 /// LAST slots (from `lend_from` on; a short prompt lends only the last few), and a lent slot's expert is streamed
@@ -862,10 +866,12 @@ public:
     /// (after the copies have landed) ends it.  False: not possible here (rotation, exchange buffers not page-locked): the
     /// caller waits for the copies instead.
     bool soft_commit_exchanges();
-    /// `commit_exchanges` in two halves, for the asynchronous adaptive tier (--adapt-async): `commit_copies` moves
-    /// every staged evicted blob into its `in`'s place in the copy (on another thread: safe once nothing computes `in`
-    /// from RAM - it is resident on the GPU - while `out` is still read from its exchange buffer), then `commit_flip`
-    /// (the caller's thread, between windows) points `out` there and drops the staging.  Returns how many were applied.
+    /// `commit_exchanges` in two halves, for the asynchronous adaptive tier (--adapt-async): `unpublish_staged_evictions`
+    /// clears each staged `in`'s resident offset on the host thread before `commit_copies` moves every staged evicted blob
+    /// into its `in`'s place in the copy (on another thread: safe once nothing computes `in` from RAM - it is resident on
+    /// the GPU - while `out` is still read from its exchange buffer), then `commit_flip` (the caller's thread, between
+    /// windows) points `out` there and drops the staging.  Returns how many were applied.
+    void unpublish_staged_evictions();
     void commit_copies();
     int64_t commit_flip();
     /// #2134: the Foresight swap space (STRATA_FS_SLOTS), null = none.  Each commit above holds the staged experts in it
@@ -1290,7 +1296,8 @@ private:
     const uint8_t* complement_host_ = nullptr;
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;
-    std::vector<uint64_t> complement_offsets_;
+    std::unique_ptr<std::atomic<uint64_t>[]> complement_offsets_;
+    size_t complement_offsets_count_ = 0;
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
     bool complement_pinned_ = false;
     bool complement_partial_ = false;         ///< CS-T: only the first complement_pin_limit_ bytes are registered
@@ -1303,7 +1310,7 @@ private:
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     bool budget_automatic_ = false;           ///< budget_is_automatic
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
-    struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
+    struct Exchange { size_t in, out; int64_t q; uint64_t bytes; uint64_t at = kNoComplement; };
     std::vector<Exchange> staged_;
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
     void fs_hold_staged(bool hold);
