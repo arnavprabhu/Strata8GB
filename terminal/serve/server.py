@@ -836,6 +836,45 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def _token_prefix_len(a: list[int], b: list[int], limit: int | None = None) -> int:
+    """Length of the longest common prefix of two token lists (up to `limit`), using doubling chunk slices."""
+    n = min(len(a), len(b)) if limit is None else min(len(a), len(b), limit)
+    if n <= 0 or a[0] != b[0]:
+        return 0
+    lo, step = 0, 4096
+    while lo < n:
+        hi = min(n, lo + step)
+        if a[lo:hi] != b[lo:hi]:
+            break
+        lo, step = hi, min(step * 2, 1 << 20)
+    else:
+        return n
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _rfind_token(tokens: list[int], target: int, start: int = 0, end: int | None = None, chunk: int = 4096) -> int:
+    """Last index in [start, end) where tokens[i] == target, or -1 if absent, scanning backwards in bounded chunks."""
+    if end is None or end > len(tokens):
+        end = len(tokens)
+    if start < 0:
+        start = 0
+    hi = end
+    while hi > start:
+        lo = max(start, hi - chunk)
+        seg = tokens[lo:hi]
+        if target in seg:
+            seg.reverse()
+            return hi - 1 - seg.index(target)
+        hi = lo
+    return -1
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -2787,18 +2826,10 @@ class StrataEngine:
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
     def _slot_agree(self, b: int, prompt: list[int], agreed: dict) -> int:
-        """How many leading tokens slot b's held stream and the prompt share (slice compares: streams reach 100k
-        tokens); `agreed` keeps the answers of one decision."""
+        """How many leading tokens slot b's held stream and the prompt share (doubling chunk slices: streams reach
+        100k+ tokens); `agreed` keeps the answers of one decision."""
         if b not in agreed:
-            h = self.slot_held[b]
-            lo, hi = 0, min(len(h), len(prompt))
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if h[:mid] == prompt[:mid]:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            agreed[b] = lo
+            agreed[b] = _token_prefix_len(self.slot_held[b], prompt)
         return agreed[b]
 
     def _slot_prefix(self, b: int, prompt: list[int], agreed: dict) -> int:
@@ -2811,21 +2842,26 @@ class StrataEngine:
         h = self.slot_held[b]
         if not h:
             return 0
-        if len(h) < len(prompt) and prompt[:len(h)] == h:
-            return len(h)
+        if len(h) < len(prompt):
+            lo = agreed.get(b)
+            if lo is None:
+                lo = _token_prefix_len(h, prompt)
+                agreed[b] = lo
+            if lo == len(h):
+                return len(h)
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
             # --tail-role-token (effort_position "end", the app's default) and a prompt that ends with a level turn, the prompt up to the
             # token in front of that turn (#7241): the next request keeps the history, not the old level turn
             ck = self.slot_prompt[b]
             n = inkling_dialect.ckpt_position(ck, getattr(self, "tail_role_token", -1))
-            if n >= 1 and len(prompt) > n and prompt[:n] == ck[:n]:
+            if n >= 1 and len(prompt) > n and _token_prefix_len(prompt, ck, n) == n:
                 return n
             return 0
-        if self.TURN_ID not in h:
+        last = _rfind_token(h, self.TURN_ID)
+        if last < 0:
             return 0
         lo = self._slot_agree(b, prompt, agreed)
-        last = len(h) - 1 - h[::-1].index(self.TURN_ID)
         if 0 < last < len(prompt) and last <= lo:
             return last
         # a branch: the same history with the last question replaced agrees with the held stream only up to an
@@ -2835,10 +2871,9 @@ class StrataEngine:
         i = min(lo, len(prompt) - 1, last - 1)
         if i < self.BRANCH_BOUNDARY_MIN:
             return 0
-        window = h[self.BRANCH_BOUNDARY_MIN:i + 1]
-        if self.TURN_ID not in window:
+        i = _rfind_token(h, self.TURN_ID, self.BRANCH_BOUNDARY_MIN, i + 1)
+        if i < 0:
             return 0
-        i -= window[::-1].index(self.TURN_ID)
         # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
         # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
         if not any(self._slot_agree(c, prompt, agreed) < i for c in range(self.batch) if c != b and self.slot_held[c]):
@@ -2862,7 +2897,7 @@ class StrataEngine:
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
             for b in range(self.batch):
                 sp = self.slot_prompt[b]
-                if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:
+                if self.slot_busy[b] and sp and len(prompt) > len(sp) and _token_prefix_len(prompt, sp) == len(sp):
                     return None
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
@@ -2879,17 +2914,18 @@ class StrataEngine:
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
         agreed = {}
-        held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
-        best = max(free, key=held_prefix)
+        prefixes = {b: self._slot_prefix(b, prompt, agreed) for b in free}
+        best = max(free, key=prefixes.__getitem__)
+        best_prefix = prefixes[best]
         # #7226: slot 0 holds a long chat and another slot is free: the drafter's preference gives way (the chat keeps its slot; the request takes an empty or the
         # least recently used slot below).  STRATA_INKLING_KEEP_CHATS=0 brings back the 0.2.22 rule.
         keep0 = getattr(self, "inkling_engine", False) and self._keeps_slot0_chat() and any(b != 0 for b in free)
-        if self.drafter_in_slot_zero() and 0 in free and not keep0 and (best == 0 or held_prefix(best) < self.SLOT0_PREFIX_MAX):
+        if self.drafter_in_slot_zero() and 0 in free and not keep0 and (best == 0 or best_prefix < self.SLOT0_PREFIX_MAX):
             # the DSpark drafter exists only for slot 0 (the engine's spec step and tap ingest are slot 0 only), so a lone request drafts only there. Nothing
             # worth keeping (a held start of fewer than SLOT0_PREFIX_MAX tokens re-prefills in well under a second) beats slot 0; a real conversation keeps its slot
             return 0
         # without --batch-groups a held prefix of any length is taken, as before
-        if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
+        if best_prefix >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
         # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
         # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
@@ -6669,13 +6705,7 @@ class Service:
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
-        def lcp(a, b):
-            n = 0
-            for x, y in zip(a, b):
-                if x != y:
-                    break
-                n += 1
-            return n
+        from strata_tokenizer import common_prefix_len
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
@@ -6694,10 +6724,13 @@ class Service:
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
+            plain = ()
             if changed:
                 text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+            if self.prompts is not None:
+                return self.prompts.encode(text, plain, store=False)
+            return self.tok.encode(text, parse_special=True, plain=plain) if plain else \
+                self.tok.encode(text, parse_special=True)
 
         def safe_head_ids(msgs):
             """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
@@ -6719,7 +6752,7 @@ class Service:
             head = safe_head_ids(messages[:k])
             if head is None:
                 return {}
-            n = lcp(head, ids)
+            n = common_prefix_len(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
@@ -6730,7 +6763,7 @@ class Service:
             head = safe_head_ids(cut)
             if head is None:
                 return {}
-            n = lcp(head, ids)
+            n = common_prefix_len(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)

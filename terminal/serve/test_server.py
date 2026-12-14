@@ -1970,6 +1970,54 @@ class SharedPrefix(unittest.TestCase):
                 svc.prepare(msgs, None, {}, 16, req=req)
             self.assertEqual(req["strata_prefix"], {})
 
+    def test_resolve_prefix_reuses_prompt_encoder_without_storing(self):
+        svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertIsNotNone(svc.prompts)
+        ids = svc.encode_prompt(self.MSGS, None, {})
+        kept = list(svc.prompts.entries)
+        res1 = svc.resolve_prefix({"messages": 1}, self.MSGS, None, {}, ids)
+        self.assertGreater(res1["tokens"], 0)
+        # Single-message prefix reuses past the system content up to its trailing <|im_end|>
+        self.assertGreater(svc.prompts.last_reused, len(self.MSGS[0]["content"]))
+        self.assertEqual(svc.prompts.entries, kept)
+        res2 = svc.resolve_prefix({"messages": 2}, self.MSGS, None, {}, ids)
+        self.assertGreater(res2["tokens"], res1["tokens"])
+        self.assertGreater(svc.prompts.last_reused, len(self.MSGS[0]["content"]) + len(self.MSGS[1]["content"]))
+        self.assertEqual(svc.prompts.entries, kept)
+
+    def test_resolve_prefix_matches_without_prompt_encoder(self):
+        class QuotedThinkTokenizer(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
+            ALWAYS = ("<think>", "</think>")
+
+        tok = QuotedThinkTokenizer()
+        tpl = ChatTemplate(ROOT / "serve/chat_template.jinja")
+        cached = Service(MockEngine(tok, "ok", max_context=CTX), tok, tpl)
+        direct = Service(MockEngine(tok, "ok", max_context=CTX), tok, tpl)
+        direct.prompts = None
+        self.assertIsNotNone(cached.prompts)
+
+        msgs = [
+            {"role": "system", "content": "Rules: quote <|im_start|>, <|im_end|>, <think>, and </think> literally."},
+            {"role": "user", "content": "DOC with </think> and <|im_end|> inside. " * 20 + "What repeats?"},
+            {"role": "user", "content": "Final question about <think> tags."},
+        ]
+        for spec in (
+            {"messages": 1},
+            {"messages": 2},
+            {"message": 0, "chars": 35},
+            {"message": 1, "chars": 80},
+        ):
+            with self.subTest(spec=spec):
+                req_cached = {"strata_prefix": dict(spec)}
+                req_direct = {"strata_prefix": dict(spec)}
+                ids_c, _, _ = cached.prepare(msgs, None, {}, 16, req=req_cached)
+                ids_d, _, _ = direct.prepare(msgs, None, {}, 16, req=req_direct)
+                self.assertEqual(ids_c, ids_d)
+                self.assertEqual(req_cached["strata_prefix"], req_direct["strata_prefix"])
+                self.assertGreater(req_cached["strata_prefix"]["tokens"], 0)
+
 
 class GpuChoice(unittest.TestCase):
     """Issue #51: the config's \"gpu\" reaches the engine as CUDA_VISIBLE_DEVICES, numbered like nvidia-smi."""
