@@ -430,8 +430,10 @@ async function moveAsideAsync(root, name) {
 }
 
 /**
- * Versioned, serialized async skill sync. Skips filesystem work when `(version, workspaceId)` matches the last
- * completed sync, and serializes overlapping async sync calls without dropping concurrent version bumps.
+ * Serialized async skill sync. Every call writes the agent skills folder again, as the synchronous sync did on every
+ * turn (an extra file changed in a skill's own folder, or a skills folder changed by hand, is picked up on the next
+ * turn); overlapping calls run one after another, never at the same time. `(version, workspaceId)` of the last
+ * completed sync is reported through `onSynced` / `lastSyncedKey`.
  */
 export function createSkillSync({
   root,
@@ -447,12 +449,9 @@ export function createSkillSync({
   let inFlight = Promise.resolve();
   const sync = (workspaceId = activeWorkspaceId) => {
     if (workspaceId) activeWorkspaceId = workspaceId;
-    const key = `${getVersion()}:${activeWorkspaceId}`;
-    if (key === lastSyncedKey) return inFlight;
     const run = inFlight.then(async () => {
       const runWorkspaceId = activeWorkspaceId;
       const runKey = `${getVersion()}:${runWorkspaceId}`;
-      if (runKey === lastSyncedKey) return;
       try {
         const scoped = getSkills().map(s => (s.onlyIn && s.onlyIn !== runWorkspaceId ? { ...s, enabled: false } : s));
         await materialize(root, scoped, getFolders());

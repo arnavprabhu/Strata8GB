@@ -200,7 +200,7 @@ test('materializeSkillsAsync and copySkillExtrasAsync preserve ownership, foreig
   } finally { cleanup(dir); }
 });
 
-test('createSkillSync skips unchanged calls with zero filesystem work, re-materializes on workspace or version change, and serializes overlapping calls', async () => {
+test('createSkillSync writes the folder on every call, scoped to the workspace, and serializes overlapping calls', async () => {
   let version = 1;
   let skillsList = [
     { id: 'global', name: 'Global', description: 'g', body: 'Always on.', enabled: true, onlyIn: null },
@@ -212,7 +212,7 @@ test('createSkillSync skips unchanged calls with zero filesystem work, re-materi
   let releaseFirst;
   const firstBlocked = new Promise(r => { releaseFirst = r; });
 
-  const { sync } = createSkillSync({
+  const { sync, lastSyncedKey } = createSkillSync({
     root: '/virtual/skills-live',
     getSkills: () => skillsList,
     getVersion: () => version,
@@ -224,36 +224,26 @@ test('createSkillSync skips unchanged calls with zero filesystem work, re-materi
       inFlightNow -= 1;
     },
   });
+  assert.equal(lastSyncedKey, null);
 
-  // Start first sync, then trigger overlapping unchanged sync and version-bumped sync
+  // Two overlapping calls: both write, one after the other
   const p1 = sync('root');
-  const p2 = sync('root'); // same version & workspace while in flight -> coalesced once p1 completes
+  const p2 = sync('root');
   releaseFirst();
   await Promise.all([p1, p2]);
-  assert.equal(calls.length, 1, 'overlapping unchanged sync runs materialize once');
+  assert.equal(calls.length, 2, 'every call writes the folder again (a changed extra file is picked up)');
   assert.equal(maxConcurrent, 1, 'overlapping sync calls are serialized');
   assert.equal(calls[0].scoped.find(s => s.id === 'scoped').enabled, false, 'ws-2 skill hidden in root');
 
-  // Repeated unchanged call triggers zero materialize / filesystem calls
-  const t0 = performance.now();
-  await sync('root');
-  const elapsed = performance.now() - t0;
-  assert.equal(calls.length, 1, 'unchanged call triggers zero filesystem calls');
-  assert.ok(elapsed < 5, `no-op sync was fast (${elapsed.toFixed(3)} ms)`);
-
-  // Workspace change triggers re-materialization
+  // Workspace change: the scoped skill is enabled there
   await sync('ws-2');
-  assert.equal(calls.length, 2, 'switching workspace triggers re-materialization');
-  assert.equal(calls[1].scoped.find(s => s.id === 'scoped').enabled, true, 'ws-2 skill enabled in ws-2');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].scoped.find(s => s.id === 'scoped').enabled, true, 'ws-2 skill enabled in ws-2');
 
-  // Unchanged call in new workspace triggers zero calls
-  await sync('ws-2');
-  assert.equal(calls.length, 2);
-
-  // Skill mutation (version increment) triggers re-materialization
+  // A changed skill list is written with its new content
   skillsList = skillsList.map(s => (s.id === 'global' ? { ...s, body: 'Updated.' } : s));
   version += 1;
   await sync('ws-2');
-  assert.equal(calls.length, 3, 'mutating skills triggers re-materialization');
-  assert.equal(calls[2].scoped.find(s => s.id === 'global').body, 'Updated.');
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].scoped.find(s => s.id === 'global').body, 'Updated.');
 });
