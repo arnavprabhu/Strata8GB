@@ -16,7 +16,7 @@ import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
 import { skillEdit } from './skill-edits.mjs';
-import { SKILLS_REMOVED, archiveSkillFolder, materializeSkills, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
+import { SKILLS_REMOVED, archiveSkillFolder, createSkillSync, materializeSkillsAsync, parseSkillFile, skillSlug, writeCreatedSkill } from './skill-files.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
@@ -47,6 +47,7 @@ import { createFatalShutdown } from './fatal-handlers.mjs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { access as fsAccess } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -515,14 +516,21 @@ let skillState = skills().map((s) => ({
  * workspace-scoped skills work in Agent mode without leaking across projects.
  */
 let activeAgentWorkspaceId = 'root';
+let skillStateVersion = 1;
+let lastSyncedSkillKey = null;
+const agentSkillSync = createSkillSync({
+  root: AGENT_SKILLS,
+  getSkills: () => skillState,
+  getFolders: () => skillFolders,
+  getVersion: () => skillStateVersion,
+  onSynced: key => { lastSyncedSkillKey = key; },
+  materialize: materializeSkillsAsync,
+});
 function syncAgentSkills(workspaceId = activeAgentWorkspaceId) {
   if (workspaceId) activeAgentWorkspaceId = workspaceId;
-  try {
-    const scoped = skillState.map(s => (s.onlyIn && s.onlyIn !== activeAgentWorkspaceId ? { ...s, enabled: false } : s));
-    materializeSkills(AGENT_SKILLS, scoped, skillFolders);
-  } catch (e) { console.warn('skills · could not write the agent skills folder:', e.message); }
+  return agentSkillSync.sync(activeAgentWorkspaceId);
 }
-syncAgentSkills();
+void syncAgentSkills();
 
 /** Whether a skill applies, given where the reader is. */
 /**
@@ -725,7 +733,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`);
   };
   const cwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
-  syncAgentSkills(workspaceId || 'root');
+  await syncAgentSkills(workspaceId || 'root');
   const rawUserMessage = message;
   let choice, instance = null;
   if (body.remoteModel) {
@@ -958,16 +966,23 @@ function dropTrial(id, timer) {
 function watchTrial(id) {
   const trial = trials.get(id);
   if (!trial) return;
-  const timer = setInterval(() => {
-    const run = timeskip.status(id);
-    // The run's record is gone (its folder was deleted, or another program removed it): the trial is over, so it
-    // goes with everything keyed on its id - clearing only the timer left the entry, the chat's pointer and the
-    // model choice held until the host restarted.
-    if (!run) { dropTrial(id, timer); return; }
-    const activity = trialActivity(run);
-    const key = JSON.stringify([run.phase, activity]);
-    if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
-    if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const run = await timeskip.status(id);
+      // The run's record is gone (its folder was deleted, or another program removed it): the trial is over, so it
+      // goes with everything keyed on its id - clearing only the timer left the entry, the chat's pointer and the
+      // model choice held until the host restarted.
+      if (!run) { dropTrial(id, timer); return; }
+      const activity = trialActivity(run);
+      const key = JSON.stringify([run.phase, activity]);
+      if (key !== trial.lastSent) { trial.lastSent = key; hub.send('timeskip', { id, phase: run.phase, activity }); }
+      if (['completed', 'cancelled', 'failed', 'interrupted'].includes(run.phase)) dropTrial(id, timer);
+    } finally {
+      busy = false;
+    }
   }, 2000);
   timer.unref?.();
   trial.timer = timer;
@@ -1510,12 +1525,13 @@ async function api(req, res, path, method, url) {
   // These routes only start it, follow it and apply its result; they never compute a status or a
   // score of their own, so the UI cannot show progress the job did not report.
   if (path === '/api/timeskip' && method === 'GET') {
-    return json(res, 200, { runs: [...forkTs.list(), ...timeskip.list()], stateDir: timeskip.stateDir() });
+    const [forkRuns, cliRuns] = await Promise.all([forkTs.list(), timeskip.list()]);
+    return json(res, 200, { runs: [...forkRuns, ...cliRuns], stateDir: timeskip.stateDir() });
   }
   if (path === '/api/timeskip/status' && method === 'GET') {
     const id = url.searchParams.get('id');
-    if (id && forkTs.has(id)) return json(res, 200, { run: forkTs.status(id) });
-    const run = id ? timeskip.status(id) : null;
+    if (id && await forkTs.has(id)) return json(res, 200, { run: await forkTs.status(id) });
+    const run = id ? await timeskip.status(id) : null;
     if (!run) return error(res, 404, 'No such Time-skip run.');
     return json(res, 200, { run: { ...run, activity: trialActivity(run) } });
   }
@@ -1526,10 +1542,11 @@ async function api(req, res, path, method, url) {
     const prompt = String(body.prompt ?? '').trim().slice(0, 4000);
     if (body.legacy !== true) {
       if (!prompt) return error(res, 400, 'Say what you want made or improved after /time-skip.');
-      if (!existsSync(workspace)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
+      const wsExists = await fsAccess(workspace).then(() => true, () => false);
+      if (!wsExists) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
       const cwd = chatFolders.get(typeof body.sessionId === 'string' ? body.sessionId : '') ?? workspace;
       if (resolve(cwd) === resolve(ROOT) || resolve(cwd).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
-      if (measureFolder(cwd).tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
+      if ((await measureFolder(cwd)).tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
       let choice, slots = 1;
       if (body.remoteModel?.connectionId && body.remoteModel?.modelId) { choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
         { const own = modelProviders.withSecrets().find(c => c.id === choice.connectionId); if (own && own.protocol === 'openai-chat') await visionProbe.check(own, choice.modelId); } slots = Number(body.slots) >= 1 ? Math.floor(Number(body.slots)) : 1; }
@@ -1543,8 +1560,8 @@ async function api(req, res, path, method, url) {
     // The folder of the app itself is never a person's work: "Keep the update" would write into the installation.
     if (resolve(workspace) === resolve(ROOT) || resolve(workspace).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
     // A trial copies the folder (twice), so a huge folder is refused in plain words instead of filling the disk.
-    if (existsSync(workspace)) {
-      const size = measureFolder(workspace);
+    if (await fsAccess(workspace).then(() => true, () => false)) {
+      const size = await measureFolder(workspace);
       if (size.tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
     }
     let trustChecksDigest = null;
@@ -1577,14 +1594,20 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/files' && method === 'GET') {
     const fid = url.searchParams.get('id');
-    const found = forkTs.has(fid) ? forkTs.files(fid) : timeskip.files(fid);
+    const found = await forkTs.has(fid) ? await forkTs.files(fid) : await timeskip.files(fid);
     if (!found) return error(res, 404, 'No such Time-skip run.');
     return json(res, 200, found);
   }
   /* One picture of a run, original or updated, for the Compare view. Only pictures inside the run's own folders; served as an image and nothing else. */
   if (path === '/api/timeskip/file' && method === 'GET') {
     const iid = url.searchParams.get('id');
-    const found = forkTs.has(iid) ? (() => { const p = forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version')); return p ? { path: p, type: imageTypeOf(p) } : null; })() : timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
+    let found;
+    if (await forkTs.has(iid)) {
+      const p = await forkTs.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
+      found = p ? { path: p, type: imageTypeOf(p) } : null;
+    } else {
+      found = await timeskip.image(iid, url.searchParams.get('path'), url.searchParams.get('version'));
+    }
     if (!found) return error(res, 404, 'No such picture in this Time-skip run.');
     streamFile(res, found.path, {
       status: 200,
@@ -1594,7 +1617,7 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/stop' && method === 'POST') {
     const body = await readBody(req);
-    if (forkTs.has(String(body.id ?? ''))) return json(res, 200, { stopped: await forkTs.stop(String(body.id)) });
+    if (await forkTs.has(String(body.id ?? ''))) return json(res, 200, { stopped: await forkTs.stop(String(body.id)) });
     return json(res, 200, { stopped: await stopTrial(String(body.id ?? '')) });
   }
   // One revision attempt for a job this host started: the app's assistant works inside the candidate folder.
@@ -1637,8 +1660,8 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/apply' && method === 'POST') {
     const body = await readBody(req);
-    if (forkTs.has(String(body.id ?? ''))) {
-      try { return json(res, 200, { apply: forkTs.apply({ id: String(body.id), which: body.which === 'a' ? 'a' : 'b', restore: Boolean(body.restore) }) }); }
+    if (await forkTs.has(String(body.id ?? ''))) {
+      try { return json(res, 200, { apply: await forkTs.apply({ id: String(body.id), which: body.which === 'a' ? 'a' : 'b', restore: Boolean(body.restore) }) }); }
       catch (e) { return error(res, 400, e.message); }
     }
     const result = await timeskip.apply({
@@ -2021,7 +2044,8 @@ async function api(req, res, path, method, url) {
         ? { ...s, enabled: before.enabled, onlyIn: before.onlyIn ?? null, useCount: before.useCount, lastUsedAt: before.lastUsedAt }
         : { ...s, onlyIn: null, useCount: 0, lastUsedAt: null };
     });
-    syncAgentSkills();
+    skillStateVersion += 1;
+    await syncAgentSkills();
     return json(res, 200, skillState);
   }
   // A skill written in the app: a name, what it is for, and the instructions. Saved as a folder the agent can read; no restart.
@@ -2051,7 +2075,8 @@ async function api(req, res, path, method, url) {
         if (existing) return { ...s, enabled: existing.enabled, onlyIn: existing.onlyIn ?? null, useCount: existing.useCount, lastUsedAt: existing.lastUsedAt };
         return { ...s, enabled: s.id === newId ? !off : s.enabled, onlyIn: s.id === newId ? onlyIn : null, useCount: 0, lastUsedAt: null };
       });
-      syncAgentSkills();
+      skillStateVersion += 1;
+      await syncAgentSkills();
       hub.send('skills', skillState);
       return json(res, 201, { id: newId, skills: skillState });
     } catch (e) { return error(res, 400, e.message); }
@@ -2079,7 +2104,8 @@ async function api(req, res, path, method, url) {
     delete nextEdits[skill.id];
     store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
     skillState = skillState.filter(s => s.id !== skill.id);
-    syncAgentSkills();
+    skillStateVersion += 1;
+    await syncAgentSkills();
     hub.send('skills', skillState);
     return json(res, 200, skillState);
   }
@@ -2103,7 +2129,8 @@ async function api(req, res, path, method, url) {
         : s,
     );
     store.update({ skillPreferences: Object.fromEntries(skillState.map(s => [s.id, { enabled: s.enabled, onlyIn: s.onlyIn }])), skillEdits: { ...store.get().skillEdits, [skillId]: { ...store.get().skillEdits?.[skillId], ...edit } } });
-    syncAgentSkills();
+    skillStateVersion += 1;
+    await syncAgentSkills();
     hub.send('skills', skillState);
     return json(res, 200, skillState);
   }

@@ -19,10 +19,10 @@ function fixture() {
   return { dir, record };
 }
 
-test('pictures are listed as pictures (changed ones only), text files keep their text', () => {
+test('pictures are listed as pictures (changed ones only), text files keep their text', async () => {
   const { dir, record } = fixture();
   try {
-    const found = diffRun(record);
+    const found = await diffRun(record);
     const by = Object.fromEntries(found.files.map(f => [f.path, f]));
     assert.equal(by['img/logo.png'].image, true); assert.equal(by['img/logo.png'].status, 'changed'); assert.equal(by['img/logo.png'].original, undefined);
     assert.equal(by['new.svg'].image, true); assert.equal(by['new.svg'].status, 'added');
@@ -31,21 +31,21 @@ test('pictures are listed as pictures (changed ones only), text files keep their
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a picture is served only from inside the run, only as a picture', () => {
+test('a picture is served only from inside the run, only as a picture', async () => {
   const { dir, record } = fixture();
   try {
-    assert.ok(runImagePath(record, 'img/logo.png', 'original')?.endsWith('logo.png'));
-    assert.ok(runImagePath(record, 'img/logo.png', 'updated'));
-    assert.equal(runImagePath(record, 'img/logo.png', 'other'), null);
-    assert.equal(runImagePath(record, '../secret.png', 'original'), null, 'no way out of the folder');
-    assert.equal(runImagePath(record, 'img/../../secret.png', 'updated'), null);
-    assert.equal(runImagePath(record, 'index.html', 'updated'), null, 'a page is not a picture');
-    assert.equal(runImagePath(record, 'missing.png', 'updated'), null);
+    assert.ok((await runImagePath(record, 'img/logo.png', 'original'))?.endsWith('logo.png'));
+    assert.ok(await runImagePath(record, 'img/logo.png', 'updated'));
+    assert.equal(await runImagePath(record, 'img/logo.png', 'other'), null);
+    assert.equal(await runImagePath(record, '../secret.png', 'original'), null, 'no way out of the folder');
+    assert.equal(await runImagePath(record, 'img/../../secret.png', 'updated'), null);
+    assert.equal(await runImagePath(record, 'index.html', 'updated'), null, 'a page is not a picture');
+    assert.equal(await runImagePath(record, 'missing.png', 'updated'), null);
     assert.equal(imageTypeOf('a/b/C.JPG'), 'image/jpeg'); assert.equal(imageTypeOf('a.txt'), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('the page that was made comes first; a browser profile and other housekeeping come last, without their contents', () => {
+test('the page that was made comes first; a browser profile and other housekeeping come last, without their contents', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-ts-rank-'));
   try {
     const base = join(dir, 'base'), cand = join(dir, 'cand');
@@ -53,7 +53,7 @@ test('the page that was made comes first; a browser profile and other housekeepi
     for (let i = 0; i < 12; i++) { writeFileSync(join(base, '.chrome-profile', 'Default', 'Cache', 'f' + i), 'a' + i); writeFileSync(join(cand, '.chrome-profile', 'Default', 'Cache', 'f' + i), 'b' + i); }
     writeFileSync(join(cand, 'voxel-pagoda.html'), '<canvas></canvas>');
     writeFileSync(join(base, 'notes', 'a.md'), 'old'); writeFileSync(join(cand, 'notes', 'a.md'), 'new');
-    const found = diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
+    const found = await diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
     assert.deepEqual(found.files.slice(0, 2).map(f => f.path), ['voxel-pagoda.html', 'notes/a.md'], 'the page first, then other readable work');
     assert.equal(found.files[0].updated, '<canvas></canvas>');
     const noise = found.files.filter(f => f.noise);
@@ -61,12 +61,12 @@ test('the page that was made comes first; a browser profile and other housekeepi
     assert.equal(found.more, 7, 'the rest is counted, not listed');
     assert.ok(found.files.findIndex(f => f.noise) > 1, 'housekeeping is last');
     rmSync(join(cand, 'voxel-pagoda.html')); writeFileSync(join(cand, 'notes', 'a.md'), 'old');
-    const onlyNoise = diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
+    const onlyNoise = await diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
     assert.deepEqual(onlyNoise.files, [], 'when only housekeeping changed nothing is shown as changed'); assert.equal(onlyNoise.housekeeping, 12);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a big file that did not change is not listed as changed; one that did is', () => {
+test('a big file that did not change is not listed as changed; one that did is', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-ts-big-'));
   try {
     const base = join(dir, 'base'), cand = join(dir, 'cand'); mkdirSync(base); mkdirSync(cand);
@@ -74,13 +74,13 @@ test('a big file that did not change is not listed as changed; one that did is',
     writeFileSync(join(base, 'archive.bin'), big); writeFileSync(join(cand, 'archive.bin'), big);
     writeFileSync(join(base, 'data.json'), Buffer.alloc(300 * 1024, 65)); writeFileSync(join(cand, 'data.json'), Buffer.alloc(300 * 1024, 66));
     writeFileSync(join(cand, 'page.html'), '<p>x</p>');
-    const found = diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
+    const found = await diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
     assert.deepEqual(found.files.map(f => f.path), ['page.html', 'data.json'], 'the untouched big file is gone from the list; the changed one is last (too big to show)');
     assert.equal(found.files[1].unreadable, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('runImagePath resolves real paths: outside symlinks and broken symlinks return null, in-root symlinks are allowed', (t) => {
+test('runImagePath resolves real paths: outside symlinks and broken symlinks return null, in-root symlinks are allowed', async (t) => {
   const { dir, record } = fixture();
   try {
     const base = record.checkpoints[0].path;
@@ -99,10 +99,10 @@ test('runImagePath resolves real paths: outside symlinks and broken symlinks ret
       }
       throw err;
     }
-    assert.equal(runImagePath(record, 'outside-link.png', 'original'), null, 'symlink pointing outside baseline root is rejected');
-    assert.equal(runImagePath(record, 'outside-link.png', 'updated'), null, 'symlink pointing outside updated root is rejected');
-    assert.equal(runImagePath(record, 'broken-link.png', 'original'), null, 'dangling symlink returns null');
-    assert.equal(runImagePath(record, 'inside-link.png', 'original'), realpathSync(join(base, 'img', 'logo.png')), 'in-root symlink resolves to canonical path inside root');
-    assert.equal(runImagePath(record, 'inside-link.png', 'updated'), realpathSync(join(upd, 'img', 'logo.png')), 'in-root symlink resolves to canonical path inside updated root');
+    assert.equal(await runImagePath(record, 'outside-link.png', 'original'), null, 'symlink pointing outside baseline root is rejected');
+    assert.equal(await runImagePath(record, 'outside-link.png', 'updated'), null, 'symlink pointing outside updated root is rejected');
+    assert.equal(await runImagePath(record, 'broken-link.png', 'original'), null, 'dangling symlink returns null');
+    assert.equal(await runImagePath(record, 'inside-link.png', 'original'), realpathSync(join(base, 'img', 'logo.png')), 'in-root symlink resolves to canonical path inside root');
+    assert.equal(await runImagePath(record, 'inside-link.png', 'updated'), realpathSync(join(upd, 'img', 'logo.png')), 'in-root symlink resolves to canonical path inside updated root');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

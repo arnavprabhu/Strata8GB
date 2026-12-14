@@ -11,10 +11,33 @@
  */
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const SKIP_DIR = /^(?:\.|node_modules$|__pycache__$|\$)/;
 const MAX_FILES = 4000, MAX_TEXT = 200_000, MAX_TOTAL = 24_000_000, BUDGET_MS = 1500;
+const ASYNC_CONCURRENCY = 16;
+
+async function runBounded(items, limit, fn, signal) {
+  if (!items.length || signal?.aborted) return;
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      if (signal?.aborted) return;
+      const item = items[idx++];
+      const cont = await fn(item);
+      if (cont === false) return;
+    }
+  });
+  await Promise.all(workers);
+}
+
+function decodeBeforeLines(old) {
+  if (!old) return [];
+  if (old.lines !== undefined) return old.lines;
+  if (old.buf instanceof Buffer) return linesOf(old.buf.toString('utf8'));
+  return null;
+}
 
 const TYPES = {
   html: ['html', 'htm'], markdown: ['md', 'markdown'], pdf: ['pdf'], csv: ['csv', 'tsv'],
@@ -102,7 +125,7 @@ export class DeliverableTracker {
     // only the folders that lie inside the chat's folder matter for the search
     this.exclude = this.root ? [...exclude, ...forbid].filter(Boolean).map(p => resolve(p)).filter(p => p !== this.root && isWithin(this.root, p)) : [];
     this.startedAt = Date.now();
-    this.before = new Map();   // rel path -> { size, mtimeMs, lines|null }
+    this.before = new Map();   // rel path -> { size, mtimeMs, lines|null } or { size, mtimeMs, buf|null }
     this.sent = new Map();     // rel path -> signature of what was last reported
     this.truncated = false;
   }
@@ -131,6 +154,50 @@ export class DeliverableTracker {
     try { const buf = readFileSync(full); if (buf.subarray(0, 2048).includes(0)) return null; this.bytes += buf.length; return linesOf(buf.toString('utf8')); } catch { return null; }
   }
 
+  async #readBufferAsync(full, size, type, signal) {
+    if (signal?.aborted || !isTextual(type) || size > MAX_TEXT || this.bytes > MAX_TOTAL) return null;
+    try {
+      const buf = await readFile(full, signal ? { signal } : undefined);
+      if (signal?.aborted || buf.subarray(0, 2048).includes(0) || this.bytes > MAX_TOTAL) return null;
+      this.bytes += buf.length;
+      return buf;
+    } catch { return null; }
+  }
+
+  async #readLinesAsync(full, size, type, signal) {
+    const buf = await this.#readBufferAsync(full, size, type, signal);
+    return buf ? linesOf(buf.toString('utf8')) : null;
+  }
+
+  async #walkAsync(fn, { signal } = {}) {
+    if (!this.root || signal?.aborted) return;
+    const t0 = this.now(); let count = 0; let stopped = false;
+    const files = [];
+    const dirs = [this.root];
+    const markTruncated = () => { this.truncated = true; if (this.#snapshotting) this.snapshotTruncated = true; stopped = true; };
+    while (dirs.length && !stopped && !signal?.aborted) {
+      const dir = dirs.pop();
+      let entries; try { entries = await readdir(dir, { withFileTypes: true }); } catch { continue; }
+      if (signal?.aborted) return;
+      const subdirs = [];
+      for (const e of entries) {
+        if (signal?.aborted) return;
+        if (count >= MAX_FILES || this.now() - t0 > BUDGET_MS) { markTruncated(); break; }
+        const full = join(dir, e.name);
+        if (e.isDirectory()) { if (!SKIP_DIR.test(e.name) && !this.#excluded(full)) subdirs.push(full); }
+        else if (e.isFile()) { count += 1; files.push(full); }
+      }
+      for (let i = subdirs.length - 1; i >= 0; i--) dirs.push(subdirs[i]);
+    }
+    if (signal?.aborted) return;
+    await runBounded(files, ASYNC_CONCURRENCY, async full => {
+      if (signal?.aborted) return false;
+      if (this.now() - t0 > BUDGET_MS) { markTruncated(); return false; }
+      await fn(full);
+      return !stopped && !signal?.aborted;
+    }, signal);
+  }
+
   /** Remember what the folder holds now. */
   snapshot() {
     this.before.clear(); this.bytes = 0; this.startedAt = Date.now(); this.snapshotTruncated = false; this.#snapshotting = true;
@@ -140,6 +207,26 @@ export class DeliverableTracker {
       this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, lines: this.#read(full, st.size, fileType(rel)) });
     });
     this.#snapshotting = false;
+  }
+
+  /** Remember what the folder holds now using bounded async I/O and raw Buffers (lines are decoded lazily on change). */
+  async snapshotAsync({ signal } = {}) {
+    this.before.clear(); this.bytes = 0; this.startedAt = Date.now(); this.snapshotTruncated = false; this.#snapshotting = true;
+    try {
+      if (signal?.aborted) return;
+      await this.#walkAsync(async full => {
+        if (signal?.aborted) return;
+        let st; try { st = await stat(full); } catch { return; }
+        if (signal?.aborted) return;
+        const rel = relative(this.root, full).split(sep).join('/');
+        const buf = await this.#readBufferAsync(full, st.size, fileType(rel), signal);
+        if (signal?.aborted) return;
+        this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, buf });
+      }, { signal });
+    } finally {
+      this.#snapshotting = false;
+      if (signal?.aborted) { this.before.clear(); this.bytes = 0; }
+    }
   }
 
   /** The deliverable for one path now, compared with the snapshot (and the last report), or null when nothing changed. */
@@ -157,8 +244,34 @@ export class DeliverableTracker {
     const type = fileType(rel);
     this.bytes = this.bytes ?? 0;
     const lines = this.#read(full, st.size, type);
+    return this.#finishCheck(full, rel, st, old, type, lines);
+  }
+
+  async #checkAsync(rawPath, { explicit = false, stat: preStat = null, signal } = {}) {
+    if (!this.root || signal?.aborted) return null;
+    const full = resolve(this.root, String(rawPath ?? ''));
+    const rel = relative(this.root, full).split(sep).join('/');
+    if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.split('/').some(seg => SKIP_DIR.test(seg)) || this.#excluded(dirname(full))) return null;
+    let st = preStat;
+    if (!st) { try { st = await stat(full); } catch { return null; } }
+    if (!st.isFile() || signal?.aborted) return null;
+    if (explicit && this.claims && this.owner) this.claims.claim(this.root, rel, this.owner);
+    const old = this.before.get(rel);
+    if (old && old.size === st.size && old.mtimeMs === st.mtimeMs) return null;
+    const type = fileType(rel);
+    this.bytes = this.bytes ?? 0;
+    const lines = await this.#readLinesAsync(full, st.size, type, signal);
+    if (signal?.aborted) return null;
+    return this.#finishCheck(full, rel, st, old, type, lines);
+  }
+
+  #finishCheck(full, rel, st, old, type, lines) {
     let added = null, removed = null;
-    if (lines) { const d = lineDelta(old?.lines ?? [], lines); added = d.added; removed = d.removed; if (old && !old.lines) { added = null; removed = null; } }
+    if (lines) {
+      const oldLines = decodeBeforeLines(old);
+      if (old && !oldLines) { added = null; removed = null; }
+      else { const d = lineDelta(oldLines, lines); added = d.added; removed = d.removed; }
+    }
     const sig = `${st.size}:${st.mtimeMs}`;
     if (this.sent.get(rel) === sig) return null;
     this.sent.set(rel, sig);
@@ -189,6 +302,27 @@ export class DeliverableTracker {
       }
       const d = this.check(rel); if (d) out.push(d);
     });
+    return out;
+  }
+
+  /** Async version of `sweep()` using bounded async I/O. */
+  async sweepAsync({ signal } = {}) {
+    const out = [];
+    const since = this.startedAt - START_SLACK_MS;
+    await this.#walkAsync(async full => {
+      if (signal?.aborted) return;
+      let st; try { st = await stat(full); } catch { return; }
+      const fresh = st.mtimeMs >= since || (!this.snapshotTruncated && (st.birthtimeMs || 0) >= since);
+      if (!fresh) return;
+      const rel = relative(this.root, full).split(sep).join('/');
+      if (this.claims && this.owner) {
+        const by = this.claims.ownerOf(this.root, rel);
+        if (by && by !== this.owner) return;
+        if (!by && this.claims.overlapped(this.root, this.owner)) return;
+      }
+      const d = await this.#checkAsync(rel, { stat: st, signal });
+      if (d) out.push(d);
+    }, { signal });
     return out;
   }
 }
