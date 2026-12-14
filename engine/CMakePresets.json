@@ -1,6 +1,7 @@
 {
   "version": 5,
   "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "include": ["CMakePresets.fork.json"],
   "configurePresets": [
     {
       "name": "cpu-check",
@@ -157,8 +158,8 @@
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cpu-tsan", "configurePreset": "cpu-tsan", "jobs": 0 },
     { "name": "cpu-asan-ubsan", "configurePreset": "cpu-asan-ubsan", "jobs": 0 },
-    { "name": "cpu-tsan-offload", "configurePreset": "cpu-tsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "ple_reader_test"], "jobs": 0 },
-    { "name": "cpu-asan-ubsan-offload", "configurePreset": "cpu-asan-ubsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "ple_reader_test"], "jobs": 0 },
+    { "name": "cpu-tsan-offload", "configurePreset": "cpu-tsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "ple_reader_test", "deep_context_8gb_guard"], "jobs": 0 },
+    { "name": "cpu-asan-ubsan-offload", "configurePreset": "cpu-asan-ubsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "ple_reader_test", "deep_context_8gb_guard"], "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
     { "name": "cuda-test", "configurePreset": "cuda-test", "jobs": 0 },
     { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata", "q4_8gb_budget_parity_test"], "jobs": 0 },

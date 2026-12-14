@@ -68,7 +68,7 @@ class TestCMakePresets(unittest.TestCase):
 
     def test_offload_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
-        expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
+        expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test", "deep_context_8gb_guard"]
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
             cv = self.configure[name]["cacheVariables"]
@@ -85,6 +85,18 @@ class TestCMakePresets(unittest.TestCase):
         for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test",
                           "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest"):
             self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "offload-sanitizer"\)')
+
+    def test_fork_presets_included_and_define_8gb_budget_check(self):
+        self.assertIn("CMakePresets.fork.json", self.data.get("include", []))
+        fork_path = os.path.join(ROOT, "engine", "CMakePresets.fork.json")
+        self.assertTrue(os.path.isfile(fork_path))
+        with open(fork_path, encoding="utf-8") as f:
+            fork_data = json.load(f)
+        for section in ("configurePresets", "buildPresets", "testPresets"):
+            names = {p["name"]: p for p in fork_data[section]}
+            self.assertIn("fork-8gb-budget-check", names, section)
+        test_preset = {p["name"]: p for p in fork_data["testPresets"]}["fork-8gb-budget-check"]
+        self.assertEqual(test_preset["filter"]["include"]["label"], "^fork-8gb-guard$")
 
 
 class TestCudaHostGuardRegistration(unittest.TestCase):
@@ -515,7 +527,7 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
             build_cmds = [c for c in seen if "--build" in c]
             self.assertEqual(len(build_cmds), 1)
             t_idx = build_cmds[0].index("--target")
-            self.assertEqual(build_cmds[0][t_idx + 1:], ["pool_tasks_test", "pool_range_test", "ple_reader_test"])
+            self.assertEqual(build_cmds[0][t_idx + 1:], ["pool_tasks_test", "pool_range_test", "ple_reader_test", "deep_context_8gb_guard"])
             ctest = [c for c in seen if "--output-junit" in c]
             self.assertEqual(len(ctest), 1)
             self.assertEqual(ctest[0][-2:], ["-L", "^offload-sanitizer$"])
@@ -555,6 +567,21 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
         ctest = [c for c in seen if "--output-junit" in c][0]
         self.assertNotIn("-L", ctest)
         self.assertFalse(any(os.path.basename(c[0]).startswith("strata-device") for c in seen))
+
+    def test_fork_8gb_step_runs_fork_preset_with_guard_label(self):
+        self.assertIn("cmake-fork-8gb", self.check.DEFAULT_STEPS)
+        seen, fake = self.fake_gpu_run(None)
+        with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
+             mock.patch.object(self.check, "run_cmd", side_effect=fake):
+            res = self.check.STEP_FUNCS["cmake-fork-8gb"](self.ctx(device_tests=False))
+        self.assertEqual(res.status, "passed")
+        self.assertIn(["/usr/bin/cmake", "--preset", "fork-8gb-budget-check"], [c[:3] for c in seen])
+        build_cmds = [c for c in seen if "--build" in c]
+        self.assertEqual(len(build_cmds), 1)
+        t_idx = build_cmds[0].index("--target")
+        self.assertEqual(build_cmds[0][t_idx + 1:], ["fork_8gb_guard_all"])
+        ctest = [c for c in seen if "--output-junit" in c][0]
+        self.assertEqual(ctest[-2:], ["-L", "^fork-8gb-guard$"])
 
 
 if __name__ == "__main__":

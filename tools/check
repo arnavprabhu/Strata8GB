@@ -4,6 +4,7 @@
 Runs, each in its own step with its own timeout, in a scratch folder (build trees, temp files, logs):
 
   cmake-cpu       CMake preset `cpu-check-native` (engine/CMakePresets.json): configure, build, CTest (with vendored native expert oracle). No GPU, no model, no network.
+  cmake-fork-8gb  CMake preset `fork-8gb-budget-check` (engine/CMakePresets.fork.json): Strata8GB 8 GB VRAM / 30.5 GiB RAM / 262K KV / ExpertPool / PLE paging guard + bwg_pool_bench smoke gate. No GPU, no model, no network.
   cmake-cuda      (opt-in, --only) CMake preset `cuda-test` (needs `nvcc`): configure, build every CUDA test, run the `host-guard` tests.
   cmake-q4lite-sm89 (opt-in, --only) CMake preset `q4lite-sm89-check` (needs `nvcc`, no GPU): configure, build `strata` and `q4_8gb_budget_parity_test`, run `cuda_spill_guard`, `check_cuda_spills_unit`, and `q4_8gb_budget_parity_test`.
   cmake-hip       (opt-in, --only) CMake preset `hip-test` (needs `hipcc`): configure, build every HIP test, run the `host-guard` tests.
@@ -60,7 +61,7 @@ ENGINE = os.path.join(ROOT, "engine")
 NODE_MIN = (24, 12)
 
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
-TIMEOUTS = {"cmake-cpu": 1800, "cmake-cuda": 3600, "cmake-q4lite-sm89": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
+TIMEOUTS = {"cmake-cpu": 1800, "cmake-fork-8gb": 600, "cmake-cuda": 3600, "cmake-q4lite-sm89": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
             "cmake-tsan-offload": 3600, "cmake-asan-ubsan-offload": 3600,
             "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
             "rust-test": 1800,
@@ -676,6 +677,8 @@ def step_rust(ctx):
 STEP_FUNCS = {
     "app-gate": step_app_gate,
     "cmake-cpu": step_cmake("cmake-cpu", "cpu-check-native", ctest_timeout=120),
+    "cmake-fork-8gb": step_cmake("cmake-fork-8gb", "fork-8gb-budget-check", ctest_timeout=120,
+                                 build_targets=("fork_8gb_guard_all",), test_label="^fork-8gb-guard$"),
     "cmake-cuda": step_cmake("cmake-cuda", "cuda-test", ctest_timeout=300, toolkit=("nvcc", "CUDA"), host_label="^host-guard$"),
     "cmake-q4lite-sm89": step_cmake("cmake-q4lite-sm89", "q4lite-sm89-check", ctest_timeout=600, toolkit=("nvcc", "CUDA"),
                                     build_targets=("strata", "q4_8gb_budget_parity_test"),
@@ -688,12 +691,12 @@ STEP_FUNCS = {
                                               "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True),
     "cmake-tsan-offload": step_cmake("cmake-tsan-offload", "cpu-tsan-offload", ctest_timeout=1500,
                                      extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True,
-                                     build_targets=("pool_tasks_test", "pool_range_test", "ple_reader_test"),
+                                     build_targets=("pool_tasks_test", "pool_range_test", "ple_reader_test", "deep_context_8gb_guard"),
                                      test_label="^offload-sanitizer$"),
     "cmake-asan-ubsan-offload": step_cmake("cmake-asan-ubsan-offload", "cpu-asan-ubsan-offload", ctest_timeout=1500,
                                            extra_env={"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
                                                       "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True,
-                                           build_targets=("pool_tasks_test", "pool_range_test", "ple_reader_test"),
+                                           build_targets=("pool_tasks_test", "pool_range_test", "ple_reader_test", "deep_context_8gb_guard"),
                                            test_label="^offload-sanitizer$"),
     "py-tests": step_pytest("py-tests", ["terminal/tests"], ["--ignore=" + os.path.join(ROOT, "terminal", "tests", "snapshot")], cwd=TERMINAL),
     "py-serve": step_pytest("py-serve", ["terminal/serve"], cwd=TERMINAL),

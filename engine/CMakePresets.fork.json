@@ -1,0 +1,39 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "fork-8gb-budget-check",
+      "displayName": "Strata8GB fork 8 GB deep-context budget guard (CPU-only, no GPU, no weights)",
+      "description": "Configures and builds the Strata8GB fork 8 GB VRAM / 30.5 GiB RAM / 262K KV / ExpertPool / PLE paging CTest harness and bounded bwg_pool_bench smoke gate.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_BUILD_TESTS": "ON",
+        "STRATA_BUILD_CONVERSATION_TESTS": "OFF",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_PORTABLE": "ON",
+        "STRATA_CPU_PLE_SELFTEST": "OFF",
+        "STRATA_BUILD_INKLING": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "fork-8gb-budget-check",
+      "configurePreset": "fork-8gb-budget-check",
+      "targets": ["fork_8gb_guard_all"],
+      "jobs": 0
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "fork-8gb-budget-check",
+      "configurePreset": "fork-8gb-budget-check",
+      "filter": { "include": { "label": "^fork-8gb-guard$" } },
+      "output": { "outputOnFailure": true, "shortProgress": true },
+      "execution": { "timeout": 120, "noTestsAction": "error", "jobs": 4 }
+    }
+  ]
+}

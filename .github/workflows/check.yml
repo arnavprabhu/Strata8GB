@@ -31,6 +31,7 @@ jobs:
         include:
           - { name: docs, only: docs }
           - { name: cpu CMake preset, only: cmake-cpu }
+          - { name: fork 8GB budget guard, only: cmake-fork-8gb }
           - { name: Python tests/, only: py-tests }
           - { name: Python terminal/serve/, only: py-serve }
           - { name: Python terminal/tools/, only: py-tools }

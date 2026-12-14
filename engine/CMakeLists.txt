@@ -1209,6 +1209,8 @@ endif()
 # Deferred until the end of directory configuration so all subdirectory targets registered via strata_register_cuda_spill_target are resolved.
 cmake_language(DEFER CALL strata_cuda_spill_guard)
 
+include(cmake/strata_fork.cmake OPTIONAL)
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")
