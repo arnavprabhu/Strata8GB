@@ -16,7 +16,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   cmake-asan-ubsan-offload (opt-in, --only) CMake preset `cpu-asan-ubsan-offload`: ASan + UBSan offload pools + PLE selftest.
   py-tests        pytest tests/   (without terminal/tests/snapshot, which has its own step)
   py-serve        pytest terminal/serve/
-  py-tools        pytest terminal/tools/test_*.py, tools/test_*.py, terminal/strata_control, tools/packaging/release, terminal/tools/image/gate, tools/hy4_flash/test_clean_gate.py
+  py-tools        pytest terminal/tools/test_*.py, tools/test_*.py, terminal/strata_control, tools/packaging/release, terminal/tools/image/gate, tools/hy4_flash/test_clean_gate.py, engine/tests/hy4flash_gguf/test_quantize_mtp.py, engine/bench/test_gfx906_qsa_query_swizzle_guard.py
   py-optional     terminal/tools/dflash2, terminal/tools/trellis tests; need torch and are skipped without it
   rust-test       cargo test in terminal/crates/strata-gguf-preflight and app/desktop/src-tauri
   host-typecheck  app/host: npm run typecheck
@@ -704,6 +704,8 @@ STEP_FUNCS = {
         "tools/packaging/release",
         "terminal/tools/image/gate",
         "tools/hy4_flash/test_clean_gate.py",
+        "engine/tests/hy4flash_gguf/test_quantize_mtp.py",
+        "engine/bench/test_gfx906_qsa_query_swizzle_guard.py",
     ], cwd=TERMINAL),
     "py-optional": step_optional,
     "rust-test": step_rust,

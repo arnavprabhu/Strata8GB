@@ -117,14 +117,21 @@ int main() {
 }
 '''
 
-program = prefix + guard + "\nbool active(bool query_swizzle, bool lane_cell, int kv_mode) {\n"
-program += "    const int kernel = -1;  // the environment's choice (launch_chunks_batch)\n" + dispatch.group(0) + "\n    return use_query_swizzle;\n}\n" + tests
-with tempfile.TemporaryDirectory(prefix="qsa-swizzle-guard-") as directory:
-    cpp = Path(directory) / "guard_test.cpp"
-    binary = Path(directory) / "guard_test"
-    cpp.write_text(program)
-    command = shlex.split(os.environ.get("CXX", "c++"))
-    command += ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread", "-I", str(ROOT / "include"),
-                str(cpp), "-o", str(binary)]
-    subprocess.run(command, check=True)
-    subprocess.run([str(binary)], check=True)
+def test_gfx906_qsa_query_swizzle_guard():
+    program = prefix + guard + "\nbool active(bool query_swizzle, bool lane_cell, int kv_mode) {\n"
+    program += "    const int kernel = -1;  // the environment's choice (launch_chunks_batch)\n" + dispatch.group(0) + "\n    return use_query_swizzle;\n}\n" + tests
+    with tempfile.TemporaryDirectory(prefix="qsa-swizzle-guard-") as directory:
+        cpp = Path(directory) / "guard_test.cpp"
+        binary = Path(directory) / "guard_test"
+        cpp.write_text(program)
+        command = shlex.split(os.environ.get("CXX", "c++"))
+        command += ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread", "-I", str(ROOT / "include"),
+                    str(cpp), "-o", str(binary)]
+        subprocess.run(command, check=True)
+        result = subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+        print(result.stdout, end="")
+        assert "PASS query-swizzle host guard: 31 checks" in result.stdout
+
+
+if __name__ == "__main__":
+    test_gfx906_qsa_query_swizzle_guard()
