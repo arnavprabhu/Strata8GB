@@ -684,6 +684,13 @@ if(STRATA_BUILD_TESTS)
     endforeach()
   endif()
 
+  if(WIN32 OR (UNIX AND NOT APPLE))
+    # DirectFile close/destroy teardown with queued and in-flight reads, and rapid close/reopen cycles
+    add_executable(direct_file_test src/platform/direct_file_test.cpp src/platform/direct_file.cpp)
+    target_include_directories(direct_file_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(direct_file_test PRIVATE Threads::Threads)
+    add_test(NAME direct_file_test COMMAND direct_file_test)
+  endif()
   if(UNIX AND NOT APPLE)
     add_executable(direct_file_async_test tests/platform/direct_file_async.cpp src/platform/direct_file.cpp)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

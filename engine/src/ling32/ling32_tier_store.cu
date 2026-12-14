@@ -1077,6 +1077,7 @@ struct ExpertStore::Impl {
         if (dynb_big) cudaFree(dynb_big);
 #endif
         if (d_tab) cudaFree(d_tab);
+        df.close();
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
         if (host) {
             cudaHostUnregister(host);
@@ -1090,7 +1091,6 @@ struct ExpertStore::Impl {
         free_host_region(ringb, ring_pageable, ring_pinned_bytes);
         if (h_ridx) cudaFreeHost(h_ridx);
         for (auto* t : h_tab) cudaFreeHost(t);
-        df.close();
     }
 
     // ------------------------------------------------------------------ slots (mu held)
