@@ -25,9 +25,7 @@
         "STRATA_NATIVE_EXPERTS": "ON",
         "STRATA_PORTABLE": "ON",
         "STRATA_CPU_PLE_SELFTEST": "ON",
-        "STRATA_INK_BUILD_PREFIX_TESTS": "ON",
-        "STRATA_BUILD_LING32": "ON",
-        "LING32_CUDA": "OFF"
+        "STRATA_INK_BUILD_PREFIX_TESTS": "ON"
       }
     },
     {

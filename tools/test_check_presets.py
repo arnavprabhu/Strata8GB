@@ -69,8 +69,6 @@ class TestCMakePresets(unittest.TestCase):
     def test_offload_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
-        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_BUILD_LING32"], "ON")
-        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["LING32_CUDA"], "OFF")
         expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
