@@ -179,9 +179,15 @@ class SettingsRegister(unittest.TestCase):
         base_docs = {
             "STRATA_DEMO_FORK": ["docs/QWEN4_8GB.md:60"],
         }
+        valid_prov = {
+            "first_commit": "abcdef1234",
+            "first_date": "2026-12-12",
+            "last_commit": "abcdef1234",
+            "last_date": "2026-12-12",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             fork_path = Path(tmp) / "settings-register-fork.json"
-            # 1. Fresh and documented -> ok
+            # 1. Fresh, documented, and with git provenance -> ok
             fork_path.write_text(json.dumps({
                 "version": 1,
                 "settings": [{
@@ -189,6 +195,7 @@ class SettingsRegister(unittest.TestCase):
                     "status": "opt-in",
                     "reads": base_reads["STRATA_DEMO_FORK"],
                     "doc_mentions": base_docs["STRATA_DEMO_FORK"],
+                    **valid_prov,
                 }],
             }), encoding="utf-8")
             self.assertEqual(sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs), [])
@@ -201,6 +208,7 @@ class SettingsRegister(unittest.TestCase):
                     "status": "opt-in",
                     "reads": [{"file": "engine/src/core/dflash2.cpp", "line": 866, "backend": "cuda-hip", "fn": "getenv"}],
                     "doc_mentions": ["docs/QWEN4_8GB.md:124"],
+                    **valid_prov,
                 }],
             }), encoding="utf-8")
             self.assertEqual(sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs), [])
@@ -213,6 +221,7 @@ class SettingsRegister(unittest.TestCase):
                     "status": "opt-in",
                     "reads": [{"file": "engine/src/core/mtp.cpp", "line": 901, "backend": "cuda-hip", "fn": "getenv"}],
                     "doc_mentions": ["docs/DETAILS.md:60"],
+                    **valid_prov,
                 }],
             }), encoding="utf-8")
             problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs)
@@ -227,12 +236,32 @@ class SettingsRegister(unittest.TestCase):
                     "status": "opt-in",
                     "reads": base_reads["STRATA_DEMO_FORK"],
                     "doc_mentions": [],
+                    **valid_prov,
                 }],
             }), encoding="utf-8")
             problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions={"STRATA_DEMO_FORK": []})
             self.assertTrue(any("empty doc_mentions" in p for p in problems), problems)
 
-            # 5. Retired fork setting may have empty doc_mentions
+            # 5. Null or missing commit/date provenance on active fork setting -> caught with --fork hint
+            for field in ("first_commit", "first_date", "last_commit", "last_date"):
+                bad_prov = dict(valid_prov)
+                bad_prov[field] = None
+                fork_path.write_text(json.dumps({
+                    "version": 1,
+                    "settings": [{
+                        "name": "STRATA_DEMO_FORK",
+                        "status": "opt-in",
+                        "reads": base_reads["STRATA_DEMO_FORK"],
+                        "doc_mentions": base_docs["STRATA_DEMO_FORK"],
+                        **bad_prov,
+                    }],
+                }), encoding="utf-8")
+                problems = sr.fork_register_problems(fork_path, engine_reads=base_reads, doc_mentions=base_docs)
+                self.assertEqual(len(problems), 1, (field, problems))
+                self.assertIn(field, problems[0])
+                self.assertIn("python tools/settings_register.py --fork", problems[0])
+
+            # 6. Retired fork setting may have empty doc_mentions and null provenance
             fork_path.write_text(json.dumps({
                 "version": 1,
                 "settings": [{
@@ -241,6 +270,10 @@ class SettingsRegister(unittest.TestCase):
                     "retired_in": "0.2.29",
                     "reads": [],
                     "doc_mentions": [],
+                    "first_commit": None,
+                    "first_date": None,
+                    "last_commit": None,
+                    "last_date": None,
                 }],
             }), encoding="utf-8")
             self.assertEqual(sr.fork_register_problems(fork_path, engine_reads={}, doc_mentions={}), [])

@@ -191,6 +191,7 @@ void ElasticExperts::release() {
     if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
     cudaDeviceSynchronize();
+    p_->df.close();
     p_->range.release();
     for (auto& sg : p_->evict_segs) if (sg.ptr) cudaFreeHost(sg.ptr);
     p_->evict_segs.clear();
@@ -200,7 +201,6 @@ void ElasticExperts::release() {
     if (p_->ring) { cudaFreeHost(p_->ring); p_->ring = nullptr; }
     if (p_->h_tab) { cudaFreeHost(const_cast<uint8_t**>(p_->h_tab)); p_->h_tab = nullptr; }
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
-    p_->df.close();
     if (p_->m) { p_->m->stager = nullptr; p_->m->tracker = nullptr; }
     if (p_->swap_stage) { cudaFreeHost(p_->swap_stage); p_->swap_stage = nullptr; }
     if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }

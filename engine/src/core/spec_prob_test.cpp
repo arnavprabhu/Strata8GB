@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -361,6 +362,104 @@ int main() {
         ++g_cases;
         if (rej != 0) ++g_fail;
         std::printf("  %-4s p == q: every draft is accepted (%lld rejected)\n", rej == 0 ? "ok" : "FAIL", rej);
+    }
+
+    // ---- boundary safety: empty / null distributions, P.n > kSpecQEntries (64), and NaN / Inf weights
+    {
+        std::printf("boundary safety\n");
+        const double dNaN = std::numeric_limits<double>::quiet_NaN();
+        const double dInf = std::numeric_limits<double>::infinity();
+        const float fNaN = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+
+        auto check_case = [&](bool ok, const char* name) {
+            ++g_cases;
+            if (!ok) ++g_fail;
+            std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", name);
+        };
+
+        // 1. P.n == 0, P.n < 0, and null pointers must return 0 / {d, 1} without dereferencing P.id[0]
+        {
+            const SpecP empty_p{nullptr, nullptr, 0};
+            const SpecP neg_p{nullptr, nullptr, -3};
+            const int32_t ids[2] = {7, 8};
+            const double ps[2] = {0.5, 0.5};
+            const SpecP null_id{nullptr, ps, 2};
+            const SpecP null_p{ids, nullptr, 2};
+            const SpecQ no_q{nullptr, nullptr, -1};
+            const SpecQ null_q{nullptr, nullptr, 4};
+            bool ok = true;
+            ok &= (spec_pick(empty_p, nullptr, 1.0, 0.5f) == 0);
+            ok &= (spec_pick(neg_p, ps, 1.0, 0.5f) == 0);
+            ok &= (spec_pick(null_id, ps, 1.0, 0.5f) == 0);
+            ok &= (spec_pick(SpecP{ids, ps, 2}, nullptr, 1.0, 0.5f) == 0);
+            ok &= (spec_sample(empty_p, 0.5f) == 0);
+            ok &= (spec_sample(neg_p, 0.5f) == 0);
+            ok &= (spec_sample(null_id, 0.5f) == 0);
+            ok &= (spec_sample(null_p, 0.5f) == 0);
+            const SpecResult r0 = spec_verify_row(empty_p, 42, no_q, 0.1f, 0.5f);
+            const SpecResult r1 = spec_verify_row(neg_p, 42, null_q, 0.1f, 0.5f);
+            const SpecResult r2 = spec_verify_row(null_id, 42, no_q, 0.1f, 0.5f);
+            const SpecResult r3 = spec_verify_row(null_p, 42, no_q, 0.1f, 0.5f);
+            ok &= (r0.token == 42 && r0.accepted == 1);
+            ok &= (r1.token == 42 && r1.accepted == 1);
+            ok &= (r2.token == 42 && r2.accepted == 1);
+            ok &= (r3.token == 42 && r3.accepted == 1);
+            check_case(ok, "P.n <= 0 and null pointers: spec_pick/spec_sample return 0, spec_verify_row safe");
+        }
+
+        // 2. P.n > kSpecQEntries (64): pd scan is clamped to 64, so entries at index >= 64 are ignored
+        {
+            constexpr int Nover = kSpecQEntries + 8;
+            std::vector<int32_t> ids(Nover);
+            std::vector<double> ps(Nover);
+            for (int i = 0; i < Nover; ++i) {
+                ids[(size_t) i] = 100 + i;
+                ps[(size_t) i] = i < kSpecQEntries ? (0.1 / kSpecQEntries) : 0.9;
+            }
+            const SpecP sp{ids.data(), ps.data(), Nover};
+            const int32_t tail_draft = ids[kSpecQEntries + 1];
+            const SpecResult r = spec_verify_row(sp, tail_draft, SpecQ{nullptr, nullptr, -1}, 0.0f, 0.5f);
+            const bool ok = (r.accepted == 0 && r.token >= 100 && r.token < 100 + kSpecQEntries);
+            check_case(ok, "P.n > 64: pd clamped to kSpecQEntries (64), tail draft rejected and replaced in [0, 64)");
+        }
+
+        // 3. NaN / Inf / negative weights in spec_pick and spec_sample
+        {
+            const int32_t ids[4] = {10, 20, 30, 40};
+            const double bad_p[4] = {dNaN, dInf, 1.0, -0.5};
+            const double all_bad[4] = {dNaN, -dInf, 0.0, dInf};
+            bool ok = true;
+            ok &= (spec_pick(SpecP{ids, bad_p, 4}, bad_p, 1.0, 0.5f) == 30);
+            ok &= (spec_pick(SpecP{ids, bad_p, 4}, bad_p, dNaN, 0.5f) == 40);
+            ok &= (spec_pick(SpecP{ids, bad_p, 4}, bad_p, dInf, 0.5f) == 40);
+            ok &= (spec_pick(SpecP{ids, all_bad, 4}, all_bad, 1.0, 0.5f) == 40);
+            ok &= (spec_sample(SpecP{ids, bad_p, 4}, 0.5f) == 30);
+            ok &= (spec_sample(SpecP{ids, all_bad, 4}, 0.5f) == 40);
+            check_case(ok, "NaN/Inf/non-positive weights in spec_pick and spec_sample are ignored cleanly");
+        }
+
+        // 4. NaN / Inf / negative weights in spec_verify_row (P.p and Q.q, including all-non-finite P.p)
+        {
+            const int32_t ids[4] = {10, 20, 30, 40};
+            const double mixed_p[4] = {dNaN, dInf, 0.6, 0.4};
+            const double all_nan_p[4] = {dNaN, dNaN, -dInf, dInf};
+            const int32_t qids[3] = {10, 30, 40};
+            const float bad_q[3] = {fNaN, fInf, -1.0f};
+            bool ok = true;
+            // draft with NaN or +Inf P.p is not accepted; replacement comes from finite positive entries {30, 40}
+            const SpecResult r_nan = spec_verify_row(SpecP{ids, mixed_p, 4}, 10, SpecQ{nullptr, nullptr, -1}, 0.0f, 0.2f);
+            const SpecResult r_inf = spec_verify_row(SpecP{ids, mixed_p, 4}, 20, SpecQ{nullptr, nullptr, -1}, 0.0f, 0.8f);
+            ok &= (r_nan.accepted == 0 && (r_nan.token == 30 || r_nan.token == 40));
+            ok &= (r_inf.accepted == 0 && (r_inf.token == 30 || r_inf.token == 40));
+            // draft with NaN / +Inf Q.q falls back to point mass and ignores non-finite Q.q in residual
+            const SpecResult r_qbad = spec_verify_row(SpecP{ids, mixed_p, 4}, 30, SpecQ{qids, bad_q, 3}, 0.99f, 0.5f);
+            ok &= (r_qbad.accepted == 0 && r_qbad.token == 40);
+            // all-non-finite P.p produces no NaN residual sum and returns {d, 1} safely
+            const SpecResult r_allbad = spec_verify_row(SpecP{ids, all_nan_p, 4}, 10, SpecQ{qids, bad_q, 3}, 0.0f, 0.5f);
+            ok &= (r_allbad.accepted == 1 && r_allbad.token == 10);
+            check_case(ok, "NaN/Inf/non-positive P.p and Q.q in spec_verify_row handled without NaN residual sums");
+        }
     }
 
     std::printf("spec_prob_test: %d cases, %d failed\n", g_cases, g_fail);
