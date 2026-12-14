@@ -90,7 +90,6 @@ struct DirectFile::Impl {
     std::vector<Req*> all_reqs;
     std::deque<Completion> immediate;   // requests that completed without a port packet (EOF), failed, or overflowed wait()
     std::deque<Pending> queue;          // submitted, not yet issued
-    size_t in_flight = 0;               // issued to ReadFile, awaiting an IOCP completion packet
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
@@ -110,9 +109,7 @@ struct DirectFile::Impl {
         Req* r;
         {
             std::lock_guard<std::mutex> lk(mu);
-            if (stop) return;
             r = take();
-            ++in_flight;
         }
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
@@ -122,7 +119,6 @@ struct DirectFile::Impl {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
-                if (in_flight > 0) --in_flight;
                 free_reqs.push_back(r);
                 // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
@@ -135,7 +131,7 @@ struct DirectFile::Impl {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
             cv.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop) return;
+            if (stop && queue.empty()) return;
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
@@ -148,11 +144,11 @@ struct DirectFile::Impl {
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
-            queue.clear();
         }
         cv.notify_all();
         for (std::thread& t : pool) t.join();
         pool.clear();
+        stop = false;
     }
 };
 
@@ -205,47 +201,14 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 
 void DirectFile::close() {
     impl_->stop_pool();
-    if (impl_->file != INVALID_HANDLE_VALUE && impl_->port != nullptr) {
-        size_t pending = 0;
-        {
-            std::lock_guard<std::mutex> lk(impl_->mu);
-            pending = impl_->in_flight;
-        }
-        if (pending > 0) {
-            CancelIoEx(impl_->file, nullptr);
-            for (;;) {
-                {
-                    std::lock_guard<std::mutex> lk(impl_->mu);
-                    if (impl_->in_flight == 0) break;
-                }
-                DWORD bytes = 0;
-                ULONG_PTR key = 0;
-                OVERLAPPED* ov = nullptr;
-                const BOOL ok = GetQueuedCompletionStatus(impl_->port, &bytes, &key, &ov, INFINITE);
-                if (ov != nullptr) {
-                    std::lock_guard<std::mutex> lk(impl_->mu);
-                    if (impl_->in_flight > 0) --impl_->in_flight;
-                    impl_->free_reqs.push_back((Req*) ov);
-                } else if (!ok) {
-                    // Broken port handle or wait failure without a packet: exit so shutdown cannot hang.
-                    break;
-                }
-            }
-        }
-    }
     if (impl_->port != nullptr) CloseHandle(impl_->port);
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
     impl_->sector_align = alignment();
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->in_flight = 0;
-        impl_->immediate.clear();
-        impl_->queue.clear();
-        impl_->stop = false;
-    }
+    impl_->immediate.clear();
+    impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
@@ -302,7 +265,6 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         c.ok = status == 0 || status == 0xC0000011u;
         if (n < max) out[n++] = c;
         else impl_->immediate.push_back(c);
-        if (impl_->in_flight > 0) --impl_->in_flight;
         impl_->free_reqs.push_back(r);
     }
     return n;
