@@ -15,7 +15,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
