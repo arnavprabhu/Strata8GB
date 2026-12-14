@@ -24310,25 +24310,10 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                        int32_t pf_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                        const bool ple_pf_on = ss.ple.ready() && ss.ple.table != nullptr;
-                        auto pf_one = [&](int32_t tok) {
-                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                            strata::kernels::ngram_rows(&tok, pf_prev, 1, ss.ple.consts, rows16);
-                            pf_prev[0] = pf_prev[1];
-                            pf_prev[1] = tok;
-                            ss.ple.table->prefetch_rows(rows16);
-                        };
-                        if (ple_pf_on) pf_one(dfr_anchor);
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
                         if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                        if (ple_pf_on) {
-                            const int df2_cap = std::min<int>(S_mtp, df2.effective_drafts() + 1);
-                            const int n_pf = strata::core::dflash2_ple_prefetch_count(dprob.data(), drafts.size(), df2_cap, o.draft_conf, req_spec_min_p);
-                            for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
-                        }
                     }
                 }
 #endif
@@ -26797,17 +26782,6 @@ int main(int argc, char** argv) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
                     if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                 } else {
-                    int32_t pf_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    const bool ple_pf_on = ss.ple.ready() && ss.ple.table != nullptr;
-                    auto pf_one = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, pf_prev, 1, ss.ple.consts, rows16);
-                        pf_prev[0] = pf_prev[1];
-                        pf_prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    const bool overlap_anchor_pf = ple_pf_on && ubtree_mode <= 0;
-                    if (overlap_anchor_pf) pf_one(dfr_anchor);
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
@@ -26816,30 +26790,6 @@ int main(int argc, char** argv) {
                     else { have_tree = false; }
 #endif
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                    if (ple_pf_on) {
-                        if (ubtree_mode > 0 && have_tree && cur_tree.T >= 1) {
-                            for (int u = 0; u < cur_tree.T; ++u) {
-                                const int p1 = cur_tree.parent[u];
-                                int32_t prev[2];
-                                if (p1 < 0) {
-                                    prev[0] = ss.ple_prev[0];
-                                    prev[1] = ss.ple_prev[1];
-                                } else {
-                                    const int p2 = cur_tree.parent[p1];
-                                    prev[0] = (p2 < 0) ? ss.ple_prev[1] : cur_tree.tok[p2];
-                                    prev[1] = cur_tree.tok[p1];
-                                }
-                                uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                                strata::kernels::ngram_rows(&cur_tree.tok[u], prev, 1, ss.ple.consts, rows16);
-                                ss.ple.table->prefetch_rows(rows16);
-                            }
-                        } else {
-                            const int df2_cap = std::min<int>(S_mtp, df2.effective_drafts() + 1);
-                            const int n_pf = strata::core::dflash2_ple_prefetch_count(dprob.data(), drafts.size(), df2_cap, o.draft_conf, o.spec_min_p);
-                            if (!overlap_anchor_pf) pf_one(dfr_anchor);
-                            for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
-                        }
-                    }
                 }
             }
 #endif
