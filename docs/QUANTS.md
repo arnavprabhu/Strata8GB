@@ -34,11 +34,11 @@ SHA-256), so a PC that has one of them can link those two shards instead of down
 
 | Format (role) | CUDA decode (grouped experts) | CUDA prompt | CPU pool | AMD (HIP) decode | AMD prompt | Intel (SYCL) decode | Intel prompt |
 |---|---|---|---|---|---|---|---|
-| Q4_K (gate/up) | yes | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; UD-Q4_K_XL's experts (a Q4_K or Q5_K gate/up with a Q5_1 or Q8_0 down) are read by Strata's own kernels on RTX A6000, RTX 3090 and RTX PRO 5000 class cards, and on RTX A4000 and RTX 5070 class cards for the launches Strata stages, and on the DGX Spark (its defaults table sets the switch); `STRATA_PF_FUSED_KQ=0` gives MMQ back | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
-| Q5_K (gate/up) | yes | as Q4_K | ggml AVX2 dot | as Q4_K | as Q4_K | kernels built, not run with these files | FP16 path |
-| Q6_K (gate/up) | yes (since this change; was `-DSTRATA_Q6K_EXPERTS=ON`) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot | yes (CUDA layout) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | kernels built, not run with these files | FP16 path |
-| Q5_1 (down) | yes | as Q4_K | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; V2K) | as Q4_K | kernels built, not run with these files | FP16 path |
-| Q8_0 (gate/up, down) | yes | MMQ | ggml AVX2 dot; multi-token AVX2 down (`STRATA_KQ256=1`) | yes (CUDA layout; V2K down) | MMQ | kernels built, not run with these files | FP16 path |
+| Q4_K (gate/up) | yes | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; UD-Q4_K_XL's experts (a Q4_K or Q5_K gate/up with a Q5_1 or Q8_0 down) are read by Strata's own kernels on RTX A6000, RTX 3090 and RTX PRO 5000 class cards, and on RTX A4000 and RTX 5070 class cards for the launches Strata stages, and on the DGX Spark (its defaults table sets the switch); `STRATA_PF_FUSED_KQ=0` gives MMQ back | ggml AVX2 dot; multi-token AVX2 from 2 tokens (`STRATA_KQ256=0` turns it off) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
+| Q5_K (gate/up) | yes | as Q4_K | ggml AVX2 dot; multi-token AVX2 from 2 tokens | as Q4_K | as Q4_K | kernels built, not run with these files | FP16 path |
+| Q6_K (gate/up) | yes (since this change; was `-DSTRATA_Q6K_EXPERTS=ON`) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot; multi-token AVX2 from 2 tokens | yes (CUDA layout) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | kernels built, not run with these files | FP16 path |
+| Q5_1 (down) | yes | as Q4_K | ggml AVX2 dot; multi-token AVX2 from 2 tokens | yes (CUDA layout; V2K) | as Q4_K | kernels built, not run with these files | FP16 path |
+| Q8_0 (gate/up, down) | yes | MMQ | ggml AVX2 dot; multi-token AVX2 from 2 tokens | yes (CUDA layout; V2K down) | MMQ | kernels built, not run with these files | FP16 path |
 
 - "FP16 path": the prompt's experts dequantized to FP16 and multiplied by the BLAS library. It works for every format
   above but reads each expert as ~10 MB of FP16.
@@ -122,8 +122,9 @@ The CPU pool's expert rows (`kq_cpu_bench`, the engine's own calls on T threads 
 | Q8_0 / Q8_0 | 96% | 90% | 100% | 100% | 99% | 64% |
 
 One token per expert (most of decode) is at the RAM bound on all three; older CPUs fall behind with several tokens per
-expert (ggml's dot decodes the weights once per token; `STRATA_KQ256=1`, bit-exact, takes 11-20% off Q4_K at 3-4
-tokens).
+expert (ggml's dot decodes the weights once per token). The multi-token AVX2 kernels decode them once per expert; they are
+bit-exact, on from 2 tokens, and `STRATA_KQ256=0` turns them off. Upstream measured 11-20% off Q4_K at 3-4 tokens with
+the earlier kernels.
 
 **Dense Q8_0 GEMVs** (`q8_gemv_bench`, the engine's shapes, 2-4 columns): one row per block where it was measured
 faster, the same bits as two (R9700: 2560 -> 10240 / 6144 / 12288 at 76-86% of 644 GB/s instead of 51-80%; RTX A4000:

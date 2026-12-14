@@ -17,8 +17,8 @@ inline int dflash2_ple_prefetch_count(const float* dprob, size_t n_drafts, int s
     double chain = 1.0;
     for (int t = 1; t < cap; ++t) {
         if (draft_conf > 0.0) {
-            if ((chain *= (double) dprob[(size_t) t - 1]) < draft_conf) break;
-        } else if (spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) spec_min_p) {
+            if (!((chain *= (double) dprob[(size_t) t - 1]) >= draft_conf)) break;
+        } else if (spec_min_p > 0.0 && !(dprob[(size_t) t - 1] >= (float) spec_min_p)) {
             break;
         }
         ++n_pf;
