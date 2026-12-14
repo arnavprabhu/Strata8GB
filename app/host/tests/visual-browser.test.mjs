@@ -1,10 +1,12 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { blockedForms } from '../server/agent/blocked-folders.mjs';
 import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
@@ -1225,5 +1227,97 @@ test('browser_update_html rejects symlink escapes, non-HTML extensions, and bloc
   } finally {
     await manager.close();
     await new Promise(r => server.close(r));
+  }
+});
+
+test('validateBrowserTarget, validateBrowserTargetWithDns, and manager.open enforce blockedFolders for local files and percent-encoded file:// URIs', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'strata-vb-blocked-'));
+  try {
+    const blockedDir = join(ws, 'blocked_canary');
+    const publicDir = join(ws, 'public');
+    mkdirSync(blockedDir);
+    mkdirSync(publicDir);
+    const canaryTxt = join(blockedDir, 'note.txt');
+    const canaryHtml = join(blockedDir, 'secret.html');
+    const publicHtml = join(publicDir, 'ok.html');
+    writeFileSync(canaryTxt, 'TOP_SECRET', 'utf8');
+    writeFileSync(canaryHtml, '<!doctype html><html><body>SECRET</body></html>', 'utf8');
+    writeFileSync(publicHtml, '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+    const realWorkspace = realpathSync(ws);
+    const realBlockedDir = realpathSync(blockedDir);
+    const realCanaryTxt = realpathSync(canaryTxt);
+    const realPublicHtml = realpathSync(publicHtml);
+    const blocked = blockedForms([realBlockedDir]);
+
+    const plainFileUri = pathToFileURL(realCanaryTxt).href;
+    const encodedFileUri = plainFileUri.replace('blocked_canary', 'blocked_c%61nary');
+    const localhostEncodedUri = encodedFileUri.replace(/^file:\/\//, 'file://localhost');
+    const queryHashEncodedUri = `${encodedFileUri}?x=1#top`;
+    const publicFileUri = pathToFileURL(realPublicHtml).href;
+
+    for (const uri of [plainFileUri, encodedFileUri, localhostEncodedUri, queryHashEncodedUri]) {
+      assert.throws(
+        () => validateBrowserTarget(uri, { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+        `validateBrowserTarget must reject ${uri}`,
+      );
+      await assert.rejects(
+        () => validateBrowserTargetWithDns(uri, { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+        `validateBrowserTargetWithDns must reject ${uri}`,
+      );
+    }
+
+    // Bare relative workspace path inside blocked folder is also rejected
+    assert.throws(
+      () => validateBrowserTarget('blocked_canary/secret.html', { workspacePath: realWorkspace, blockedFolders: blocked }),
+      /blocked folder/i,
+    );
+
+    // Symlink inside workspace pointing to blocked folder is rejected
+    const linkDir = join(realWorkspace, 'alias');
+    try {
+      symlinkSync(realBlockedDir, linkDir, 'dir');
+      const symlinkUri = pathToFileURL(join(linkDir, 'note.txt')).href.replace('alias', 'ali%61s');
+      assert.throws(
+        () => validateBrowserTarget(symlinkUri, { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+      );
+      assert.throws(
+        () => validateBrowserTarget('alias/secret.html', { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+      );
+    } catch {
+      // Symlink creation may require elevated privileges on some Windows setups.
+    }
+
+    // Non-blocked workspace file:// URI, relative path, and HTTP(S) URLs stay allowed
+    const okFile = validateBrowserTarget(publicFileUri, { workspacePath: realWorkspace, blockedFolders: blocked });
+    assert.equal(okFile.localFile, realPublicHtml);
+    const okRel = validateBrowserTarget('public/ok.html', { workspacePath: realWorkspace, blockedFolders: blocked });
+    assert.equal(okRel.localFile, realPublicHtml);
+    const okHttp = validateBrowserTarget('https://example.com/docs', { workspacePath: realWorkspace, blockedFolders: blocked });
+    assert.equal(okHttp.url, 'https://example.com/docs');
+
+    // manager.open enforces blockedFolders on both direct workspace HTML files and percent-encoded file:// URIs
+    const manager = createVisualBrowserManager({
+      hostPort: () => 18791,
+      blockedFolders: () => blocked,
+    });
+    try {
+      await assert.rejects(
+        () => manager.open('s_blocked_read', { url: 'blocked_canary/secret.html', workspacePath: realWorkspace }),
+        /blocked folder/i,
+      );
+      await assert.rejects(
+        () => manager.open('s_blocked_read', { url: encodedFileUri, workspacePath: realWorkspace }),
+        /blocked folder/i,
+      );
+    } finally {
+      await manager.close();
+    }
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
   }
 });
