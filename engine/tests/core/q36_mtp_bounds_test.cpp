@@ -13,9 +13,11 @@
 
 using strata::qwen35::clamp_mtp_drafts;
 using strata::qwen35::clamp_mtp_drafts_hybrid;
+using strata::qwen35::mtp_batch_slot_flushes;
 using strata::qwen35::mtp_fallback_flushes;
 using strata::qwen35::mtp_flush_fix_count;
 using strata::qwen35::mtp_has_room;
+using strata::qwen35::mtp_sampled_enabled;
 using strata::qwen35::mtp_verify_staging_needs_drain;
 using strata::qwen35::mtp_window_slot_eligible;
 
@@ -419,6 +421,24 @@ int main() {
         check(kv.holds(pos), "the fallback flush fills exactly that hole");
     }
 
+    // ---- STRATA_Q36_MTP_SAMPLED env parsing and batch slot flush predicates ------------------------------------
+    check(!mtp_sampled_enabled(nullptr), "mtp_sampled_enabled: nullptr is false");
+    check(!mtp_sampled_enabled(""), "mtp_sampled_enabled: empty string is false");
+    check(!mtp_sampled_enabled("0"), "mtp_sampled_enabled: \"0\" is false");
+    check(mtp_sampled_enabled("1"), "mtp_sampled_enabled: \"1\" is true");
+    check(mtp_sampled_enabled("01"), "mtp_sampled_enabled: \"01\" is true");
+    check(mtp_sampled_enabled("true"), "mtp_sampled_enabled: \"true\" is true");
+
+    check(mtp_batch_slot_flushes(false, false, false, 10, 64), "batch flush: greedy !draft_ready in-bounds");
+    check(mtp_batch_slot_flushes(false, false, false, 63, 64), "batch flush: greedy !draft_ready at ctx - 1");
+    check(!mtp_batch_slot_flushes(false, false, true, 10, 64), "batch flush: draft_ready already wrote cell pos");
+    check(!mtp_batch_slot_flushes(false, false, false, 64, 64), "batch flush: pos == ctx skipped");
+    check(!mtp_batch_slot_flushes(false, false, false, 70, 64), "batch flush: pos > ctx skipped");
+    check(!mtp_batch_slot_flushes(false, false, false, -1, 64), "batch flush: negative pos skipped");
+    check(!mtp_batch_slot_flushes(true, false, false, 10, 64), "batch flush: sampled without mtp_sampled skipped");
+    check(mtp_batch_slot_flushes(true, true, false, 10, 64), "batch flush: sampled with mtp_sampled flushes");
+    check(!mtp_batch_slot_flushes(true, true, true, 10, 64), "batch flush: sampled with draft_ready skipped");
+
     // ---- batched MTP (Serve::window / Serve::window_mtp) context-bounds guard ----------------------------------
     check(mtp_window_slot_eligible(false, false, 62, 64), "window_mtp eligible: greedy at ctx - 2");
     check(!mtp_window_slot_eligible(false, false, 63, 64), "window_mtp ineligible: greedy at ctx - 1");
@@ -428,7 +448,8 @@ int main() {
     check(mtp_window_slot_eligible(true, true, 62, 64), "window_mtp eligible: sampled with mtp_sampled at ctx - 2");
     check(!mtp_window_slot_eligible(true, true, 63, 64), "window_mtp ineligible: sampled with mtp_sampled at ctx - 1");
 
-    // Model of Serve::window, Serve::window_mtp, and Serve::window_plain from src/qwen35/q36_engine.cu.
+    // Model of Serve::window, Serve::window_mtp, and Serve::window_plain from src/qwen35/q36_engine.cu,
+    // including per-slot MtpKv writes across candidate, non-candidate, and window_plain turns.
     struct BatchSlot {
         bool active = false;
         bool needs_logits = false;
@@ -437,12 +458,16 @@ int main() {
         int64_t max_new = 100;
         bool draft_ready = false;
         bool accept_next = false;   // whether y0 == sl.draft in the next verify window
+        MtpKv kv = MtpKv(0);
     };
     struct WindowTrace {
         bool used_mtp = false;
         int64_t max_staged_cell = -1;
+        int max_mtp_chunk = 0;
         std::vector<int> rows_per_slot;
         std::vector<bool> queued_nx;
+        std::vector<bool> flushed_first;
+        std::vector<bool> draft_ready_after_first;
     };
     struct BatchServeModel {
         int kVerify = 8;
@@ -453,10 +478,19 @@ int main() {
         int mtp_turn = 0;
         std::vector<BatchSlot> slots;
 
+        void init_kv() {
+            for (BatchSlot& sl : slots) {
+                sl.kv = MtpKv((int) ctx);
+                for (int64_t p = 0; p < sl.pos && p < ctx; ++p) sl.kv.write(p, sl.kv.want[(size_t) p]);
+            }
+        }
+
         WindowTrace step() {
             WindowTrace tr;
             tr.rows_per_slot.assign(slots.size(), 0);
             tr.queued_nx.assign(slots.size(), false);
+            tr.flushed_first.assign(slots.size(), false);
+            tr.draft_ready_after_first.assign(slots.size(), false);
             if (bmtp && mtp_d > 0) {
                 int act = 0, elig = 0;
                 for (const BatchSlot& sl : slots) {
@@ -493,6 +527,31 @@ int main() {
                 }
             }
             ++mtp_turn;
+            std::vector<int> first_of;
+            for (int i = 0; i < S; ++i) {
+                const int b = act[(size_t) i];
+                const BatchSlot& sl = slots[(size_t) b];
+                if (mtp_batch_slot_flushes(sl.needs_logits, mtp_sampled, sl.draft_ready, sl.pos, ctx)) {
+                    first_of.push_back(i);
+                }
+            }
+            for (size_t at = 0; at < first_of.size(); at += (size_t) kVerify) {
+                const size_t take = std::min<size_t>(first_of.size() - at, (size_t) kVerify);
+                if ((int) take > tr.max_mtp_chunk) tr.max_mtp_chunk = (int) take;
+                for (size_t k = 0; k < take; ++k) {
+                    const int i = first_of[at + k];
+                    const int b = act[(size_t) i];
+                    BatchSlot& sl = slots[(size_t) b];
+                    if (sl.pos >= 0 && sl.pos < (int64_t) sl.kv.want.size())
+                        sl.kv.write(sl.pos, sl.kv.want[(size_t) sl.pos]);
+                    tr.flushed_first[(size_t) b] = true;
+                    if (cand[(size_t) i]) sl.draft_ready = true;
+                }
+            }
+            for (int i = 0; i < S; ++i) {
+                const int b = act[(size_t) i];
+                tr.draft_ready_after_first[(size_t) b] = slots[(size_t) b].draft_ready;
+            }
             std::vector<int> keep((size_t) S, 1);
             std::vector<char> alive((size_t) S, 0);
             for (int i = 0; i < S; ++i) {
@@ -523,15 +582,41 @@ int main() {
                 if (!alive[(size_t) i] || !cand[(size_t) i]) continue;
                 const int64_t p_new = sl.pos;
                 if (!mtp_has_room(p_new, 1, ctx)) continue;
+                if (keep[(size_t) i] == 2 && p_new - 1 >= 0 && p_new - 1 < (int64_t) sl.kv.want.size())
+                    sl.kv.write(p_new - 1, sl.kv.want[(size_t) (p_new - 1)]);
+                if (p_new >= 0 && p_new < (int64_t) sl.kv.want.size())
+                    sl.kv.write(p_new, sl.kv.want[(size_t) p_new]);
                 sl.draft_ready = true;
                 tr.queued_nx[(size_t) b] = true;
             }
         }
 
         void window_plain(WindowTrace& tr) {
-            for (int b = 0; b < (int) slots.size(); ++b) {
+            std::vector<int> act;
+            for (int b = 0; b < (int) slots.size(); ++b)
+                if (slots[(size_t) b].active) act.push_back(b);
+            if (act.empty()) return;
+            if (bmtp && mtp_d > 0) {
+                std::vector<int> flush;
+                for (int b : act) {
+                    const BatchSlot& sl = slots[(size_t) b];
+                    if (mtp_batch_slot_flushes(sl.needs_logits, mtp_sampled, sl.draft_ready, sl.pos, ctx))
+                        flush.push_back(b);
+                }
+                for (size_t at = 0; at < flush.size(); at += (size_t) kVerify) {
+                    const size_t take = std::min<size_t>(flush.size() - at, (size_t) kVerify);
+                    if ((int) take > tr.max_mtp_chunk) tr.max_mtp_chunk = (int) take;
+                    for (size_t k = 0; k < take; ++k) {
+                        const int b = flush[at + k];
+                        BatchSlot& sl = slots[(size_t) b];
+                        if (sl.pos >= 0 && sl.pos < (int64_t) sl.kv.want.size())
+                            sl.kv.write(sl.pos, sl.kv.want[(size_t) sl.pos]);
+                        tr.flushed_first[(size_t) b] = true;
+                    }
+                }
+            }
+            for (int b : act) {
                 BatchSlot& sl = slots[(size_t) b];
-                if (!sl.active) continue;
                 tr.rows_per_slot[(size_t) b] = 1;
                 if (sl.pos > tr.max_staged_cell) tr.max_staged_cell = sl.pos;
                 sl.pos += 1;
@@ -636,6 +721,104 @@ int main() {
               "window: all active slots at ctx - 1 fall back to window_plain");
         check(!m.slots[0].active && !m.slots[1].active,
               "window: both boundary slots finish cleanly");
+    }
+
+    // Per-slot MtpKv continuity across candidate and non-candidate drafting slots in window_mtp:
+    // 6 greedy slots with kVerify = 8 -> room = 2 (2 candidates, 4 non-candidates per turn).
+    // Every non-candidate drafting slot flushes its cell pos before advancing without setting draft_ready,
+    // so after multiple rotating turns every slot's MtpKv has zero holes below pos.
+    {
+        BatchServeModel m;
+        m.kVerify = 8;
+        m.ctx = 64;
+        m.slots.assign(6, {true, false, 8, 1, 100, false, false});
+        m.init_kv();
+        for (int turn = 0; turn < 5; ++turn) {
+            const WindowTrace t = m.step();
+            check(t.used_mtp && t.max_mtp_chunk <= m.kVerify, "non-candidate rotation: window_mtp chunks within kVerify");
+            if (turn == 0) {
+                // slots 0, 1 are candidates (draft_ready becomes true); slots 2..5 flush without setting draft_ready
+                check(t.rows_per_slot[0] == 2 && t.rows_per_slot[1] == 2 && t.rows_per_slot[2] == 1 &&
+                          t.flushed_first[2] && !t.draft_ready_after_first[2] && t.draft_ready_after_first[0],
+                      "non-candidate rotation: non-candidate slots flush cell pos without marking draft_ready");
+            }
+            for (int b = 0; b < 6; ++b) {
+                check(m.slots[(size_t) b].kv.holds(m.slots[(size_t) b].pos),
+                      "non-candidate rotation: every drafting slot keeps contiguous MtpKv below pos");
+            }
+        }
+    }
+
+    // Mixed batch in window_mtp: greedy candidate, greedy non-candidate, greedy at ctx - 1, and non-drafting sampled.
+    // All greedy slots keep contiguous MtpKv; the non-drafting sampled slot never writes MTP cells.
+    {
+        BatchServeModel m;
+        m.kVerify = 5;   // S = 4 -> room = 1 (only 1 candidate)
+        m.ctx = 64;
+        m.mtp_sampled = false;
+        m.slots = {
+            {true, false, 10, 1, 100, false, false},   // greedy candidate
+            {true, false, 10, 1, 100, false, false},   // greedy non-candidate
+            {true, false, 63, 1, 100, false, false},   // greedy at ctx - 1
+            {true, true, 10, 1, 100, false, false},    // sampled non-drafting
+        };
+        m.init_kv();
+        const WindowTrace t = m.step();
+        check(t.used_mtp && t.rows_per_slot[0] == 2 && t.rows_per_slot[1] == 1 && t.rows_per_slot[2] == 1 &&
+                  t.rows_per_slot[3] == 1,
+              "mixed kv batch: 1 candidate + 3 single-row slots");
+        check(t.flushed_first[0] && t.flushed_first[1] && t.flushed_first[2] && !t.flushed_first[3],
+              "mixed kv batch: all drafting slots flush; non-drafting sampled slot skips flush");
+        check(m.slots[0].kv.holds(m.slots[0].pos) && m.slots[1].kv.holds(m.slots[1].pos) &&
+                  m.slots[2].kv.holds(m.slots[2].pos),
+              "mixed kv batch: every greedy slot (candidate, non-candidate, ctx - 1) has zero MtpKv holes");
+        check(m.slots[3].kv.untouched(10, m.slots[3].pos),
+              "mixed kv batch: non-drafting sampled slot performs zero MTP writes");
+    }
+
+    // window_plain with full batch (S == kVerify -> room == 0): drafting slots flush cell pos before advancing,
+    // chunked to kVerify; non-drafting sampled slots stay untouched when mtp_sampled == false, and flush when true.
+    {
+        for (bool mtp_sampled : {false, true}) {
+            BatchServeModel m;
+            m.kVerify = 4;
+            m.ctx = 64;
+            m.mtp_sampled = mtp_sampled;
+            m.slots = {
+                {true, false, 10, 1, 100, false, false},
+                {true, false, 10, 1, 100, false, false},
+                {true, true, 10, 1, 100, false, false},
+                {true, true, 63, 1, 100, false, false},
+            };
+            m.init_kv();
+            const WindowTrace t = m.step();
+            check(!t.used_mtp && t.max_mtp_chunk <= m.kVerify,
+                  "window_plain full batch: uses window_plain and chunks MTP flushes to kVerify");
+            check(m.slots[0].kv.holds(m.slots[0].pos) && m.slots[1].kv.holds(m.slots[1].pos),
+                  "window_plain full batch: greedy slots keep contiguous MtpKv");
+            if (mtp_sampled) {
+                check(m.slots[2].kv.holds(m.slots[2].pos) && m.slots[3].kv.holds(m.slots[3].pos),
+                      "window_plain full batch (mtp_sampled=true): sampled slots flush before advancing");
+            } else {
+                check(m.slots[2].kv.untouched(10, m.slots[2].pos) && m.slots[3].kv.untouched(63, m.slots[3].pos),
+                      "window_plain full batch (mtp_sampled=false): sampled slots skip MTP flush");
+            }
+        }
+    }
+
+    // window_plain with bmtp == false or mtp_d == 0 writes nothing.
+    {
+        for (bool bmtp : {false, true}) {
+            BatchServeModel m;
+            m.ctx = 64;
+            m.bmtp = bmtp;
+            m.mtp_d = bmtp ? 0 : 1;
+            m.slots = {{true, false, 10, 1, 100, false, false}};
+            m.init_kv();
+            const WindowTrace t = m.step();
+            check(!t.used_mtp && !t.flushed_first[0] && m.slots[0].kv.untouched(10, m.slots[0].pos),
+                  "window_plain: no MTP flush when bmtp is false or mtp_d == 0");
+        }
     }
 
     if (g_fails == 0) std::printf("q36_mtp_bounds_test: ok\n");

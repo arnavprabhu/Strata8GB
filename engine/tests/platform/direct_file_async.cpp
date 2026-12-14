@@ -19,6 +19,14 @@ int main() {
     static_assert(strata::platform::round_up_sector_alignment(512, 4096) == 4096);
     static_assert(strata::platform::round_up_sector_alignment(8192, 4096) == 8192);
     static_assert(strata::platform::round_up_sector_alignment(4096, 12288) == 16384);
+    for (size_t req_align : {size_t(512), size_t(8192), size_t(16384)}) {
+        const size_t expect_align = req_align < DirectFile::alignment() ? DirectFile::alignment() : req_align;
+        void* p = DirectFile::alloc_aligned(expect_align * 2, req_align);
+        check(p != nullptr, "alloc_aligned with dynamic alignment failed");
+        const bool aligned = (reinterpret_cast<uintptr_t>(p) % expect_align) == 0;
+        DirectFile::free_aligned(p);
+        check(aligned, "alloc_aligned did not honor requested alignment");
+    }
     void* memory = DirectFile::alloc_aligned(4096 * 18);
     try {
         check(memory != nullptr, "buffer allocation");
@@ -49,6 +57,7 @@ int main() {
         waker.join();
         check(f.submit(0, memory, 4096, 99, error), error.c_str());
         f.close(); // Must drain outstanding buffer writes before returning.
+        check(f.sector_alignment() == DirectFile::alignment(), "sector_alignment must reset to 4096 on close");
         std::memset(memory, 0, 4096);
         check(f.open(name, error), error.c_str());
         check(f.wait(&c, 1, 0) == 0, "stale completion on reopen");
