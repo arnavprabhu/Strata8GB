@@ -1809,6 +1809,7 @@ struct Engine {
     bool kv_stream_on = false;
     int kv_vram_cells = 0;   // cells per KV head in VRAM (ctx when !kv_stream_on)
     int kv_tile_cells = 0;   // cells per streamed tile (bounds k16/v16 scratch when kv_stream_on)
+    uint64_t host_kv_total_bytes = 0;   // total host KV bytes across all sessions when kv_stream_on
     void *kv_stg_k[2] = {}, *kv_stg_v[2] = {}, *kv_stg_ks[2] = {}, *kv_stg_vs[2] = {};
     cudaStream_t kv_cst = nullptr;
     cudaEvent_t kv_ev_copy[2] = {}, kv_ev_used[2] = {};
@@ -2584,10 +2585,10 @@ struct Engine {
                              (double) per / (1 << 30), (double) fr0 / (1 << 30));
                 std::exit(1);
             }
-            if (n_sess == 1 && !kv_stream_on) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
-                const size_t shared_tok = (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above)
-                const size_t kv_tok = kv_tok_1;
-                const size_t fixed_state = per - kv_tok * (size_t) ctx;
+            if (n_sess == 1) {   // #5715: one session whose context cannot fit, said in words before the allocation fails
+                const size_t shared_tok = kv_stream_on ? 0 : (size_t) g.n_head_kv * g.head_dim * 2 * 2;   // the fp16 K / V copy (k16 / v16 above; fixed tile when streaming)
+                const size_t kv_tok = kv_stream_on ? 0 : kv_tok_1;
+                const size_t fixed_state = kv_stream_on ? per : per - kv_tok * (size_t) ctx;
                 const size_t splitk_chunk_bytes = (size_t) strata::qwen35::splitk_attn_partial_bytes(
                     kChunkCells, (size_t) g.n_head, (size_t) g.head_dim, (int) std::min<int64_t>((int64_t) T, kGemmT));
                 const size_t ne = (size_t) g.n_expert;
@@ -2610,15 +2611,37 @@ struct Engine {
                     std::exit(1);
                 }
             }
+            host_kv_total_bytes = 0;
             if (kv_stream_on) {
-                const uint64_t host_kv_total = (uint64_t) kv_tok_1 * (uint64_t) ctx * (uint64_t) n_sess;
+                uint64_t est_arena = 0;
+                const size_t ne_all = (size_t) g.n_expert;
+                size_t total_exp = 0;
+                for (const Layer& L : m->layers) total_exp += L.stride * ne_all + kMmqTail;
+                if (m->has_mtp) total_exp += m->mtp.stride * ne_all + kMmqTail;
+                const size_t pending_vram = per * (size_t) n_sess + (size_t) kvp.splitk_partial_bytes;
+                const size_t fr_after_kv = fr0 > pending_vram ? fr0 - pending_vram : 0;
+                if (total_exp > fr_after_kv) est_arena = (uint64_t) total_exp;
+                const uint64_t host_floor = (1024ull << 20);   // 1 GiB OS + staging headroom
+                const bool allow_overcommit =
+                    strata::qwen35::parse_host_overcommit_env(std::getenv("STRATA_Q36_ALLOW_HOST_OVERCOMMIT"));
                 const auto hm = strata::core::sample_host_memory();
-                if (hm && host_kv_total + (512ull << 20) > hm->available) {
-                    std::fprintf(stderr, "strata-q36: WARNING: host KV cache for %d session(s) at ctx %d needs %.2f GiB, "
-                                 "but only %.2f GiB of host RAM is available (%s)\n",
-                                 n_sess, ctx, (double) host_kv_total / (double) (1ull << 30),
-                                 (double) hm->available / (double) (1ull << 30),
-                                 strata::core::memory_source_name(hm->source));
+                const strata::qwen35::HostKvAdmissionPlan kv_adm = strata::qwen35::plan_host_kv_admission(
+                    ctx, (uint64_t) kv_tok_1, n_sess,
+                    hm ? std::optional<uint64_t>(hm->available) : std::nullopt,
+                    est_arena + host_floor, allow_overcommit);
+                host_kv_total_bytes = kv_adm.host_kv_bytes;
+                if (kv_adm.refuse) {
+                    std::fprintf(stderr, "strata-q36: %s\n",
+                                 strata::qwen35::host_kv_admission_line(
+                                     ctx, n_sess, kv_adm, hm ? hm->available : 0,
+                                     hm ? strata::core::memory_source_name(hm->source) : "unknown").c_str());
+                    std::exit(1);
+                }
+                if (kv_adm.over_budget) {
+                    std::fprintf(stderr, "strata-q36: WARNING: %s (continuing because STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1)\n",
+                                 strata::qwen35::host_kv_admission_line(
+                                     ctx, n_sess, kv_adm, hm ? hm->available : 0,
+                                     hm ? strata::core::memory_source_name(hm->source) : "unknown").c_str());
                 }
             }
         }
@@ -5194,13 +5217,15 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             ++host_layers_total;
         }
     const int arena_pin_env = strata::qwen35::parse_arena_pin_gib(std::getenv("STRATA_ARENA_PIN_GIB"));
-    // the host-RAM cap is opt-in (STRATA_ARENA_PIN_GIB set, or --memory-limit-mib): unset, every slice the driver takes is
-    // pinned, as the single cudaHostAlloc of the arena did
-    const auto host_mem = strata::qwen35::arena_pin_host_cap_applies(arena_pin_env, strata::core::memory_limit_bytes() != 0)
+    // the host-RAM cap is opt-in (STRATA_ARENA_PIN_GIB set, or --memory-limit-mib) when non-streaming, and automatic
+    // when --kv-resident streaming is active so pinned expert slices do not starve the OS or host KV buffers
+    const auto host_mem = strata::qwen35::arena_pin_host_cap_applies(
+                              arena_pin_env, strata::core::memory_limit_bytes() != 0, E.kv_stream_on)
                               ? strata::core::sample_host_memory()
                               : std::nullopt;
     const uint64_t ckpt_reserve = (uint64_t) E.ckpt_bytes * (uint64_t) std::max(0, E.ckpt_n) * (uint64_t) std::max(1, E.n_sess);
-    const uint64_t pin_headroom = (2048ull << 20) + ckpt_reserve;   // keep 2 GiB + checkpoint headroom unpinned
+    const uint64_t host_kv_reserve = E.kv_stream_on ? E.host_kv_total_bytes : 0;
+    const uint64_t pin_headroom = (2048ull << 20) + ckpt_reserve + host_kv_reserve;   // keep 2 GiB + checkpoint + host KV headroom unpinned
     const strata::qwen35::ArenaPinPlan pin_plan = strata::qwen35::plan_arena_pin_budget(
         (uint64_t) host,
         host_mem ? std::optional<uint64_t>(host_mem->available) : std::nullopt,
@@ -6374,9 +6399,9 @@ int strata::qwen35::run(int argc, char** argv) {
             const double kv_one = (double) kv_tok_bytes((size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
             const double kv_shared = (double) (m.g.n_head_kv * m.g.head_dim * 2 * 2);   // fp16 K / V copies for prompt attention
             const auto kvp_chunk = strata::qwen35::plan_kv_resident(
-                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode);
+                ctx, kv_resident, (size_t) m.g.n_head_kv, (size_t) m.g.head_dim, n_attn, kv_mode, (size_t) m.g.n_head);
             const double kv_vram_now = (double) kvp_chunk.vram_kv_bytes * ns + (double) kvp_chunk.scratch16_bytes +
-                                       (double) kvp_chunk.stage_bytes;
+                                       (double) kvp_chunk.stage_bytes + (double) kvp_chunk.splitk_partial_bytes;
             const double sess_extra = std::max(0.0, kv_vram_now - 8192.0 * (kv_one + kv_shared));
             const int cap = ns > 1 ? 1024 : 4096;
             for (int c : {4096, 2048, 1024})

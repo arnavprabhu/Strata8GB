@@ -91,6 +91,8 @@ Setup offers `--parallel` where the sessions do not eat the experts' room, says 
 | Hybrid mode | The count whose sessions take at most 35% of the room the experts would have. 12 GB: 4 slots at 8K, none at 32K. 16 GB: 2 slots at 32K. |
 
 The engine says what the sessions take before it allocates them and refuses, with the numbers, a count that cannot fit.
+With `--kv-resident` host KV streaming, startup also checks host RAM headroom and refuses contexts that exceed available
+host RAM unless `STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1` is set to allow swap.
 
 In the hybrid mode the text of a request can differ a little between running alone and running beside others. The
 experts that sit on the GPU or on the CPU change with the routing of all the requests, and the two compute with

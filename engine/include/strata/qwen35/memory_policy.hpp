@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -136,11 +137,12 @@ inline int parse_arena_pin_gib(const char* env) {
     return (int) v;
 }
 
-/// Whether the arena's pinning is capped by the host's available RAM.  Opt-in: STRATA_ARENA_PIN_GIB set (auto, 0 or a
-/// GiB count) or a memory limit given (--memory-limit-mib / STRATA_MEMORY_LIMIT_MIB).  Unset, the engine pins every
-/// slice the driver accepts, as the single pinned allocation of the arena did before.
-inline bool arena_pin_host_cap_applies(int env_gib, bool memory_limit_set) {
-    return env_gib != -1 || memory_limit_set;
+/// Whether the arena's pinning is capped by the host's available RAM.  Opt-in when non-streaming: STRATA_ARENA_PIN_GIB
+/// set (auto, 0 or a GiB count) or a memory limit given (--memory-limit-mib / STRATA_MEMORY_LIMIT_MIB).  Automatically
+/// enabled whenever --kv-resident streaming is active so pinned expert slices do not starve the OS or host KV buffers.
+/// Unset without streaming, the engine pins every slice the driver accepts, as the single pinned allocation did before.
+inline bool arena_pin_host_cap_applies(int env_gib, bool memory_limit_set, bool kv_stream_on = false) {
+    return env_gib != -1 || memory_limit_set || kv_stream_on;
 }
 
 struct ArenaPinPlan {
@@ -211,6 +213,83 @@ inline GdnCkptPlan plan_gdn_checkpoints(int requested_n,
     }
     p.total_bytes = ckpt_bytes * (uint64_t) p.admitted_n * ns;
     return p;
+}
+
+// ---- Host KV streaming RAM admission (--kv-resident)
+
+/// Parse STRATA_Q36_ALLOW_HOST_OVERCOMMIT: only explicit "1" bypasses host KV refusal (for swap users).
+inline bool parse_host_overcommit_env(const char* env) {
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+struct HostKvAdmissionPlan {
+    uint64_t host_kv_bytes = 0;     // total host KV bytes across all sessions: kv_tok_bytes * ctx * n_sess
+    uint64_t available_for_kv = 0;  // host_avail - headroom_bytes (clamped to 0; 0 when host_avail is unknown)
+    int fit_ctx = 0;                // largest fitting context in 1024-token steps (0 if < 1024 fits or unknown)
+    bool over_budget = false;       // true when host_avail is known and host_kv_bytes > available_for_kv
+    bool refuse = false;            // true when over_budget && !allow_overcommit
+};
+
+/// Check whether streamed host KV (`kv_tok_bytes * ctx * n_sess`) plus `headroom_bytes` (expected hybrid expert arena,
+/// OS, and staging headroom) fits inside `host_avail` (`sample_host_memory()->available`).
+/// When `host_avail` is nullopt (unknown), never refuses.  When `allow_overcommit` is true, reports `over_budget`
+/// without refusing so callers can log a warning and continue on swap.
+inline HostKvAdmissionPlan plan_host_kv_admission(int ctx,
+                                                  uint64_t kv_tok_bytes,
+                                                  int n_sess,
+                                                  std::optional<uint64_t> host_avail,
+                                                  uint64_t headroom_bytes,
+                                                  bool allow_overcommit = false) {
+    HostKvAdmissionPlan p;
+    if (ctx <= 0 || kv_tok_bytes == 0) return p;
+    const uint64_t ns = (uint64_t) std::max(1, n_sess);
+    constexpr uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+    auto mul_sat = [](uint64_t a, uint64_t b) -> uint64_t {
+        if (a == 0 || b == 0) return 0;
+        return a > max_u64 / b ? max_u64 : a * b;
+    };
+    const uint64_t per_tok_all = mul_sat(kv_tok_bytes, ns);
+    p.host_kv_bytes = mul_sat(per_tok_all, (uint64_t) ctx);
+    if (!host_avail) return p;
+
+    p.available_for_kv = *host_avail > headroom_bytes ? *host_avail - headroom_bytes : 0;
+    constexpr uint64_t kStepTok = 1024;
+    const uint64_t per_step = mul_sat(per_tok_all, kStepTok);
+    if (per_step > 0) {
+        const uint64_t steps = p.available_for_kv / per_step;
+        const uint64_t fit_u64 = mul_sat(steps, kStepTok);
+        p.fit_ctx = (int) std::min<uint64_t>(fit_u64, (uint64_t) std::numeric_limits<int>::max());
+    }
+    p.over_budget = p.host_kv_bytes > p.available_for_kv;
+    p.refuse = p.over_budget && !allow_overcommit;
+    return p;
+}
+
+/// Format an actionable message (after the engine's "strata-q36: " prefix) when streamed host KV exceeds host RAM.
+inline std::string host_kv_admission_line(int ctx,
+                                          int n_sess,
+                                          const HostKvAdmissionPlan& p,
+                                          uint64_t host_avail_bytes,
+                                          const char* mem_source) {
+    const double GiB = (double) (1ull << 30);
+    const char* src = mem_source != nullptr ? mem_source : "unknown";
+    char buf[512];
+    if (p.fit_ctx >= 1024) {
+        std::snprintf(buf, sizeof buf,
+                      "host KV cache for %d session(s) at ctx %d needs %.2f GiB, exceeding %.2f GiB available for KV "
+                      "(%.2f GiB host RAM available, %s). Start it again with a shorter --max-context (%d tokens fit "
+                      "in host RAM), fewer slots (--batch), or set STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1.",
+                      std::max(1, n_sess), ctx, (double) p.host_kv_bytes / GiB, (double) p.available_for_kv / GiB,
+                      (double) host_avail_bytes / GiB, src, p.fit_ctx);
+    } else {
+        std::snprintf(buf, sizeof buf,
+                      "host KV cache for %d session(s) at ctx %d needs %.2f GiB, exceeding %.2f GiB available for KV "
+                      "(%.2f GiB host RAM available, %s). Free host RAM, use fewer slots (--batch), or set "
+                      "STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1.",
+                      std::max(1, n_sess), ctx, (double) p.host_kv_bytes / GiB, (double) p.available_for_kv / GiB,
+                      (double) host_avail_bytes / GiB, src);
+    }
+    return buf;
 }
 
 // ---- --kv-resident streaming geometry & VRAM/host sizing

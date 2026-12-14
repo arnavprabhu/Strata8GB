@@ -215,6 +215,41 @@
    "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_ALLOW_HOST_OVERCOMMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2623,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN36.md:95"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "qwen35",
+   "note": "opt-in: =1 bypasses host RAM admission refusal for --kv-resident streamed host KV so users who intentionally rely on swap can start with a warning instead of exiting (engine/include/strata/qwen35/memory_policy.hpp, engine/src/qwen35/q36_engine.cu)",
+   "retire_after": "",
+   "retired_in": ""
   }
  ]
 }

@@ -138,6 +138,25 @@ int main() {
               "host-streamed mode: the size it names is not refused");
         check(!one_session_fit(make_stream(65536)).refuse,
               "host-streamed 64K (64.5 MiB split-K) fits within 128 MiB headroom");
+
+        // Host-streamed KV mode with n_head=16 (129 MiB split-K partials at 256K) on a tight 8 GB GPU:
+        // only 96 MiB left after floor + fixed VRAM ring + GDN state -> 256K refuses, suggested fit is admitted.
+        const size_t sk_chunk_16 = (size_t) splitk_attn_partial_bytes(kKvChunkCells, 16, 256);   // 129 KiB / chunk
+        const size_t fr0_stream_16 = floor + fixed_stream_state + 96 * MiB;
+        auto make_stream_16 = [&](size_t ctx) {
+            return OneSessionInput{ctx, 0, 0, fixed_stream_state, fr0_stream_16, (size_t) (19.0 * GiB), 0, 0,
+                                   staging, outputs, 0, sk_chunk_16};
+        };
+        const auto fs16_256k = one_session_fit(make_stream_16(262144));
+        check(fs16_256k.refuse, "host-streamed 256K (n_head=16, 129 MiB split-K) refused with 96 MiB remaining");
+        check(fs16_256k.fit >= 1024 && fs16_256k.fit < 262144 && fs16_256k.fit % 1024 == 0,
+              "host-streamed n_head=16 fit is a valid 1024-token multiple below 256K");
+        check(!one_session_fit(make_stream_16((size_t) fs16_256k.fit)).refuse,
+              "host-streamed n_head=16: the size it names is not refused");
+        const std::string fs16_line = one_session_fit_line(262144, fs16_256k);
+        check(fs16_line.find("262144 tokens does not fit") != std::string::npos &&
+                  fs16_line.find(std::to_string(fs16_256k.fit) + " tokens fit here") != std::string::npos,
+              "host-streamed refusal line names requested context and fitting context");
     }
     if (fails) return 1;
     std::printf("q36_context_fit_test: ok\n");
