@@ -10,6 +10,7 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/mtp_kv_policy.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -66,14 +67,13 @@ inline KvBudgetPlan compute_kv_plan(const strata::kernels::QsaShapes& s,
     KvBudgetPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
-    p.pooled_rows = max_cells / s.idx_block + 2;
+    p.pooled_rows = ring_cells != 0 ? 2 : max_cells / s.idx_block + 2;
     if (kv_resident <= 0 || ring_cells < 0) return p;
     if (ring_cells > 0) {
         const int64_t r = (ring_cells + s.page_size - 1) / s.page_size;
         if (r < p.pages) {
             p.mode = 2;
             p.slots = r;
-            p.pooled_rows = 2;
         }
     } else {
         const int64_t r = (std::max(kv_resident, kv_resident_min) + s.page_size - 1) / s.page_size;
@@ -179,6 +179,68 @@ inline uint64_t compute_session_kv_host_bytes(const ModelGeometry& g,
     const KvBudgetPlan p = compute_kv_plan(s, max_cells, kv_resident, 0, kv_resident_min);
     if (p.mode != 1) return 0;
     return compute_layer_kv_host_bytes(s, p, compute_kv_format(hybrid, int8, q4)) * static_cast<uint64_t>(g.n_qsa_layers());
+}
+
+/// The KV format of the MTP drafter state: under `--kv k8v4` (`hybrid`), the drafter uses plain INT8 because
+/// its dense attention kernels handle whole formats only (`src/core/mtp.cpp`).
+inline int compute_mtp_kv_format(bool hybrid, bool int8, bool q4 = false) {
+    return compute_kv_format(/*hybrid=*/false, int8 || hybrid, q4);
+}
+
+/// Per-layer VRAM bytes for one MTP drafter QSA state (shares RoPE, never uses hybrid K8V4, and sizes its ring
+/// via `compute_mtp_kv_plan` so `pooled_rows == 2` and `slots <= kv_resident / page_size` when streamed).
+inline uint64_t compute_mtp_state_vram_bytes(const ModelGeometry& g,
+                                             int64_t max_cells,
+                                             int64_t kv_resident,
+                                             int64_t mtp_window,
+                                             int max_t,
+                                             bool hybrid,
+                                             bool int8,
+                                             bool q4 = false,
+                                             bool elastic = false,
+                                             int64_t kv_resident_min = kDefaultKvResidentMin) {
+    const strata::kernels::QsaShapes s = qsa_shapes(g);
+    const MtpKvPlan mp = compute_mtp_kv_plan(max_cells, mtp_window, max_t, kv_resident, s.page_size);
+    return compute_qsa_state_vram_bytes(g, max_cells, kv_resident, /*with_rope=*/false,
+                                        /*hybrid=*/false, int8 || hybrid, q4, mp.ring_cells,
+                                        elastic, kv_resident_min);
+}
+
+/// Pinned host KV bytes of one MTP drafter layer (Mode 2 ring over pinned host copy; 0 in Mode 0).
+/// Uses plain INT8 under `--kv k8v4`.
+inline uint64_t compute_mtp_kv_host_bytes(const ModelGeometry& g,
+                                          int64_t max_cells,
+                                          int64_t kv_resident,
+                                          int64_t mtp_window,
+                                          int max_t,
+                                          bool hybrid,
+                                          bool int8,
+                                          bool q4 = false,
+                                          int64_t kv_resident_min = kDefaultKvResidentMin) {
+    const strata::kernels::QsaShapes s = qsa_shapes(g);
+    const MtpKvPlan mp = compute_mtp_kv_plan(max_cells, mtp_window, max_t, kv_resident, s.page_size);
+    const KvBudgetPlan p = compute_kv_plan(s, max_cells, kv_resident, mp.ring_cells, kv_resident_min);
+    return compute_layer_kv_host_bytes(s, p, compute_mtp_kv_format(hybrid, int8, q4));
+}
+
+/// Combined pinned host KV bytes across all QSA main layers plus the MTP drafter layers (`g.n_mtp_layers`),
+/// as `qsa_kv_host_bytes()` reports when MTP speculative decoding is active (2.84 GiB at 256K INT8 on q4_lite).
+inline uint64_t compute_session_kv_host_bytes_with_mtp(const ModelGeometry& g,
+                                                       int64_t max_cells,
+                                                       int64_t kv_resident,
+                                                       int64_t mtp_window,
+                                                       int max_t,
+                                                       bool hybrid,
+                                                       bool int8,
+                                                       bool q4 = false,
+                                                       int64_t kv_resident_min = kDefaultKvResidentMin) {
+    const uint64_t main_host =
+        compute_session_kv_host_bytes(g, max_cells, kv_resident, hybrid, int8, q4, kv_resident_min);
+    const uint64_t mtp_layers = g.n_mtp_layers > 0 ? static_cast<uint64_t>(g.n_mtp_layers) : 0ULL;
+    if (mtp_layers == 0) return main_host;
+    return main_host +
+           compute_mtp_kv_host_bytes(g, max_cells, kv_resident, mtp_window, max_t, hybrid, int8, q4, kv_resident_min) *
+               mtp_layers;
 }
 
 }  // namespace strata::core

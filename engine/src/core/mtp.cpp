@@ -1,6 +1,7 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_head_rule.hpp"
+#include "strata/core/mtp_kv_policy.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -516,40 +517,68 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const strata::kernels::QsaShapes s = shapes_of(g);
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
-    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
-    // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
+    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume.
+    // Policy in `mtp_kv_policy.hpp` clamps the ring to `kv_resident`, routes `--mtp-window 0` into Mode 2, and
+    // blocks silent full-VRAM fallback when `--kv-resident > 0` or VRAM headroom is insufficient.
     if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
-    int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
-    // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
-    // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
-    const bool kv_hybrid_was = qsa_kv_hybrid();
-    const bool kv_int8_was = qsa_kv_int8();
-    qsa_set_kv_hybrid(false);
-    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-    uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
-    if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-    owned_.state_arena.adopt(state_arena_, device_);
-    if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-        if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
-        std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-        cudaGetLastError();
-        owned_.state_arena.reset();
-        state_arena_ = nullptr;
-        st_ = QsaState{};
-        ring = -1;   // fully resident
+    const int64_t kv_resident = qsa_kv_resident();
+    const strata::core::MtpKvPlan kv_plan =
+        strata::core::compute_mtp_kv_plan(max_cells, window, max_t, kv_resident, s.page_size);
+    if (kv_plan.window_zero_clamped) {
+        std::fprintf(stderr,
+                     "strata mtp: --mtp-window 0 is unsupported with --kv-resident %lld; clamping draft window to %lld cells (%lld ring pages)\n",
+                     (long long) kv_resident, (long long) kv_plan.effective_window, (long long) kv_plan.slots);
+    }
+    int64_t ring = kv_plan.ring_cells;
+    uint64_t sb = 0;
+    {
+        // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
+        // only, whatever ring shape it takes (a clamped ring, or the -1 fully-resident state).
+        const bool kv_hybrid_was = qsa_kv_hybrid();
+        const bool kv_int8_was = qsa_kv_int8();
+        struct KvFmtRestore {
+            bool int8_was;
+            bool hybrid_was;
+            ~KvFmtRestore() {
+                qsa_set_kv_int8(int8_was);
+                qsa_set_kv_hybrid(hybrid_was);
+            }
+        } kv_fmt_restore{kv_int8_was, kv_hybrid_was};
+        qsa_set_kv_hybrid(false);
+        if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
         sb = qsa_state_bytes(g, max_cells, false, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
         owned_.state_arena.adopt(state_arena_, device_);
-        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+        if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
+            if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
+            cudaGetLastError();
+            owned_.state_arena.reset();
+            state_arena_ = nullptr;
+            st_ = QsaState{};
+            const uint64_t full_sb = qsa_state_bytes(g, max_cells, false, -1);
+            size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) free_bytes = 0;
+            if (!strata::core::mtp_allow_vram_fallback(kv_plan, full_sb, free_bytes)) {
+                err = "mtp: pinned host RAM exhausted for draft K/V copy; refusing full-VRAM fallback (" +
+                      std::to_string(full_sb >> 20) + " MiB" +
+                      (kv_resident > 0 ? ", blocked under --kv-resident" : ", exceeds free VRAM headroom") +
+                      ") - lower --max-context, free host RAM, or disable MTP";
+                return false;
+            }
+            std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
+            ring = -1;   // fully resident
+            sb = full_sb;
+            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
+            owned_.state_arena.adopt(state_arena_, device_);
+            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+        }
     }
-    qsa_set_kv_int8(kv_int8_was);
-    qsa_set_kv_hybrid(kv_hybrid_was);
     qsa_state_zero(st_, g, nullptr);
     cudaDeviceSynchronize();
     vram_ += sb;
 
     // ---- buffers
-    window_ = (window > 0 && window < max_cells) ? window : 0;
+    window_ = kv_plan.effective_window;
     if (floor_on_) {
         if (!mapped(64, (void**) &h_floor_, (void**) &m_floor_)) { err = "mtp: the window floor does not fit"; return false; }
         owned_.h_floor.adopt(h_floor_, device_);

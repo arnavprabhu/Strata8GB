@@ -81,11 +81,98 @@ int main() {
     const KvBudgetPlan full = compute_kv_plan(s, k256kMaxCells, /*kv_resident=*/0);
     CHECK(full.mode == 0 && full.slots == full.pages);
     const KvBudgetPlan forced_full = compute_kv_plan(s, k256kMaxCells, k256kDefaultKvResident, /*ring_cells=*/-1);
-    CHECK(forced_full.mode == 0 && forced_full.slots == forced_full.pages);
+    CHECK(forced_full.mode == 0 && forced_full.slots == forced_full.pages && forced_full.pooled_rows == 2);
     const KvBudgetPlan clamped = compute_kv_plan(s, k256kMaxCells, /*kv_resident=*/1024);
     CHECK(clamped.mode == 1 && clamped.slots == kDefaultKvResidentMin / s.page_size);
     const KvBudgetPlan ring = compute_kv_plan(s, k256kMaxCells, k256kDefaultKvResident, /*ring_cells=*/2048);
     CHECK(ring.mode == 2 && ring.slots == 512 && ring.pooled_rows == 2);
+
+    // 3b. MTP ring policy, --mtp-window 0 Mode 2 routing, pooled_rows skip, fallback guard, and 10+1 host KV
+    constexpr int kMtpMaxT = 4;
+    const MtpKvPlan mtp_def = compute_mtp_kv_plan(k256kMaxCells, /*mtp_window=*/32768, kMtpMaxT, k256kDefaultKvResident, s.page_size);
+    CHECK(mtp_def.mode == 2);
+    CHECK(mtp_def.pages == 65536);
+    CHECK(mtp_def.slots == 4096);
+    CHECK(mtp_def.slots <= k256kDefaultKvResident / s.page_size);
+    CHECK(mtp_def.ring_cells == k256kDefaultKvResident);
+    CHECK(mtp_def.effective_window == k256kDefaultKvResident - mtp_ring_overhead_cells(kMtpMaxT));
+    CHECK(mtp_def.clamped && !mtp_def.window_zero_clamped);
+    CHECK(!mtp_def.allow_vram_fallback);
+
+    // --mtp-window 0 under --kv-resident 16384 routes to clamped Mode 2 (never Mode 1)
+    const MtpKvPlan mtp_zero = compute_mtp_kv_plan(k256kMaxCells, /*mtp_window=*/0, kMtpMaxT, k256kDefaultKvResident, s.page_size);
+    CHECK(mtp_zero.mode == 2);
+    CHECK(mtp_zero.slots == 4096);
+    CHECK(mtp_zero.slots <= k256kDefaultKvResident / s.page_size);
+    CHECK(mtp_zero.ring_cells == k256kDefaultKvResident);
+    CHECK(mtp_zero.effective_window == mtp_def.effective_window);
+    CHECK(mtp_zero.clamped && mtp_zero.window_zero_clamped);
+    CHECK(!mtp_zero.allow_vram_fallback);
+
+    // Smaller --mtp-window stays unclamped; --mtp-window == kv_resident clamps for write-ahead overhead
+    const MtpKvPlan mtp_small = compute_mtp_kv_plan(k256kMaxCells, /*mtp_window=*/8192, kMtpMaxT, k256kDefaultKvResident, s.page_size);
+    CHECK(mtp_small.mode == 2 && mtp_small.slots == 2068 && mtp_small.effective_window == 8192 && !mtp_small.clamped);
+    const MtpKvPlan mtp_eq = compute_mtp_kv_plan(k256kMaxCells, /*mtp_window=*/16384, kMtpMaxT, k256kDefaultKvResident, s.page_size);
+    CHECK(mtp_eq.mode == 2 && mtp_eq.slots == 4096 && mtp_eq.clamped);
+
+    // Unstreamed (--kv-resident 0): Mode 0 with ring_cells == -1 (skips 32 MiB idx_pooled) and fallback allowed
+    const MtpKvPlan mtp_unstreamed = compute_mtp_kv_plan(k256kMaxCells, /*mtp_window=*/32768, kMtpMaxT, /*kv_resident=*/0, s.page_size);
+    CHECK(mtp_unstreamed.mode == 0 && mtp_unstreamed.slots == 65536 && mtp_unstreamed.ring_cells == -1 &&
+          mtp_unstreamed.effective_window == 32768 && !mtp_unstreamed.clamped && mtp_unstreamed.allow_vram_fallback);
+    const MtpKvPlan mtp_unstreamed_zero = compute_mtp_kv_plan(k256kMaxCells, /*mtp_window=*/0, kMtpMaxT, /*kv_resident=*/0, s.page_size);
+    CHECK(mtp_unstreamed_zero.mode == 0 && mtp_unstreamed_zero.ring_cells == -1 && mtp_unstreamed_zero.effective_window == 0);
+
+    // Clamped MTP ring pool is 4,096 pages (16.50 MiB in INT8) instead of 8,212 pages (33.08 MiB)
+    const uint64_t mtp_ring_pool = compute_kv_pool_bytes(s, mtp_def.slots, /*hybrid=*/false, /*int8=*/true);
+    const uint64_t mtp_unclamped_pool = compute_kv_pool_bytes(s, 8212, /*hybrid=*/false, /*int8=*/true);
+    CHECK(mtp_ring_pool == 4096ULL * 4ULL * 1056ULL + 64ULL);   // 16.50 MiB
+    CHECK(mtp_ring_pool < mtp_unclamped_pool);
+
+    const uint64_t mtp_vram_bytes = compute_mtp_state_vram_bytes(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/false, /*int8=*/true);
+    const uint64_t mtp_vram_zero_bytes = compute_mtp_state_vram_bytes(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/0, kMtpMaxT, /*hybrid=*/false, /*int8=*/true);
+    CHECK(mtp_vram_bytes == 17567216ULL);   // ~16.75 MiB (no 32 MiB idx_pooled, clamped to 4,096 pages)
+    CHECK(mtp_vram_zero_bytes == mtp_vram_bytes);
+
+    // Mode 0 fallback guard: blocked under --kv-resident > 0, and blocked when full-VRAM exceeds free headroom
+    const uint64_t mtp_full_vram_bytes = compute_mtp_state_vram_bytes(
+        g, k256kMaxCells, /*kv_resident=*/0, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/false, /*int8=*/true);
+    CHECK(mtp_full_vram_bytes < 270ULL * 1024ULL * 1024ULL);   // ~264.26 MiB (32 MiB saved vs 296.26 MiB with 65,538 pooled rows)
+    CHECK(!mtp_allow_vram_fallback(mtp_def, mtp_full_vram_bytes, 4ULL << 30));
+    CHECK(!mtp_allow_vram_fallback(mtp_unstreamed, mtp_full_vram_bytes, 200ULL << 20));
+    CHECK(mtp_allow_vram_fallback(mtp_unstreamed, mtp_full_vram_bytes, 512ULL << 20));
+
+    // Combined 10 main QSA layers + 1 MTP drafter layer pinned host KV: 2.84 GiB at 256K INT8
+    const uint64_t mtp_host_bytes = compute_mtp_kv_host_bytes(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/false, /*int8=*/true);
+    CHECK(mtp_host_bytes == host_layer);   // 276,825,088 B (~264.00 MiB)
+    const uint64_t total_host_with_mtp = compute_session_kv_host_bytes_with_mtp(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/false, /*int8=*/true);
+    CHECK(total_host_with_mtp == host_layer * 11ULL);   // 3,045,075,968 B (2.84 GiB)
+    const double total_host_with_mtp_gib = static_cast<double>(total_host_with_mtp) / (1024.0 * 1024.0 * 1024.0);
+    CHECK(total_host_with_mtp_gib >= 2.83 && total_host_with_mtp_gib <= 2.85);
+
+    // Under --kv k8v4 (hybrid), main layers use K8V4 while MTP drafter uses plain INT8
+    CHECK(compute_mtp_kv_format(/*hybrid=*/true, /*int8=*/false, /*q4=*/false) == kKvInt8);
+    const uint64_t mtp_k8v4_vram = compute_mtp_state_vram_bytes(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/true, /*int8=*/false);
+    CHECK(mtp_k8v4_vram == mtp_vram_bytes);
+    const uint64_t mtp_k8v4_host = compute_mtp_kv_host_bytes(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/true, /*int8=*/false);
+    CHECK(mtp_k8v4_host == host_layer);
+    const uint64_t main_k8v4_host = compute_session_kv_host_bytes(
+        g, k256kMaxCells, k256kDefaultKvResident, /*hybrid=*/true, /*int8=*/false);
+    const uint64_t total_k8v4_host_with_mtp = compute_session_kv_host_bytes_with_mtp(
+        g, k256kMaxCells, k256kDefaultKvResident, /*mtp_window=*/32768, kMtpMaxT, /*hybrid=*/true, /*int8=*/false);
+    CHECK(total_k8v4_host_with_mtp == main_k8v4_host + host_layer);
+
+    // 8 GB ceiling guardrail: baseline + clamped MTP drafter KV fits under k8GbMaxPeakVramMib (7,743 MiB),
+    // whereas full-VRAM Mode 0 fallback would breach it
+    const uint64_t mtp_vram_mib = (mtp_vram_bytes + (1ULL << 20) - 1) >> 20;
+    const uint64_t mtp_full_vram_mib = (mtp_full_vram_bytes + (1ULL << 20) - 1) >> 20;
+    CHECK(k8GbBaselinePeakVramMib + mtp_vram_mib <= k8GbMaxPeakVramMib);
+    CHECK(k8GbBaselinePeakVramMib + mtp_full_vram_mib > k8GbMaxPeakVramMib);
 
     // Format size ordering at 256K: Q4_0 < K8V4 hybrid < INT8 < FP16
     CHECK(compute_kv_format(true, true, true) == kKvHybrid && compute_kv_format(false, true, true) == kKvQ4);

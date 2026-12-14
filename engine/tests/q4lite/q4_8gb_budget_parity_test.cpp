@@ -92,6 +92,36 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // MTP drafter parity: compute_mtp_state_vram_bytes vs production qsa_state_bytes with mtp.cpp's hybrid->INT8 toggle
+    constexpr int kMtpMaxT = 4;
+    for (int sw = 0; sw < 8; ++sw) {
+        const bool int8 = (sw & 1) != 0, q4 = (sw & 2) != 0, hybrid = (sw & 4) != 0;
+        qsa_set_kv_hybrid(false);
+        qsa_set_kv_int8(int8 || hybrid);
+        qsa_set_kv_q4(q4);
+        for (int64_t cells : {int64_t{8192}, k256kMaxCells}) {
+            for (int64_t resident : {int64_t{0}, int64_t{1024}, k256kDefaultKvResident}) {
+                qsa_set_kv_resident(resident);
+                for (int64_t mtp_window : {int64_t{0}, int64_t{4096}, int64_t{16384}, int64_t{32768}}) {
+                    const MtpKvPlan mp = compute_mtp_kv_plan(cells, mtp_window, kMtpMaxT, resident, s.page_size);
+                    if (mp.mode == 1) {
+                        std::printf("FAIL mtp_kv_plan entered Mode 1 (cells %lld, resident %lld, window %lld)\n",
+                                    static_cast<long long>(cells), static_cast<long long>(resident),
+                                    static_cast<long long>(mtp_window));
+                        ++g_bad;
+                    }
+                    if (resident > 0 && mp.mode == 2 && mp.slots > resident / s.page_size) {
+                        std::printf("FAIL mtp_kv_plan slots %lld > resident/page_size %lld\n",
+                                    static_cast<long long>(mp.slots), static_cast<long long>(resident / s.page_size));
+                        ++g_bad;
+                    }
+                    expect_eq(compute_mtp_state_vram_bytes(g, cells, resident, mtp_window, kMtpMaxT, hybrid, int8, q4),
+                              qsa_state_bytes(g, cells, false, mp.ring_cells), "mtp qsa_state_bytes", cells, resident,
+                              mp.ring_cells, false, int8, q4, hybrid);
+                }
+            }
+        }
+    }
     // the elastic K/V (only where the driver has VMM; elsewhere qsa_set_kv_elastic leaves it off)
     qsa_set_kv_int8(true);
     qsa_set_kv_q4(false);
