@@ -689,6 +689,36 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+
+    if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+      if(NOT TARGET strata_zstd_dec)
+        enable_language(C)
+        set(_l32_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
+        add_library(strata_zstd_dec STATIC
+          ${_l32_zstd_dir}/common/debug.c ${_l32_zstd_dir}/common/entropy_common.c ${_l32_zstd_dir}/common/error_private.c
+          ${_l32_zstd_dir}/common/fse_decompress.c ${_l32_zstd_dir}/common/xxhash.c ${_l32_zstd_dir}/common/zstd_common.c
+          ${_l32_zstd_dir}/decompress/huf_decompress.c ${_l32_zstd_dir}/decompress/zstd_ddict.c
+          ${_l32_zstd_dir}/decompress/zstd_decompress.c ${_l32_zstd_dir}/decompress/zstd_decompress_block.c)
+        target_include_directories(strata_zstd_dec PUBLIC ${_l32_zstd_dir} ${_l32_zstd_dir}/common ${_l32_zstd_dir}/decompress)
+        target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+      endif()
+      set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/ling32_tier_store.cu PROPERTIES LANGUAGE CXX)
+      add_executable(ling32_tier_store_teardown_test
+        tests/ling32/ling32_tier_store_teardown_test.cpp
+        src/ling32/ling32_tier_store.cu
+        src/ling32/ling32_file.cpp
+        src/ling32/ling32_cpu_expert.cpp
+        src/artifact/strata_reader.cpp
+        src/quant/sk_codecs.cpp
+        src/platform/direct_file.cpp)
+      target_include_directories(ling32_tier_store_teardown_test BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/ling32/mock_cuda)
+      target_include_directories(ling32_tier_store_teardown_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
+      target_link_libraries(ling32_tier_store_teardown_test PRIVATE strata_artifact strata_zstd_dec Threads::Threads)
+      add_test(NAME ling32_tier_store_teardown_test COMMAND ling32_tier_store_teardown_test)
+    endif()
   endif()
   if(WIN32)
     # #8132: DirectFile::open of a path in the ANSI code page (what main() gets from the command line) and of a UTF-8 path
