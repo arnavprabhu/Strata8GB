@@ -97,10 +97,12 @@ bool check_coalescing(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint
     const ng::ReaderStats before = rd.snapshot();
     if (!check_rows(rd, rows, n_rows, rb, what)) return false;
     const ng::ReaderStats after = rd.snapshot();
+    const uint64_t page = rd.page_bytes();
+    CHECK(page >= ng::PAGE && (page & (page - 1)) == 0, "%s: invalid page_bytes %llu", what, (unsigned long long) page);
     std::set<uint64_t> pages;
     size_t misses = 0;
     for (uint32_t r : rows)
-        if (r < n_rows) { ++misses; pages.insert((HEADER + (uint64_t) r * rb) / 4096 * 4096); }
+        if (r < n_rows) { ++misses; pages.insert((HEADER + (uint64_t) r * rb) / page * page); }
     CHECK(after.requests - before.requests == rows.size(), "%s: requests grew by %llu, not %zu", what,
           (unsigned long long) (after.requests - before.requests), rows.size());
     CHECK(after.dedup_rows - before.dedup_rows == misses - pages.size(), "%s: dedup_rows grew by %llu, not %zu", what,
@@ -1432,11 +1434,13 @@ int selftest(const std::string& dir, uint32_t rb, bool fast = false) {
                 for (auto& r : rows) r = rng() % N;
                 check_rows(rd, rows, N, rb, "decode");
             }
-            // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
+            // rows that straddle a page boundary: byte offset of row r is HEADER + rb * r
+            const uint64_t page = rd.page_bytes();
+            CHECK(page >= ng::PAGE && (page & (page - 1)) == 0, "invalid page_bytes %llu", (unsigned long long) page);
             std::vector<uint32_t> straddle;
             for (uint32_t r = 0; r < N && straddle.size() < max_straddle; ++r) {
                 const uint64_t a = HEADER + (uint64_t) r * rb;
-                if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
+                if (a / page != (a + rb - 1) / page) straddle.push_back(r);
             }
             check_rows(rd, straddle, N, rb, "straddle");
             // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
@@ -1463,7 +1467,7 @@ int selftest(const std::string& dir, uint32_t rb, bool fast = false) {
                 std::vector<uint32_t> straddle_dup;                        // rows that cross a page, each twice, interleaved
                 for (uint32_t r = 0; r < N && straddle_dup.size() < max_straddle_dup; ++r) {
                     const uint64_t at = HEADER + (uint64_t) r * rb;
-                    if (at / 4096 != (at + rb - 1) / 4096) { straddle_dup.push_back(r); straddle_dup.push_back(r); }
+                    if (at / page != (at + rb - 1) / page) { straddle_dup.push_back(r); straddle_dup.push_back(r); }
                 }
                 check_coalescing(rd, straddle_dup, N, rb, "straddle twice");
             }
