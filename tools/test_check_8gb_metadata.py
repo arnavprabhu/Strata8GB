@@ -57,8 +57,25 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 ### 4. Two-Tier Regression Gate
 
 - **Tier 1:** the `{v}` version metadata
+- Opt-in `STRATA_DEMO_FORK=1`
 """
-README = "**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `{v}`) with.\n"
+README = (
+    '<a href="#install--update-strata8gb-required-for-8-gb-optimizations">'
+    '<img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>\n'
+    "**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `{v}`) with `STRATA_DEMO_FORK=1`.\n"
+    "[Report a bug](https://github.com/arnavprabhu/Strata8GB/issues/new/choose)\n"
+)
+ISSUE_CONFIG = (
+    "blank_issues_enabled: true\n"
+    "contact_links:\n"
+    "  - name: Troubleshooting and known issues\n"
+    "    url: https://github.com/arnavprabhu/Strata8GB/blob/main/docs/TROUBLESHOOTING.md\n"
+    "    about: Symptom-to-fix table.\n"
+)
+DEFAULT_FORK_SETTINGS = [
+    {"name": "STRATA_DEMO_FORK", "status": "opt-in"},
+    {"name": "STRATA_DEMO_RETIRED", "status": "retired", "retired_in": "0.2.29"},
+]
 ASSETS = ["strata-control-{v}-linux-aarch64.tar.gz", "strata-control-{v}-linux-x86_64.tar.gz",
           "strata-control-{v}-macos-arm64.tar.gz", "strata-control-{v}-windows-x86_64.zip",
           "strata-engine-0.1.74-linux-x86_64-cuda-cuda13.tar.gz"]
@@ -67,13 +84,22 @@ FORK_PROFILE_SRC = (ROOT / "terminal" / "strata_control" / "fork_profile.py").re
 
 
 def write_repo(r: Path, cmake=V, control=V, asset_v=V, doc_v=V, readme_v=V, doc=DOC, readme=README, parity=True,
-               fork_profile_src=FORK_PROFILE_SRC, sm89_131_count=15):
+               fork_profile_src=FORK_PROFILE_SRC, sm89_131_count=15,
+               fork_settings=DEFAULT_FORK_SETTINGS, issue_config=ISSUE_CONFIG):
     (r / "engine").mkdir()
     (r / "docs" / "data").mkdir(parents=True)
     (r / "tools").mkdir()
     (r / "terminal" / "strata_control").mkdir(parents=True)
     (r / "terminal" / "strata_control" / "__init__.py").write_text("", encoding="utf-8")
     (r / "terminal" / "strata_control" / "fork_profile.py").write_text(fork_profile_src, encoding="utf-8")
+    if fork_settings is not None:
+        (r / "terminal" / "data").mkdir(parents=True, exist_ok=True)
+        (r / "terminal" / "data" / "settings-register-fork.json").write_text(
+            json.dumps({"version": 1, "settings": fork_settings}), encoding="utf-8"
+        )
+    if issue_config is not None:
+        (r / ".github" / "ISSUE_TEMPLATE").mkdir(parents=True, exist_ok=True)
+        (r / ".github" / "ISSUE_TEMPLATE" / "config.yml").write_text(issue_config, encoding="utf-8")
     (r / "engine" / "CMakeLists.txt").write_text(f"project(strata VERSION {cmake} LANGUAGES CXX)\n", encoding="utf-8")
     (r / "docs" / "QWEN4_8GB.md").write_text(doc.format(v=doc_v), encoding="utf-8")
     (r / "README.md").write_text(readme.format(v=readme_v), encoding="utf-8")
@@ -197,6 +223,40 @@ class Check8GbMetadata(unittest.TestCase):
         self.assertTrue(any("documents 14 sm_89 spill kernels for CUDA 13.1.115" in p for p in problems), problems)
         problems = self.check(sm89_131_count=16)
         self.assertTrue(any("baseline.json lists 16" in p for p in problems), problems)
+
+    def test_fork_settings_must_appear_in_qwen4_doc_and_readme(self):
+        # Missing from docs/QWEN4_8GB.md -> caught
+        problems = self.check(doc=DOC.replace("STRATA_DEMO_FORK", "STRATA_OTHER"))
+        self.assertTrue(any("docs/QWEN4_8GB.md: missing fork setting STRATA_DEMO_FORK" in p for p in problems), problems)
+
+        # Missing from README.md -> caught
+        problems = self.check(readme=README.replace("STRATA_DEMO_FORK", "STRATA_OTHER"))
+        self.assertTrue(any("README.md: missing fork setting STRATA_DEMO_FORK" in p for p in problems), problems)
+
+        # Retired fork setting is skipped even though absent from both docs
+        self.assertEqual(self.check(fork_settings=[{"name": "STRATA_ONLY_RETIRED", "status": "retired", "retired_in": "0.2.29"}]), [])
+
+        # Missing fork register file is handled cleanly
+        self.assertEqual(self.check(fork_settings=None), [])
+
+    def test_upstream_routing_links_are_rejected(self):
+        bad_badge = README.replace(
+            "#install--update-strata8gb-required-for-8-gb-optimizations",
+            "https://github.com/Niko1221/Strata/releases/latest",
+        )
+        problems = self.check(readme=bad_badge)
+        self.assertTrue(any("Download Strata badge" in p for p in problems), problems)
+
+        bad_bug = README.replace(
+            "https://github.com/arnavprabhu/Strata8GB/issues/new/choose",
+            "https://github.com/Niko1221/Strata/issues/new/choose",
+        )
+        problems = self.check(readme=bad_bug)
+        self.assertTrue(any("Report a bug" in p for p in problems), problems)
+
+        bad_cfg = ISSUE_CONFIG.replace("arnavprabhu/Strata8GB", "Niko1221/Strata")
+        problems = self.check(issue_config=bad_cfg)
+        self.assertTrue(any("ISSUE_TEMPLATE/config.yml" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

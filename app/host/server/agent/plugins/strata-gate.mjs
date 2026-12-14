@@ -23,6 +23,7 @@
 
 import { realpathSync } from 'node:fs';
 import { resolve, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const name = 'strata-gate';
 export const inject = ['approval', 'permissionPresets', 'sessions', 'tools', 'workingDirectory'];
@@ -449,6 +450,44 @@ const commandName = (word) => word.replace(/\\/g, '/').split('/').pop().replace(
 const isWinPath = (p) => /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
 const resolveFrom = (cwd, candidate) => (isWinPath(cwd) || isWinPath(candidate) ? win32.resolve(cwd, candidate) : resolve(cwd, candidate));
 const tryRealpath = (p) => { try { return realpathSync.native(p); } catch { return null; } };
+const FILE_URI_RE = /file:[^\s"'`<>;)]+/gi;
+const safePercentDecode = (text) => text.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+  try { return decodeURIComponent(seq); } catch {
+    return seq.replace(/%([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  }
+});
+const decodeFileUri = (raw) => {
+  const s = String(raw ?? '').trim();
+  if (!/^file:/i.test(s)) return null;
+  try {
+    const p = fileURLToPath(s);
+    return /^\/[A-Za-z]:(?:\/|$)/.test(p) ? p.slice(1) : p;
+  } catch {
+    const stripped = s.replace(/^file:/i, '').split(/[?#]/, 1)[0];
+    let pathPart = stripped;
+    if (/^\/\/localhost(?=\/|$)/i.test(pathPart)) {
+      pathPart = pathPart.slice('//localhost'.length) || '/';
+    } else if (pathPart.startsWith('///')) {
+      pathPart = pathPart.slice(2);
+    }
+    const decoded = safePercentDecode(pathPart);
+    if (!decoded) return null;
+    return /^\/[A-Za-z]:(?:[\\/]|$)/.test(decoded) ? decoded.slice(1) : decoded;
+  }
+};
+const addDecodedFileUri = (out, uri) => {
+  const decoded = decodeFileUri(uri);
+  if (!decoded) return;
+  out.add(pathForm(decoded));
+  const real = tryRealpath(decoded);
+  if (real) out.add(pathForm(real));
+};
+const addFileUriCandidates = (out, candidate) => {
+  if (typeof candidate !== 'string' || !/file:/i.test(candidate)) return;
+  const s = candidate.trim();
+  if (/^file:/i.test(s)) addDecodedFileUri(out, s);
+  for (const match of candidate.matchAll(FILE_URI_RE)) addDecodedFileUri(out, match[0]);
+};
 const HAS_GLOB = /[*?]|\[[^\]]+\]/;
 const addResolved = (out, cwd, candidate) => {
   const s = candidate.trim();
@@ -685,6 +724,7 @@ export function blockedFolderIn(exec, blocked = [], cwd = null) {
   const cwds = activeCwd ? (realCwd && realCwd !== activeCwd ? [activeCwd, realCwd] : [activeCwd]) : [];
   const hasCommand = typeof exec?.arguments?.command === 'string';
   for (const raw of rawStrings) {
+    addFileUriCandidates(texts, raw);
     if (activeCwd) {
       for (const base of cwds) addResolved(texts, base, raw);
     }
@@ -700,6 +740,7 @@ export function blockedFolderIn(exec, blocked = [], cwd = null) {
     const toks = commandTokens(exec.arguments.command, posix);
     for (const [ti, tok] of toks.entries()) {
       const s = tok.trim();
+      addFileUriCandidates(texts, tok);
       if (s && s.length <= 1024 && !/[\0\r\n]/.test(s)) {
         texts.add(pathForm(s));
         if (!activeCwd && (s.startsWith('/') || isWinPath(s))) {
