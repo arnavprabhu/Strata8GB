@@ -42,10 +42,12 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 
 ## What `Strata8GB` Changes on Top of Upstream `main`
 
-All changes are either bit-exact or opt-in behind environment variables, leaving upstream defaults unchanged:
+All changes are either bit-exact or opt-in behind environment variables, so upstream results are unchanged:
 
-1. **AVX2 in-register scale broadcasts (`engine/src/quant/x86/dot_avx2.cpp`)**
-   - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
+1. **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels (`engine/src/quant/x86/dot_avx2.cpp`, `engine/src/kernels/cpu/kq_dots_avx2.cpp`, `engine/src/kernels/cpu/kq_avx2.cpp`, `engine/src/kernels/cpu/native_expert.cpp`)**
+   - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` single-token CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
+   - Replaces `kq_dots_avx2.cpp` with register-tiled `NT=1..4` multi-token AVX2 kernels for all five formats (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_1`, `Q8_0`), bit-exact against the per-token dot. They are on by default from 2 tokens per expert (`STRATA_KQ256_MIN`, default `2`); `STRATA_KQ256=0` goes back to the per-token `dot_x4`/`dot` path. This changes which kernel runs, not the result.
+   - Measured with `kq_cpu_bench` (512 MB of expert blobs, best of 5 alternating runs) on an i9-13900H: one thread, 2 tokens per expert, 1.11-1.38x the weight throughput of `STRATA_KQ256=0`; 4 tokens, 1.13-1.75x; four threads, 1.19-1.55x at 2 tokens and 1.28-1.76x at 4. One token per expert (most of decode) does not use them. No end-to-end model run was measured.
 2. **Decoupled shared-L3 prefetch (`engine/src/kernels/cpu/pool.cpp`, `engine/src/program/generate.cpp`)**
    - Allows `STRATA_POOL_STATIC=0` with `STRATA_L3_PF=1` so all 14 physical cores (including host P-core 0) run dynamic `STRATA_POOL_DEP` without fast P-cores stalling behind E-cores on static slices.
 3. **PLE partial-hit reuse (`engine/src/kernels/ngram.cpp`)**
