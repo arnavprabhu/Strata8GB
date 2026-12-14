@@ -191,19 +191,32 @@ void verify_x4_type(Type wt, Type at, int n) {
 }  // namespace
 
 int main() {
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 2048);
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 1152);
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 64);
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 192);
-    verify_x4_type(Type::Q4_0,    Type::Q8_0, 2048);
-    verify_x4_type(Type::Q8_0,    Type::Q8_0, 2048);
-    verify_x4_type(Type::MXFP4,   Type::Q8_0, 2048);
-    verify_x4_type(Type::Q4_K,    Type::Q8_K, 2048);
-    verify_x4_type(Type::Q5_K,    Type::Q8_K, 2048);
-    verify_x4_type(Type::Q6_K,    Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ4_XS,  Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ3_XXS, Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ1_M,   Type::Q8_K, 2048);
+    const struct {
+        Type wt;
+        Type at;
+    } suites[] = {
+        {Type::Q2_0,    Type::Q8_0},
+        {Type::Q4_0,    Type::Q8_0},
+        {Type::Q8_0,    Type::Q8_0},
+        {Type::MXFP4,   Type::Q8_0},
+        {Type::Q4_K,    Type::Q8_K},
+        {Type::Q5_K,    Type::Q8_K},
+        {Type::Q6_K,    Type::Q8_K},
+        {Type::IQ4_XS,  Type::Q8_K},
+        {Type::IQ3_XXS, Type::Q8_K},
+        {Type::IQ1_M,   Type::Q8_K},
+    };
+    for (const auto& s : suites) {
+        const TypeInfo* wi = strata::quant::type_info(s.wt);
+        assert(wi != nullptr);
+        for (int nb : {1, 3, 5}) {
+            verify_x4_type(s.wt, s.at, nb * wi->blck);
+        }
+        if (s.wt == Type::Q2_0) {
+            verify_x4_type(s.wt, s.at, 1152);
+        }
+        verify_x4_type(s.wt, s.at, 2048);
+    }
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }

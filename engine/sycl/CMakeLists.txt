@@ -473,6 +473,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
              STRATA_NO_NVFP4_512=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_nvfp4_ggml COMMAND ${CMAKE_COMMAND} -E env
              STRATA_NO_NVFP4_512=1 STRATA_NO_NVFP4_256=1 $<TARGET_FILE:native_arithmetic_parity>)
+    add_test(NAME native_arithmetic_parity_dot_x4_off COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_DOT_X4=0 $<TARGET_FILE:native_arithmetic_parity>)
+    add_test(NAME native_arithmetic_parity_dot_x4_on COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_DOT_X4=1 $<TARGET_FILE:native_arithmetic_parity>)
   endif()
   foreach(probe IN ITEMS bmg_gdn_tiles_parity bmg_gdn_residual_parity)
     add_executable(${probe} src/prefill/${probe}.cpp)

@@ -13,8 +13,32 @@
 namespace strata::quant {
 #if defined(STRATA_QUANT_X86_TIERS)
 namespace avx2 {
-void dot_iq1_m_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy);
-}
+#define DECL_AVX2_ORACLE(N) \
+    void dot_##N(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy);
+DECL_AVX2_ORACLE(q2_0_q8_0)
+DECL_AVX2_ORACLE(q4_0_q8_0)
+DECL_AVX2_ORACLE(q4_1_q8_1)
+DECL_AVX2_ORACLE(q5_0_q8_0)
+DECL_AVX2_ORACLE(q5_1_q8_1)
+DECL_AVX2_ORACLE(q8_0_q8_0)
+DECL_AVX2_ORACLE(iq4_nl_q8_0)
+DECL_AVX2_ORACLE(mxfp4_q8_0)
+DECL_AVX2_ORACLE(nvfp4_q8_0)
+DECL_AVX2_ORACLE(q2_K_q8_K)
+DECL_AVX2_ORACLE(q3_K_q8_K)
+DECL_AVX2_ORACLE(q4_K_q8_K)
+DECL_AVX2_ORACLE(q5_K_q8_K)
+DECL_AVX2_ORACLE(q6_K_q8_K)
+DECL_AVX2_ORACLE(iq1_s_q8_K)
+DECL_AVX2_ORACLE(iq1_m_q8_K)
+DECL_AVX2_ORACLE(iq2_xxs_q8_K)
+DECL_AVX2_ORACLE(iq2_xs_q8_K)
+DECL_AVX2_ORACLE(iq2_s_q8_K)
+DECL_AVX2_ORACLE(iq3_xxs_q8_K)
+DECL_AVX2_ORACLE(iq3_s_q8_K)
+DECL_AVX2_ORACLE(iq4_xs_q8_K)
+#undef DECL_AVX2_ORACLE
+}  // namespace avx2
 #endif
 namespace {
 
@@ -111,43 +135,118 @@ std::vector<uint8_t> make_act(Type act, int n, Rng& r) {
 bool same_float(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0 || (a == b) || (a != a && b != b); }
 
 #if defined(STRATA_QUANT_X86_TIERS)
-std::vector<uint8_t> make_iq1_m_arbitrary(int n, Rng& r) {
-    const size_t nb = (size_t) (n / QK_K);
-    std::vector<uint8_t> row(nb * sizeof(block_iq1_m));
+DotFn avx2_plain_oracle(Type w) noexcept {
+    switch (w) {
+        case Type::Q2_0:    return avx2::dot_q2_0_q8_0;
+        case Type::Q4_0:    return avx2::dot_q4_0_q8_0;
+        case Type::Q4_1:    return avx2::dot_q4_1_q8_1;
+        case Type::Q5_0:    return avx2::dot_q5_0_q8_0;
+        case Type::Q5_1:    return avx2::dot_q5_1_q8_1;
+        case Type::Q8_0:    return avx2::dot_q8_0_q8_0;
+        case Type::IQ4_NL:  return avx2::dot_iq4_nl_q8_0;
+        case Type::MXFP4:   return avx2::dot_mxfp4_q8_0;
+        case Type::NVFP4:   return avx2::dot_nvfp4_q8_0;
+        case Type::Q2_K:    return avx2::dot_q2_K_q8_K;
+        case Type::Q3_K:    return avx2::dot_q3_K_q8_K;
+        case Type::Q4_K:    return avx2::dot_q4_K_q8_K;
+        case Type::Q5_K:    return avx2::dot_q5_K_q8_K;
+        case Type::Q6_K:    return avx2::dot_q6_K_q8_K;
+        case Type::IQ1_S:   return avx2::dot_iq1_s_q8_K;
+        case Type::IQ1_M:   return avx2::dot_iq1_m_q8_K;
+        case Type::IQ2_XXS: return avx2::dot_iq2_xxs_q8_K;
+        case Type::IQ2_XS:  return avx2::dot_iq2_xs_q8_K;
+        case Type::IQ2_S:   return avx2::dot_iq2_s_q8_K;
+        case Type::IQ3_XXS: return avx2::dot_iq3_xxs_q8_K;
+        case Type::IQ3_S:   return avx2::dot_iq3_s_q8_K;
+        case Type::IQ4_XS:  return avx2::dot_iq4_xs_q8_K;
+        default:            return nullptr;
+    }
+}
+
+uint16_t rand_half_arbitrary(Rng& r) {
+    const uint16_t sign = (uint16_t) ((r.next() & 1u) << 15);
+    const uint16_t exp = (uint16_t) ((8u + (r.next() % 8u)) << 10);
+    const uint16_t man = (uint16_t) (r.next() & 0x03FFu);
+    return (uint16_t) (sign | exp | man);
+}
+
+std::vector<uint8_t> make_weights_arbitrary(Type t, int n, Rng& r) {
+    const TypeInfo* ti = type_info(t);
+    const size_t nb = (size_t) (n / ti->blck);
+    std::vector<uint8_t> row(nb * ti->bytes);
     for (uint8_t& b : row) b = (uint8_t) r.next();
     for (size_t i = 0; i < nb; ++i) {
-        const uint16_t sign = (uint16_t) ((r.next() & 1u) << 15);
-        const uint16_t exp = (uint16_t) ((8u + (r.next() % 8u)) << 10);
-        const uint16_t man = (uint16_t) (r.next() & 0x03FFu);
-        const uint16_t h = (uint16_t) (sign | exp | man);
-        uint16_t* sc = reinterpret_cast<uint16_t*>(blk<block_iq1_m>(row, i)->scales);
-        sc[0] = (uint16_t) ((sc[0] & 0x0FFF) | ((h & 0x000F) << 12));
-        sc[1] = (uint16_t) ((sc[1] & 0x0FFF) | ((h & 0x00F0) << 8));
-        sc[2] = (uint16_t) ((sc[2] & 0x0FFF) | ((h & 0x0F00) << 4));
-        sc[3] = (uint16_t) ((sc[3] & 0x0FFF) | (h & 0xF000));
+        switch (t) {
+            case Type::Q2_0: blk<block_q2_0>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::Q4_0: blk<block_q4_0>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::Q4_1: blk<block_q4_1>(row, i)->d = rand_half_arbitrary(r), blk<block_q4_1>(row, i)->m = rand_half_arbitrary(r); break;
+            case Type::Q5_0: blk<block_q5_0>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::Q5_1: blk<block_q5_1>(row, i)->d = rand_half_arbitrary(r), blk<block_q5_1>(row, i)->m = rand_half_arbitrary(r); break;
+            case Type::Q8_0: blk<block_q8_0>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ4_NL: blk<block_iq4_nl>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::MXFP4: blk<block_mxfp4>(row, i)->e = (uint8_t) (115u + (r.next() % 25u)); break;
+            case Type::NVFP4: for (int j = 0; j < 4; ++j) blk<block_nvfp4>(row, i)->d[j] = (uint8_t) (0x20u + (r.next() % 0x40u)); break;
+            case Type::Q2_K: blk<block_q2_K>(row, i)->d = rand_half_arbitrary(r), blk<block_q2_K>(row, i)->dmin = rand_half_arbitrary(r); break;
+            case Type::Q3_K: blk<block_q3_K>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::Q4_K: blk<block_q4_K>(row, i)->d = rand_half_arbitrary(r), blk<block_q4_K>(row, i)->dmin = rand_half_arbitrary(r); break;
+            case Type::Q5_K: blk<block_q5_K>(row, i)->d = rand_half_arbitrary(r), blk<block_q5_K>(row, i)->dmin = rand_half_arbitrary(r); break;
+            case Type::Q6_K: blk<block_q6_K>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ2_XXS: blk<block_iq2_xxs>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ2_XS: blk<block_iq2_xs>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ2_S: blk<block_iq2_s>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ3_XXS: blk<block_iq3_xxs>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ3_S: blk<block_iq3_s>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ1_S: blk<block_iq1_s>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ4_XS: blk<block_iq4_xs>(row, i)->d = rand_half_arbitrary(r); break;
+            case Type::IQ1_M: {
+                const uint16_t h = rand_half_arbitrary(r);
+                uint16_t* sc = reinterpret_cast<uint16_t*>(blk<block_iq1_m>(row, i)->scales);
+                sc[0] = (uint16_t) ((sc[0] & 0x0FFF) | ((h & 0x000F) << 12));
+                sc[1] = (uint16_t) ((sc[1] & 0x0FFF) | ((h & 0x00F0) << 8));
+                sc[2] = (uint16_t) ((sc[2] & 0x0FFF) | ((h & 0x0F00) << 4));
+                sc[3] = (uint16_t) ((sc[3] & 0x0FFF) | (h & 0xF000));
+                break;
+            }
+            default: break;
+        }
     }
     return row;
 }
 
-// mode 0: full signed int8 [-128, 127], mode 1: all -128 (wrapping edge case), mode 2: quantize_q8_K_ref
-std::vector<uint8_t> make_q8_K_oracle_act(int n, int mode, Rng& r) {
-    const size_t nb = (size_t) (n / QK_K);
-    std::vector<uint8_t> row(nb * sizeof(block_q8_K));
+// mode 0: full signed int8 [-128, 127], mode 1: all -128 (wrapping edge case), mode 2: reference quantizer
+std::vector<uint8_t> make_oracle_act(Type act, int n, int mode, Rng& r) {
+    const TypeInfo* ti = type_info(act);
+    const size_t nb = (size_t) (n / ti->blck);
+    std::vector<uint8_t> row(nb * ti->bytes);
     if (mode == 2) {
         std::vector<float> x((size_t) n);
         for (float& v : x) v = (float) ((int) (r.next() % 2001) - 1000) * 1e-3f;
-        quantize_q8_K_ref(x.data(), row.data(), n);
+        if (act == Type::Q8_0) quantize_q8_0_ref(x.data(), row.data(), n);
+        else if (act == Type::Q8_1) quantize_q8_1_ref(x.data(), row.data(), n);
+        else quantize_q8_K_ref(x.data(), row.data(), n);
         return row;
     }
+    auto q = [&]() -> int8_t { return mode == 1 ? (int8_t) -128 : (int8_t) ((int) (r.next() & 0xFFu) - 128); };
     for (size_t i = 0; i < nb; ++i) {
-        block_q8_K* b = blk<block_q8_K>(row, i);
-        b->d = (float) ((int) (r.next() % 201) - 100) * 0.01f;
-        for (int j = 0; j < QK_K; ++j)
-            b->qs[j] = mode == 1 ? (int8_t) -128 : (int8_t) ((int) (r.next() & 0xFFu) - 128);
-        for (int g = 0; g < QK_K / 16; ++g) {
+        if (act == Type::Q8_0) {
+            block_q8_0* b = blk<block_q8_0>(row, i);
+            b->d = rand_half_arbitrary(r);
+            for (int j = 0; j < QK8_0; ++j) b->qs[j] = q();
+        } else if (act == Type::Q8_1) {
+            block_q8_1* b = blk<block_q8_1>(row, i);
+            b->d = rand_half_arbitrary(r);
             int sum = 0;
-            for (int j = 0; j < 16; ++j) sum += b->qs[g * 16 + j];
-            b->bsums[g] = (int16_t) sum;
+            for (int j = 0; j < QK8_1; ++j) sum += (b->qs[j] = q());
+            b->s = fp32_to_fp16(fp16_to_fp32(b->d) * (float) sum);
+        } else {
+            block_q8_K* b = blk<block_q8_K>(row, i);
+            b->d = (float) ((int) (r.next() % 201) - 100) * 0.01f;
+            for (int j = 0; j < QK_K; ++j) b->qs[j] = q();
+            for (int g = 0; g < QK_K / 16; ++g) {
+                int sum = 0;
+                for (int j = 0; j < 16; ++j) sum += b->qs[g * 16 + j];
+                b->bsums[g] = (int16_t) sum;
+            }
         }
     }
     return row;
@@ -181,24 +280,26 @@ bool check_dot(const DotKernel& k, std::string* why) {
         }
     }
 #if defined(STRATA_QUANT_X86_TIERS)
-    if (k.weight == Type::IQ1_M && k.arith == Arith::Avx2 && k.isa == Isa::Avx2) {
-        Rng r2(0x1013A7E1ull);
-        for (int c : counts) {
-            const int n = unit * c;
-            for (int mode = 0; mode < 3; ++mode) {
-                const std::vector<uint8_t> w = make_iq1_m_arbitrary(n, r2);
-                const std::vector<uint8_t> a = make_q8_K_oracle_act(n, mode, r2);
-                float ref = 0.f, got = 0.f;
-                avx2::dot_iq1_m_q8_K(n, &ref, w.data(), a.data());
-                k.fn(n, &got, w.data(), a.data());
-                if (std::memcmp(&ref, &got, sizeof ref) != 0 && !(ref != ref && got != got)) {
-                    if (why) {
-                        char buf[180];
-                        std::snprintf(buf, sizeof buf, "%s: n=%d mode=%d oracle %.9g (%08x) kernel %.9g (%08x)", k.name, n, mode, ref,
-                                      f32_to_bits(ref), got, f32_to_bits(got));
-                        *why = buf;
+    if (k.arith == Arith::Avx2 && isa_ok(Isa::Avx2)) {
+        if (const DotFn oracle = avx2_plain_oracle(k.weight)) {
+            Rng r2(0x1013A7E1ull ^ ((uint64_t) k.weight << 16));
+            for (int c : counts) {
+                const int n = unit * c;
+                for (int mode = 0; mode < 3; ++mode) {
+                    const std::vector<uint8_t> w = make_weights_arbitrary(k.weight, n, r2);
+                    const std::vector<uint8_t> a = make_oracle_act(k.act, n, mode, r2);
+                    float ref = 0.f, got = 0.f;
+                    oracle(n, &ref, w.data(), a.data());
+                    k.fn(n, &got, w.data(), a.data());
+                    if (std::memcmp(&ref, &got, sizeof ref) != 0 && !(ref != ref && got != got)) {
+                        if (why) {
+                            char buf[180];
+                            std::snprintf(buf, sizeof buf, "%s: n=%d mode=%d oracle %.9g (%08x) kernel %.9g (%08x)", k.name, n, mode, ref,
+                                          f32_to_bits(ref), got, f32_to_bits(got));
+                            *why = buf;
+                        }
+                        return false;
                     }
-                    return false;
                 }
             }
         }
@@ -245,32 +346,34 @@ bool check_dot_x4(const DotX4Kernel& k, std::string* why) {
         }
     }
 #if defined(STRATA_QUANT_X86_TIERS)
-    if (k.weight == Type::IQ1_M && k.arith == Arith::Avx2 && k.isa == Isa::Avx2) {
-        Rng r2(0x1013A7E4ull);
-        for (int c : counts) {
-            const int n = unit * c;
-            const size_t wrow = (size_t) (n / ti->blck) * ti->bytes;
-            for (int mode = 0; mode < 3; ++mode) {
-                std::vector<uint8_t> w_rows[4];
-                for (int row = 0; row < 4; ++row) w_rows[row] = make_iq1_m_arbitrary(n, r2);
-                const std::vector<uint8_t> a = make_q8_K_oracle_act(n, mode, r2);
-                float ref[4] = {};
-                for (int row = 0; row < 4; ++row) avx2::dot_iq1_m_q8_K(n, &ref[row], w_rows[row].data(), a.data());
-                for (size_t pad : pads) {
-                    const size_t stride = wrow + pad;
-                    std::vector<uint8_t> wbuf(4 * stride, 0xA5);
-                    for (int row = 0; row < 4; ++row) std::memcpy(wbuf.data() + (size_t) row * stride, w_rows[row].data(), wrow);
-                    float got[4] = {};
-                    k.fn(n, got, wbuf.data(), stride, a.data());
-                    for (int row = 0; row < 4; ++row) {
-                        if (std::memcmp(&ref[row], &got[row], sizeof ref[row]) != 0 && !(ref[row] != ref[row] && got[row] != got[row])) {
-                            if (why) {
-                                char buf[200];
-                                std::snprintf(buf, sizeof buf, "%s: n=%d mode=%d row=%d stride=%zu oracle %.9g (%08x) kernel %.9g (%08x)", k.name, n,
-                                              mode, row, stride, ref[row], f32_to_bits(ref[row]), got[row], f32_to_bits(got[row]));
-                                *why = buf;
+    if (k.arith == Arith::Avx2 && isa_ok(Isa::Avx2)) {
+        if (const DotFn oracle = avx2_plain_oracle(k.weight)) {
+            Rng r2(0x1013A7E4ull ^ ((uint64_t) k.weight << 16));
+            for (int c : counts) {
+                const int n = unit * c;
+                const size_t wrow = (size_t) (n / ti->blck) * ti->bytes;
+                for (int mode = 0; mode < 3; ++mode) {
+                    std::vector<uint8_t> w_rows[4];
+                    for (int row = 0; row < 4; ++row) w_rows[row] = make_weights_arbitrary(k.weight, n, r2);
+                    const std::vector<uint8_t> a = make_oracle_act(k.act, n, mode, r2);
+                    float ref[4] = {};
+                    for (int row = 0; row < 4; ++row) oracle(n, &ref[row], w_rows[row].data(), a.data());
+                    for (size_t pad : pads) {
+                        const size_t stride = wrow + pad;
+                        std::vector<uint8_t> wbuf(4 * stride, 0xA5);
+                        for (int row = 0; row < 4; ++row) std::memcpy(wbuf.data() + (size_t) row * stride, w_rows[row].data(), wrow);
+                        float got[4] = {};
+                        k.fn(n, got, wbuf.data(), stride, a.data());
+                        for (int row = 0; row < 4; ++row) {
+                            if (std::memcmp(&ref[row], &got[row], sizeof ref[row]) != 0 && !(ref[row] != ref[row] && got[row] != got[row])) {
+                                if (why) {
+                                    char buf[200];
+                                    std::snprintf(buf, sizeof buf, "%s: n=%d mode=%d row=%d stride=%zu oracle %.9g (%08x) kernel %.9g (%08x)", k.name, n,
+                                                  mode, row, stride, ref[row], f32_to_bits(ref[row]), got[row], f32_to_bits(got[row]));
+                                    *why = buf;
+                                }
+                                return false;
                             }
-                            return false;
                         }
                     }
                 }

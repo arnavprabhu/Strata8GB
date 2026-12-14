@@ -226,6 +226,36 @@ int main() {
     }
     std::printf("SF4 rows compared: %d per tier\n", n_sf4);
 
+    // --- SF4 multi-token rows (dot_sf4_row_multi: tile widths 1..8, plus T=9 and T=16) ---
+    int n_sf4_multi = 0;
+    if (has2) {
+        for (int nb : {1, 2, 3, 7, 8, 71, 72}) {
+            const int cols = nb * 16;
+            std::vector<uint8_t> p(cols / 2 + 16), sc(nb + 2);
+            for (auto& b : p) b = rnd8();
+            for (auto& b : sc) b = (uint8_t)(100 + rng() % 40);
+            const float w_outer = rndf(0.01f, 2.0f);
+            for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16}) {
+                std::vector<std::vector<float>> xs_buf(T, std::vector<float>(cols + 16));
+                std::vector<const float*> xs(T);
+                for (int t = 0; t < T; ++t) {
+                    for (auto& v : xs_buf[t]) v = rndf(-2.0f, 2.0f);
+                    xs[t] = xs_buf[t].data();
+                }
+                std::vector<float> out(T, 0.0f);
+                host_avx2::dot_sf4_row_multi(p.data(), sc.data(), w_outer, xs.data(), T, cols, L.e4, out.data());
+                for (int t = 0; t < T; ++t) {
+                    double rv, rm;
+                    ref_sf4(L, p.data(), sc.data(), w_outer, xs[t], cols, rv, rm);
+                    const double tol = 1e-5 * rm + 1e-30;
+                    CHECK(std::fabs((double)out[t] - rv) <= tol, "avx2 sf4_multi nb %d T %d tok %d: %.9g vs %.9g", nb, T, t, out[t], rv);
+                }
+                ++n_sf4_multi;
+            }
+        }
+    }
+    std::printf("SF4 multi-token calls compared: %d\n", n_sf4_multi);
+
     // --- MX8 rows ---
     int n_mx8 = 0;
     for (int nb : {1, 2, 3, 36, 72, 73}) {
@@ -244,6 +274,55 @@ int main() {
             ++n_mx8;
         }
     }
+    // --- MX8 multi-token rows (dot_mx8_row_multi: tile widths 1..4, plus T=5 and T=8) + 256-code e4m3_to_f32_x8 check ---
+    int n_mx8_multi = 0;
+    if (has2) {
+        for (int nb : {1, 2, 3, 36, 72, 73}) {
+            const int cols = nb * 32;
+            std::vector<uint8_t> w(cols + 32), sc(nb + 2);
+            for (auto& b : w) b = rnd8();
+            for (auto& b : sc) b = (uint8_t)(110 + rng() % 30);
+            for (int T : {1, 2, 3, 4, 5, 8}) {
+                std::vector<std::vector<float>> xs_buf(T, std::vector<float>(cols + 32));
+                std::vector<const float*> xs(T);
+                for (int t = 0; t < T; ++t) {
+                    for (auto& v : xs_buf[t]) v = rndf(-2.0f, 2.0f);
+                    xs[t] = xs_buf[t].data();
+                }
+                std::vector<float> out(T, 0.0f);
+                host_avx2::dot_mx8_row_multi(w.data(), sc.data(), xs.data(), T, cols, L.u8, out.data());
+                for (int t = 0; t < T; ++t) {
+                    double rv, rm;
+                    ref_mx8(L, w.data(), sc.data(), xs[t], cols, rv, rm);
+                    const double tol = 1e-5 * rm + 1e-30;
+                    CHECK(std::fabs((double)out[t] - rv) <= tol, "avx2 mx8_multi nb %d T %d tok %d: %.9g vs %.9g", nb, T, t, out[t], rv);
+                }
+                ++n_mx8_multi;
+            }
+        }
+        // every E4M3 code once through AVX2 e4m3_to_f32_x8 via dot_mx8_row_multi
+        std::vector<uint8_t> w(256), sc(8, 127);
+        for (int c = 0; c < 256; ++c) w[c] = (uint8_t)c;
+        std::vector<float> x(256, 1.0f);
+        const float* xp = x.data();
+        float sum256 = 0.0f;
+        double rv, rm;
+        ref_mx8(L, w.data(), sc.data(), x.data(), 256, rv, rm);
+        host_avx2::dot_mx8_row_multi(w.data(), sc.data(), &xp, 1, 256, L.u8, &sum256);
+        CHECK(std::fabs((double)sum256 - rv) <= 1e-5 * rm, "avx2 mx8_multi all 256 codes: %.9g vs %.9g", sum256, rv);
+        for (int code = 0; code < 256; ++code) {
+            std::vector<uint8_t> w1(32, 0);
+            std::vector<float> x1(32, 0.0f);
+            w1[5] = (uint8_t)code; x1[5] = 1.0f;
+            uint8_t sc1 = 127;
+            const float* xp1 = x1.data();
+            float got = 0.0f;
+            host_avx2::dot_mx8_row_multi(w1.data(), &sc1, &xp1, 1, 32, L.u8, &got);
+            const float want = L.e4[code];
+            CHECK(std::memcmp(&got, &want, 4) == 0 || (got == 0.0f && want == 0.0f), "avx2 e4m3_to_f32_x8 code %d: %.9g vs %.9g", code, got, want);
+        }
+    }
+    std::printf("MX8 multi-token calls compared: %d\n", n_mx8_multi);
     // every E4M3 code once: a row of the 256 codes against x = 1 with scale exp 127 (2^0): the sum is the sum of the table
     if (has5) {
         std::vector<uint8_t> w(256), sc(8, 127);
