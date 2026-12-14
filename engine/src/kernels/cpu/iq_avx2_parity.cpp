@@ -447,6 +447,44 @@ int check_iq1m_wide() {
 #if !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
     if (differ) ++failures;
 #endif
+
+    // -128 activation boundary parity across nt < 7 (row_dot_iq1m) and nt >= 7 (dot_rows_wide_iq1m):
+    // inject -128 into selected blocks (all -128 and sparse -128) while leaving other blocks in [-127, 127].
+    const int nb = (int) (kH / 256);
+    for (int t = 0; t < kWideT; ++t) {
+        uint8_t* a = acts[(size_t) t].data();
+        for (int b = 0; b < nb; ++b) {
+            if ((t + b) % 3 == 0) {
+                std::memset(a + (size_t) b * 292 + 4, 0x80, 256);
+            } else if ((t + b) % 3 == 1) {
+                a[(size_t) b * 292 + 4 + ((t * 17 + b * 31) & 255)] = 0x80;
+            }
+        }
+    }
+    for (int t = 0; t < kWideT; ++t)
+        for (size_t r = 0; r < R; ++r)
+            traits_cpu(29)->vec_dot((int) kH, &ref[(size_t) t * R + r], 0, blob.data() + r * f.gu_row, 0, ap[t], 0, 1);
+
+    std::vector<float> got_narrow((size_t) kWideT * R), got_wide((size_t) kWideT * R);
+    for (int nt : {1, 4, 6, 7, kWideT}) {
+        std::vector<float>& dst = nt < 7 ? got_narrow : got_wide;
+        std::fill(dst.begin(), dst.end(), 0.f);
+        for (int t = 0; t < nt; ++t) op[t] = &dst[(size_t) t * R];
+        cpu::iq256x_rows(29, blob.data(), f.gu_row, (int) kH, ap, nt, op, 0, (int) kFF);
+        size_t d_ref = 0;
+        for (int t = 0; t < nt; ++t) d_ref += rows_differ(op[t], &ref[(size_t) t * R], R);
+        const double r_m128 = rel(dst.data(), ref.data(), (size_t) nt * R);
+        std::printf("  iq1_m    -128 act (nt=%d, iq256x_rows) vs ggml vec_dot: rel %.2e (%zu rows differ bitwise)\n",
+                    nt, r_m128, d_ref);
+        if (!(r_m128 <= 1e-5)) ++failures;
+#if !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
+        if (d_ref) ++failures;
+#endif
+    }
+    size_t d_cross = 0;
+    for (int t = 0; t < 6; ++t) d_cross += rows_differ(&got_narrow[(size_t) t * R], &got_wide[(size_t) t * R], R);
+    std::printf("  iq1_m    -128 act nt=6 vs nt=%d: %zu rows differ bitwise\n", kWideT, d_cross);
+    if (d_cross) ++failures;
     return failures;
 }
 #endif

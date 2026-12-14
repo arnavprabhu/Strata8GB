@@ -278,10 +278,15 @@ float dot_sk_sub64(const uint8_t* pl, int fmt, int g, const int8_t* qs, float x_
         const __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
         const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs));
         const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qs + 32));
-        const __m256i ones = _mm256_set1_epi16(1);
-        const __m256i a0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(p0), _mm256_sign_epi8(q0, p0)), ones);
-        const __m256i a1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(p1), _mm256_sign_epi8(q1, p1)), ones);
-        isum = avx2_hsum_epi32(_mm256_add_epi32(a0, a1));
+        const __m256i a0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(p0)),
+                                             _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q0)));
+        const __m256i a1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(p0, 1)),
+                                             _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q0, 1)));
+        const __m256i a2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_castsi256_si128(p1)),
+                                             _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q1)));
+        const __m256i a3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(p1, 1)),
+                                             _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q1, 1)));
+        isum = avx2_hsum_epi32(_mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3)));
         return eff * x_d * (float)isum;
     } else {
         alignas(32) uint8_t u[64];

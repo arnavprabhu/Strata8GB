@@ -58,10 +58,10 @@ void bf16_rows_dot_multi_avx1(const uint16_t* w, int rows, int cols, const float
         }
         for (int t = 0; t < nt; ++t) {
             float s = hsum_float_8_avx1(acc[t]);
-            for (; c < cols; ++c) {                                      // cols % 8 != 0 tail (cols % 8 == 0 today)
-                const uint32_t bits = (uint32_t) wr[c] << 16;
+            for (int cc = c; cc < cols; ++cc) {                          // cols % 8 != 0 tail
+                const uint32_t bits = (uint32_t) wr[cc] << 16;
                 float wf; std::memcpy(&wf, &bits, sizeof wf);
-                s += wf * x[(size_t) t * (size_t) cols + c];
+                s += wf * x[(size_t) t * (size_t) cols + cc];
             }
             out[(size_t) t * (size_t) rows + r] = s;
         }

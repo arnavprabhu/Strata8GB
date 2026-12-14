@@ -179,9 +179,13 @@ int main() {
             alignas(64) uint8_t pl[256 + 64];
             for (auto& b : pl) b = rnd8();
             alignas(64) int8_t qs[64];
-            for (auto& q : qs) q = (int8_t)((int)(rng() % 255) - 127);
-            if (iter % 7 == 0) for (auto& q : qs) q = (iter % 14 == 0) ? 127 : -127;      // the extreme sums
-            if (iter % 11 == 0) for (int i = 0; i < 64; ++i) pl[i + 0] = 0xFF;              // all-ones payload bytes
+            for (auto& q : qs) q = (int8_t)((int)(rng() % 256) - 128);
+            if (iter % 7 == 0) for (auto& q : qs) q = (iter % 21 == 0) ? (int8_t)-128 : ((iter % 14 == 0) ? 127 : -127);  // the extreme sums (including -128)
+            if (iter % 11 == 0) for (int i = 0; i < 64; ++i) pl[i + 0] = (iter % 22 == 0) ? 0x80 : 0xFF;                   // all-min (-128) / all-ones payload bytes
+            if (fmt == 8 && iter == 0) {
+                std::memset(pl, 0x80, sizeof(pl));
+                std::memset(qs, 0x80, sizeof(qs));
+            }
             const float x_d = rndf(1e-4f, 0.05f), x_s = rndf(-3.0f, 3.0f), eff = rndf(-0.5f, 0.5f);
             for (int g = 0; g < 4; ++g) {
                 static const double kC[9] = {0, 1.0, 1.5, 3.5, 7.5, 15.5, 31.5, 0, 0};

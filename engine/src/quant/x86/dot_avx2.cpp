@@ -651,9 +651,9 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
             const __m256i t = d2_::madd_group(grid, sy, _mm256_set1_epi16((short)(2 * (wg >> 28) + 1)));
             if (g & 1) s1 = _mm256_add_epi32(s1, t); else s0 = _mm256_add_epi32(s0, t);
         }
-        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb) * 0.25f, _mm256_add_epi32(s0, s1));
+        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb), _mm256_add_epi32(s0, s1));
     }
-    *s = d2_::tree8(acc);
+    *s = 0.25f * d2_::tree8(acc);
 }
 
 // ============================================================================================================================================
