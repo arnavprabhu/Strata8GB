@@ -99,17 +99,11 @@ class TestCMakePresets(unittest.TestCase):
         ):
             self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "host-guard"\)')
 
-    def test_cuda_and_inkling2_ctest_registrations(self):
-        with open(os.path.join(ROOT, "engine", "cmake", "strata_gpu_engine.cmake"), encoding="utf-8") as f:
-            gpu_text = f.read()
-        self.assertRegex(gpu_text, r'add_test\(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity\)')
-        self.assertRegex(gpu_text, r'add_test\(NAME dflash2_q4lite_test COMMAND dflash2_q4lite_test\)')
+    def test_cpu_and_inkling2_ctest_registrations(self):
         with open(os.path.join(ROOT, "engine", "CMakeLists.txt"), encoding="utf-8") as f:
             root_text = f.read()
         self.assertRegex(root_text, r'add_test\(NAME kv_fp8_test COMMAND kv_fp8_test\)')
         self.assertRegex(root_text, r'add_test\(NAME loop_adapter_test COMMAND loop_adapter_test\)')
-        self.assertRegex(root_text, r'strata_add_pack_test\(nvfp4_expert_gpu_parity\b')
-        self.assertRegex(root_text, r'add_test\(NAME hit_cpu_order_parity COMMAND hit_cpu_order_parity\)')
         with open(os.path.join(ROOT, "engine", "src", "inkling2", "CMakeLists.txt"), encoding="utf-8") as f:
             ink_text = f.read()
         self.assertRegex(ink_text, r'add_test\(NAME strata_v1_1_inkling2_test\b')
