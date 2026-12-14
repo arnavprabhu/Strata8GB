@@ -16,7 +16,7 @@ import { createServer as createHttpServer, request as httpRequest } from 'node:h
 import { connect as netConnect, isIP, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findBrowser } from './agent/browser-probe.mjs';
 import { createDuckDuckGoSearch } from './web-search-ddg.mjs';
 import {
@@ -381,7 +381,7 @@ function connectWebSocket(wsUrl, signal) {
 }
 
 /** Validate that a target URL cannot SSRF internal Strata ports, cloud metadata, private networks, or files outside the chat workspace. */
-export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null, loopbackPolicy = 'all-non-forbidden' } = {}) {
+export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], workspacePath = null, loopbackPolicy = 'all-non-forbidden', blockedFolders = [] } = {}) {
   const input = String(rawUrl ?? '').trim();
   if (!input) throw new Error('Provide a URL or HTML file path to open.');
 
@@ -392,6 +392,8 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
       const real = realpathSync(full);
       const inside = real === root || real.startsWith(root + sep);
       if (!inside) throw new Error('Browser access outside the current workspace folder is blocked.');
+      const blocked = findBlockedFolderMatch(real, blockedFolders) || findBlockedFolderMatch(full, blockedFolders);
+      if (blocked) throw new Error(`Browser access inside blocked folder is blocked: ${blocked}`);
       return { url: pathToFileURL(real).href, displayUrl: input, localFile: real, isLoopback: false };
     }
   }
@@ -406,10 +408,17 @@ export function validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts = [], w
   if (parsed.protocol === 'file:') {
     if (!workspacePath) throw new Error('Local file:// URLs require an active workspace folder.');
     const root = realpathSync(workspacePath);
+    let rawTargetPath = null;
+    try { rawTargetPath = fileURLToPath(parsed); } catch { /* handled below */ }
     let targetPath;
     try { targetPath = realpathSync(new URL(parsed.href)); } catch { throw new Error('That local file does not exist.'); }
     if (targetPath !== root && !targetPath.startsWith(root + sep)) {
       throw new Error('Browser file:// access outside the chat workspace folder is blocked.');
+    }
+    const blocked = findBlockedFolderMatch(targetPath, blockedFolders)
+      || (rawTargetPath ? findBlockedFolderMatch(rawTargetPath, blockedFolders) : null);
+    if (blocked) {
+      throw new Error(`Browser access inside blocked folder is blocked: ${blocked}`);
     }
     return { url: parsed.href, displayUrl: targetPath.slice(root.length + 1).replace(/\\/g, '/') || parsed.pathname, localFile: targetPath, isLoopback: false };
   }
@@ -441,9 +450,10 @@ export async function validateBrowserTargetWithDns(rawUrl, {
   forbiddenPorts = [],
   workspacePath = null,
   loopbackPolicy = 'all-non-forbidden',
+  blockedFolders = [],
   lookup = dnsLookup,
 } = {}) {
-  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath, loopbackPolicy });
+  const checked = validateBrowserTarget(rawUrl, { hostPort, forbiddenPorts, workspacePath, loopbackPolicy, blockedFolders });
   if (checked.localFile) return checked;
   const parsed = new URL(checked.url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return checked;
@@ -959,6 +969,11 @@ export function createVisualBrowserManager({
   /** @type {Set<Promise<void>>} */
   const inFlightCloses = new Set();
 
+  function getActiveBlockedFolders(override = null) {
+    if (override != null) return override;
+    return typeof blockedFolders === 'function' ? blockedFolders() : blockedFolders;
+  }
+
   function publicView(sess, includeFrame = true) {
     return {
       sessionId: sess.sessionId,
@@ -1257,6 +1272,7 @@ export function createVisualBrowserManager({
                 forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
                 workspacePath: sess.workspacePath ?? null,
                 loopbackPolicy: sess.loopbackPolicy ?? 'all-non-forbidden',
+                blockedFolders: getActiveBlockedFolders(),
                 lookup: lookupImpl,
               });
             }
@@ -1714,12 +1730,17 @@ export function createVisualBrowserManager({
         return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
       }
       const raw = String(url ?? '').trim();
+      const activeBlockedFolders = getActiveBlockedFolders();
       if (workspacePath && raw && !/^https?:\/\//i.test(raw)) {
         const root = realpathSync(workspacePath);
         const candidate = resolve(root, raw);
         if (existsSync(candidate)) {
           const real = realpathSync(candidate);
           if ((real === root || real.startsWith(root + sep)) && /\.html?$/i.test(extname(real))) {
+            const blocked = findBlockedFolderMatch(real, activeBlockedFolders) || findBlockedFolderMatch(candidate, activeBlockedFolders);
+            if (blocked) {
+              throw new Error(`Browser access inside blocked folder is blocked: ${blocked}`);
+            }
             const sess = await ensureSession(sessionId);
             sess.workspacePath = workspacePath;
             const fileHtml = readFileSync(real, 'utf8');
@@ -1732,6 +1753,7 @@ export function createVisualBrowserManager({
         hostPort: typeof hostPort === 'function' ? hostPort() : hostPort,
         forbiddenPorts: typeof forbiddenPorts === 'function' ? forbiddenPorts() : forbiddenPorts,
         workspacePath,
+        blockedFolders: activeBlockedFolders,
         lookup: lookupImpl,
       });
       const sess = await ensureSession(sessionId);
@@ -1933,9 +1955,7 @@ export function createVisualBrowserManager({
       const content = String(html ?? '');
       if (!content.trim()) throw new Error('Provide the updated HTML content.');
       const requestedFilePath = filePath == null ? '' : String(filePath).trim();
-      const activeBlockedFolders = callBlockedFolders != null
-        ? callBlockedFolders
-        : (typeof blockedFolders === 'function' ? blockedFolders() : blockedFolders);
+      const activeBlockedFolders = getActiveBlockedFolders(callBlockedFolders);
       if (requestedFilePath && workspacePath && mode !== 'plan') {
         validateWorkspaceHtmlWriteTarget({
           workspacePath,
