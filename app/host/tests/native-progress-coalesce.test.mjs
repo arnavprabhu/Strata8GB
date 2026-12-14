@@ -350,7 +350,7 @@ test('job start, appUpdateFrom, and terminal transitions emit immediately and pe
   }
 });
 
-test('instance projection cache isolates internal state, hides secrets, refreshes on updates, and avoids redundant structuredClone', async () => {
+test('the instance projection isolates internal state, hides secrets and refreshes on updates', async () => {
   const fx = makePackagedFixture();
   try {
     await fx.native.refresh(true);
@@ -359,7 +359,6 @@ test('instance projection cache isolates internal state, hides secrets, refreshe
     assert.equal(loaded.state, 'done', loaded.error);
     await fx.native.poll();
 
-    // Warm projection cache
     const snap1 = fx.native.state();
     assert.equal(snap1.instances.length, 1);
     assert.equal('key' in snap1.instances[0], false, 'secret key must never leak');
@@ -369,20 +368,8 @@ test('instance projection cache isolates internal state, hides secrets, refreshe
     snap1.instances[0].label = 'MUTATED';
     snap1.instances[0].status = 'error';
 
-    // Subsequent state() must NOT see the top-level mutation and must NOT invoke structuredClone
-    const origClone = globalThis.structuredClone;
-    let cloneCalls = 0;
-    globalThis.structuredClone = function (...args) {
-      cloneCalls++;
-      return origClone.apply(this, args);
-    };
-    let snap2;
-    try {
-      snap2 = fx.native.state();
-    } finally {
-      globalThis.structuredClone = origClone;
-    }
-    assert.equal(cloneCalls, 0, 'cached instance projection must avoid structuredClone when unchanged');
+    // A later state() must not see the mutation of a returned snapshot
+    const snap2 = fx.native.state();
     assert.notEqual(snap2.instances[0].label, 'MUTATED');
     assert.equal(snap2.instances[0].status, 'ready');
 

@@ -311,33 +311,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},te
   }
  }
  function nativeFields(){return sourceMeta().fields.map(f=>({...f}));}
- const PRIVATE_INSTANCE_KEYS=new Set(['key','configPath','fingerprint','mcpServers','loadArgs','lastFullRequestsTotal','lastMcp','pollTicks','lastTelemetrySig','lastEmittedMcp','lastEmittedRequestsTotal']);
- const instanceProjectionCache=new WeakMap();
- function publicInstance(instance){
-  const cached=instanceProjectionCache.get(instance);
-  let same=!!cached,pubKeyCount=0;
-  if(same){
-   for(const k of Object.keys(instance)){
-    if(PRIVATE_INSTANCE_KEYS.has(k))continue;
-    pubKeyCount++;
-    if(!Object.is(cached.refs[k],instance[k])){same=false;break;}
-   }
-   if(same&&pubKeyCount!==cached.pubKeyCount)same=false;
-  }
-  if(same)return {...cached.projection};
-  const refs={},raw={};
-  pubKeyCount=0;
-  for(const k of Object.keys(instance)){
-   if(PRIVATE_INSTANCE_KEYS.has(k))continue;
-   pubKeyCount++;
-   refs[k]=instance[k];
-   raw[k]=instance[k];
-  }
-  const projection=structuredClone(raw);
-  instanceProjectionCache.set(instance,{refs,pubKeyCount,projection});
-  return {...projection};
- }
- function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,rev,checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:meta.fields.map(f=>({...f})),instances:[...instances.values()].map(publicInstance),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:publicJobs(),capabilities:{responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
+ function state(){const checking=!everRead&&failedReads<READ_TRIES;const folder=preferences.downloadDirectory??(modelsDirectory?modelsDirectory():snapshot.installed?.data_folder),space=folder?diskSpace(folder):null;const meta=sourceMeta();return {...snapshot,rev,checking,downloadDirectory:folder,downloadFreeBytes:space?.free??null,downloadTotalBytes:space?.total??null,fields:meta.fields.map(f=>({...f})),instances:[...instances.values()].map(({key,configPath,fingerprint,mcpServers,loadArgs,lastFullRequestsTotal,lastMcp,pollTicks,lastTelemetrySig,lastEmittedMcp,lastEmittedRequestsTotal,...i})=>structuredClone(i)),defaultId,stoppedForUpdate:stoppedForUpdate?{updated:stoppedForUpdate.updated,at:stoppedForUpdate.at,models:stoppedForUpdate.instances.map(i=>({id:i.id,label:i.label}))}:null,jobs:publicJobs(),capabilities:{responses:meta.responses,updates:!!snapshot.available,rollback:previousEngine(),componentUpdates:packaged&&typeof control.update==='function',calibration:packaged?false:snapshot.hardware?.gpus?.some(g=>/nvidia/i.test(g.name??''))??false,dflash2:dflash2Served===true,dflash2Support,dflash2Selq4,dflash2Split}};}
  const modelArena=id=>({arenaGb:(snapshot.catalog?.families??[]).flatMap(f=>f.sizes??[]).find(s=>s.id===id)?.experts_gb,engineVersion:snapshot.engine?.version??snapshot.installed?.engine?.version??null});
  /* A start that ends with `server_exited` carries the engine's last log line with it; the app turns the code into words and
     keeps this text under "Details" (src/lib/plain-errors.ts). */
