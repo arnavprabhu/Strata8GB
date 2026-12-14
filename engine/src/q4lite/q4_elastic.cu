@@ -1,6 +1,7 @@
 // src/q4lite/q4_elastic.cu - see q4_elastic.hpp.
 #include "q4_elastic.hpp"
 #include "q4_bw.hpp"
+#include "q4_elastic_pin_plan.hpp"
 #include "q4_halo.hpp"
 
 #include "strata/core/vmm.hpp"
@@ -432,11 +433,12 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; I.arena_dev = nullptr; }
         if (mapped_ >= total_chunks_ && !I.n_ssd) break;   // everything fits on the card: the host copy is made when the first KV chunk asks (take)
         const uint64_t held = R - I.arena_lo + static_cast<uint64_t>(I.n_ssd ? I.stride * static_cast<size_t>(I.slots) : 0);
-        if (attempt >= 14 || held < (256ull << 20)) {
+        const uint64_t next_budget = elastic_retry_budget(held);
+        if (attempt >= 14 || next_budget == 0) {
             err = std::string("the driver could not pin RAM for ") + what + " (" + std::to_string(held >> 20) + " MiB); lower --ram-budget-mib or raise --ram-reserve-mib";
             return false;
         }
-        budget = held - std::max<uint64_t>(held / 6, 512ull << 20);   // 15 % smaller, at least 512 MiB: the coldest experts of the RAM tier go to the drive
+        budget = next_budget;   // 15 % smaller, at least 512 MiB (capped at held / 2 so [256, 512] MiB cannot underflow or wrap to 0)
         std::fprintf(stderr, "q4lite tier: pinning %llu MiB of RAM failed for %s: the RAM tier shrinks to %llu MiB and the coldest experts stay on the drive\n", static_cast<unsigned long long>(held >> 20), what, static_cast<unsigned long long>(budget >> 20));
     }
     if (mapped_ >= total_chunks_ && !I.arena) err.clear();
