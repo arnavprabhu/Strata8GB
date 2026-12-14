@@ -1,0 +1,709 @@
+{
+  "schema_version": 1,
+  "upstream_repo": "Niko1221/Strata",
+  "upstream_base_commit": "7f7dda380",
+  "tracked_prefixes": [
+    "app/",
+    "terminal/"
+  ],
+  "owner_categories": {
+    "fork_overlay": "Strata8GB-only 8 GB VRAM features, fork CI wiring, or minimal dispatch hooks delegating to fork-owned overlay modules (such as terminal/strata_control/fork_profile.py and fork_setup_overlay.py).",
+    "upstream_pending": "General security, reliability, parser performance, or UI/telemetry improvements queued for thematic upstream PR submission to Niko1221/Strata.",
+    "retained_security": "Security hardening retained in Strata8GB after upstream declines or delays an equivalent fix; isolate guard logic into a sibling fork module and record an explicit rationale here."
+  },
+  "upstream_pr_batches": {
+    "batch_1_security_hardening": {
+      "title": "Batch 1: Security hardening",
+      "scope": "SSRF prevention, DNS pinning, private IP blocking, symlink containment, time-skip confinement, upload ID validation, local image path rejection, and strata-gate tokenization across app/host/server/visual-browser.mjs, app/host/server/index.mjs, terminal/serve/server.py, app/host/server/agent/plugins/strata-gate.mjs, and terminal/strata_control/time_skip.py."
+    },
+    "batch_2_reliability_parser_perf": {
+      "title": "Batch 2: Reliability and parser performance",
+      "scope": "Incremental parser compaction and precompiled matchers in terminal/serve/frontend.py, Rust lock recovery and concurrent bridge in app/desktop/src-tauri/src/updater.rs and main.rs, startup rollback in app/host/server/visual-browser.mjs, parallel MCP execution, and worker-thread workspace indexing."
+    },
+    "batch_3_ui_telemetry_slimming": {
+      "title": "Batch 3: UI and telemetry slimming",
+      "scope": "SSE delta slimming and lazy chat hydration across app/host/src/lib/store.ts and the 31 files touched by PR #99 (b30f4e467), plus monitor SSE slimming and streaming overlay batching."
+    }
+  },
+  "ratchet_procedure": [
+    "1. After rebasing onto a new Niko1221/Strata commit or extracting fork code into an overlay module, update `upstream_base_commit` if the upstream base moved.",
+    "2. Run `python3 tools/check_non_engine_drift.py --require-upstream --report-slack` to list every budgeted file whose actual `-U0` hunk count dropped below `max_hunks`.",
+    "3. Lower `max_hunks` for every slack entry to its new actual `-U0` hunk count, and delete entries whose diff dropped to 0 hunks after upstream merged the equivalent patch.",
+    "4. If upstream declines or delays a security patch, move the retained guard logic into a sibling fork module, reclassify the minimal inline hook as `retained_security` with an explicit rationale, and tighten `max_hunks`.",
+    "5. Commit the updated `tools/non_engine_diff_budget.json` in the same sync or extraction commit and verify `python3 tools/check --strict --only docs` passes."
+  ],
+  "files": {
+    "app/desktop/src-tauri/src/desktoplog.rs": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 reliability: poison-safe desktop log locks (PR #28)."
+    },
+    "app/desktop/src-tauri/src/main.rs": {
+      "max_hunks": 15,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 reliability: poison-safe locks and concurrent bridge lock recovery (PR #28, PR #79)."
+    },
+    "app/desktop/src-tauri/src/updater.rs": {
+      "max_hunks": 31,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 reliability: concurrent bridge and lock recovery (PR #79)."
+    },
+    "app/host/package-lock.json": {
+      "max_hunks": 1,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB Linux CI lockfile alignment (PR #34)."
+    },
+    "app/host/package.json": {
+      "max_hunks": 1,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB Linux CI host-test script alignment (PR #34)."
+    },
+    "app/host/scripts/test.mjs": {
+      "max_hunks": 4,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB Linux CI host-test harness runner (PR #34)."
+    },
+    "app/host/server/agent/blocked-folders.mjs": {
+      "max_hunks": 5,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: blocked-folders command injection fix (PR #7)."
+    },
+    "app/host/server/agent/plugins/strata-gate.mjs": {
+      "max_hunks": 18,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: strata-gate shell quote escaping, relative path checks, and tokenization hardening (PR #6, PR #8, PR #64)."
+    },
+    "app/host/server/agent/profile.mjs": {
+      "max_hunks": 9,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: scope YAML JS tag substitution (PR #5)."
+    },
+    "app/host/server/chat-store.mjs": {
+      "max_hunks": 9,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: enriched index and lazy chat hydration (PR #21)."
+    },
+    "app/host/server/chat-uploads.mjs": {
+      "max_hunks": 13,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: validate upload IDs and confine resolved upload paths (PR #4)."
+    },
+    "app/host/server/cognitive-memory.mjs": {
+      "max_hunks": 29,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance: cognitive memory fast-path recall (PR #76)."
+    },
+    "app/host/server/control-runtime.mjs": {
+      "max_hunks": 6,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 reliability: host error handling hardening (PR #28)."
+    },
+    "app/host/server/index.mjs": {
+      "max_hunks": 32,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: DNS pinning/private IP blocking (PR #66), file stream error handling (PR #73), plus Batch 3 SSE delta slimming (PR #99)."
+    },
+    "app/host/server/monitor-dashboard.mjs": {
+      "max_hunks": 8,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim monitor SSE deltas (PR #18)."
+    },
+    "app/host/server/monitor.mjs": {
+      "max_hunks": 15,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim monitor SSE deltas (PR #18)."
+    },
+    "app/host/server/native-control.mjs": {
+      "max_hunks": 10,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467) and error handling (PR #28)."
+    },
+    "app/host/server/native-gateway.mjs": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: reject local image paths (PR #11)."
+    },
+    "app/host/server/run-config-check.mjs": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: reject local image paths (PR #11)."
+    },
+    "app/host/server/supervisor.mjs": {
+      "max_hunks": 5,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 reliability: host supervisor error handling hardening (PR #28)."
+    },
+    "app/host/server/timeskip.mjs": {
+      "max_hunks": 8,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: realpath workspace confinement and time-skip trust checks (PR #9, PR #63)."
+    },
+    "app/host/server/util.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas helper (PR #99, b30f4e467)."
+    },
+    "app/host/server/visual-browser-snapshot.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: enforce HTTP/HTTPS schemes (PR #2)."
+    },
+    "app/host/server/visual-browser.mjs": {
+      "max_hunks": 71,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 primary hotspot: private IP blocking, DNS pinning, symlink containment (PR #62, PR #66), plus Batch 2 startup rollback (PR #89)."
+    },
+    "app/host/server/web-search-ddg.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: enforce HTTP/HTTPS schemes in DDG search stage (PR #2)."
+    },
+    "app/host/server/workspace-index.mjs": {
+      "max_hunks": 27,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance: workspace index worker thread offloading (PR #10)."
+    },
+    "app/host/src/app/App.tsx": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/app/Sidebar.tsx": {
+      "max_hunks": 5,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: lazy chat hydration and streaming overlay batch layout (PR #20, PR #21)."
+    },
+    "app/host/src/components/ChatModelPicker.tsx": {
+      "max_hunks": 4,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/ChatToolbar.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: streaming overlay batch layout (PR #20)."
+    },
+    "app/host/src/components/ComposerControls.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/EngineUpdateDialog.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/GuidedSetup.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/Markdown.tsx": {
+      "max_hunks": 9,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance: defer streaming Prism syntax highlighting (PR #90)."
+    },
+    "app/host/src/components/ModelsFolderDialog.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeDelete.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeLocalModel.tsx": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeModels.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeOperations.tsx": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeSettings.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeTune.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/NativeTuneBadge.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/PcComputer.tsx": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/SettingsEngine.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/SettingsStorage.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/SettingsUpdates.tsx": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/SyntaxCode.tsx": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance: defer streaming Prism syntax highlighting (PR #90)."
+    },
+    "app/host/src/components/TaskEditor.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/TelemetryPopover.tsx": {
+      "max_hunks": 5,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467) and streaming overlay batch layout (PR #20)."
+    },
+    "app/host/src/components/UsageDashboard.tsx": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/components/UseModelFiles.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/lib/chat-metrics.ts": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: streaming overlay batch layout (PR #20)."
+    },
+    "app/host/src/lib/chat-sync.ts": {
+      "max_hunks": 13,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: enriched index and lazy chat hydration (PR #21)."
+    },
+    "app/host/src/lib/client.ts": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/lib/native.ts": {
+      "max_hunks": 12,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/lib/recent-chats.ts": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: lazy chat hydration (PR #21)."
+    },
+    "app/host/src/lib/session-persist.ts": {
+      "max_hunks": 24,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: lazy chat hydration and streaming overlay batch layout (PR #20, PR #21)."
+    },
+    "app/host/src/lib/session-title.ts": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: lazy chat hydration (PR #21)."
+    },
+    "app/host/src/lib/store.ts": {
+      "max_hunks": 61,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: SSE delta slimming, lazy chat hydration, and streaming overlay batch layout (PR #20, PR #21, PR #99)."
+    },
+    "app/host/src/lib/types.ts": {
+      "max_hunks": 4,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim monitor SSE deltas and lazy chat hydration types (PR #18, PR #21)."
+    },
+    "app/host/src/screens/Chat.tsx": {
+      "max_hunks": 16,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: lazy chat hydration, streaming overlay batch layout, and deferred Prism highlighting (PR #20, PR #21, PR #90)."
+    },
+    "app/host/src/screens/ModelRun.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467) and test-suite alignment (PR #70)."
+    },
+    "app/host/src/screens/Monitor.tsx": {
+      "max_hunks": 4,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim monitor SSE deltas (PR #18)."
+    },
+    "app/host/src/screens/Serving.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/src/screens/Setup.tsx": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/tests/agent-tools-settings.test.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: HTTP scheme enforcement (PR #2)."
+    },
+    "app/host/tests/agent-tools.test.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: strata-gate shell quote escaping (PR #8)."
+    },
+    "app/host/tests/blocked-folders.test.mjs": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: blocked-folders and strata-gate tokenization (PR #6, PR #7, PR #64)."
+    },
+    "app/host/tests/chat-store-api.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test: lazy chat hydration (PR #21)."
+    },
+    "app/host/tests/chat-store.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test: lazy chat hydration (PR #21)."
+    },
+    "app/host/tests/chat-uploads.test.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: upload ID validation and confinement (PR #4)."
+    },
+    "app/host/tests/energy-engine-power.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test: slim monitor SSE deltas (PR #18)."
+    },
+    "app/host/tests/energy-partial-power.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test: slim monitor SSE deltas (PR #18)."
+    },
+    "app/host/tests/event-hub-backlog.test.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test: slim native telemetry SSE deltas (PR #99, b30f4e467)."
+    },
+    "app/host/tests/gate-readonly.test.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: strata-gate tokenization and readonly guard (PR #8, PR #64)."
+    },
+    "app/host/tests/harness-p0-p1.test.mjs": {
+      "max_hunks": 7,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance test: workspace index worker thread (PR #10)."
+    },
+    "app/host/tests/helpers/fake-harness.mjs": {
+      "max_hunks": 13,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB tools/check test suite expansion helper (PR #70)."
+    },
+    "app/host/tests/helpers/fake-host-chats.mjs": {
+      "max_hunks": 4,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test helper: lazy chat hydration (PR #21)."
+    },
+    "app/host/tests/lightweight-host.test.mjs": {
+      "max_hunks": 4,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance test: workspace index worker thread (PR #10)."
+    },
+    "app/host/tests/native-gateway.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: reject local image paths (PR #11)."
+    },
+    "app/host/tests/run-config-check.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: reject local image paths (PR #11)."
+    },
+    "app/host/tests/session-persist.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_3_ui_telemetry_slimming",
+      "rationale": "Batch 3 UI & telemetry slimming test: lazy chat hydration and streaming overlay batch layout (PR #20, PR #21)."
+    },
+    "app/host/tests/timeskip-compare-server.test.mjs": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: realpath workspace time-skip confinement (PR #9)."
+    },
+    "app/host/tests/timeskip-real.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: time-skip trust and confinement (PR #63)."
+    },
+    "app/host/tests/tune-and-timeskip-routes.test.mjs": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: time-skip trust and confinement (PR #63)."
+    },
+    "app/host/tests/visual-browser.test.mjs": {
+      "max_hunks": 13,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: symlink containment, private IP blocking, DNS pinning, and startup rollback (PR #62, PR #66, PR #89)."
+    },
+    "terminal/data/settings-register.json": {
+      "max_hunks": 8,
+      "owner": "fork_overlay",
+      "batch": "fork_settings_overlay",
+      "rationale": "Strata8GB 8 GB engine environment variables and settings register metadata."
+    },
+    "terminal/serve/frontend.py": {
+      "max_hunks": 69,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 parser performance: incremental parser compaction, JSON invoke scan cursors, and precompiled single-pass matchers (PR #12, PR #91, PR #96)."
+    },
+    "terminal/serve/mcp.py": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance: parallel MCP tool execution (PR #14)."
+    },
+    "terminal/serve/qwen4_kind.py": {
+      "max_hunks": 2,
+      "owner": "fork_overlay",
+      "batch": "fork_q4_lite_overlay",
+      "rationale": "Strata8GB Qwen4 q4_lite GGUF kind detection hook."
+    },
+    "terminal/serve/server.py": {
+      "max_hunks": 42,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: vision download SSRF and local image path rejection (PR #11, PR #16), plus stream monitor buffering and parallel image fetch (PR #83, PR #103)."
+    },
+    "terminal/serve/test_frontend.py": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 parser performance test: precompiled single-pass tag/mark matchers (PR #96)."
+    },
+    "terminal/serve/test_ling32_images.py": {
+      "max_hunks": 4,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: reject local image paths (PR #11)."
+    },
+    "terminal/serve/test_mcp.py": {
+      "max_hunks": 5,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 performance test: parallel MCP tool execution (PR #14)."
+    },
+    "terminal/serve/test_parser_call_scan.py": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 parser performance test: incremental scan compaction and JSON invoke cursors (PR #12, PR #91)."
+    },
+    "terminal/serve/test_parser_long_values.py": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_2_reliability_parser_perf",
+      "rationale": "Batch 2 parser performance test: incremental parser compaction (PR #12)."
+    },
+    "terminal/serve/test_qwen4_kind.py": {
+      "max_hunks": 1,
+      "owner": "fork_overlay",
+      "batch": "fork_q4_lite_overlay",
+      "rationale": "Companion test for Strata8GB Qwen4 q4_lite GGUF kind hook."
+    },
+    "terminal/serve/test_responses.py": {
+      "max_hunks": 2,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: reject local image paths (PR #11)."
+    },
+    "terminal/serve/test_security.py": {
+      "max_hunks": 1,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: reject local image paths (PR #11)."
+    },
+    "terminal/serve/test_server.py": {
+      "max_hunks": 9,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: vision download SSRF and local image path rejection (PR #11, PR #16)."
+    },
+    "terminal/setup.py": {
+      "max_hunks": 41,
+      "owner": "fork_overlay",
+      "batch": "fork_setup_overlay",
+      "rationale": "Strata8GB q4_lite and qwen36 setup dispatch hooks delegating to terminal/strata_control/fork_profile.py and fork_setup_overlay.py."
+    },
+    "terminal/strata_cli/cli.py": {
+      "max_hunks": 3,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: time-skip CLI trust and confinement flags (PR #63)."
+    },
+    "terminal/strata_cli/update_cmd.py": {
+      "max_hunks": 2,
+      "owner": "fork_overlay",
+      "batch": "fork_update_notice",
+      "rationale": "Strata8GB upstream-feed notice hook in `strata update --check`."
+    },
+    "terminal/strata_control/engine_component.py": {
+      "max_hunks": 3,
+      "owner": "fork_overlay",
+      "batch": "fork_update_notice",
+      "rationale": "Strata8GB fork source-build notice hook in engine_component."
+    },
+    "terminal/strata_control/time_skip.py": {
+      "max_hunks": 29,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening: time-skip checks trust and path confinement (PR #63)."
+    },
+    "terminal/tests/terminal/test_docker_files.py": {
+      "max_hunks": 2,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB Linux CI preflight test adjustment (PR #34)."
+    },
+    "terminal/tests/terminal/test_hy4_build_lines_0225.py": {
+      "max_hunks": 6,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB Linux CI preflight test adjustment (PR #34)."
+    },
+    "terminal/tests/terminal/test_own_path_fit.py": {
+      "max_hunks": 2,
+      "owner": "fork_overlay",
+      "batch": "fork_qwen36_overlay",
+      "rationale": "Strata8GB Qwen3.6 k8v4 KV streaming fit test adjustment."
+    },
+    "terminal/tests/time_skip/test_time_skip.py": {
+      "max_hunks": 7,
+      "owner": "upstream_pending",
+      "batch": "batch_1_security_hardening",
+      "rationale": "Batch 1 security hardening test: time-skip trust and confinement (PR #63)."
+    },
+    "terminal/tools/test_no_llama_download.py": {
+      "max_hunks": 2,
+      "owner": "fork_overlay",
+      "batch": "fork_linux_ci",
+      "rationale": "Strata8GB Linux CI preflight test adjustment (PR #34)."
+    },
+    "terminal/tools/test_setup_choices.py": {
+      "max_hunks": 2,
+      "owner": "fork_overlay",
+      "batch": "fork_setup_overlay",
+      "rationale": "install_build_tools stand-in signature compatibility for fork auto-build."
+    },
+    "terminal/tools/test_setup_stale_stamp.py": {
+      "max_hunks": 1,
+      "owner": "fork_overlay",
+      "batch": "fork_setup_overlay",
+      "rationale": "install_build_tools stand-in signature compatibility for fork auto-build."
+    }
+  }
+}

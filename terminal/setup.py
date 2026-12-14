@@ -82,7 +82,7 @@ from strata_control import engine_component
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
 from strata_control import user_args
-from strata_control import fork_profile
+from strata_control import fork_profile, fork_setup_overlay
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT / "tools") not in sys.path:
@@ -10334,277 +10334,21 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     return out_dir
 
 
-def fork_q4_lite_dir() -> Path:
-    """Strata8GB: the folder of the locally compiled q4_lite engine (build_shape_engine's engine-q4_lite)."""
-    return home() / fork_profile.ENGINE_DIR_NAME
-
-
-def fork_q4_lite_fresh(hip: bool) -> Path | None:
-    """Strata8GB: the locally compiled q4_lite engine when it is there, for this backend, and built from this source (its BUILD.json carries this
-    source's hash and the binary is this source's version): nothing to compile.  None otherwise (also for a build stamped "local" by an older overlay)."""
-    from strata_control import shape_engine
-    eng = fork_q4_lite_dir()
-    exe = eng / shape_engine.exe_name(fork_profile.Q4_LITE_SHAPE)
-    try:
-        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    want = "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda")
-    if not exe.is_file() or not isinstance(meta, dict) or meta.get("shape") != fork_profile.Q4_LITE_SHAPE or meta.get("backend") != want:
-        return None
-    if meta.get("src") != source_hash(ENGINE_SOURCES) or stale_binary(exe):
-        return None
-    return eng
-
-
-def fork_q4_lite_missing_tools(gpu: dict, toolkit=None) -> list:
-    """Strata8GB: what an automatic CUDA compile of q4_lite lacks on this PC ([] = it can compile without installing anything).
-    Every card the compile gets code for counts (local_build_archs: the same list shape_engine_cuda_defs builds), and so does
-    the toolkit those cards need: an RTX 50 card in the PC needs CUDA 13, a Pascal card needs the CUDA 12 build.  Anything
-    missing makes the automatic path fall back to the signed engine; it never installs the tools itself."""
-    archs = [int(x) for x in ((gpu or {}).get("archs") or [(gpu or {}).get("arch") or 0])]
-    archs = local_build_archs(archs, gpus())
-    old = int(toolkit or (gpu or {}).get("toolkit") or (12 if min(archs) < CUDA13_MIN_ARCH else 13)) == 12
-    nvcc, cuda_v = find_nvcc(below=(13, 0)) if old else find_nvcc()
-
-    def has_cxx() -> bool:
-        if WIN:
-            return nvcc is not None and find_vcvars(cuda_v) is not None
-        return shutil.which("g++") is not None
-    return fork_profile.missing_cuda_build_prereqs(which=shutil.which, find_nvcc=lambda: (nvcc, cuda_v), has_cxx=has_cxx, archs=archs, old_toolkit=old)
-
-
-def fork_q4_lite_planned(a, gpu, hip: bool, build) -> bool:
-    """Strata8GB, before step 4 (the context menu): will this run start the locally compiled q4_lite engine?  The same rule as fork_q4_lite_engine."""
-    mode = fork_profile.local_build_mode(a, gpu, build=build, gguf_builds=qwen4_family.GGUF_BUILDS, hip=hip, control=CONTROL)
-    if mode == "auto":
-        return fork_q4_lite_fresh(hip) is not None or not fork_q4_lite_missing_tools(gpu, getattr(a, "cuda", None))
-    return mode == "explicit"
-
-
-def fork_q4_lite_running() -> bool:
-    """Strata8GB: does this run's config start the locally compiled q4_lite engine (the only engine the 8 GB settings are written for)?"""
-    exe = SHAPE_ENGINE.get("local_exe")
-    return SHAPE_ENGINE.get("shape") == fork_profile.Q4_LITE_SHAPE and bool(exe) and Path(str(exe)).parent == fork_q4_lite_dir()
-
-
-def fork_q4_lite_context(ctx: int, asked: int | None) -> int:
-    """Strata8GB: the context to write when the automatic local compile failed and the signed engine is used.  The 256K default
-    (fork_profile.default_context) belongs to the q4_lite engine; a signed-engine run keeps setup's usual 128K unless the person
-    asked for a context (`--context`, `asked`), which always stays."""
-    try:
-        wanted = int(ctx)
-    except (TypeError, ValueError):
-        return ctx
-    if asked is None and wanted == fork_profile.QWEN4_8GB_CONTEXT and not fork_q4_lite_running():
-        return qwen4_family.DEFAULT_CONTEXT
-    return ctx
-
-
-def fork_q4_lite_try_build(gpu, hip: bool, cuda_tk=None, *, yes: bool = False, install_tools: bool = True) -> tuple[Path | None, str]:
-    """Compile q4_lite where setup can go on without it.  Returns (the engine folder, "") or (None, the reason it failed); a failure
-    inside recoverable_build() is recorded instead of stopping setup, so the caller can fall back to the signed engine (an explicit
-    --build never comes here: its failure still stops setup; `install_tools=False` is the automatic path, which never installs them)."""
-    errors: list[str] = []
-    with recoverable_build() as errors:
-        try:
-            built = build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, yes, install_tools=install_tools)
-        except (Exception, SystemExit) as e:
-            if not errors:
-                errors.append(str(e) or "the compile did not finish")
-            built = None
-    if built is None:
-        return None, (errors[-1] if errors else "the compile did not finish")
-    return built, ""
-
-
 FORK_ENGINE_TARGET: dict[str, str] = {}
-
-
-def fork_interactive(a) -> bool:
-    """True when setup can prompt the person interactively (not `--yes` and attached to a terminal)."""
-    return not getattr(a, "yes", False) and bool(sys.stdin.isatty() and sys.stdout.isatty())
-
-
-def fork_fallback_guard(a, *, missing: list[str] | None = None, why: str = "", engine_label: str = "Strata8GB engine") -> str:
-    """Strata8GB: guard against silent fallback to an unoptimized upstream binary.
-    Returns `"build"` (user chose to install build tools and compile now) or `"upstream"` (user explicitly chose to continue
-    with the upstream prebuilt binary); otherwise stops setup via `fail(...)`."""
-    if missing:
-        if fork_interactive(a):
-            header, options, prompt = fork_profile.missing_tools_fallback_prompt(missing, engine_label=engine_label, is_windows=WIN)
-            warn(header)
-            for line in options:
-                say("  " + line)
-            choice = ask(prompt, ["1", "2", "3"], "2", False)
-            if choice == "1":
-                return "build"
-            if choice == "3":
-                return "upstream"
-            msg, hint = fork_profile.missing_tools_noninteractive_error(missing, engine_label=engine_label, is_windows=WIN)
-            fail(msg, hint)
-        msg, hint = fork_profile.missing_tools_noninteractive_error(missing, engine_label=engine_label, is_windows=WIN)
-        fail(msg, hint)
-    if fork_interactive(a):
-        header, options, prompt = fork_profile.compile_failed_fallback_prompt(why, engine_label=engine_label, is_windows=WIN)
-        warn(header)
-        for line in options:
-            say("  " + line)
-        choice = ask(prompt, ["1", "2"], "1", False)
-        if choice == "2":
-            return "upstream"
-        msg, hint = fork_profile.compile_failed_noninteractive_error(why, engine_label=engine_label, is_windows=WIN)
-        fail(msg, hint)
-    msg, hint = fork_profile.compile_failed_noninteractive_error(why, engine_label=engine_label, is_windows=WIN)
-    fail(msg, hint)
-    return "upstream"
-
-
-def fork_engine_fresh(toolkit=None, vision: str = "none") -> Path | None:
-    """Strata8GB: the locally compiled main engine (`engine/` or `engine-cuda12/`) when it is already up to date with this source."""
-    eng = engine_dir(toolkit or 13)
-    exe = eng / EXE
-    try:
-        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not exe.is_file() or not isinstance(meta, dict) or meta.get("source") != "local":
-        return None
-    if meta.get("src") != source_hash(ENGINE_SOURCES) or stale_binary(exe):
-        return None
-    if vision != "none" and (not (eng / VEXE).is_file() or meta.get("vision_src") != source_hash(VISION_SOURCES)):
-        return None
-    return eng
-
-
-def fork_engine_try_build(gpu, vision, yes, llama, toolkit=None, *, install_tools: bool = False) -> tuple[Path | None, str]:
-    """Compile the main `engine/` locally while capturing errors for the fallback guard."""
-    errors: list[str] = []
-    with recoverable_build() as errors:
-        try:
-            built = build_engine(gpu, vision, yes, llama, toolkit=toolkit, install_tools=install_tools)
-        except (Exception, SystemExit) as e:
-            if not errors:
-                errors.append(str(e) or "the compile did not finish")
-            built = None
-    if built is None:
-        return None, (errors[-1] if errors else "the compile did not finish")
-    return built, ""
-
-
-def fork_q4_lite_engine(a, gpu, hip: bool, cuda_tk=None) -> Path | None:
-    """Strata8GB, step 4 of a Qwen4 model: the q4_lite engine folder compiled here (fork_profile.local_build_mode: --build for a GGUF build, or
-    by itself for the 8 GB profile's build on an 8 GB NVIDIA card when the tools are already there), or None: the signed component, as upstream.
-    A .strata build always gets the signed component: its program, strata-q4-lite, is not built from this source.  The app's Control and
-    `strata launch` run in CONTROL mode and never take this path: they start the signed component, so they get no 8 GB overlay either."""
-    mode = fork_profile.local_build_mode(a, gpu, build=SHAPE_ENGINE.get("build"), program=SHAPE_ENGINE.get("program"),
-                                         gguf_builds=qwen4_family.GGUF_BUILDS, hip=hip, control=CONTROL)
-    if mode is None:
-        if CONTROL:
-            return None
-        if SHAPE_ENGINE.get("program") == qwen4_family.STRATA_PROGRAM:
-            if getattr(a, "build", False):
-                say(f"  --build: {qwen4_family.STRATA_PROGRAM}, the engine of the .strata builds, is not built from this source: the signed engine package is used")
-        elif fork_profile.use_upstream_prebuilt_requested(a):
-            say("  the signed ready-made engine package is used (--use-upstream-prebuilt): the Strata8GB engine changes and its 8 GB settings are not")
-        return None
-    if mode == "auto" and not getattr(a, "build", False):
-        eng = fork_q4_lite_fresh(hip)
-        if eng is not None:
-            ok(f"Strata8GB q4_lite engine: {eng} (built from this source; --build compiles it again)")
-            return eng
-        missing = fork_q4_lite_missing_tools(gpu, cuda_tk)
-        if missing:
-            action = fork_fallback_guard(a, missing=missing, engine_label="Strata8GB q4_lite engine")
-            if action == "build":
-                return build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, getattr(a, "yes", False))
-            return None
-        say("  compiling the Strata8GB q4_lite engine for this 8 GB NVIDIA card (--use-upstream-prebuilt uses the ready-made engine instead)")
-        eng, why = fork_q4_lite_try_build(gpu, hip, cuda_tk, yes=getattr(a, "yes", False), install_tools=False)
-        if eng is None:
-            fork_fallback_guard(a, why=why, engine_label="Strata8GB q4_lite engine")
-        return eng
-    return build_shape_engine(fork_profile.Q4_LITE_SHAPE, gpu, hip, cuda_tk, getattr(a, "yes", False))
-
-
-def fork_q4_lite_update(have: list, a) -> list:
-    """Strata8GB, `--update`: upstream's update_installed_engine looks at engine/ only, so the q4_lite engine compiled here (engine-q4_lite) that a run
-    config starts is compiled again when this source changed, or with --build.  A local engine/ (or engine-cuda12/) build, such as Qwen3.6
-    `UD-Q4_K_XL`'s, is compiled again by update_installed_engine itself (called just before): here it is only checked, never compiled a second
-    time.  No question is asked and no build tool is installed.  Returns what could not be updated, one line each ([] when up to date or no model
-    starts a local fork engine)."""
-    from strata_control import shape_engine
-    problems: list[str] = []
-    eng = fork_q4_lite_dir()
-    exe = eng / shape_engine.exe_name(fork_profile.Q4_LITE_SHAPE)
-    users = []
-    main_engines: dict[int, Path] = {}
-    for p in have:
-        try:
-            cfg = json.loads(Path(p).read_text(encoding="utf-8-sig"))
-            ref = str(cfg.get("exe") or "")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if not ref or engine_component.is_reference(ref):
-            continue
-        parent = Path(ref).parent
-        if parent == eng:
-            users.append(p)
-        elif parent in (engine_dir(13), engine_dir(12)):
-            tk = 12 if parent == engine_dir(12) else 13
-            main_engines[tk] = parent
-    if users:
-        try:
-            meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
-        hip = meta.get("backend") == "hip"
-        if fork_profile.use_upstream_prebuilt_requested(a):
-            problems.append(f"the Strata8GB q4_lite engine in {eng} was not updated (--use-upstream-prebuilt). To move the model to the ready-made engine, set it up again "
-                            f"with --use-upstream-prebuilt")
-        elif not getattr(a, "build", False) and fork_q4_lite_fresh(hip) is not None:
-            ok(f"Strata8GB q4_lite engine: up to date ({meta.get('version')}, {eng})")
-        else:
-            locked = False
-            if exe.is_file():
-                try:                                           # a running engine cannot be replaced (Windows keeps it locked; Linux refuses to write a running program)
-                    with open(exe, "r+b"):
-                        pass
-                except OSError:
-                    problems.append(f"the Strata8GB q4_lite engine in {eng} is in use: close the model and run this again to compile it")
-                    locked = True
-            if not locked:
-                gpu: dict = {}
-                can_build = True
-                if meta.get("backend", "cuda") == "cuda":
-                    gpu = update_engine_gpu(13) or {}
-                    if not gpu:
-                        problems.append(f"the Strata8GB q4_lite engine in {eng} was not compiled again: no NVIDIA GPU found")
-                        can_build = False
-                    else:
-                        missing = fork_q4_lite_missing_tools(gpu)
-                        if missing:
-                            problems.append(f"the Strata8GB q4_lite engine in {eng} was not compiled again: this PC lacks " + ", ".join(missing) +
-                                            f" (install them, or run {'START-HERE.bat' if WIN else './setup.sh'} --setup --build to have setup install them)")
-                            can_build = False
-                if can_build:
-                    say(f"  compiling the Strata8GB q4_lite engine again ({'--build' if getattr(a, 'build', False) else 'its source changed'}) ...")
-                    built, why = fork_q4_lite_try_build(gpu, hip, install_tools=False)      # `--update` never installs build tools (the precheck above says what is missing)
-                    if built is None:
-                        problems.append(f"the Strata8GB q4_lite engine in {eng} could not be compiled again ({why}): the installed one still starts")
-    for tk, meng in sorted(main_engines.items()):      # engine/ and engine-cuda12/ were already compiled again by update_installed_engine (source
-        try:                                            # changed, or --build): only say when a local fork build is still behind this source
-            mmeta = json.loads((meng / "BUILD.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            mmeta = {}
-        if not isinstance(mmeta, dict) or mmeta.get("source") != "local" or mmeta.get("backend") == "hip":
-            continue
-        if fork_engine_fresh(tk, mmeta.get("vision") or "none") is not None:
-            ok(f"Strata8GB engine: up to date ({mmeta.get('version')}, {meng})")
-        else:
-            problems.append(f"the Strata8GB engine in {meng} is older than this source and was not compiled again (see the note above): "
-                            f"the installed one still starts. Run {'START-HERE.bat' if WIN else './setup.sh'} --update --build to compile it")
-    return problems
+_FORK_NS = fork_setup_overlay.proxy(globals())
+def fork_q4_lite_dir() -> Path: return fork_setup_overlay.fork_q4_lite_dir(_FORK_NS)
+def fork_q4_lite_fresh(hip: bool) -> Path | None: return fork_setup_overlay.fork_q4_lite_fresh(_FORK_NS, hip)
+def fork_q4_lite_missing_tools(gpu: dict, toolkit=None) -> list: return fork_setup_overlay.fork_q4_lite_missing_tools(_FORK_NS, gpu, toolkit)
+def fork_q4_lite_planned(a, gpu, hip: bool, build) -> bool: return fork_setup_overlay.fork_q4_lite_planned(_FORK_NS, a, gpu, hip, build)
+def fork_q4_lite_running() -> bool: return fork_setup_overlay.fork_q4_lite_running(_FORK_NS)
+def fork_q4_lite_context(ctx: int, asked: int | None) -> int: return fork_setup_overlay.fork_q4_lite_context(_FORK_NS, ctx, asked)
+def fork_q4_lite_try_build(gpu, hip: bool, cuda_tk=None, *, yes: bool = False, install_tools: bool = True) -> tuple[Path | None, str]: return fork_setup_overlay.fork_q4_lite_try_build(_FORK_NS, gpu, hip, cuda_tk, yes=yes, install_tools=install_tools)
+def fork_interactive(a) -> bool: return fork_setup_overlay.fork_interactive(_FORK_NS, a)
+def fork_fallback_guard(a, *, missing: list[str] | None = None, why: str = "", engine_label: str = "Strata8GB engine") -> str: return fork_setup_overlay.fork_fallback_guard(_FORK_NS, a, missing=missing, why=why, engine_label=engine_label)
+def fork_engine_fresh(toolkit=None, vision: str = "none") -> Path | None: return fork_setup_overlay.fork_engine_fresh(_FORK_NS, toolkit, vision)
+def fork_engine_try_build(gpu, vision, yes, llama, toolkit=None, *, install_tools: bool = False) -> tuple[Path | None, str]: return fork_setup_overlay.fork_engine_try_build(_FORK_NS, gpu, vision, yes, llama, toolkit, install_tools=install_tools)
+def fork_q4_lite_engine(a, gpu, hip: bool, cuda_tk=None) -> Path | None: return fork_setup_overlay.fork_q4_lite_engine(_FORK_NS, a, gpu, hip, cuda_tk)
+def fork_q4_lite_update(have: list, a) -> list: return fork_setup_overlay.fork_q4_lite_update(_FORK_NS, have, a)
 
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
@@ -10660,33 +10404,7 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
         gpu = hip_card(eng, gpu, amd)
         a.gpu = gpu["index"] if gpu["count"] > 1 else a.gpu
     else:
-        fork_fam = FORK_ENGINE_TARGET.get("family") or getattr(a, "family", None)
-        fork_mod = FORK_ENGINE_TARGET.get("model") or getattr(a, "model", None)
-        fork_mode = fork_profile.engine_local_build_mode(a, gpu, family=fork_fam, build=fork_mod, hip=hip, control=CONTROL)
-        eng = None
-        if fork_mode == "auto" and not prebuilt_explicit(a.prebuilt):     # Strata8GB: auto-compile engine/ for Qwen3.6 UD-Q4_K_XL on 8 GB NVIDIA GPUs
-            eng = fork_engine_fresh(cuda_tk, vision)
-            if eng is not None:
-                ok(f"Strata8GB engine: {eng} (built from this source; --build compiles it again)")
-            else:
-                missing = fork_q4_lite_missing_tools(gpu, cuda_tk)
-                if missing:
-                    action = fork_fallback_guard(a, missing=missing, engine_label="Strata8GB engine")
-                    if action == "build":
-                        eng = build_engine(gpu, vision, a.yes, llama, toolkit=cuda_tk)
-                    else:
-                        eng = get_prebuilt(a.prebuilt, gpu, vision, **({"toolkit": 12} if cuda_tk == 12 else {}))
-                else:
-                    say("  compiling the Strata8GB engine for this 8 GB NVIDIA card (--use-upstream-prebuilt uses the ready-made engine instead)")
-                    eng, why = fork_engine_try_build(gpu, vision, a.yes, llama, cuda_tk, install_tools=False)
-                    if eng is None:
-                        fork_fallback_guard(a, why=why, engine_label="Strata8GB engine")
-                        eng = get_prebuilt(a.prebuilt, gpu, vision, **({"toolkit": 12} if cuda_tk == 12 else {}))
-        else:
-            if not hip and fork_profile.use_upstream_prebuilt_requested(a) and fork_fam in fork_profile.FORK_ENGINE_AUTO_BUILDS:
-                say("  the signed ready-made engine package is used (--use-upstream-prebuilt): the Strata8GB engine changes are not")
-            eng = None if a.build or hip else get_prebuilt(a.prebuilt, gpu, vision, **({"toolkit": 12} if cuda_tk == 12
-                                                                                        else {}))
+        eng = fork_setup_overlay.fork_engine_step_select(_FORK_NS, a, gpu, hip, cuda_tk, vision, llama)
     if eng is not None and not hip and json.loads((eng / "BUILD.json").read_text(encoding="utf-8")).get("source") != "local":
         pip_cuda_libs(cuda_tk)
         if vision != "none" and not (eng / VEXE).exists():

@@ -1104,5 +1104,45 @@ class DynamicPoolCores(unittest.TestCase):
             self.assertEqual(fork_profile.compute_pool_cores(sysfs_root=missing, cpuinfo_path=missing, cpu_count_logical=4, cpu_count_physical=4), "")
 
 
+class ForkSetupOverlayIsolation(unittest.TestCase):
+    """`terminal/strata_control/fork_setup_overlay.py` stays stdlib-only and handles setup.py fork orchestration."""
+
+    def test_fork_setup_overlay_imports_only_stdlib_at_load_time(self):
+        import ast
+        path = ROOT / "strata_control" / "fork_setup_overlay.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        stdlib = sys.stdlib_module_names | {"__future__"}
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".")[0], stdlib, alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertIn(node.module.split(".")[0], stdlib, node.module)
+
+    def test_setup_py_delegates_extracted_fork_helpers_to_fork_setup_overlay(self):
+        import inspect
+        from strata_control import fork_setup_overlay
+        extracted = (
+            "fork_q4_lite_dir",
+            "fork_q4_lite_fresh",
+            "fork_q4_lite_missing_tools",
+            "fork_q4_lite_planned",
+            "fork_q4_lite_running",
+            "fork_q4_lite_context",
+            "fork_q4_lite_try_build",
+            "fork_interactive",
+            "fork_fallback_guard",
+            "fork_engine_fresh",
+            "fork_engine_try_build",
+            "fork_q4_lite_engine",
+            "fork_q4_lite_update",
+        )
+        for name in extracted:
+            self.assertTrue(hasattr(fork_setup_overlay, name), name)
+            src = inspect.getsource(getattr(setup, name))
+            self.assertIn(f"fork_setup_overlay.{name}(", src, name)
+        self.assertIn("fork_setup_overlay.fork_engine_step_select(", inspect.getsource(setup.engine_step))
+
+
 if __name__ == "__main__":
     unittest.main()
