@@ -106,6 +106,20 @@ uint64_t umwait_escalate() {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+
+#if !defined(_WIN32)
+// Where sysfs topology / NUMA / hybrid PMU files are read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads
+// <dir>/devices/... instead, so tests can exercise two-node NUMA and hybrid CPU topologies on any Linux host;
+// nobody sets it for real.
+std::string sysfs_root() {
+#if defined(__linux__)
+    const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
+    return e != nullptr && *e != '\0' ? std::string(e) : std::string("/sys");
+#else
+    return std::string("/sys");
+#endif
+}
+#endif
 }  // namespace
 
 namespace {
@@ -149,11 +163,11 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const std::string root = sysfs_root();
+    auto read = [&root](int cpu, const char* what) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
@@ -259,11 +273,11 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     std::vector<int> allowed;
     topo.logical = detail::get_thread_affinity(mask, &allowed) == 0 ? (int) allowed.size()
                                                                      : (int) std::thread::hardware_concurrency();
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const std::string root = sysfs_root();
+    auto read = [&root](int cpu, const char* what) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
@@ -499,21 +513,20 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
     // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
     // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
-    auto topo_read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const std::string root = sysfs_root();
+    auto topo_read = [&root](int cpu, const char* what) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
         return v;
     };
-    auto cap_read = [](int cpu) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+    auto cap_read = [&root](int cpu) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity";
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
@@ -589,9 +602,9 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // #3262: Meteor Lake and Arrow Lake-H list their LP-E cores (SoC tile, no L3, ~2.5 GHz) in a third set,
     // /sys/devices/cpu_lowpower/cpus, that is in neither of the other two; they are E-cores too (and sort last).
     std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
-    const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
-                     cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
-    cpulist_read("/sys/devices/cpu_lowpower/cpus", pmu_lowpower);
+    const bool pmu = cpulist_read((root + "/devices/cpu_core/cpus").c_str(), pmu_core) &&
+                     cpulist_read((root + "/devices/cpu_atom/cpus").c_str(), pmu_atom);
+    cpulist_read((root + "/devices/cpu_lowpower/cpus").c_str(), pmu_lowpower);
     auto is_e = [&](const CoreLinux& cl) {
         return hybrid_cpu_is_efficiency(cl.cpu, cl.cap, max_cap, pmu, pmu_core, pmu_atom, pmu_lowpower);
     };
@@ -692,13 +705,6 @@ bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
 }
 
 #if defined(__linux__)
-// Where the NUMA topology is read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads <dir>/devices/system/{node,cpu} instead,
-// so a test can give the pool a made-up two-node machine (pool_tasks_test); nobody sets it for real.
-std::string sysfs_root() {
-    const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
-    return e != nullptr && *e != '\0' ? std::string(e) : std::string("/sys");
-}
-
 // The NUMA node of a logical CPU (sysfs), or -1.
 int cpu_numa_node(int cpu) {
     if (cpu < 0) return -1;
@@ -1387,12 +1393,22 @@ void ExpertPool::native_gu_rows_for(int e, int r0, int r1) {
     if (q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
-        float* gp[MAXT];
-        float* up[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
         const int nbk = (int) (nfmt->n_embd / 64);
-        q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-        q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+        if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+            for (int t = 0; t < mjobs_[e].nt; ++t) {
+                const ActQ* at = mjobs_[e].act[t];
+                float* gt = gbuf[t];
+                float* ut = ubuf[t];
+                q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, &at, 1, &gt, r0, r1);
+                q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, &at, 1, &ut, r0, r1);
+            }
+        } else {
+            float* gp[MAXT];
+            float* up[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
+            q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
+            q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
+        }
         for (int t = 0; t < mjobs_[e].nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
@@ -1411,10 +1427,19 @@ void ExpertPool::native_down_rows_for(int e, int r0, int r1) {
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
     if (q2_native_kernels(nfmt->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
-        const ActQ* a2[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
-                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        const int nbk = (int) (nfmt->n_ff / 64);
+        if (narithmetic_ == NativeArithmetic::WindowInvariant) {
+            for (int t = 0; t < mjobs_[e].nt; ++t) {
+                const ActQ* at = &sb.a2[t];
+                float* ot = mjobs_[e].out[t];
+                q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, nbk, &at, 1, &ot, r0, r1);
+            }
+        } else {
+            const ActQ* a2[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+            q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, nbk, a2,
+                        mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        }
     } else {
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
@@ -1748,6 +1773,24 @@ void ExpertPool::drain_prefetch() {
     wait_parked("before draining prefetch");
 }
 
+void bf16_rows_dot_multi_scalar(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
+    for (int t = 0; t < nt; ++t) {
+        const float* xt = x + (size_t) t * (size_t) cols;
+        float* ot = out + (size_t) t * (size_t) rows;
+        for (int r = 0; r < rows; ++r) {
+            const uint16_t* wr = w + (size_t) r * (size_t) cols;
+            float s = 0.0f;
+            for (int k = 0; k < cols; ++k) {
+                const uint32_t u = (uint32_t) wr[k] << 16;
+                float wv;
+                std::memcpy(&wv, &u, sizeof(wv));
+                s += wv * xt[k];
+            }
+            ot[r] = s;
+        }
+    }
+}
+
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
@@ -1768,38 +1811,10 @@ void ExpertPool::prefetch_task(int j) {
             if (cpu_avx2_ok()) {
                 bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp.data());
             } else {
-                for (int t = 0; t < nt; ++t) {
-                    const float* xt = rx + (size_t) t * (size_t) q.n_embd;
-                    float* ot = tmp.data() + (size_t) t * (size_t) ne;
-                    for (int r = 0; r < ne; ++r) {
-                        const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
-                        float s = 0.0f;
-                        for (int k = 0; k < q.n_embd; ++k) {
-                            const uint32_t u = (uint32_t) wr[k] << 16;
-                            float wv;
-                            std::memcpy(&wv, &u, sizeof(wv));
-                            s += wv * xt[k];
-                        }
-                        ot[r] = s;
-                    }
-                }
+                bf16_rows_dot_multi_scalar(rw, ne, q.n_embd, rx, nt, tmp.data());
             }
 #else
-            for (int t = 0; t < nt; ++t) {
-                const float* xt = rx + (size_t) t * (size_t) q.n_embd;
-                float* ot = tmp.data() + (size_t) t * (size_t) ne;
-                for (int r = 0; r < ne; ++r) {
-                    const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
-                    float s = 0.0f;
-                    for (int k = 0; k < q.n_embd; ++k) {
-                        const uint32_t u = (uint32_t) wr[k] << 16;
-                        float wv;
-                        std::memcpy(&wv, &u, sizeof(wv));
-                        s += wv * xt[k];
-                    }
-                    ot[r] = s;
-                }
-            }
+            bf16_rows_dot_multi_scalar(rw, ne, q.n_embd, rx, nt, tmp.data());
 #endif
             for (int t = 0; t < nt; ++t)
                 std::memcpy(pf_logits_.data() + (size_t) (t0 + t) * (size_t) q.n_expert + (size_t) e0,

@@ -18,6 +18,7 @@
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
+#include "strata/kernels/cpu/l3_prefetch_handshake.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -1560,9 +1561,7 @@ struct CpuExperts::Impl {
     std::atomic<uint64_t> posted{0};
     // ---- next-layer L3 prefetch (STRATA_L3_PF, preempted immediately when gen != seen)
     bool l3_pf_enabled = true;
-    std::atomic<uint64_t> pf_gen{0};
-    std::atomic<bool> pf_abort{false};
-    std::atomic<int> pf_active{0};
+    strata::kernels::cpu::L3PrefetchHandshake<uint64_t> pf_sync;
     std::atomic<int> pf_cursor{0};
     int pf_layer = -1;
     int pf_n = 0;
@@ -2101,7 +2100,7 @@ void CpuExperts::Impl::do_l3_prefetch(int, uint64_t seen) {
     for (;;) {
         if (gen.load(std::memory_order_acquire) != seen ||
             stop.load(std::memory_order_relaxed) ||
-            pf_abort.load(std::memory_order_acquire)) return;
+            pf_sync.abort_requested()) return;
         const int u = pf_cursor.fetch_add(1, std::memory_order_relaxed);
         int rem = u;
         const uint8_t* ptr = nullptr;
@@ -2134,19 +2133,8 @@ void CpuExperts::Impl::worker(int tid) {
         const double t_spin = now_s();
         uint32_t it = 0;
         while (gen.load(std::memory_order_acquire) == seen && !stop.load(std::memory_order_relaxed)) {
-            if (l3_pf_enabled) {
-                const uint64_t pg = pf_gen.load(std::memory_order_acquire);
-                if (pg != pf_seen && !pf_abort.load(std::memory_order_acquire)) {
-                    pf_active.fetch_add(1, std::memory_order_seq_cst);
-                    if (pf_abort.load(std::memory_order_seq_cst)) {
-                        pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                    } else {
-                        pf_seen = pf_gen.load(std::memory_order_acquire);
-                        do_l3_prefetch(tid, seen);
-                        pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                        continue;
-                    }
-                }
+            if (l3_pf_enabled && pf_sync.try_run(pf_seen, [&] { do_l3_prefetch(tid, seen); })) {
+                continue;
             }
             HY4_RELAX();
             if ((++it & 255) == 0 && (now_s() - t_spin) * 1e6 > spin_us) break;
@@ -3161,18 +3149,16 @@ void CpuExperts::prefetch_experts(int layer, const int32_t* experts, int n_exper
         if (!dup) local_experts[n++] = e;
     }
     if (n == 0) return;
-    I.pf_abort.store(true, std::memory_order_seq_cst);
     uint32_t spins = 0;
-    while (I.pf_active.load(std::memory_order_seq_cst) != 0) {
+    I.pf_sync.begin_publish([&] {
         if ((++spins & 255u) == 0) std::this_thread::yield();
         else HY4_RELAX();
-    }
+    });
     I.pf_layer = layer;
     I.pf_n = n;
     std::memcpy(I.pf_experts, local_experts, (size_t)n * sizeof(int32_t));
     I.pf_cursor.store(0, std::memory_order_relaxed);
-    I.pf_gen.fetch_add(1, std::memory_order_release);
-    I.pf_abort.store(false, std::memory_order_release);
+    I.pf_sync.end_publish();
 }
 
 void CpuExperts::set_hi_activations(bool on) {

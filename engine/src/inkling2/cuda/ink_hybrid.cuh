@@ -26,6 +26,7 @@
 #include "strata/core/ink_expert_policy.hpp"
 #include "strata/core/ink_pin_rule.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
+#include "strata/kernels/cpu/l3_prefetch_handshake.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/dot.hpp"
@@ -1668,9 +1669,7 @@ struct InkHybridEngine {
     bool rtx5060ti_opt = false;        // opt-in STRATA_INK_RTX5060TI=1: 24-core pool + single-sync balanced verify + row-sharded P/E balancing
     float rtx5060ti_pcie_share = 0.28f;
     bool l3_pf_enabled = true;    // STRATA_L3_PF: idle-worker next-layer L3 prefetch
-    std::atomic<uint32_t> pf_gen{0};
-    std::atomic<bool> pf_abort{false};
-    std::atomic<int> pf_active{0};
+    strata::kernels::cpu::L3PrefetchHandshake<uint32_t> pf_sync;
     int pf_layer = -1, pf_n = 0;
     int32_t pf_eids[32] = {};
     int32_t prev_cpu_eids[24][32] = {};
@@ -1807,13 +1806,11 @@ struct InkHybridEngine {
     void kick_l3_prefetch(int layer, const int32_t* eids, int n) noexcept {
         if (!l3_pf_enabled || !active || !eids || n <= 0 || layer < 0 || layer >= n_layers) return;
         const int take = std::min(n, 32);
-        pf_abort.store(true, std::memory_order_seq_cst);
-        while (pf_active.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+        pf_sync.begin_publish([] { std::this_thread::yield(); });
         pf_layer = layer;
         pf_n = take;
         for (int i = 0; i < take; ++i) pf_eids[i] = eids[i];
-        pf_gen.fetch_add(1, std::memory_order_release);
-        pf_abort.store(false, std::memory_order_release);
+        pf_sync.end_publish();
     }
 
     // Dynamic Decayed-Frequency Promotion Ring in VRAM (optional when host experts exist!)
@@ -2207,38 +2204,29 @@ struct InkHybridEngine {
                 while (!stop_flag.load(std::memory_order_relaxed)) {
                     uint32_t g = work_gen.load(std::memory_order_acquire);
                     if (g == seen) {
-                        if (l3_pf_enabled) {
-                            const uint32_t pg = pf_gen.load(std::memory_order_acquire);
-                            if (pg != pf_seen && !pf_abort.load(std::memory_order_acquire)) {
-                                pf_active.fetch_add(1, std::memory_order_seq_cst);
-                                if (pf_abort.load(std::memory_order_seq_cst)) {
-                                    pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                                } else {
-                                    pf_seen = pf_gen.load(std::memory_order_acquire);
-                                    const int pl = pf_layer, pn = pf_n;
-                                    for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
-                                        if (work_gen.load(std::memory_order_acquire) != seen ||
-                                            stop_flag.load(std::memory_order_relaxed) ||
-                                            pf_abort.load(std::memory_order_acquire)) break;
-                                        const int key = pl * n_experts + pf_eids[i];
-                                        if (key >= 0 && key < (int)host_meta.size() && host_meta[key].body) {
-                                            const char* ptr = reinterpret_cast<const char*>(host_meta[key].body);
-                                            const size_t len = host_meta[key].body_bytes;
-                                            for (size_t o = 0; o < len; o += 64) {
-                                                if ((o & 16383u) == 0 &&
-                                                    (work_gen.load(std::memory_order_acquire) != seen ||
-                                                     stop_flag.load(std::memory_order_relaxed) ||
-                                                     pf_abort.load(std::memory_order_acquire))) break;
+                        if (l3_pf_enabled && pf_sync.try_run(pf_seen, [&]() {
+                            const int pl = pf_layer, pn = pf_n;
+                            for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
+                                if (work_gen.load(std::memory_order_acquire) != seen ||
+                                    stop_flag.load(std::memory_order_relaxed) ||
+                                    pf_sync.abort_requested()) break;
+                                const int key = pl * n_experts + pf_eids[i];
+                                if (key >= 0 && key < (int)host_meta.size() && host_meta[key].body) {
+                                    const char* ptr = reinterpret_cast<const char*>(host_meta[key].body);
+                                    const size_t len = host_meta[key].body_bytes;
+                                    for (size_t o = 0; o < len; o += 64) {
+                                        if ((o & 16383u) == 0 &&
+                                            (work_gen.load(std::memory_order_acquire) != seen ||
+                                             stop_flag.load(std::memory_order_relaxed) ||
+                                             pf_sync.abort_requested())) break;
 #if defined(__GNUC__) || defined(__clang__)
-                                                __builtin_prefetch(ptr + o, 0, 2);
+                                        __builtin_prefetch(ptr + o, 0, 2);
 #endif
-                                            }
-                                        }
                                     }
-                                    pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                                    continue;
                                 }
                             }
+                        })) {
+                            continue;
                         }
                         auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_t).count();
                         if (dt > 80) {

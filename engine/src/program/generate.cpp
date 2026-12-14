@@ -11347,9 +11347,10 @@ int main(int argc, char** argv) {
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
         const bool pool_native = !o.no_pool && strata::kernels::cpu::expert_layout().native;
-        const bool pool_eligible = pool_native && pool.numa_slices() == 0 && pool.workers() > 1;
+        const strata::core::L3PfStaticPlan l3_plan =
+            strata::core::l3_pf_static_plan(st_env, want_pf, pool_native, pool.l3_prefetch_ready());
         bool pf_active = false;
-        if (want_pf && pool_eligible) {
+        if (l3_plan.prefetch) {
             auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
             auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
@@ -11372,10 +11373,12 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
             }
-        } else if (want_pf && pool_native) {
+        } else if (l3_plan.say_off) {
             std::fprintf(stderr, "strata generate: L3 prefetch off (the NUMA split, or one thread)\n");
         }
-        if (strata::core::l3_pf_static_slices(st_env, pf_active) && pool_native) {
+        const bool want_static_now =
+            l3_plan.prefetch ? strata::core::l3_pf_static_slices(st_env, pf_active) : l3_plan.want_static;
+        if (want_static_now && pool_native) {
             pool.set_static_slices(true);
             std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
                          pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");

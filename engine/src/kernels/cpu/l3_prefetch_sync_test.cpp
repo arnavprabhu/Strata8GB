@@ -8,6 +8,8 @@
 //      verify paths (ng <= 1, which do NOT bump work_gen so awake workers remain in the L3 prefetch loop).
 //   3. Zero torn reads (every worker verifies pf_layer, pf_n, and pf_experts/pf_eids belong to a consistent layer)
 //      and zero deadlocks when all workers are parked in condition-variable sleep.
+#include "strata/kernels/cpu/l3_prefetch_handshake.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -46,9 +48,7 @@ struct Hy4PrefetchHarness {
     int spin_us = 200;
 
     bool l3_pf_enabled = true;
-    std::atomic<uint64_t> pf_gen{0};
-    std::atomic<bool> pf_abort{false};
-    std::atomic<int> pf_active{0};
+    strata::kernels::cpu::L3PrefetchHandshake<uint64_t> pf_sync;
     std::atomic<int> pf_cursor{0};
     int pf_layer = -1;
     int pf_n = 0;
@@ -83,7 +83,7 @@ struct Hy4PrefetchHarness {
         for (;;) {
             if (gen.load(std::memory_order_acquire) != seen ||
                 stop.load(std::memory_order_relaxed) ||
-                pf_abort.load(std::memory_order_acquire)) return;
+                pf_sync.abort_requested()) return;
             const int u = pf_cursor.fetch_add(1, std::memory_order_relaxed);
             int rem = u;
             const uint8_t* ptr = nullptr;
@@ -119,19 +119,8 @@ struct Hy4PrefetchHarness {
             const auto t_spin = std::chrono::steady_clock::now();
             uint32_t it = 0;
             while (gen.load(std::memory_order_acquire) == seen && !stop.load(std::memory_order_relaxed)) {
-                if (l3_pf_enabled) {
-                    const uint64_t pg = pf_gen.load(std::memory_order_acquire);
-                    if (pg != pf_seen && !pf_abort.load(std::memory_order_acquire)) {
-                        pf_active.fetch_add(1, std::memory_order_seq_cst);
-                        if (pf_abort.load(std::memory_order_seq_cst)) {
-                            pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                        } else {
-                            pf_seen = pf_gen.load(std::memory_order_acquire);
-                            do_l3_prefetch(seen);
-                            pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                            continue;
-                        }
-                    }
+                if (l3_pf_enabled && pf_sync.try_run(pf_seen, [&] { do_l3_prefetch(seen); })) {
+                    continue;
                 }
                 std::this_thread::yield();
                 if ((++it & 31u) == 0) {
@@ -164,14 +153,12 @@ struct Hy4PrefetchHarness {
             if (!dup) local_experts[n++] = e;
         }
         if (n == 0) return;
-        pf_abort.store(true, std::memory_order_seq_cst);
-        while (pf_active.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+        pf_sync.begin_publish([] { std::this_thread::yield(); });
         pf_layer = layer;
         pf_n = n;
         std::memcpy(pf_experts, local_experts, (size_t) n * sizeof(int32_t));
         pf_cursor.store(0, std::memory_order_relaxed);
-        pf_gen.fetch_add(1, std::memory_order_release);
-        pf_abort.store(false, std::memory_order_release);
+        pf_sync.end_publish();
     }
 
     void wake_job() {
@@ -202,9 +189,7 @@ struct InkPrefetchHarness {
     std::mutex wake_mu;
     std::condition_variable wake_cv;
 
-    std::atomic<uint32_t> pf_gen{0};
-    std::atomic<bool> pf_abort{false};
-    std::atomic<int> pf_active{0};
+    strata::kernels::cpu::L3PrefetchHandshake<uint32_t> pf_sync;
     int pf_layer = -1, pf_n = 0;
     int32_t pf_eids[32] = {};
 
@@ -221,45 +206,36 @@ struct InkPrefetchHarness {
                 while (!stop_flag.load(std::memory_order_relaxed)) {
                     uint32_t g = work_gen.load(std::memory_order_acquire);
                     if (g == seen) {
-                        if (l3_pf_enabled) {
-                            const uint32_t pg = pf_gen.load(std::memory_order_acquire);
-                            if (pg != pf_seen && !pf_abort.load(std::memory_order_acquire)) {
-                                pf_active.fetch_add(1, std::memory_order_seq_cst);
-                                if (pf_abort.load(std::memory_order_seq_cst)) {
-                                    pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                                } else {
-                                    pf_seen = pf_gen.load(std::memory_order_acquire);
-                                    const int pl = pf_layer, pn = pf_n;
-                                    if (pl < 0 || pl >= kLayers || pn <= 0 || pn > 32) {
+                        if (l3_pf_enabled && pf_sync.try_run(pf_seen, [&]() {
+                            const int pl = pf_layer, pn = pf_n;
+                            if (pl < 0 || pl >= kLayers || pn <= 0 || pn > 32) {
+                                torn_reads.fetch_add(1, std::memory_order_relaxed);
+                            } else {
+                                for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
+                                    if (work_gen.load(std::memory_order_acquire) != seen ||
+                                        stop_flag.load(std::memory_order_relaxed) ||
+                                        pf_sync.abort_requested()) break;
+                                    const int32_t eid = pf_eids[i];
+                                    if (eid != ((pl * 5 + i) % kExperts)) {
                                         torn_reads.fetch_add(1, std::memory_order_relaxed);
-                                    } else {
-                                        for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
-                                            if (work_gen.load(std::memory_order_acquire) != seen ||
-                                                stop_flag.load(std::memory_order_relaxed) ||
-                                                pf_abort.load(std::memory_order_acquire)) break;
-                                            const int32_t eid = pf_eids[i];
-                                            if (eid != ((pl * 5 + i) % kExperts)) {
-                                                torn_reads.fetch_add(1, std::memory_order_relaxed);
-                                                break;
-                                            }
-                                            const char* ptr = reinterpret_cast<const char*>(
-                                                arena.data() + ((size_t) pl * kExperts + (size_t) eid) * kBodyBytes);
-                                            for (size_t o = 0; o < kBodyBytes; o += 64) {
-                                                if ((o & 16383u) == 0 &&
-                                                    (work_gen.load(std::memory_order_acquire) != seen ||
-                                                     stop_flag.load(std::memory_order_relaxed) ||
-                                                     pf_abort.load(std::memory_order_acquire))) break;
-#if defined(__GNUC__) || defined(__clang__)
-                                                __builtin_prefetch(ptr + o, 0, 2);
-#endif
-                                            }
-                                            experts_prefetched.fetch_add(1, std::memory_order_relaxed);
-                                        }
+                                        break;
                                     }
-                                    pf_active.fetch_sub(1, std::memory_order_acq_rel);
-                                    continue;
+                                    const char* ptr = reinterpret_cast<const char*>(
+                                        arena.data() + ((size_t) pl * kExperts + (size_t) eid) * kBodyBytes);
+                                    for (size_t o = 0; o < kBodyBytes; o += 64) {
+                                        if ((o & 16383u) == 0 &&
+                                            (work_gen.load(std::memory_order_acquire) != seen ||
+                                             stop_flag.load(std::memory_order_relaxed) ||
+                                             pf_sync.abort_requested())) break;
+#if defined(__GNUC__) || defined(__clang__)
+                                        __builtin_prefetch(ptr + o, 0, 2);
+#endif
+                                    }
+                                    experts_prefetched.fetch_add(1, std::memory_order_relaxed);
                                 }
                             }
+                        })) {
+                            continue;
                         }
                         auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::steady_clock::now() - last_t)
@@ -298,13 +274,11 @@ struct InkPrefetchHarness {
     void kick_l3_prefetch(int layer, const int32_t* eids, int n) noexcept {
         if (!l3_pf_enabled || !active || !eids || n <= 0 || layer < 0 || layer >= kLayers) return;
         const int take = std::min(n, 32);
-        pf_abort.store(true, std::memory_order_seq_cst);
-        while (pf_active.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+        pf_sync.begin_publish([] { std::this_thread::yield(); });
         pf_layer = layer;
         pf_n = take;
         for (int i = 0; i < take; ++i) pf_eids[i] = eids[i];
-        pf_gen.fetch_add(1, std::memory_order_release);
-        pf_abort.store(false, std::memory_order_release);
+        pf_sync.end_publish();
     }
 
     // Mirrors InkHybridEngine::run_verify_groups: ng <= 1 skips bumping work_gen.
@@ -343,7 +317,7 @@ int main() {
             }
         }
         expect(hy4.torn_reads.load() == 0, "HY4: zero torn reads during concurrent prefetch_experts");
-        expect(hy4.pf_active.load() == 0 || hy4.pf_active.load() >= 0, "HY4: pf_active non-negative");
+        expect(hy4.pf_sync.active_count() >= 0, "HY4: pf_active non-negative");
         std::printf("  HY4 stress: %llu stripes prefetched, %llu torn reads\n",
                     (unsigned long long) hy4.stripes_prefetched.load(),
                     (unsigned long long) hy4.torn_reads.load());

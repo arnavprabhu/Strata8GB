@@ -6,6 +6,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -65,6 +66,25 @@ int main() {
                 (int) cpu::cpu_avx1_ok());
     if (cpu::cpu_avx2_ok()) run("avx2", cpu::bf16_rows_dot_multi);
     if (cpu::cpu_avx1_ok()) run("avx", cpu::bf16_rows_dot_multi_avx1);
+    run("scalar", cpu::bf16_rows_dot_multi_scalar);
+    if (cpu::cpu_avx2_ok()) {
+        std::vector<float> out_avx2((size_t) MAXT * R);
+        std::vector<float> out_scalar((size_t) MAXT * R);
+        for (int nt = 1; nt <= MAXT; ++nt) {
+            std::fill(out_avx2.begin(), out_avx2.end(), 0.f);
+            std::fill(out_scalar.begin(), out_scalar.end(), 0.f);
+            cpu::bf16_rows_dot_multi(w.data(), R, C, x.data(), nt, out_avx2.data());
+            cpu::bf16_rows_dot_multi_scalar(w.data(), R, C, x.data(), nt, out_scalar.data());
+            double num = 0, den = 0;
+            for (int i = 0; i < nt * R; ++i) {
+                num += std::fabs((double) out_scalar[(size_t) i] - (double) out_avx2[(size_t) i]);
+                den += std::fabs((double) out_avx2[(size_t) i]);
+            }
+            const double rel = num / (den + 1e-30);
+            if (nt == 1 || nt == MAXT) std::printf("  scalar vs avx2 nt=%d rel %.2e\n", nt, rel);
+            if (!(rel < 1e-5)) { std::printf("  scalar vs avx2 nt=%d MISMATCH\n", nt); ++failures; }
+        }
+    }
     std::printf("router_dot_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }
