@@ -244,3 +244,29 @@ test('no synchronous fs calls remain in timeskip.mjs or timeskip-fork.mjs', asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('put the original back restores a nested .index.json of the person and leaves no rollback index in the folder', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-ts-index-'));
+  try {
+    const ws = join(dir, 'ws'), tsDir = join(dir, 'ts'), runId = 'abcdef0123456789abcdef0123456789';
+    const runDir = join(tsDir, runId), dirA = join(runDir, 'A'), dirB = join(runDir, 'B');
+    for (const d of [ws, dirA, dirB]) mkdirSync(join(d, 'sub'), { recursive: true });
+    writeFileSync(join(ws, 'sub', '.index.json'), 'the person\'s own file');
+    writeFileSync(join(ws, 'top.txt'), 'original');
+    for (const d of [dirA, dirB]) { writeFileSync(join(d, 'sub', '.index.json'), 'changed by B'); writeFileSync(join(d, 'top.txt'), 'changed'); }
+    writeFileSync(join(runDir, 'run.json'), JSON.stringify({
+      id: runId, kind: 'fork', phase: 'completed', workspace: ws, prompt: 'p',
+      startedAt: Date.now() / 1000 - 30, finishedAt: Date.now() / 1000 - 5,
+      a: { state: 'done', root: dirA }, b: { state: 'done', root: dirB },
+    }));
+    const forkTs = createForkTimeskip({ agent: {}, dir: tsDir });
+    assert.deepEqual(await forkTs.apply({ id: runId, which: 'b' }), { applied: 'b', files: 2 });
+    assert.equal(readFileSync(join(ws, 'sub', '.index.json'), 'utf8'), 'changed by B');
+    assert.deepEqual(await forkTs.apply({ id: runId, restore: true }), { restored: true });
+    assert.equal(readFileSync(join(ws, 'top.txt'), 'utf8'), 'original');
+    assert.equal(readFileSync(join(ws, 'sub', '.index.json'), 'utf8'), 'the person\'s own file');
+    assert.equal(existsSync(join(ws, '.index.json')), false, 'the rollback index is not copied into the folder');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

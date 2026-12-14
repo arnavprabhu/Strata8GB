@@ -68,7 +68,8 @@ async function removeTree(target, { maxRetries = 3 } = {}) {
   }
 }
 
-async function copyTree(from, to, { skip = null } = {}) {
+/** `skip`: names left out at any depth; `skipTop`: names left out only directly under `from` (the rollback's own index). */
+async function copyTree(from, to, { skip = null, skipTop = null } = {}) {
   await mkdir(to, { recursive: true });
   const dirQueue = [{ src: from, dst: to }];
   const fileOps = [];
@@ -94,6 +95,7 @@ async function copyTree(from, to, { skip = null } = {}) {
           const subdirs = [];
           for (const entry of entries) {
             if (skip && skip.has(entry.name)) continue;
+            if (skipTop && src === from && skipTop.has(entry.name)) continue;
             const srcPath = join(src, entry.name);
             const dstPath = join(dst, entry.name);
             if (entry.isDirectory()) {
@@ -569,7 +571,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         if (restore) {
           if (!(await pathExists(back))) throw new Error('There is nothing to put back.');
           const index = await readIndex(back);
-          await copyTree(back, r.workspace, { skip: new Set(['.index.json']) });
+          await copyTree(back, r.workspace, { skipTop: new Set(['.index.json']) });
           await mapWithConcurrency(index.created, IO_CONCURRENCY, async (rel) => {
             try { await rm(join(r.workspace, rel), { force: true }); } catch { /* gone */ }
           });
