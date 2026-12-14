@@ -68,6 +68,16 @@ class TestCMakePresets(unittest.TestCase):
 
     def test_offload_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_BUILD_LING32"], "ON")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["LING32_CUDA"], "OFF")
+        for name, c_flag in (("cpu-tsan", "-fsanitize=thread"),
+                             ("cpu-asan-ubsan", "-fsanitize=address,undefined")):
+            self.assertEqual(self.configure[name]["inherits"], "cpu-check-native", name)
+            cv = self.configure[name]["cacheVariables"]
+            self.assertEqual(cv["STRATA_NATIVE_EXPERTS"], "ON", name)
+            self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
+            self.assertEqual(self.test[name]["filter"]["exclude"]["label"], "^offload-sanitizer$", name)
         expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
@@ -78,6 +88,39 @@ class TestCMakePresets(unittest.TestCase):
             self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
             self.assertEqual(self.build[name]["targets"], expected_targets, name)
             self.assertEqual(self.test[name]["filter"]["include"]["label"], "^offload-sanitizer$", name)
+            self.assertNotIn("inherits", self.test[name], name)
+
+    def test_hy4_flash_cpu_tests_have_host_guard_label(self):
+        with open(os.path.join(ROOT, "engine", "cmake", "hy4_flash_gguf.cmake"), encoding="utf-8") as f:
+            text = f.read()
+        for test_name in (
+            "hy4_flash_act_rule_accuracy_test",
+            "hy4_flash_sampler_test",
+            "hy4_flash_expert_resources_test",
+            "hy4_flash_cpu_split_fit_test",
+            "hy4_flash_dfly_policy_test",
+            "hy4_flash_geometry_test",
+            "hy4_flash_pack_index_test",
+            "hy4_flash_cpu_experts_test",
+            "hy4_flash_own_rows_test",
+            "hy4_flash_engram_hash_test",
+        ):
+            self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "host-guard"\)')
+
+    def test_cuda_and_inkling2_ctest_registrations(self):
+        with open(os.path.join(ROOT, "engine", "cmake", "strata_gpu_engine.cmake"), encoding="utf-8") as f:
+            gpu_text = f.read()
+        self.assertRegex(gpu_text, r'add_test\(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity\)')
+        self.assertRegex(gpu_text, r'add_test\(NAME dflash2_q4lite_test COMMAND dflash2_q4lite_test\)')
+        with open(os.path.join(ROOT, "engine", "CMakeLists.txt"), encoding="utf-8") as f:
+            root_text = f.read()
+        self.assertRegex(root_text, r'add_test\(NAME kv_fp8_test COMMAND kv_fp8_test\)')
+        self.assertRegex(root_text, r'add_test\(NAME loop_adapter_test COMMAND loop_adapter_test\)')
+        self.assertRegex(root_text, r'strata_add_pack_test\(nvfp4_expert_gpu_parity\b')
+        self.assertRegex(root_text, r'add_test\(NAME hit_cpu_order_parity COMMAND hit_cpu_order_parity\)')
+        with open(os.path.join(ROOT, "engine", "src", "inkling2", "CMakeLists.txt"), encoding="utf-8") as f:
+            ink_text = f.read()
+        self.assertRegex(ink_text, r'add_test\(NAME strata_v1_1_inkling2_test\b')
 
     def test_cpu_cmake_labels_offload_sanitizer_tests(self):
         with open(os.path.join(ROOT, "engine", "cmake", "backends", "cpu.cmake"), encoding="utf-8") as f:
@@ -531,10 +574,16 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
                 self.assertEqual(res.status, "passed", step)
                 self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
         self.assertFalse(self.probed(seen))
-        self.assertFalse(any("-L" in c for c in seen if "--output-junit" in c))
+        ctests = [c for c in seen if "--output-junit" in c]
+        self.assertEqual(len(ctests), 2)
+        for ctest in ctests:
+            self.assertNotIn("-L", ctest)
+            self.assertEqual(ctest[-2:], ["-LE", "^offload-sanitizer$"])
         presets = {p["name"]: p for p in json.load(open(PRESETS_PATH, encoding="utf-8"))["configurePresets"]}
         self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
         self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
+        self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
+        self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
 
     def test_parse_device_list(self):
         usable, unusable = self.check.parse_device_list(

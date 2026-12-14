@@ -343,11 +343,12 @@ def probe_gpu_devices(ctx, name, build, env, timeout, cmake, log):
 
 
 def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, extra_env=None, unix_only=False,
-               toolkit=None, host_label=None, build_targets=None, test_label=None, ctest_regex=None):
+               toolkit=None, host_label=None, build_targets=None, test_label=None, exclude_label=None, ctest_regex=None):
     """A CMake preset's configure, build and CTest.  For a GPU preset, toolkit=(program, label) must be on PATH and
     host_label names the CTest label that runs without a device: only those tests run unless --device-tests asks for all
     of them, and then only when the GPU runtime itself reports a usable device (probe_gpu_devices).  build_targets limits
-    `cmake --build` to specific targets; test_label filters CTest with `-L`; ctest_regex filters CTest with `-R`."""
+    `cmake --build` to specific targets; test_label filters CTest with `-L`; exclude_label filters CTest with `-LE`;
+    ctest_regex filters CTest with `-R`."""
     def run(ctx):
         r = Result(name)
         if unix_only and WIN:
@@ -415,6 +416,10 @@ def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, e
         elif test_label:
             ctest_filter = ["-L", test_label]
             mode = "%s tests only" % test_label.strip("^$")
+        if exclude_label:
+            ctest_filter += ["-LE", exclude_label]
+            excl = "excluding %s tests" % exclude_label.strip("^$")
+            mode = "%s, %s" % (mode, excl) if mode else excl
         if ctest_regex:
             ctest_filter += ["-R", ctest_regex]
         rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
@@ -682,10 +687,12 @@ STEP_FUNCS = {
                                     ctest_regex="^(cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test)$"),
     "cmake-hip": step_cmake("cmake-hip", "hip-test", ctest_timeout=300, toolkit=("hipcc", "ROCm HIP"), host_label="^host-guard$"),
     "cmake-tsan": step_cmake("cmake-tsan", "cpu-tsan", ctest_timeout=300,
-                             extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True),
+                             extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True,
+                             exclude_label="^offload-sanitizer$"),
     "cmake-asan-ubsan": step_cmake("cmake-asan-ubsan", "cpu-asan-ubsan", ctest_timeout=300,
                                    extra_env={"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
-                                              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True),
+                                              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True,
+                                   exclude_label="^offload-sanitizer$"),
     "cmake-tsan-offload": step_cmake("cmake-tsan-offload", "cpu-tsan-offload", ctest_timeout=1500,
                                      extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True,
                                      build_targets=("pool_tasks_test", "pool_range_test", "ple_reader_test"),
