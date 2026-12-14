@@ -1,7 +1,11 @@
 """CPU-only regression for opt-in reasoning recovery: python -m unittest serve.test_reasoning_loop_recovery."""
+import random
 import threading
 import unittest
+from unittest import mock
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
+                          LOOP_HISTORY_WORDS, LOOP_TAIL_CHARS,
+                          ReasoningLoopDetector,
                           reasoning_repeat_coverage, focused_recovery_prompt)
 
 
@@ -219,6 +223,225 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+
+class IncrementalReasoningLoopDetectorTests(unittest.TestCase):
+    def _assert_chunks_match_stateless(self, text: str, chunks: list[str], check_every: int = 0) -> ReasoningLoopDetector:
+        det = ReasoningLoopDetector()
+        acc = []
+        for idx, chunk in enumerate(chunks, 1):
+            det.feed(chunk)
+            acc.append(chunk)
+            if check_every and idx % check_every == 0:
+                self.assertEqual(det.coverage(), reasoning_repeat_coverage(''.join(acc)))
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(text))
+        return det
+
+    def test_short_and_token_chunk_parity(self):
+        short_text = ' '.join(f'tok{i}' for i in range(500))
+        self._assert_chunks_match_stateless(short_text, list(short_text), check_every=50)
+
+        # Partial repetition (between 0 and 1) with mixed punctuation and case
+        phrase = 'Check Whether Every Single Step Produces Exact Output Value Now Here Please! '
+        novel = ' '.join(f'word{i}' for i in range(2500))
+        mixed = novel + ' ' + phrase * 3 + ' ' + ' '.join(f'tail{i}' for i in range(400)) + ' ' + phrase * 2
+        rng = random.Random(42)
+        chunks = []
+        pos = 0
+        while pos < len(mixed):
+            step = rng.randint(1, 13)
+            chunks.append(mixed[pos:pos + step])
+            pos += step
+        det = self._assert_chunks_match_stateless(mixed, chunks, check_every=150)
+        cov = det.coverage()
+        self.assertGreater(cov, 0.0)
+        self.assertLess(cov, 1.0)
+
+    def test_one_char_and_unicode_word_boundary_splitting(self):
+        # Split ASCII, underscore, Latin-1 accented, Cyrillic, and CJK \w+ words mid-word
+        repeated = 'Café_123 привет_мир 変数_名 alpha_beta gamma delta epsilon zeta eta theta iota kappa. '
+        prefix = ' '.join(f'préfix_{i}' for i in range(1950)) + ' '
+        text = prefix + repeated * 4 + 'naïve_end'
+        # 1-character chunks force every multi-char \w+ word to cross chunk boundaries
+        det = self._assert_chunks_match_stateless(text, list(text), check_every=257)
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(text))
+        # Calling coverage() again with an uncommitted trailing word must not mutate state
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(text))
+        det.feed('ing ')
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(text + 'ing '))
+
+    def test_periodic_digit_tail_parity_and_recovery_to_non_periodic(self):
+        periodic = 'Counting 9^104 = ' + '58747693387' * 300
+        # 1-char chunks
+        det1 = self._assert_chunks_match_stateless(periodic, list(periodic), check_every=512)
+        self.assertEqual(det1.coverage(), 1.0)
+        # Random-length chunks + subsequent non-periodic text must stay consistent
+        rng = random.Random(7)
+        chunks = []
+        pos = 0
+        while pos < len(periodic):
+            step = rng.randint(1, 29)
+            chunks.append(periodic[pos:pos + step])
+            pos += step
+        det2 = self._assert_chunks_match_stateless(periodic, chunks, check_every=40)
+        self.assertEqual(det2.coverage(), 1.0)
+        after = ' ' + ' '.join(f'after{i}' for i in range(2200))
+        det2.feed(after)
+        self.assertEqual(det2.coverage(), reasoning_repeat_coverage(periodic + after))
+
+    def test_30k_and_60k_word_eviction_parity_and_bounded_memory(self):
+        phrase = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu '
+        # 30,000-word boundary with repetitions both early (to be evicted) and late
+        words_30k = (phrase * 3) + ' '.join(f'u{i}' for i in range(29900)) + ' ' + (phrase * 3)
+        rng = random.Random(123)
+        chunks = []
+        pos = 0
+        while pos < len(words_30k):
+            step = rng.randint(3, 19)
+            chunks.append(words_30k[pos:pos + step])
+            pos += step
+        det = self._assert_chunks_match_stateless(words_30k, chunks, check_every=2500)
+        self.assertLessEqual(len(det._words), LOOP_HISTORY_WORDS)
+        self.assertLessEqual(len(det._grams), LOOP_HISTORY_WORDS - 11)
+        self.assertLessEqual(len(det._tail), LOOP_TAIL_CHARS)
+
+        # Push another 30,000 words so the early repetitions are evicted completely (60,000 total)
+        extra_30k = ' ' + ' '.join(f'v{i}' for i in range(29940)) + ' ' + (phrase * 2) + 'final_frag'
+        pos = 0
+        acc = words_30k
+        while pos < len(extra_30k):
+            step = rng.randint(5, 31)
+            piece = extra_30k[pos:pos + step]
+            det.feed(piece)
+            acc += piece
+            pos += step
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(acc))
+        self.assertEqual(len(det._words), LOOP_HISTORY_WORDS)
+        self.assertEqual(len(det._grams), LOOP_HISTORY_WORDS - 11)
+        self.assertEqual(len(det._tail), LOOP_TAIL_CHARS)
+        self.assertEqual(sum(det._counts.values()), len(det._grams))
+        self.assertTrue(all(v > 0 for v in det._counts.values()))
+
+    def test_transient_carry_eviction_at_30k_boundary_does_not_mutate_state(self):
+        # Build exactly 30,000 committed words where the very first 12-gram appears 3 times total
+        # (once at index 0 and twice inside the trailing 2,000-word window).
+        g = [f'g{i}' for i in range(12)]
+        middle = [f'm{i}' for i in range(LOOP_HISTORY_WORDS - 36)]
+        words_30k = g + middle + g + g
+        self.assertEqual(len(words_30k), LOOP_HISTORY_WORDS)
+        base_text = ' '.join(words_30k) + ' '
+
+        det = ReasoningLoopDetector()
+        det.feed(base_text)
+        cov_before = det.coverage()
+        self.assertEqual(cov_before, reasoning_repeat_coverage(base_text))
+        self.assertGreater(cov_before, 0.0)
+
+        # Feed an uncommitted fragment (no trailing space): transiently evicts g at index 0,
+        # dropping g's count from 3 to 2 so coverage must drop to 0.0 without mutating _words/_counts.
+        det.feed('partial')
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(base_text + 'partial'))
+        self.assertEqual(det.coverage(), 0.0)
+        self.assertEqual(len(det._words), LOOP_HISTORY_WORDS)
+        self.assertEqual(det._carry, 'partial')
+        self.assertEqual(det._counts[tuple(g)], 3)
+
+        # Finish the word and verify permanent eviction matches stateless coverage
+        det.feed('word ')
+        full = base_text + 'partialword '
+        self.assertEqual(det.coverage(), reasoning_repeat_coverage(full))
+        self.assertEqual(det._counts[tuple(g)], 2)
+
+        # Also verify transient added_gram == evicted_gram (canceling +1/-1)
+        det2 = ReasoningLoopDetector()
+        g_prefix = g[:11]
+        filler = [f'f{i}' for i in range(LOOP_HISTORY_WORDS - 35)]
+        seq = g + filler + g + g_prefix
+        self.assertEqual(len(seq), LOOP_HISTORY_WORDS)
+        text2 = ' '.join(seq) + ' '
+        det2.feed(text2)
+        det2.feed(g[11])  # uncommitted trailing word completes g again, matching evicted_gram == g
+        self.assertEqual(det2.coverage(), reasoning_repeat_coverage(text2 + g[11]))
+
+    def test_service_uses_incremental_detector_and_stops_feeding_after_recovery(self):
+        tok = Tokenizer()
+        ids = tok.encode(
+            '<|im_start|>system\n' + HIGH_EFFORT +
+            '<|im_end|>\n<|im_start|>user\nSolve this unchanged task<|im_end|>\n'
+            '<|im_start|>assistant\n<think>\n', parse_special=True,
+        )
+        loop = 'Need maybe Agent support agent seven b. ' * 700
+
+        created = []
+
+        class SpyDetector(ReasoningLoopDetector):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.feed_calls = 0
+                self.coverage_calls = 0
+                created.append(self)
+
+            def feed(self, delta):
+                self.feed_calls += 1
+                super().feed(delta)
+
+            def coverage(self):
+                self.coverage_calls += 1
+                return super().coverage()
+
+        engine = RecordingEngine(tok, [loop, loop])
+        service = Service(engine, tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = True
+
+        with mock.patch('serve.server.reasoning_repeat_coverage', side_effect=AssertionError('rescanning reintroduced')), \
+             mock.patch('serve.server.ReasoningLoopDetector', SpyDetector):
+            events = list(service.run(ids, True, [], 16384, {}, threading.Event()))
+
+        self.assertEqual(len(created), 1)
+        det = created[0]
+        self.assertGreater(det.coverage_calls, 0)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        # First pass triggers at 2048 tokens; second pass runs ~14,336 tokens without feeding the detector
+        self.assertLessEqual(det.feed_calls, 2100)
+
+    def test_parallel_batch_requests_do_not_share_detector_state(self):
+        tok = Tokenizer()
+        ids = tok.encode(
+            '<|im_start|>system\n' + HIGH_EFFORT +
+            '<|im_end|>\n<|im_start|>user\nSolve this unchanged task<|im_end|>\n'
+            '<|im_start|>assistant\n<think>\n', parse_special=True,
+        )
+        loop = 'Need maybe Agent support agent seven b. ' * 700
+        novel = ' '.join(f'unique{i}' for i in range(600)) + '\n</think>\nClean answer.'
+
+        engine_a = RecordingEngine(tok, [loop, 'Done.\n</think>\nRecovered answer.'])
+        engine_a.batch = 2
+        service_a = Service(engine_a, tok, None)
+        service_a.answer_room = False
+        service_a.reasoning_loop_recovery = True
+
+        engine_b = RecordingEngine(tok, [novel])
+        engine_b.batch = 2
+        service_b = Service(engine_b, tok, None)
+        service_b.answer_room = False
+        service_b.reasoning_loop_recovery = True
+
+        results = {}
+
+        def run_req(key, svc):
+            evs = list(svc.run(ids, True, [], 40000, {}, threading.Event()))
+            results[key] = evs[-1][1]
+
+        t1 = threading.Thread(target=run_req, args=('loop', service_a))
+        t2 = threading.Thread(target=run_req, args=('novel', service_b))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        self.assertEqual(results['loop']['reasoning_recoveries'], 1)
+        self.assertEqual(results['novel']['reasoning_recoveries'], 0)
 
 
 if __name__ == '__main__':

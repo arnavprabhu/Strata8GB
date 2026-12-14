@@ -162,6 +162,167 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+_LOOP_WORD_RE = re.compile(r"\w+|[^\w\s]")
+_LOOP_WORD_CHAR_RE = re.compile(r"\w")
+
+
+class ReasoningLoopDetector:
+    """Incremental sliding-window equivalent of reasoning_repeat_coverage.
+
+    Buffers streamed reasoning deltas and tokenizes only newly arrived text on
+    demand when coverage() is called, keeping memory bounded by
+    LOOP_HISTORY_WORDS committed words, their active 12-word grams, and a
+    LOOP_TAIL_CHARS lowercased character tail.
+    """
+
+    def __init__(
+        self,
+        *,
+        history_words: int = LOOP_HISTORY_WORDS,
+        tail_chars: int = LOOP_TAIL_CHARS,
+        tail_period: int = LOOP_TAIL_PERIOD,
+        width: int = 12,
+        window: int = 2000,
+    ) -> None:
+        self._history_words = history_words
+        self._tail_chars = tail_chars
+        self._tail_period = tail_period
+        self._width = width
+        self._window = window
+        self._pending: list[str] = []
+        self._tail = ""
+        self._carry = ""
+        self._words: collections.deque[str] = collections.deque()
+        self._tail_words: collections.deque[str] = collections.deque(maxlen=width)
+        self._grams: collections.deque[tuple[str, ...]] = collections.deque()
+        self._counts: collections.Counter[tuple[str, ...]] = collections.Counter()
+
+    def feed(self, delta: str | None) -> None:
+        if delta:
+            self._pending.append(delta)
+
+    def _flush(self) -> None:
+        if not self._pending:
+            return
+        lowered = "".join(self._pending).lower()
+        self._pending.clear()
+        if not lowered:
+            return
+        if len(lowered) >= self._tail_chars:
+            self._tail = lowered[-self._tail_chars:]
+        else:
+            self._tail = (self._tail + lowered)[-self._tail_chars:]
+
+        text = self._carry + lowered
+        tokens = _LOOP_WORD_RE.findall(text)
+        if _LOOP_WORD_CHAR_RE.match(text[-1]):
+            self._carry = tokens.pop()
+        else:
+            self._carry = ""
+        if not tokens:
+            return
+
+        words = self._words
+        tail_words = self._tail_words
+        grams = self._grams
+        counts = self._counts
+        history = self._history_words
+        width = self._width
+        words_append = words.append
+        words_popleft = words.popleft
+        tail_append = tail_words.append
+        grams_append = grams.append
+        grams_popleft = grams.popleft
+        counts_get = counts.get
+        n_words = len(words)
+        for w in tokens:
+            if n_words == history:
+                words_popleft()
+                old_gram = grams_popleft()
+                new_count = counts[old_gram] - 1
+                if new_count:
+                    counts[old_gram] = new_count
+                else:
+                    del counts[old_gram]
+            else:
+                n_words += 1
+            words_append(w)
+            tail_append(w)
+            if n_words >= width:
+                gram = tuple(tail_words)
+                grams_append(gram)
+                counts[gram] = counts_get(gram, 0) + 1
+
+    def coverage(self) -> float:
+        self._flush()
+        tail = self._tail
+        if len(tail) == self._tail_chars and any(
+            tail[p:] == tail[:-p] for p in range(1, self._tail_period + 1)
+        ):
+            return 1.0
+
+        width = self._width
+        window = self._window
+        has_carry = bool(self._carry)
+        n_committed = len(self._words)
+        n_words = min(self._history_words, n_committed + (1 if has_carry else 0))
+        if n_words < window:
+            return 0.0
+
+        added_gram: tuple[str, ...] | None = None
+        evicted_gram: tuple[str, ...] | None = None
+        if has_carry:
+            added_gram = tuple(self._tail_words)[-(width - 1):] + (self._carry,)
+            if n_committed == self._history_words:
+                evicted_gram = self._grams[0]
+
+        counts = self._counts
+        recent_needed = window - width + 1
+        covered = 0
+        covered_end = 0
+        if added_gram is None:
+            idx = 0
+            for gram in reversed(self._grams):
+                if counts[gram] >= 3:
+                    end = idx + width
+                    covered += end - (covered_end if covered_end > idx else idx)
+                    covered_end = end
+                idx += 1
+                if idx == recent_needed:
+                    break
+        else:
+            c = counts.get(added_gram, 0) + (0 if added_gram == evicted_gram else 1)
+            if c >= 3:
+                covered = width
+                covered_end = width
+            idx = 1
+            if idx < recent_needed:
+                if added_gram == evicted_gram:
+                    for gram in reversed(self._grams):
+                        if counts[gram] >= 3:
+                            end = idx + width
+                            covered += end - (covered_end if covered_end > idx else idx)
+                            covered_end = end
+                        idx += 1
+                        if idx == recent_needed:
+                            break
+                else:
+                    for gram in reversed(self._grams):
+                        c = counts[gram]
+                        if gram == added_gram:
+                            c += 1
+                        elif gram == evicted_gram:
+                            c -= 1
+                        if c >= 3:
+                            end = idx + width
+                            covered += end - (covered_end if covered_end > idx else idx)
+                            covered_end = end
+                        idx += 1
+                        if idx == recent_needed:
+                            break
+        return covered / window
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 
