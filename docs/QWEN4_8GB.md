@@ -65,6 +65,9 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
 10. **Qwen3.6 `k8v4` KV streaming & sampled MTP (`engine/src/qwen35/q36_engine.cu`)**
    - Adds Qwen3.6 host pin-budget accounting, multi-slot GDN accounting, `--kv k8v4` KV format, and `--kv-resident` streaming on `main`, plus opt-in `STRATA_Q36_MTP_SAMPLED=1` for exact host-verified MTP drafts on sampled (`temperature > 0`) and penalized requests (solo `--mtp` and `--batch-mtp`; see [docs/QWEN36.md](QWEN36.md)).
 
+11. **Linux kernel AIO for unbuffered reads (`engine/src/platform/direct_file.cpp`)**
+   - Opt-in `STRATA_DIRECT_FILE_AIO=1` sends `DirectFile` reads (PLE table, SSD expert tiers) through Linux kernel AIO instead of the `pread` thread pool, and falls back to the pool when `io_setup` fails. A read benchmark only (random 4 KiB reads at queue depth 32 on this laptop's Samsung 990 EVO Plus): 1.8-2.0x the reads per second at about a quarter of the CPU time. Closing a file takes about 24 ms with it on. Not measured in a model run and off by default (see [docs/DETAILS.md](DETAILS.md)).
+
 ---
 
 ## Dec 7 Official Qwen4 MTP Head Update vs. DFlash2 (A/B Study)

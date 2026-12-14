@@ -9,10 +9,18 @@
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace strata::platform {
+
+struct ReadRequest {
+    uint64_t offset = 0;
+    void* buffer = nullptr;
+    uint32_t length = 0;
+    uint64_t tag = 0;
+};
 
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
@@ -49,6 +57,11 @@ public:
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Queue a batch of reads. Validates every request before queuing; returns false (and sets `err`) if the
+    /// file is not open or any request is invalid (queuing nothing). Every queued request produces exactly one
+    /// completion.
+    bool submit_batch(const ReadRequest* requests, size_t count, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

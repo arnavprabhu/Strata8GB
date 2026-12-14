@@ -98,7 +98,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1345",
     "docs/QWEN4_8GB.md:56",
-    "docs/QWEN4_8GB.md:170",
+    "docs/QWEN4_8GB.md:173",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
@@ -109,6 +109,50 @@
    "status": "opt-in",
    "owner": "",
    "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DIRECT_FILE_AIO",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/direct_file.cpp",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/platform/direct_file.cpp",
+     "line": 87,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1346",
+    "docs/QWEN4_8GB.md:69",
+    "README.md:43"
+   ],
+   "first_commit": "59499c1028",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "59499c1028",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "platform",
+   "note": "opt-in: on Linux, use native kernel AIO (io_setup/io_submit/io_getevents/io_destroy + eventfd) instead of the blocking pread thread pool in DirectFile, with automatic fallback to the POSIX thread pool if io_setup fails with EAGAIN or ENOSYS (engine/src/platform/direct_file.cpp, engine/sycl/src/platform/direct_file.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

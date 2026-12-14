@@ -207,6 +207,51 @@ struct SyDirectFile {
         }
         return true;
     }
+    bool submit_batch(const platform::ReadRequest* requests, size_t count, std::string& err) {
+        if (count == 0) return true;
+        if (requests == nullptr) { err = "tier store: null read batch"; return false; }
+        std::vector<platform::ReadRequest> inner;
+        inner.reserve(count);
+        std::vector<std::pair<uint64_t, Pend>> added;
+        added.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& r = requests[i];
+            const bool bounce = bounce_all && strata::sy::is_usm(r.buffer);
+            Pend p;
+            p.tag = r.tag;
+            p.dst = r.buffer;
+            if (bounce) {
+                p.buf = acquire(r.length, p.cap);
+                if (!p.buf) {
+                    for (auto& a : added) {
+                        if (a.second.buf) platform::DirectFile::free_aligned(a.second.buf);
+                    }
+                    err = "tier store: no memory for an O_DIRECT bounce buffer";
+                    return false;
+                }
+            }
+            uint64_t id;
+            {
+                std::lock_guard<std::mutex> g(mu);
+                id = next_id++;
+            }
+            added.emplace_back(id, p);
+            inner.push_back(platform::ReadRequest{r.offset, bounce ? static_cast<void*>(p.buf) : r.buffer, r.length, id});
+        }
+        {
+            std::lock_guard<std::mutex> g(mu);
+            for (const auto& a : added) pend.emplace(a.first, a.second);
+        }
+        if (!in.submit_batch(inner.data(), inner.size(), err)) {
+            std::lock_guard<std::mutex> g(mu);
+            for (const auto& a : added) {
+                pend.erase(a.first);
+                if (a.second.buf) platform::DirectFile::free_aligned(a.second.buf);
+            }
+            return false;
+        }
+        return true;
+    }
     int wait(platform::Completion* out, int max, int timeout_ms) {
         // finished copies first (they never wait for the drive)
         int m = 0;
@@ -896,10 +941,18 @@ struct ExpertStore::Impl {
         platform::Completion cs[32];
         double last_progress = now_s();
         while (finished < P) {
-            while (next < P && next - finished < qd) {
-                if (!df.submit(sec4_off + vp + pcs[next].rel, host + pcs[next].rel, static_cast<uint32_t>(pcs[next].len), next, err)) return false;
+            platform::ReadRequest reqs[32];
+            size_t nreq = 0;
+            while (next < P && next - finished < qd && nreq < 32) {
+                reqs[nreq++] = platform::ReadRequest{
+                    sec4_off + vp + pcs[next].rel,
+                    host + pcs[next].rel,
+                    static_cast<uint32_t>(pcs[next].len),
+                    next
+                };
                 ++next;
             }
+            if (nreq > 0 && !df.submit_batch(reqs, nreq, err)) return false;
             const int n = df.wait(cs, 32, 1000);
             for (int i = 0; i < n; ++i) {
                 if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;
@@ -922,11 +975,19 @@ struct ExpertStore::Impl {
         platform::Completion cs[32];
         double last_progress = now_s();
         while (finished < P) {
-            while (next < P && next - finished < qd) {
+            platform::ReadRequest reqs[32];
+            size_t nreq = 0;
+            while (next < P && next - finished < qd && nreq < 32) {
                 const uint64_t len = std::min<uint64_t>(kPiece, rp_file - next * kPiece);
-                if (!df.submit(sec4_off + vp + next * kPiece, host + next * kPiece, static_cast<uint32_t>(len), next, err)) return false;
+                reqs[nreq++] = platform::ReadRequest{
+                    sec4_off + vp + next * kPiece,
+                    host + next * kPiece,
+                    static_cast<uint32_t>(len),
+                    next
+                };
                 ++next;
             }
+            if (nreq > 0 && !df.submit_batch(reqs, nreq, err)) return false;
             const int n = df.wait(cs, 32, 1000);
             for (int i = 0; i < n; ++i) {
                 if (cs[i].tag == platform::DirectFile::WAKE_TAG) continue;

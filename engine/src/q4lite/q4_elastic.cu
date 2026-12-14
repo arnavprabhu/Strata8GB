@@ -767,6 +767,9 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
     }
     if (miss.empty()) return true;
     std::vector<uint32_t> changed;
+    std::vector<platform::ReadRequest> reqs;
+    reqs.reserve(miss.size());
+    uint64_t batch_bytes = 0;
     for (uint32_t k : miss) {
         int slot = -1;
         for (int t = 0; t < I.slots; ++t) {
@@ -784,11 +787,15 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         I.h_tab[k] = dst;
         changed.push_back(k);
         const uint64_t len = (static_cast<uint64_t>(I.m->experts[k].body_bytes) + I.align - 1) / I.align * I.align;
-        std::string serr;
-        if (!I.df.submit(I.file_base + I.file_off[k], dst, static_cast<uint32_t>(len), static_cast<uint64_t>(slot), serr)) { err = "SSD tier: " + serr; return false; }
-        ++I.st_reads;
-        I.st_bytes += len;
+        reqs.push_back(platform::ReadRequest{I.file_base + I.file_off[k], dst, static_cast<uint32_t>(len), static_cast<uint64_t>(slot)});
+        batch_bytes += len;
     }
+    {
+        std::string serr;
+        if (!I.df.submit_batch(reqs.data(), reqs.size(), serr)) { err = "SSD tier: " + serr; return false; }
+    }
+    I.st_reads += reqs.size();
+    I.st_bytes += batch_bytes;
     // every read of the layer in flight at once; wait for all of them
     size_t done = 0;
     std::vector<platform::Completion> comp(64);
