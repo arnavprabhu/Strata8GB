@@ -13,9 +13,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { access, copyFile, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { diffRun, runImagePath, isNoisePath } from './timeskip.mjs';
+import { diffRun, runImagePath, isNoisePath, sameBytes, mapWithConcurrency } from './timeskip.mjs';
 import { isViewStep } from './agent/plan.mjs';
 
 /** The note both agents carry on every step: the work is in a copy, unattended, on whatever machine this is. */
@@ -23,11 +23,118 @@ export const UNATTENDED = 'This work runs in a copy of the folder with nobody wa
 
 const SKIP = new Set(['.git', '.strata', '.timeskip', 'node_modules', '__pycache__']);
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+const IO_CONCURRENCY = 12;
+
+async function pathExists(p) {
+  try { await access(p); return true; } catch { return false; }
+}
+
+async function removeTree(target, { maxRetries = 3 } = {}) {
+  if (!(await pathExists(target))) return;
+  const dirs = [];
+  const files = [];
+  const queue = [target];
+  let idx = 0;
+  let active = 0;
+
+  await new Promise((resolveDone) => {
+    const pump = () => {
+      if (idx >= queue.length && active === 0) {
+        resolveDone();
+        return;
+      }
+      while (active < IO_CONCURRENCY && idx < queue.length) {
+        const dir = queue[idx++];
+        dirs.push(dir);
+        active += 1;
+        readdir(dir, { withFileTypes: true }).then((entries) => {
+          for (const entry of entries) {
+            const full = join(dir, entry.name);
+            if (entry.isDirectory()) queue.push(full);
+            else files.push(full);
+          }
+        }).catch(() => {}).finally(() => {
+          active -= 1;
+          pump();
+        });
+      }
+    };
+    pump();
+  });
+
+  await mapWithConcurrency(files, IO_CONCURRENCY, f => rm(f, { force: true }).catch(() => {}));
+  for (let i = dirs.length - 1; i >= 0; i--) {
+    await rm(dirs[i], { recursive: true, force: true, maxRetries }).catch(() => {});
+  }
+}
+
+/** `skip`: names left out at any depth; `skipTop`: names left out only directly under `from` (the rollback's own index). */
+async function copyTree(from, to, { skip = null, skipTop = null } = {}) {
+  await mkdir(to, { recursive: true });
+  const dirQueue = [{ src: from, dst: to }];
+  const fileOps = [];
+  let dirIdx = 0;
+  let active = 0;
+
+  await new Promise((resolveDone, rejectDone) => {
+    let failed = null;
+    const pump = () => {
+      if (failed) {
+        if (active === 0) rejectDone(failed);
+        return;
+      }
+      if (dirIdx >= dirQueue.length && active === 0) {
+        resolveDone();
+        return;
+      }
+      while (!failed && active < IO_CONCURRENCY && dirIdx < dirQueue.length) {
+        const { src, dst } = dirQueue[dirIdx++];
+        active += 1;
+        (async () => {
+          const entries = await readdir(src, { withFileTypes: true });
+          const subdirs = [];
+          for (const entry of entries) {
+            if (skip && skip.has(entry.name)) continue;
+            if (skipTop && src === from && skipTop.has(entry.name)) continue;
+            const srcPath = join(src, entry.name);
+            const dstPath = join(dst, entry.name);
+            if (entry.isDirectory()) {
+              subdirs.push({ src: srcPath, dst: dstPath });
+            } else if (entry.isSymbolicLink()) {
+              fileOps.push({ kind: 'symlink', src: srcPath, dst: dstPath });
+            } else if (entry.isFile()) {
+              fileOps.push({ kind: 'file', src: srcPath, dst: dstPath });
+            }
+          }
+          for (const sub of subdirs) {
+            await mkdir(sub.dst, { recursive: true });
+            dirQueue.push(sub);
+          }
+        })().catch((err) => {
+          if (!failed) failed = err;
+        }).finally(() => {
+          active -= 1;
+          pump();
+        });
+      }
+    };
+    pump();
+  });
+
+  await mapWithConcurrency(fileOps, IO_CONCURRENCY, async (op) => {
+    if (op.kind === 'symlink') {
+      const target = await readlink(op.src);
+      await rm(op.dst, { force: true });
+      await symlink(target, op.dst);
+    } else {
+      await copyFile(op.src, op.dst);
+    }
+  });
+}
 
 /** Copy a project folder for a trial, without dependency/VCS folders. */
-export function copyProject(from, to) {
-  mkdirSync(to, { recursive: true });
-  cpSync(from, to, { recursive: true, force: true, filter: src => !SKIP.has(src.split(sep).pop()) || resolve(src) === resolve(from) });
+export async function copyProject(from, to) {
+  await copyTree(from, to, { skip: SKIP });
 }
 
 /** The question that picks the lever. */
@@ -86,8 +193,24 @@ const ROLLBACK_MAX_RUNS = 3;
 const ROLLBACK_MAX_AGE_MS = 48 * 3600_000;
 
 export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.now, stepTimeoutMs = 15 * 60_000, rollbackMaxRuns = ROLLBACK_MAX_RUNS, rollbackMaxAgeMs = ROLLBACK_MAX_AGE_MS }) {
-  mkdirSync(dir, { recursive: true });
   const runs = new Map();     // id -> internal run
+  const runLocks = new Map(); // id -> Promise chain for apply/restore serialization
+
+  async function withRunLock(id, fn) {
+    const key = String(id);
+    const prev = runLocks.get(key) ?? Promise.resolve();
+    let release;
+    const next = new Promise(res => { release = res; });
+    const tail = prev.then(() => next);
+    runLocks.set(key, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (runLocks.get(key) === tail) runLocks.delete(key);
+    }
+  }
 
   const pub = r => ({
     id: r.id, kind: 'fork', phase: r.phase, workspace: r.workspace, prompt: r.prompt, startedAt: r.startedAt / 1000, finishedAt: r.finishedAt ? r.finishedAt / 1000 : null,
@@ -95,24 +218,38 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
     error: r.error, plan: r.plan, lever: r.lever, a: r.a, b: r.b, labels: { original: 'A', updated: 'B' }, activity: r.activity,
   });
   const saveFile = r => join(dir, r.id, 'run.json');
-  const persist = r => { try { mkdirSync(join(dir, r.id), { recursive: true }); const tmp = saveFile(r) + '.tmp'; writeFileSync(tmp, JSON.stringify(pub(r))); renameSync(tmp, saveFile(r)); } catch { /* memory only */ } };
+  const persist = r => {
+    const payload = JSON.stringify(pub(r));
+    const next = (r._persistChain ?? Promise.resolve()).then(async () => {
+      if (r._deleted) return;
+      try {
+        await mkdir(join(dir, r.id), { recursive: true });
+        if (r._deleted) return;
+        const tmp = saveFile(r) + '.tmp';
+        await writeFile(tmp, payload);
+        await rename(tmp, saveFile(r));
+      } catch { /* memory only */ }
+    });
+    r._persistChain = next;
+    return next;
+  };
 
-  function pruneRollbacks() {
+  async function pruneRollbacks() {
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
     const cutoff = now() - rollbackMaxAgeMs;
     const found = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const runDir = join(dir, entry.name);
       const back = join(runDir, 'rollback');
-      if (!existsSync(back)) continue;
+      if (!(await pathExists(back))) continue;
       let mtimeMs = 0;
-      try { mtimeMs = statSync(back).mtimeMs; } catch { continue; }
+      try { mtimeMs = (await stat(back)).mtimeMs; } catch { continue; }
       if (mtimeMs <= cutoff) {
-        try { rmSync(back, { recursive: true, force: true }); } catch { /* ignore */ }
-        if (!existsSync(join(runDir, 'A')) && !existsSync(join(runDir, 'B'))) {
-          try { rmSync(runDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { await removeTree(back); } catch { /* ignore */ }
+        if (!(await pathExists(join(runDir, 'A'))) && !(await pathExists(join(runDir, 'B')))) {
+          try { await removeTree(runDir); } catch { /* ignore */ }
           runs.delete(entry.name);
         }
       } else {
@@ -121,47 +258,52 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
     }
     found.sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const old of found.slice(Math.max(0, rollbackMaxRuns))) {
-      try { rmSync(old.back, { recursive: true, force: true }); } catch { /* ignore */ }
-      if (!existsSync(join(old.runDir, 'A')) && !existsSync(join(old.runDir, 'B'))) {
-        try { rmSync(old.runDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { await removeTree(old.back); } catch { /* ignore */ }
+      if (!(await pathExists(join(old.runDir, 'A'))) && !(await pathExists(join(old.runDir, 'B')))) {
+        try { await removeTree(old.runDir); } catch { /* ignore */ }
         runs.delete(old.id);
       }
     }
   }
 
-  function sweepAndReloadOnStartup() {
+  async function sweepAndReloadOnStartup() {
+    try { await mkdir(dir, { recursive: true }); } catch { /* ignore */ }
     let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
     const cutoff = now() - rollbackMaxAgeMs;
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
+      if (runs.has(entry.name)) continue;
       const runDir = join(dir, entry.name);
       const metaFile = join(runDir, 'run.json');
       let parsed = null;
       try {
-        if (existsSync(metaFile)) parsed = JSON.parse(readFileSync(metaFile, 'utf8'));
+        parsed = JSON.parse(await readFile(metaFile, 'utf8'));
       } catch { parsed = null; }
       if (!parsed || typeof parsed !== 'object' || parsed.phase !== 'completed' || !parsed.id || !parsed.workspace) {
         // Dead-session in-progress, failed, cancelled, or corrupt run directory: remove orphaned A/ & B/ copies.
-        try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        try { await removeTree(runDir); } catch { /* best effort */ }
         continue;
       }
       let tsMs = parsed.finishedAt ? parsed.finishedAt * 1000 : parsed.startedAt ? parsed.startedAt * 1000 : 0;
       if (!tsMs) {
-        try { tsMs = statSync(runDir).mtimeMs; } catch { tsMs = 0; }
+        try { tsMs = (await stat(runDir)).mtimeMs; } catch { tsMs = 0; }
       }
-      const hasA = existsSync(join(runDir, 'A'));
-      const hasB = existsSync(join(runDir, 'B'));
-      const hasBack = existsSync(join(runDir, 'rollback'));
+      const [hasA, hasB, hasBack] = await Promise.all([
+        pathExists(join(runDir, 'A')),
+        pathExists(join(runDir, 'B')),
+        pathExists(join(runDir, 'rollback')),
+      ]);
       if (tsMs <= cutoff || (!hasA && !hasB && !hasBack)) {
-        try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        try { await removeTree(runDir); } catch { /* best effort */ }
         continue;
       }
       if (parsed.decision && (hasA || hasB)) {
-        try { rmSync(join(runDir, 'A'), { recursive: true, force: true }); } catch { /* ignore */ }
-        try { rmSync(join(runDir, 'B'), { recursive: true, force: true }); } catch { /* ignore */ }
+        try { await removeTree(join(runDir, 'A')); } catch { /* ignore */ }
+        try { await removeTree(join(runDir, 'B')); } catch { /* ignore */ }
       }
       const id = String(parsed.id);
+      if (runs.has(id)) continue;
       runs.set(id, {
         id,
         chatId: null,
@@ -181,9 +323,9 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         chats: [],
       });
     }
-    pruneRollbacks();
+    await pruneRollbacks();
   }
-  sweepAndReloadOnStartup();
+  const ready = sweepAndReloadOnStartup().catch(() => {});
   let lastSent = new Map();
   const announce = r => {
     persist(r);
@@ -207,19 +349,24 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
    * with no screen) is left as it is with a plain note and the next step goes on; any other step that fails ends the version.
    * Returns 'done' | 'skipped' | 'failed' | 'stopped'.
    */
-  async function runOneStep(r, { tag, chat, planId, plan, at, root, choice, thinking, onFrame }) {
+  async function runOneStep(r, { tag, chat, planId, plan, at, root, choice, thinking, onFrame, shouldStop = () => r.stopping }) {
     let finished = false, timedOut = false;
-    for (let attempt = 0; attempt < 2 && !finished && !timedOut && !r.stopping; attempt++) {
+    for (let attempt = 0; attempt < 2 && !finished && !timedOut && !shouldStop(); attempt++) {
       if (attempt) { agent.reopenPlan(chat); say(r, tag + '-retry', `${tag.toUpperCase()}, trying step ${at + 1} again…`, { step: at + 1 }); }
       agent.resetSession(chat);
       const turn = agent.planGoal({ chatId: chat, planId, once: true, workspacePath: root, mode: 'bypass', choice, thinking, onFrame });
       let timer;
-      const raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);
-      clearTimeout(timer);
+      let raced;
+      try {
+        raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);
+      } finally {
+        clearTimeout(timer);
+      }
       if (raced === 'timeout') { timedOut = true; try { await agent.stop(chat, { waitMs: 15_000 }); } catch { /* ending anyway */ } await turn.catch(() => {}); }
-      if (r.stopping) return 'stopped';
+      if (shouldStop()) return 'stopped';
       finished = agent.planState(chat)?.steps[at]?.state === 'done';
     }
+    if (shouldStop()) return 'stopped';
     if (finished) return 'done';
     if (timedOut || isViewStep(plan.steps[at].text)) {
       agent.skipStep(chat, at, timedOut ? 'This step took too long, so it was left as it is.' : 'Could not look at the page here; the files were checked instead.');
@@ -233,10 +380,32 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
     const aChat = `ts:${r.id}:A`, bChat = `ts:${r.id}:B`, leverChat = `ts:${r.id}:lever`;
     r.chats = [aChat, bChat, leverChat];
     const stopped = () => r.stopping;
+    let bDone = null, bError = null, bSettled = false, bAbort = false;
+    const bStopped = () => r.stopping || bAbort;
+    const launchB = startFn => {
+      bError = null;
+      bSettled = false;
+      let p;
+      try { p = Promise.resolve(startFn()); } catch (e) { p = Promise.reject(e); }
+      bDone = p.catch(e => { bError = e; }).finally(() => { bSettled = true; });
+      return bDone;
+    };
+    const settleB = async () => {
+      bAbort = true;
+      if (bDone && !bSettled) {
+        try { await agent.stop?.(bChat, { waitMs: 8000 }); } catch { /* best effort */ }
+      }
+      if (bDone) await bDone;
+    };
     try {
+      // Yield to the event loop before starting the workspace copy so start() returns immediately.
+      await new Promise(res => setImmediate(res));
+      await ready;
+      if (stopped()) return;
       // 1. plan
       setPhase(r, 'checkpointing'); say(r, 'planning', 'Planning the work…');
-      copyProject(r.workspace, r.a.root);
+      await copyProject(r.workspace, r.a.root);
+      if (stopped()) return;
       await agent.planCommand({ chatId: aChat, line: r.prompt, workspacePath: r.a.root, choice, thinking, mode: 'plan', onFrame: f => { if (f.type === 'status' && f.text) say(r, 'planning', f.text, f.args ?? {}); } });
       if (stopped()) return;
       const plan = agent.planState(aChat);
@@ -258,21 +427,21 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       announce(r);
 
       // 3. A runs all the way; B forks when A has finished the step before the lever
-      let bDone = null;
       const doneSummaries = [];
       const startB = async () => {
         r.b.state = 'planning'; r.b.waiting = false; say(r, 'b-planning', 'B: planning the improved path…');
         await agent.planCommand({ chatId: bChat, line: improvementPrompt({ request: r.prompt, steps: plan.steps, lever, doneSummaries }), workspacePath: r.b.root, choice, thinking, mode: 'plan', onFrame: () => {} });
-        if (stopped()) return;
+        if (bStopped()) return;
         const bp = agent.planState(bChat);
         if (!bp || bp.steps.length < 2) { r.b.state = 'failed'; r.b.note = 'The improvement plan could not be written, so only A is shown.'; announce(r); return; }
         agent.setPlanBriefing(bChat, UNATTENDED + ' This work continues from a first attempt that is already in this folder; its notes are in .timeskip/context.md (read them first). Improve on it where it is weak instead of starting over.');
         agent.planControl({ chatId: bChat, planId: bp.id, action: 'approve' });
         r.b.plan = bp.steps.map(s => ({ id: s.id, text: s.text }));
         r.b.state = 'running'; r.b.total = bp.steps.length; announce(r);
-        for (let at = 0; at < bp.steps.length && !stopped(); at++) {
-          const res = await runOneStep(r, { tag: 'b', chat: bChat, planId: bp.id, plan: bp, at, root: r.b.root, choice, thinking,
+        for (let at = 0; at < bp.steps.length && !bStopped(); at++) {
+          const res = await runOneStep(r, { tag: 'b', chat: bChat, planId: bp.id, plan: bp, at, root: r.b.root, choice, thinking, shouldStop: bStopped,
             onFrame: f => {
+              if (bStopped()) return;
               if (f.type === 'error') r.b.note = String(f.message ?? '').slice(0, 240);
               if (f.type === 'goal' && f.goal?.blocked) r.b.note = String(f.goal.blocked).slice(0, 240);
               if (f.type === 'plan-step') { r.b.step = f.index; r.b.total = f.total; r.b.text = f.text; r.b.line = f.line; say(r, 'b-step', `B, ${f.line}`, { step: f.index, steps: f.total }); }
@@ -280,25 +449,27 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
           if (res === 'stopped') return;
           if (res === 'failed') break;
         }
+        if (bStopped()) return;
         const end = agent.planState(bChat);
         r.b.state = end?.steps.every(x => ['done', 'skipped'].includes(x.state)) ? 'done' : 'failed';
         if (r.b.state === 'done') r.b.note = end.steps.some(x => x.state === 'skipped') ? 'A step that could not finish was left as it is.' : null;
-        if (r.b.state === 'failed') r.b.note = stopped() ? 'Stopped.' : 'B did not finish, so only A is shown.';
+        if (r.b.state === 'failed') r.b.note = bStopped() ? 'Stopped.' : 'B did not finish, so only A is shown.';
         announce(r);
       };
       let forked = false;
-      const forkNow = () => {
-        if (forked || !r.lever) return;
+      const forkNow = async () => {
+        if (forked || !r.lever || stopped()) return;
         forked = true;
-        copyProject(r.a.root, r.b.root);
-        mkdirSync(join(r.b.root, '.timeskip'), { recursive: true });
-        writeFileSync(join(r.b.root, '.timeskip', 'context.md'), [
+        await copyProject(r.a.root, r.b.root);
+        await mkdir(join(r.b.root, '.timeskip'), { recursive: true });
+        await writeFile(join(r.b.root, '.timeskip', 'context.md'), [
           `# Work so far (copied from the first attempt, A)`, '', `Request: ${r.prompt}`, '', 'Plan:', ...plan.steps.map((s, i) => `${i + 1}. ${s.text}`), '',
           `Steps 1 to ${lever.step - 1} are done in this folder.`, ...r.a.summaries.map(s => `- ${s}`), '', `Checkpoint step ${lever.step}: ${plan.steps[lever.step - 1].text}`, `Why this step: ${lever.why}`, ''].join('\n'));
+        if (stopped()) return;
         r.b = { ...r.b, root: r.b.root, state: 'waiting', waiting: slots < 2, step: 0, total: 0 };
         doneSummaries.push(...r.a.summaries);
         announce(r);
-        if (slots >= 2) bDone = startB();
+        if (slots >= 2 && !stopped()) launchB(startB);
       };
       r.b ??= {};
       if (r.lever) { r.b = { state: 'pending', root: join(dir, r.id, 'B'), waiting: slots < 2 }; }
@@ -318,16 +489,22 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
           } });
         if (res === 'stopped') return;
         if (res === 'failed') break;
-        if (r.lever && at + 1 === r.lever.step - 1) { try { forkNow(); } catch (e) { r.b = { ...r.b, state: 'failed', note: 'B could not be prepared, so only A is shown.' }; } }
+        if (r.lever && at + 1 === r.lever.step - 1) { try { await forkNow(); } catch (e) { r.b = { ...r.b, state: 'failed', note: 'B could not be prepared, so only A is shown.' }; } }
       }
       if (stopped()) return;
       const aEnd = agent.planState(aChat);
       r.a.state = aEnd?.steps.every(x => ['done', 'skipped'].includes(x.state)) ? 'done' : 'failed';
       announce(r);
       if (r.a.state !== 'done') throw new Error('A did not finish the plan' + (r.a.note ? ' (' + r.a.note + ')' : r.a.goal?.blocked ? ' (' + r.a.goal.blocked + ')' : '') + ', so there is nothing to compare. Your files were not changed.');
-      if (r.lever && !forked) { forkNow(); }
-      if (r.lever && slots < 2 && r.b.state === 'waiting') { say(r, 'b-waiting', 'A is done. B starts now (one model slot: B waited for A).'); bDone = startB(); }
-      if (bDone) await bDone.catch(e => { r.b.state = 'failed'; r.b.note = 'B stopped: ' + String(e.message ?? e).slice(0, 160); });
+      if (r.lever && !forked) { await forkNow(); }
+      if (r.lever && slots < 2 && r.b.state === 'waiting' && !stopped()) { say(r, 'b-waiting', 'A is done. B starts now (one model slot: B waited for A).'); launchB(startB); }
+      if (bDone) {
+        await bDone;
+        if (bError !== null && !stopped()) {
+          r.b.state = 'failed';
+          r.b.note = 'B stopped: ' + String(bError?.message ?? bError).slice(0, 160);
+        }
+      }
       if (stopped()) return;
       setPhase(r, 'checking'); say(r, 'comparing', 'Comparing A and B…');
       r.finishedAt = now();
@@ -335,13 +512,17 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       setPhase(r, 'completed');
     } catch (e) {
       if (stopped()) return;
+      await settleB();
+      if (stopped()) return;
       r.error = String(e.message ?? e).slice(0, 400); r.finishedAt = now(); r.activity = null; setPhase(r, 'failed');
     } finally {
+      await settleB();
       for (const c of r.chats) { try { agent.forget?.(c); } catch { /* best effort */ } }
     }
   }
 
   return {
+    ready,
     /** Start a run; resolves at once with the first snapshot. */
     start({ prompt, workspace, chatId = null, choice, thinking = 'Low', slots = 1 }) {
       const id = randomUUID().replaceAll('-', '');
@@ -352,11 +533,12 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       r.done = runFlow(r, { choice, thinking, slots });
       return pub(r);
     },
-    has: id => runs.has(String(id)),
-    status: id => { const r = runs.get(String(id)); return r ? pub(r) : null; },
-    list: () => [...runs.values()].map(pub),
+    has: async (id) => { await ready; return runs.has(String(id)); },
+    status: async (id) => { await ready; const r = runs.get(String(id)); return r ? pub(r) : null; },
+    list: async () => { await ready; return [...runs.values()].map(pub); },
     byChat: chatId => [...runs.values()].find(r => r.chatId === chatId && !TERMINAL.has(r.phase))?.id ?? null,
     async stop(id) {
+      await ready;
       const r = runs.get(String(id)); if (!r) return false;
       if (TERMINAL.has(r.phase)) return false;
       r.stopping = true;
@@ -364,53 +546,74 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       r.finishedAt = now(); r.activity = null; r.phase = 'cancelled'; if (r.a) r.a.state = r.a.state === 'done' ? 'done' : 'stopped'; if (r.b?.state && r.b.state !== 'done') r.b.state = 'stopped';
       announce(r);
       try { await r.done; } catch { /* ended */ }
-      try { rmSync(join(dir, r.id), { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ }
+      r._deleted = true;
+      try { await r._persistChain; } catch { /* ignore */ }
+      try { await removeTree(join(dir, r.id), { maxRetries: 3 }); } catch { /* best effort */ }
       return true;
     },
     /** A against B (or the original against A when there was no fork). */
-    files(id) {
+    async files(id) {
+      await ready;
       const r = runs.get(String(id)); if (!r || !TERMINAL.has(r.phase) || r.phase === 'cancelled') return null;
       return diffRun(recordOf(r));
     },
-    image(id, rel, version) { const r = runs.get(String(id)); return r ? imageOf(r, rel, version) : null; },
+    async image(id, rel, version) {
+      await ready;
+      const r = runs.get(String(id)); return r ? imageOf(r, rel, version) : null;
+    },
     /** Keep A or B: copy what differs into the person's folder, keeping the replaced files for "put the original back". */
-    apply({ id, which = 'b', restore = false }) {
-      const r = runs.get(String(id));
-      if (!r) throw new Error('No such Time-skip run.');
-      const back = join(dir, r.id, 'rollback');
-      if (restore) {
-        if (!existsSync(back)) throw new Error('There is nothing to put back.');
-        cpSync(back, r.workspace, { recursive: true, force: true });
-        for (const rel of readIndex(back).created) { try { rmSync(join(r.workspace, rel), { force: true }); } catch { /* gone */ } }
-        rmSync(back, { recursive: true, force: true });
-        r.decision = null;
-        persist(r);
-        if (!existsSync(join(dir, r.id, 'A')) && !existsSync(join(dir, r.id, 'B'))) {
-          try { rmSync(join(dir, r.id), { recursive: true, force: true }); } catch { /* ignore */ }
+    async apply({ id, which = 'b', restore = false }) {
+      await ready;
+      return withRunLock(id, async () => {
+        const r = runs.get(String(id));
+        if (!r) throw new Error('No such Time-skip run.');
+        const back = join(dir, r.id, 'rollback');
+        if (restore) {
+          if (!(await pathExists(back))) throw new Error('There is nothing to put back.');
+          const index = await readIndex(back);
+          await copyTree(back, r.workspace, { skipTop: new Set(['.index.json']) });
+          await mapWithConcurrency(index.created, IO_CONCURRENCY, async (rel) => {
+            try { await rm(join(r.workspace, rel), { force: true }); } catch { /* gone */ }
+          });
+          await removeTree(back);
+          r.decision = null;
+          await persist(r);
+          if (!(await pathExists(join(dir, r.id, 'A'))) && !(await pathExists(join(dir, r.id, 'B')))) {
+            try { await removeTree(join(dir, r.id)); } catch { /* ignore */ }
+          }
+          return { restored: true };
         }
-        return { restored: true };
-      }
-      if (r.phase !== 'completed') throw new Error('This run has not finished.');
-      if (existsSync(back)) throw new Error('A result is already in your files. Put the original back first.');
-      const from = which === 'a' ? r.a.root : (r.b?.root && r.b.state === 'done' ? r.b.root : null);
-      if (!from) throw new Error('B is not available: only A can be kept.');
-      if (!existsSync(from)) throw new Error('The trial copies for this run are no longer on disk.');
-      mkdirSync(back, { recursive: true });
-      const created = []; let copied = 0;
-      for (const rel of walk(from)) {
-        if (isNoisePath(rel)) continue;
-        const src = join(from, rel), dst = join(r.workspace, rel);
-        if (existsSync(dst) && Buffer.compare(readFileSync(src), readFileSync(dst)) === 0) continue;
-        if (existsSync(dst)) { mkdirSync(dirname(join(back, rel)), { recursive: true }); cpSync(dst, join(back, rel)); } else created.push(rel);
-        mkdirSync(dirname(dst), { recursive: true }); cpSync(src, dst); copied += 1;
-      }
-      writeFileSync(join(back, '.index.json'), JSON.stringify({ created }));
-      try { rmSync(join(dir, r.id, 'A'), { recursive: true, force: true }); } catch { /* best effort */ }
-      try { rmSync(join(dir, r.id, 'B'), { recursive: true, force: true }); } catch { /* best effort */ }
-      r.decision = which;
-      persist(r);
-      pruneRollbacks();
-      return { applied: which, files: copied };
+        if (r.phase !== 'completed') throw new Error('This run has not finished.');
+        if (await pathExists(back)) throw new Error('A result is already in your files. Put the original back first.');
+        const from = which === 'a' ? r.a.root : (r.b?.root && r.b.state === 'done' ? r.b.root : null);
+        if (!from) throw new Error('B is not available: only A can be kept.');
+        if (!(await pathExists(from))) throw new Error('The trial copies for this run are no longer on disk.');
+        await mkdir(back, { recursive: true });
+        const created = []; let copied = 0;
+        const rels = (await walk(from)).filter(rel => !isNoisePath(rel));
+        await mapWithConcurrency(rels, IO_CONCURRENCY, async (rel) => {
+          const src = join(from, rel), dst = join(r.workspace, rel);
+          const dstExists = await pathExists(dst);
+          if (dstExists && await sameBytes(src, dst, { maxBytes: null })) return;
+          if (dstExists) {
+            await mkdir(dirname(join(back, rel)), { recursive: true });
+            await copyFile(dst, join(back, rel));
+          } else {
+            created.push(rel);
+          }
+          await mkdir(dirname(dst), { recursive: true });
+          await copyFile(src, dst);
+          copied += 1;
+        });
+        created.sort();
+        await writeFile(join(back, '.index.json'), JSON.stringify({ created }));
+        try { await removeTree(join(dir, r.id, 'A')); } catch { /* best effort */ }
+        try { await removeTree(join(dir, r.id, 'B')); } catch { /* best effort */ }
+        r.decision = which;
+        await persist(r);
+        await pruneRollbacks();
+        return { applied: which, files: copied };
+      });
     },
   };
 
@@ -421,14 +624,41 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
   function imageOf(r, rel, version) { return runImagePath(recordOf(r), rel, version); }
 }
 
-function* walkGen(root, base = root) {
-  let entries; try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
-  for (const e of entries) {
-    const full = join(root, e.name);
-    if (e.isDirectory()) { if (!SKIP.has(e.name)) yield* walkGen(full, base); }
-    else if (e.isFile()) yield relative(base, full).split(sep).join('/');
-  }
+async function walk(root) {
+  const out = [];
+  const queue = [root];
+  let idx = 0;
+  let active = 0;
+  await new Promise((resolveDone) => {
+    const pump = () => {
+      if (idx >= queue.length && active === 0) {
+        resolveDone();
+        return;
+      }
+      while (active < IO_CONCURRENCY && idx < queue.length) {
+        const dir = queue[idx++];
+        active += 1;
+        readdir(dir, { withFileTypes: true }).then((entries) => {
+          for (const e of entries) {
+            const full = join(dir, e.name);
+            if (e.isDirectory()) {
+              if (!SKIP.has(e.name)) queue.push(full);
+            } else if (e.isFile()) {
+              out.push(relative(root, full).split(sep).join('/'));
+            }
+          }
+        }).catch(() => {}).finally(() => {
+          active -= 1;
+          pump();
+        });
+      }
+    };
+    pump();
+  });
+  return out;
 }
-const walk = root => [...walkGen(root)];
-function readIndex(back) { try { return JSON.parse(readFileSync(join(back, '.index.json'), 'utf8')); } catch { return { created: [] }; } }
-void stepObjectiveBriefing; void statSync;
+
+async function readIndex(back) {
+  try { return JSON.parse(await readFile(join(back, '.index.json'), 'utf8')); } catch { return { created: [] }; }
+}
+void stepObjectiveBriefing;

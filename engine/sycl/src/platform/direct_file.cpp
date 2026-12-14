@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -20,6 +21,13 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <cerrno>
+#include <linux/aio_abi.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace strata::platform {
@@ -29,12 +37,14 @@ double now_us() {
     return (double) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
 }
 
-void* DirectFile::alloc_aligned(size_t bytes) {
+void* DirectFile::alloc_aligned(size_t bytes, size_t align) {
 #if defined(_WIN32)
+    (void) align;
     return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
+    const size_t eff = std::max<size_t>(align, alignment());
     void* p = nullptr;
-    return posix_memalign(&p, alignment(), bytes) == 0 ? p : nullptr;
+    return posix_memalign(&p, eff, bytes) == 0 ? p : nullptr;
 #endif
 }
 
@@ -65,6 +75,29 @@ int io_threads(int dflt) {
     const int n = v ? std::atoi(v) : dflt;
     return std::clamp(n, 1, 64);
 }
+
+bool validate_request(uint64_t offset, const void* buffer, uint32_t length, uint32_t align) {
+    return length != 0 && (offset % align) == 0 && (length % align) == 0 && (((uintptr_t) buffer) % align) == 0;
+}
+
+#if defined(__linux__)
+constexpr unsigned kAioRingDepth = 256;
+
+bool direct_file_aio_enabled() {
+    const char* v = std::getenv("STRATA_DIRECT_FILE_AIO");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+void drain_eventfd(int efd) {
+    uint64_t val = 0;
+    for (;;) {
+        const ssize_t r = ::read(efd, &val, sizeof val);
+        if (r >= 0) break;
+        if (errno == EINTR) continue;
+        break;
+    }
+}
+#endif
 }  // namespace
 
 #if defined(_WIN32)
@@ -204,6 +237,7 @@ void DirectFile::close() {
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->immediate.clear();
     impl_->queue.clear();
 }
@@ -213,16 +247,29 @@ uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    const ReadRequest req{offset, buffer, length, tag};
+    return submit_batch(&req, 1, err);
+}
+
+bool DirectFile::submit_batch(const ReadRequest* requests, size_t count, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
+    if (count == 0) return true;
+    if (requests == nullptr) { err = "DirectFile: null batch"; return false; }
+    const uint32_t align = impl_->sector_align;
+    for (size_t i = 0; i < count; ++i) {
+        if (!validate_request(requests[i].offset, requests[i].buffer, requests[i].length, align)) {
+            err = "DirectFile: unaligned request";
+            return false;
+        }
     }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        for (size_t i = 0; i < count; ++i) {
+            impl_->queue.push_back(Pending{requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag});
+        }
     }
-    impl_->cv.notify_one();
+    if (count == 1) impl_->cv.notify_one();
+    else impl_->cv.notify_all();
     return true;
 }
 
@@ -286,6 +333,169 @@ struct DirectFile::Impl {
     bool stop = false;
     std::vector<std::thread> pool;
 
+#if defined(__linux__)
+    bool use_aio = false;
+    aio_context_t aio_ctx = 0;
+    unsigned aio_capacity = kAioRingDepth;
+    int aio_efd = -1;
+    int wake_efd = -1;
+    size_t aio_inflight = 0;
+    std::deque<Pending> aio_overflow;
+    std::deque<Completion> aio_done;
+    std::vector<iocb> aio_cbs;
+    std::vector<iocb*> aio_cbps;
+    std::vector<io_event> aio_evs;
+
+    void nudge_aio_efd() const {
+        if (aio_efd < 0) return;
+        const uint64_t one = 1;
+        for (;;) {
+            const ssize_t w = ::write(aio_efd, &one, sizeof one);
+            if (w == (ssize_t) sizeof one) break;
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+
+    void fill_iocb(iocb& cb, uint64_t offset, void* buffer, uint32_t length, uint64_t tag) const {
+        std::memset(&cb, 0, sizeof cb);
+        cb.aio_lio_opcode = IOCB_CMD_PREAD;
+        cb.aio_fildes = (uint32_t) fd;
+        cb.aio_buf = (uint64_t) (uintptr_t) buffer;
+        cb.aio_nbytes = length;
+        cb.aio_offset = (int64_t) offset;
+        cb.aio_data = tag;
+        cb.aio_flags = IOCB_FLAG_RESFD;
+        cb.aio_resfd = (uint32_t) aio_efd;
+    }
+
+    size_t submit_prepared_locked(size_t n) {
+        size_t pos = 0;
+        while (pos < n) {
+            const long r = syscall(SYS_io_submit, aio_ctx, (long) (n - pos), aio_cbps.data() + pos);
+            if (r > 0) {
+                aio_inflight += (size_t) r;
+                pos += (size_t) r;
+                continue;
+            }
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && errno == EAGAIN && aio_inflight > 0) break;
+            aio_done.push_back(Completion{aio_cbs[pos].aio_data, 0u, false});
+            nudge_aio_efd();
+            ++pos;
+        }
+        return pos;
+    }
+
+    void flush_aio_overflow_locked() {
+        while (!aio_overflow.empty() && aio_inflight < aio_capacity) {
+            const size_t avail = aio_capacity - aio_inflight;
+            const size_t n = std::min(aio_overflow.size(), avail);
+            for (size_t i = 0; i < n; ++i) {
+                const Pending& p = aio_overflow[i];
+                fill_iocb(aio_cbs[i], p.offset, p.buffer, p.length, p.tag);
+                aio_cbps[i] = &aio_cbs[i];
+            }
+            const size_t consumed = submit_prepared_locked(n);
+            for (size_t i = 0; i < consumed; ++i) aio_overflow.pop_front();
+            if (consumed < n) break;
+        }
+    }
+
+    void submit_aio_locked(const ReadRequest* requests, size_t count) {
+        if (aio_overflow.empty() && aio_inflight < aio_capacity) {
+            const size_t avail = aio_capacity - aio_inflight;
+            const size_t direct = std::min(count, avail);
+            for (size_t i = 0; i < direct; ++i) {
+                fill_iocb(aio_cbs[i], requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag);
+                aio_cbps[i] = &aio_cbs[i];
+            }
+            const size_t consumed = submit_prepared_locked(direct);
+            for (size_t i = consumed; i < count; ++i) {
+                aio_overflow.push_back(Pending{requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag});
+            }
+            return;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            aio_overflow.push_back(Pending{requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag});
+        }
+        flush_aio_overflow_locked();
+    }
+
+    void reap_aio_locked() {
+        while (aio_inflight > 0) {
+            struct timespec zero_ts{0, 0};
+            const long want = (long) std::min<size_t>(aio_evs.size(), aio_inflight);
+            const long r = syscall(SYS_io_getevents, aio_ctx, 0L, want, aio_evs.data(), &zero_ts);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            aio_inflight -= (size_t) r;
+            for (long i = 0; i < r; ++i) {
+                const io_event& ev = aio_evs[(size_t) i];
+                const bool ok = ev.res >= 0;
+                const uint32_t bytes = ok ? (uint32_t) ev.res : 0u;
+                aio_done.push_back(Completion{ev.data, bytes, ok});
+            }
+            if ((size_t) r < (size_t) want) break;
+        }
+        if (!aio_overflow.empty() && aio_inflight < aio_capacity) {
+            flush_aio_overflow_locked();
+        }
+    }
+
+    bool try_init_aio() {
+        aio_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (aio_efd < 0 || wake_efd < 0) {
+            if (aio_efd >= 0) { ::close(aio_efd); aio_efd = -1; }
+            if (wake_efd >= 0) { ::close(wake_efd); wake_efd = -1; }
+            return false;
+        }
+        aio_ctx = 0;
+        if (syscall(SYS_io_setup, (unsigned) aio_capacity, &aio_ctx) != 0) {
+            aio_ctx = 0;
+            ::close(aio_efd);
+            ::close(wake_efd);
+            aio_efd = -1;
+            wake_efd = -1;
+            return false;
+        }
+        aio_inflight = 0;
+        aio_overflow.clear();
+        aio_done.clear();
+        aio_cbs.resize(aio_capacity);
+        aio_cbps.resize(aio_capacity);
+        aio_evs.resize(aio_capacity);
+        use_aio = true;
+        return true;
+    }
+
+    void close_aio() {
+        aio_context_t ctx = 0;
+        int afd = -1, wfd = -1;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!use_aio) return;
+            use_aio = false;
+            ctx = aio_ctx;
+            afd = aio_efd;
+            wfd = wake_efd;
+            aio_ctx = 0;
+            aio_efd = -1;
+            wake_efd = -1;
+            aio_inflight = 0;
+            aio_overflow.clear();
+            aio_done.clear();
+        }
+        if (ctx != 0) (void) syscall(SYS_io_destroy, ctx);
+        if (afd >= 0) ::close(afd);
+        if (wfd >= 0) ::close(wfd);
+    }
+#endif
+
     void worker() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
@@ -323,6 +533,21 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+    struct statx stx{};
+    if (statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 && (stx.stx_mask & STATX_DIOALIGN) != 0) {
+        impl_->sector_align = round_up_sector_alignment(stx.stx_dio_offset_align, stx.stx_dio_mem_align);
+    } else {
+        impl_->sector_align = alignment();
+    }
+#else
+    impl_->sector_align = alignment();
+#endif
+#if defined(__linux__)
+    if (direct_file_aio_enabled() && impl_->try_init_aio()) {
+        return true;
+    }
+#endif
     // SYCL port (the B70 box, 2026-09-30): the PLE rows of a 2,184-token prompt are ~27k random 4 KB O_DIRECT reads; with
     // 16 threads they took 466 ms (p50 1.0 ms per read), with 64 332 ms (0.7 ms) - the drive wants a deeper queue than
     // 16 blocking threads give it. STRATA_IO_THREADS still overrides.
@@ -332,10 +557,14 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 }
 
 void DirectFile::close() {
+#if defined(__linux__)
+    impl_->close_aio();
+#endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->done.clear();
     impl_->queue.clear();
 }
@@ -345,25 +574,109 @@ uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
+    const ReadRequest req{offset, buffer, length, tag};
+    return submit_batch(&req, 1, err);
+}
+
+bool DirectFile::submit_batch(const ReadRequest* requests, size_t count, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    if (count == 0) return true;
+    if (requests == nullptr) { err = "DirectFile: null batch"; return false; }
+    const uint32_t align = impl_->sector_align;
+    for (size_t i = 0; i < count; ++i) {
+        if (!validate_request(requests[i].offset, requests[i].buffer, requests[i].length, align)) {
+            err = "DirectFile: unaligned request";
+            return false;
+        }
     }
+#if defined(__linux__)
+    if (impl_->use_aio) {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (!impl_->use_aio) { err = "DirectFile: not open"; return false; }
+        impl_->submit_aio_locked(requests, count);
+        return true;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        for (size_t i = 0; i < count; ++i) {
+            impl_->queue.push_back(Pending{requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag});
+        }
     }
-    impl_->cv_work.notify_one();
+    if (count == 1) impl_->cv_work.notify_one();
+    else impl_->cv_work.notify_all();
     return true;
 }
 
 void DirectFile::wake() {
     std::lock_guard<std::mutex> lk(impl_->mu);
+#if defined(__linux__)
+    if (impl_->use_aio) {
+        impl_->aio_done.push_back(Completion{WAKE_TAG, 0, true});
+        if (impl_->wake_efd >= 0) {
+            const uint64_t one = 1;
+            for (;;) {
+                const ssize_t w = ::write(impl_->wake_efd, &one, sizeof one);
+                if (w == (ssize_t) sizeof one) break;
+                if (w < 0 && errno == EINTR) continue;
+                break;
+            }
+        }
+        return;
+    }
+#endif
     impl_->done.push_back(Completion{WAKE_TAG, 0, true});
     impl_->cv_done.notify_all();
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0 || out == nullptr) return 0;
+#if defined(__linux__)
+    if (impl_->use_aio) {
+        const auto deadline = timeout_ms > 0
+            ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+            : std::chrono::steady_clock::time_point{};
+        for (;;) {
+            int afd = -1, wfd = -1;
+            int n = 0;
+            {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                if (!impl_->use_aio) return 0;
+                impl_->reap_aio_locked();
+                while (n < max && !impl_->aio_done.empty()) {
+                    out[n++] = impl_->aio_done.front();
+                    impl_->aio_done.pop_front();
+                }
+                if (n > 0 || timeout_ms == 0) return n;
+                afd = impl_->aio_efd;
+                wfd = impl_->wake_efd;
+            }
+            if (afd < 0 || wfd < 0) return 0;
+            int poll_ms = -1;
+            if (timeout_ms > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return 0;
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                poll_ms = rem > 0 ? (int) rem : 1;
+            }
+            struct pollfd pfds[2];
+            pfds[0].fd = afd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = wfd;
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            const int pr = ::poll(pfds, 2, poll_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return 0;
+            }
+            if (pr == 0) return 0;
+            if (pfds[0].revents & POLLIN) drain_eventfd(afd);
+            if (pfds[1].revents & POLLIN) drain_eventfd(wfd);
+        }
+    }
+#endif
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
         auto ready = [&] { return !impl_->done.empty(); };

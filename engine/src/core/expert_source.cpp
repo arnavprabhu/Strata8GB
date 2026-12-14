@@ -1260,7 +1260,7 @@ void FileExpertSource::io_worker() {
         io_pf_jobs_.fetch_add(1, std::memory_order_relaxed);
         const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
         if (complement_ready_ && resident_blob(index) != nullptr) continue;
-        if (!override_.empty() && override_[index] != nullptr) continue;
+        if (override_blob(index) != nullptr) continue;
         const auto tjob = std::chrono::steady_clock::now();
         // 149-prefetch: one worker's read rate (bytes per microsecond), for the scheduler's window budget
         auto note_rate = [&](uint64_t b) {
@@ -1444,6 +1444,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
         layer_offsets_ = std::move(layer_offsets);
         layer_blob_bytes_ = std::move(layer_blob_bytes);
         if (!open_gguf(err)) { close(); return false; }
+        prepare_overrides();
         record_inputs(path, gguf_, layout, true);
         return true;
     }
@@ -1533,6 +1534,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
     mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
+    prepare_overrides();
     record_inputs(path, gguf_, layout, false);
     return true;
 }
@@ -1559,7 +1561,8 @@ void FileExpertSource::close() {
     xstage_pinned_ = false;
     xstage_cap_ = 0;
     xstage_blob_ = 0;
-    override_.clear();
+    override_.reset();
+    override_count_ = 0;
     staged_.clear();
     exchange_storage_.clear();
     exchanges_ = 0;
@@ -2328,7 +2331,7 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
                 io_pf_used_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
             }
             if (complement_ready_ && resident_blob(index) != nullptr) continue;
-            if (!override_.empty() && override_[index] != nullptr) continue;
+            if (override_blob(index) != nullptr) continue;
             uint64_t total = 0;
             if (cached_bytes(layer, e, total, false) >= total) continue;
             io_pf_demand_.fetch_add(1, std::memory_order_relaxed);
@@ -2361,7 +2364,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             if (e < 0 || e >= n_expert_) continue;
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
             if (complement_ready_ && resident_blob(index) != nullptr) continue;   // in the RAM copy: no residency query
-            if (!override_.empty() && override_[index] != nullptr) continue;
+            if (override_blob(index) != nullptr) continue;
             uint64_t total = 0;
             const uint64_t c = cached_bytes(layer, e, total, true);
             zc_ok[(size_t) i] = total > 0 && c >= total ? 1 : 0;   // no residency query (not Linux): never
@@ -2388,7 +2391,7 @@ void FileExpertSource::claim_todo(int64_t layer, const int64_t* experts, int64_t
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) e;
             if (complement_ready_ && resident_blob(index) != nullptr)
                 continue;                                     // in the RAM copy
-            if (!override_.empty() && override_[index] != nullptr) continue;
+            if (override_blob(index) != nullptr) continue;
             if (only_uncached && !cold[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) continue;
             if (!zc_ok.empty() && zc_ok[(size_t) i] && stage_of_.find(layer * n_expert_ + e) == stage_of_.end()) {
                 zc_keys_.push_back(layer * n_expert_ + e);   // read from the mapping by the kernels themselves
@@ -3708,7 +3711,7 @@ bool FileExpertSource::transient(int64_t layer, int64_t expert) const {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (complement_ready_ && resident_blob(index) != nullptr)
         return false;
-    return override_.empty() || override_[index] == nullptr;
+    return override_blob(index) == nullptr;
 }
 
 double FileExpertSource::cached_share(int64_t samples) const {
@@ -3750,7 +3753,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (complement_ready_) {
         const uint8_t* held =
             resident_blob(index);
-        if (held == nullptr && !override_.empty()) held = override_[index];
+        if (held == nullptr) held = override_blob(index);
         if (held != nullptr) {
             std::memcpy(dst, held, (size_t) bytes);
             return true;
@@ -3778,7 +3781,7 @@ bool FileExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts,
         if (base_ == nullptr || dst[i] == nullptr || l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) return false;
         const size_t index = (size_t) l * (size_t) n_expert_ + (size_t) e;
         if (complement_ready_ &&
-            (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) {
+            (resident_blob(index) != nullptr || override_blob(index) != nullptr)) {
             if (!copy_blob(l, e, dst[i])) return false;
             continue;
         }
@@ -4795,14 +4798,14 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
         exchange_buffer(q, layer) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
-    if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
-    if (override_[i_out] != nullptr) return false;
+    if (!override_ || i_out >= override_count_) return false;
+    if (override_blob(i_out) != nullptr) return false;
     for (const Exchange& x : staged_)
         if (x.in == i_in || x.q == q) return false;
     const uint64_t at = (!exchange_storage_.active() && i_in < complement_offsets_count_)
                             ? complement_offsets_[i_in].load(std::memory_order_acquire)
                             : kNoComplement;
-    override_[i_out] = exchange_buffer(q, layer);
+    override_[i_out].store(exchange_buffer(q, layer), std::memory_order_release);
     staged_.push_back({i_in, i_out, q, layer_blob_bytes_[(size_t) layer], at});
     return true;
 }
@@ -4839,7 +4842,7 @@ int64_t FileExpertSource::commit_exchanges() {
     for (const Exchange& x : staged_)
         if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
     for (const Exchange& x : staged_) {
-        const uint8_t* src = override_[x.out];
+        const uint8_t* src = override_blob(x.out);
         if (exchange_storage_.active()) {
             if (!exchange_storage_.commit(x.in, x.out, (size_t)x.q, src, (size_t)x.bytes)) {
                 // Admitting the GPU swap after a failed RAM ownership update would lose an expert.
@@ -4847,7 +4850,8 @@ int64_t FileExpertSource::commit_exchanges() {
                 std::abort();
             }
             ++n;
-            override_[x.out] = nullptr;
+            if (override_ && x.out < override_count_)
+                override_[x.out].store(nullptr, std::memory_order_release);
             continue;
         }
         const uint64_t at = x.at;
@@ -4860,7 +4864,8 @@ int64_t FileExpertSource::commit_exchanges() {
             complement_offsets_[x.out].store(at, std::memory_order_release);
             ++n;
         }
-        override_[x.out] = nullptr;
+        if (override_ && x.out < override_count_)
+            override_[x.out].store(nullptr, std::memory_order_release);
     }
     fs_hold_staged(false);
     staged_.clear();
@@ -4875,7 +4880,7 @@ bool FileExpertSource::replace_resident(int64_t layer, int64_t in, int64_t out) 
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_count_ || i_out >= complement_offsets_count_) return false;
-    if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
+    if (override_blob(i_in) != nullptr || override_blob(i_out) != nullptr) return false;
     const uint64_t at = complement_offsets_[i_out].load(std::memory_order_acquire), bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in].load(std::memory_order_acquire) != kNoComplement ||
         at > complement_bytes_ || bytes > complement_bytes_ - at) return false;
@@ -4897,7 +4902,7 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_count_ || i_out >= complement_offsets_count_) return false;
-    if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
+    if (override_blob(i_in) != nullptr || override_blob(i_out) != nullptr) return false;
     const uint64_t at = complement_offsets_[i_out].load(std::memory_order_acquire), bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in].load(std::memory_order_acquire) != kNoComplement ||
         at > complement_bytes_ || bytes > complement_bytes_ - at || bytes > stage_blob_) return false;
@@ -4928,7 +4933,7 @@ bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, 
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     if (i_in >= complement_offsets_count_ || i_out >= complement_offsets_count_) return false;
-    if (!override_.empty() && (override_[i_in] != nullptr || override_[i_out] != nullptr)) return false;
+    if (override_blob(i_in) != nullptr || override_blob(i_out) != nullptr) return false;
     const uint64_t at = complement_offsets_[i_out].load(std::memory_order_acquire), bytes = layer_blob_bytes_[(size_t) layer];
     if (at == kNoComplement || complement_offsets_[i_in].load(std::memory_order_acquire) != kNoComplement ||
         at > complement_bytes_ || bytes > complement_bytes_ - at) return false;
@@ -5069,7 +5074,7 @@ void FileExpertSource::commit_copies() {
     fs_hold_staged(true);   // #2134: held until commit_flip has pointed `out` at its new place
     if (exchange_storage_.active()) return;   // STRATA_EXCHANGE_ROTATE: ownership moves in commit_flip, nothing to copy
     for (const Exchange& x : staged_) {
-        const uint8_t* src = override_.empty() ? nullptr : override_[x.out];
+        const uint8_t* src = override_blob(x.out);
         const uint64_t at = x.at;
         if (src != nullptr && at != kNoComplement && at <= complement_bytes_ && x.bytes <= complement_bytes_ - at &&
             complement_host_ != nullptr) {
@@ -5084,14 +5089,15 @@ int64_t FileExpertSource::commit_flip() {
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
     for (const Exchange& x : staged_) {
-        const uint8_t* src = override_[x.out];
+        const uint8_t* src = override_blob(x.out);
         if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
             if (!exchange_storage_.commit(x.in, x.out, (size_t) x.q, src, (size_t) x.bytes)) {
                 std::fprintf(stderr, "FileExpertSource: invalid exchange rotation commit; refusing corrupt residency\n");
                 std::abort();
             }
             ++n;
-            override_[x.out] = nullptr;
+            if (override_ && x.out < override_count_)
+                override_[x.out].store(nullptr, std::memory_order_release);
             continue;
         }
         const uint64_t at = x.at;
@@ -5104,7 +5110,8 @@ int64_t FileExpertSource::commit_flip() {
             complement_offsets_[x.out].store(at, std::memory_order_release);
             ++n;
         }
-        override_[x.out] = nullptr;
+        if (override_ && x.out < override_count_)
+            override_[x.out].store(nullptr, std::memory_order_release);
     }
     fs_hold_staged(false);
     staged_.clear();
@@ -5124,7 +5131,7 @@ const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
     if (io_pf_ && role_ptr_.empty() && direct_.empty()) {
         if (complement_ready_ && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_) {
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-            if (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr)) return blob(layer, expert);
+            if (resident_blob(index) != nullptr || override_blob(index) != nullptr) return blob(layer, expert);
         }
         const uint8_t* b = mapped_blob(layer, expert);
         if (b != nullptr) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
@@ -5141,7 +5148,7 @@ int FileExpertSource::blob_parts(int64_t layer, int64_t expert, BlobPart* out) {
         layer >= n_layers_ || expert >= n_expert_)
         return 0;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    if (complement_ready_ && (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr))) return 0;
+    if (complement_ready_ && (resident_blob(index) != nullptr || override_blob(index) != nullptr)) return 0;
     Span sp[3];
     const int ns = spans(layer, expert, sp);
     for (int i = 0; i < ns; ++i) out[i] = {sp[i].p, sp[i].n, sp[i].at};
@@ -5162,8 +5169,8 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
         if (result != nullptr) {
             ram_reads_.fetch_add(1, std::memory_order_relaxed);
             from_files = false;
-        } else if (!override_.empty() && override_[index] != nullptr) {
-            result = override_[index];
+        } else if (const uint8_t* ov = override_blob(index); ov != nullptr) {
+            result = ov;
             from_files = false;
         }
     }
@@ -5211,9 +5218,11 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
-    if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX)   // soft_commit_exchanges: out is read from its exchange buffer
-        return override_.empty() || override_[index] == nullptr || xstage_dev_ == nullptr
-                   ? nullptr : xstage_dev_ + (size_t) (override_[index] - xstage_);
+    if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX) {   // soft_commit_exchanges: out is read from its exchange buffer
+        const uint8_t* ov = override_blob(index);
+        return ov == nullptr || xstage_dev_ == nullptr
+                   ? nullptr : xstage_dev_ + (size_t) (ov - xstage_);
+    }
     const uint64_t at = complement_offsets_[index].load(std::memory_order_acquire);
     return at != kNoComplement ? complement_device_ + (size_t) at : nullptr;
 }

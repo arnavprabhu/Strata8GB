@@ -9,10 +9,18 @@
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace strata::platform {
+
+struct ReadRequest {
+    uint64_t offset = 0;
+    void* buffer = nullptr;
+    uint32_t length = 0;
+    uint64_t tag = 0;
+};
 
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
@@ -50,6 +58,11 @@ public:
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
 
+    /// Queue a batch of reads. Validates every request before queuing; returns false (and sets `err`) if the
+    /// file is not open or any request is invalid (queuing nothing). Every queued request produces exactly one
+    /// completion.
+    bool submit_batch(const ReadRequest* requests, size_t count, std::string& err);
+
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.
     int wait(Completion* out, int max, int timeout_ms);
@@ -59,7 +72,7 @@ public:
     void wake();
 
     /// Allocation helpers for aligned read buffers (page-aligned, never touched by the cache manager).
-    static void* alloc_aligned(size_t bytes);
+    static void* alloc_aligned(size_t bytes, size_t align = alignment());
     static void free_aligned(void* p);
 
 private:

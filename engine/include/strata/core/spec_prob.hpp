@@ -33,6 +33,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -101,59 +102,81 @@ struct SpecResult {
 
 /// The inverse-CDF pick of the sampler's tail, over weights w[i] / sum.
 inline int32_t spec_pick(const SpecP& P, const double* w, double sum, float u) {
+    if (P.n <= 0 || P.id == nullptr || w == nullptr) return 0;
+    if (!std::isfinite(sum) || !(sum > 0.0)) return P.id[P.n - 1];
     double cum = 0.0;
     int last = -1;
     for (int i = 0; i < P.n; ++i) {
-        if (!(w[i] > 0.0)) continue;
+        if (!std::isfinite(w[i]) || !(w[i] > 0.0)) continue;
         last = i;
         cum += w[i] / sum;
         if ((double) u < cum) return P.id[i];
     }
-    return last >= 0 ? P.id[last] : P.id[P.n > 0 ? P.n - 1 : 0];
+    return last >= 0 ? P.id[last] : P.id[P.n - 1];
 }
 
 /// A plain sample from p (no draft on this row: the last row of a window).  Matches the sampler's tail.
 inline int32_t spec_sample(const SpecP& P, float u_pick) {
+    if (P.n <= 0 || P.id == nullptr || P.p == nullptr) return 0;
     double cum = 0.0;
-    int32_t pick = P.id[P.n > 0 ? P.n - 1 : 0];
+    int last = -1;
     for (int i = 0; i < P.n; ++i) {
+        if (!std::isfinite(P.p[i]) || !(P.p[i] > 0.0)) continue;
+        last = i;
         cum += P.p[i];
-        if ((double) u_pick < cum) { pick = P.id[i]; break; }
+        if ((double) u_pick < cum) return P.id[i];
     }
-    return pick;
+    return last >= 0 ? P.id[last] : P.id[P.n - 1];
 }
 
 /// One verify row with a draft `d`: accept with min(1, p(d)/q(d)), else the residual sample.
 inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, float u_accept, float u_resid) {
+    const int n = (P.id != nullptr && P.p != nullptr && P.n > 0) ? (P.n < kSpecQEntries ? P.n : kSpecQEntries) : 0;
+    const int qn = (Q.id != nullptr && Q.q != nullptr && Q.n > 0) ? Q.n : 0;
     double pd = 0.0;
-    for (int i = 0; i < P.n; ++i)
-        if (P.id[i] == d) { pd = P.p[i]; break; }
+    for (int i = 0; i < n; ++i) {
+        if (P.id[i] == d) {
+            if (std::isfinite(P.p[i]) && P.p[i] > 0.0) pd = P.p[i];
+            break;
+        }
+    }
     double qd = -1.0;   // < 0: point mass
-    if (Q.n >= 0)
-        for (int i = 0; i < Q.n; ++i)
-            if (Q.id[i] == d) { qd = (double) Q.q[i]; break; }
+    for (int i = 0; i < qn; ++i) {
+        if (Q.id[i] == d) {
+            const double v = (double) Q.q[i];
+            if (std::isfinite(v) && v > 0.0) qd = v;
+            break;
+        }
+    }
     const bool point = !(qd > 0.0);   // no list, or d is not in it (it always is for a drafted token): a point mass
     const bool accept = pd > 0.0 && (point ? (double) u_accept < pd : (double) u_accept * qd < pd);
     if (accept) return {d, 1};
     // the residual over p's support: max(0, p - q) (q = delta at d for a point mass: p without d)
-    double w[64];
+    double w[kSpecQEntries];
     double sum = 0.0;
-    const int n = P.n < 64 ? P.n : 64;
     for (int i = 0; i < n; ++i) {
-        double wi;
-        if (point) {
-            wi = P.id[i] == d ? 0.0 : P.p[i];
-        } else {
-            double qi = 0.0;
-            for (int j = 0; j < Q.n; ++j)
-                if (Q.id[j] == P.id[i]) { qi = (double) Q.q[j]; break; }
-            wi = P.p[i] - qi;
-            if (wi < 0.0) wi = 0.0;
+        const double pi = (std::isfinite(P.p[i]) && P.p[i] > 0.0) ? P.p[i] : 0.0;
+        double wi = 0.0;
+        if (pi > 0.0) {
+            if (point) {
+                wi = P.id[i] == d ? 0.0 : pi;
+            } else {
+                double qi = 0.0;
+                for (int j = 0; j < qn; ++j) {
+                    if (Q.id[j] == P.id[i]) {
+                        const double v = (double) Q.q[j];
+                        if (std::isfinite(v) && v > 0.0) qi = v;
+                        break;
+                    }
+                }
+                wi = pi - qi;
+                if (!(wi > 0.0)) wi = 0.0;
+            }
         }
         w[i] = wi;
         sum += wi;
     }
-    if (!(sum > 0.0)) return {d, 1};   // p and q agree everywhere (rounding): the draft is as likely as it can be
+    if (!std::isfinite(sum) || !(sum > 0.0)) return {d, 1};   // p and q agree everywhere (rounding): the draft is as likely as it can be
     return {spec_pick(SpecP{P.id, P.p, n}, w, sum, u_resid), 0};
 }
 
