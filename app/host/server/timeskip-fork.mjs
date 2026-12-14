@@ -347,19 +347,24 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
    * with no screen) is left as it is with a plain note and the next step goes on; any other step that fails ends the version.
    * Returns 'done' | 'skipped' | 'failed' | 'stopped'.
    */
-  async function runOneStep(r, { tag, chat, planId, plan, at, root, choice, thinking, onFrame }) {
+  async function runOneStep(r, { tag, chat, planId, plan, at, root, choice, thinking, onFrame, shouldStop = () => r.stopping }) {
     let finished = false, timedOut = false;
-    for (let attempt = 0; attempt < 2 && !finished && !timedOut && !r.stopping; attempt++) {
+    for (let attempt = 0; attempt < 2 && !finished && !timedOut && !shouldStop(); attempt++) {
       if (attempt) { agent.reopenPlan(chat); say(r, tag + '-retry', `${tag.toUpperCase()}, trying step ${at + 1} again…`, { step: at + 1 }); }
       agent.resetSession(chat);
       const turn = agent.planGoal({ chatId: chat, planId, once: true, workspacePath: root, mode: 'bypass', choice, thinking, onFrame });
       let timer;
-      const raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);
-      clearTimeout(timer);
+      let raced;
+      try {
+        raced = await Promise.race([turn.then(() => 'ended'), new Promise(res => { timer = setTimeout(() => res('timeout'), stepTimeoutMs); timer.unref?.(); })]);
+      } finally {
+        clearTimeout(timer);
+      }
       if (raced === 'timeout') { timedOut = true; try { await agent.stop(chat, { waitMs: 15_000 }); } catch { /* ending anyway */ } await turn.catch(() => {}); }
-      if (r.stopping) return 'stopped';
+      if (shouldStop()) return 'stopped';
       finished = agent.planState(chat)?.steps[at]?.state === 'done';
     }
+    if (shouldStop()) return 'stopped';
     if (finished) return 'done';
     if (timedOut || isViewStep(plan.steps[at].text)) {
       agent.skipStep(chat, at, timedOut ? 'This step took too long, so it was left as it is.' : 'Could not look at the page here; the files were checked instead.');
@@ -373,6 +378,23 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
     const aChat = `ts:${r.id}:A`, bChat = `ts:${r.id}:B`, leverChat = `ts:${r.id}:lever`;
     r.chats = [aChat, bChat, leverChat];
     const stopped = () => r.stopping;
+    let bDone = null, bError = null, bSettled = false, bAbort = false;
+    const bStopped = () => r.stopping || bAbort;
+    const launchB = startFn => {
+      bError = null;
+      bSettled = false;
+      let p;
+      try { p = Promise.resolve(startFn()); } catch (e) { p = Promise.reject(e); }
+      bDone = p.catch(e => { bError = e; }).finally(() => { bSettled = true; });
+      return bDone;
+    };
+    const settleB = async () => {
+      bAbort = true;
+      if (bDone && !bSettled) {
+        try { await agent.stop?.(bChat, { waitMs: 8000 }); } catch { /* best effort */ }
+      }
+      if (bDone) await bDone;
+    };
     try {
       // Yield to the event loop before starting the workspace copy so start() returns immediately.
       await new Promise(res => setImmediate(res));
@@ -403,21 +425,21 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       announce(r);
 
       // 3. A runs all the way; B forks when A has finished the step before the lever
-      let bDone = null;
       const doneSummaries = [];
       const startB = async () => {
         r.b.state = 'planning'; r.b.waiting = false; say(r, 'b-planning', 'B: planning the improved path…');
         await agent.planCommand({ chatId: bChat, line: improvementPrompt({ request: r.prompt, steps: plan.steps, lever, doneSummaries }), workspacePath: r.b.root, choice, thinking, mode: 'plan', onFrame: () => {} });
-        if (stopped()) return;
+        if (bStopped()) return;
         const bp = agent.planState(bChat);
         if (!bp || bp.steps.length < 2) { r.b.state = 'failed'; r.b.note = 'The improvement plan could not be written, so only A is shown.'; announce(r); return; }
         agent.setPlanBriefing(bChat, UNATTENDED + ' This work continues from a first attempt that is already in this folder; its notes are in .timeskip/context.md (read them first). Improve on it where it is weak instead of starting over.');
         agent.planControl({ chatId: bChat, planId: bp.id, action: 'approve' });
         r.b.plan = bp.steps.map(s => ({ id: s.id, text: s.text }));
         r.b.state = 'running'; r.b.total = bp.steps.length; announce(r);
-        for (let at = 0; at < bp.steps.length && !stopped(); at++) {
-          const res = await runOneStep(r, { tag: 'b', chat: bChat, planId: bp.id, plan: bp, at, root: r.b.root, choice, thinking,
+        for (let at = 0; at < bp.steps.length && !bStopped(); at++) {
+          const res = await runOneStep(r, { tag: 'b', chat: bChat, planId: bp.id, plan: bp, at, root: r.b.root, choice, thinking, shouldStop: bStopped,
             onFrame: f => {
+              if (bStopped()) return;
               if (f.type === 'error') r.b.note = String(f.message ?? '').slice(0, 240);
               if (f.type === 'goal' && f.goal?.blocked) r.b.note = String(f.goal.blocked).slice(0, 240);
               if (f.type === 'plan-step') { r.b.step = f.index; r.b.total = f.total; r.b.text = f.text; r.b.line = f.line; say(r, 'b-step', `B, ${f.line}`, { step: f.index, steps: f.total }); }
@@ -425,15 +447,16 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
           if (res === 'stopped') return;
           if (res === 'failed') break;
         }
+        if (bStopped()) return;
         const end = agent.planState(bChat);
         r.b.state = end?.steps.every(x => ['done', 'skipped'].includes(x.state)) ? 'done' : 'failed';
         if (r.b.state === 'done') r.b.note = end.steps.some(x => x.state === 'skipped') ? 'A step that could not finish was left as it is.' : null;
-        if (r.b.state === 'failed') r.b.note = stopped() ? 'Stopped.' : 'B did not finish, so only A is shown.';
+        if (r.b.state === 'failed') r.b.note = bStopped() ? 'Stopped.' : 'B did not finish, so only A is shown.';
         announce(r);
       };
       let forked = false;
       const forkNow = async () => {
-        if (forked || !r.lever) return;
+        if (forked || !r.lever || stopped()) return;
         forked = true;
         await copyProject(r.a.root, r.b.root);
         await mkdir(join(r.b.root, '.timeskip'), { recursive: true });
@@ -444,7 +467,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         r.b = { ...r.b, root: r.b.root, state: 'waiting', waiting: slots < 2, step: 0, total: 0 };
         doneSummaries.push(...r.a.summaries);
         announce(r);
-        if (slots >= 2) bDone = startB();
+        if (slots >= 2 && !stopped()) launchB(startB);
       };
       r.b ??= {};
       if (r.lever) { r.b = { state: 'pending', root: join(dir, r.id, 'B'), waiting: slots < 2 }; }
@@ -472,8 +495,14 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       announce(r);
       if (r.a.state !== 'done') throw new Error('A did not finish the plan' + (r.a.note ? ' (' + r.a.note + ')' : r.a.goal?.blocked ? ' (' + r.a.goal.blocked + ')' : '') + ', so there is nothing to compare. Your files were not changed.');
       if (r.lever && !forked) { await forkNow(); }
-      if (r.lever && slots < 2 && r.b.state === 'waiting') { say(r, 'b-waiting', 'A is done. B starts now (one model slot: B waited for A).'); bDone = startB(); }
-      if (bDone) await bDone.catch(e => { r.b.state = 'failed'; r.b.note = 'B stopped: ' + String(e.message ?? e).slice(0, 160); });
+      if (r.lever && slots < 2 && r.b.state === 'waiting' && !stopped()) { say(r, 'b-waiting', 'A is done. B starts now (one model slot: B waited for A).'); launchB(startB); }
+      if (bDone) {
+        await bDone;
+        if (bError !== null && !stopped()) {
+          r.b.state = 'failed';
+          r.b.note = 'B stopped: ' + String(bError?.message ?? bError).slice(0, 160);
+        }
+      }
       if (stopped()) return;
       setPhase(r, 'checking'); say(r, 'comparing', 'Comparing A and B…');
       r.finishedAt = now();
@@ -481,8 +510,11 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       setPhase(r, 'completed');
     } catch (e) {
       if (stopped()) return;
+      await settleB();
+      if (stopped()) return;
       r.error = String(e.message ?? e).slice(0, 400); r.finishedAt = now(); r.activity = null; setPhase(r, 'failed');
     } finally {
+      await settleB();
       for (const c of r.chats) { try { agent.forget?.(c); } catch { /* best effort */ } }
     }
   }

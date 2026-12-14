@@ -120,3 +120,341 @@ test('a step that never finishes is stopped after the time limit and left as it 
   assert.ok(r.events.some(e => /step 2 took too long and was left as it is/.test(e.activity?.text ?? '')), 'the person was told which step was left');
   assert.equal(done.a.state, 'done');
 });
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function createMockForkRig(t, overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-tsf-mock-'));
+  const project = join(dir, 'project');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, 'keep.txt'), 'original');
+
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  const plans = new Map();
+  const trace = [];
+  const stoppedChats = [];
+  const forgottenChats = [];
+  const events = [];
+
+  const makeSteps = (prefix, count) => Array.from({ length: count }, (_, i) => ({
+    id: `${prefix}-${i + 1}`,
+    text: `${prefix} step ${i + 1}`,
+    detail: '',
+    state: 'pending',
+  }));
+
+  const agent = {
+    async planCommand(opts) {
+      trace.push(`planCommand:${opts.chatId}`);
+      if (overrides.planCommand) {
+        const handled = await overrides.planCommand(opts, { plans, makeSteps, trace });
+        if (handled === true) return;
+      }
+      const isB = opts.chatId.endsWith(':B');
+      plans.set(opts.chatId, {
+        id: isB ? 'plan-b' : 'plan-a',
+        title: isB ? 'Plan B' : 'Plan A',
+        steps: makeSteps(isB ? 'B' : 'A', isB ? 2 : 3),
+      });
+    },
+    planState(chatId) { return plans.get(chatId) ?? null; },
+    setPlanBriefing() {},
+    planControl() {},
+    reopenPlan() {},
+    resetSession() {},
+    skipStep(chatId, at) {
+      const p = plans.get(chatId);
+      if (p?.steps[at]) p.steps[at].state = 'skipped';
+    },
+    async runTurn(opts) {
+      trace.push(`runTurn:${opts.chatId}`);
+      if (overrides.runTurn) return overrides.runTurn(opts, { trace });
+      opts.onFrame?.({ type: 'delta', text: '{"step": 2, "why": "The first result exists here."}' });
+    },
+    async planGoal(opts) {
+      trace.push(`planGoal:${opts.chatId}`);
+      if (overrides.planGoal) return overrides.planGoal(opts, { plans, trace });
+      const p = plans.get(opts.chatId);
+      const next = p?.steps.findIndex(s => s.state !== 'done' && s.state !== 'skipped') ?? -1;
+      if (next >= 0) {
+        p.steps[next].state = 'done';
+        opts.onFrame?.({ type: 'plan-step', index: next + 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+      }
+    },
+    async stop(chatId, opts) {
+      stoppedChats.push({ chatId, opts });
+      trace.push(`stop:${chatId}`);
+      if (overrides.stop) return overrides.stop(chatId, opts, { trace });
+      return { stopped: true };
+    },
+    forget(chatId) {
+      forgottenChats.push(chatId);
+      trace.push(`forget:${chatId}`);
+    },
+  };
+
+  const tsDir = join(dir, 'ts');
+  const ts = createForkTimeskip({
+    agent,
+    dir: tsDir,
+    notify: (_type, data) => {
+      events.push(data);
+      trace.push(`phase:${data.phase}`);
+    },
+  });
+
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled);
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ }
+  });
+
+  return { ts, tsDir, project, dir, agent, plans, trace, stoppedChats, forgottenChats, events, unhandled };
+}
+
+test('mid-run branch B rejection while branch A is running never emits unhandledRejection and reports B failure cleanly', async (t) => {
+  const aStep2Gate = deferred();
+  const bRejected = deferred();
+  let aStepCount = 0;
+
+  const r = createMockForkRig(t, {
+    async planCommand(opts) {
+      if (opts.chatId.endsWith(':B')) {
+        bRejected.resolve();
+        throw new Error('branch B boom');
+      }
+      return false;
+    },
+    async planGoal(opts, { plans }) {
+      const p = plans.get(opts.chatId);
+      const next = p.steps.findIndex(s => s.state !== 'done');
+      if (opts.chatId.endsWith(':A')) {
+        aStepCount += 1;
+        if (aStepCount === 2) await aStep2Gate.promise;
+      }
+      p.steps[next].state = 'done';
+      opts.onFrame?.({ type: 'plan-step', index: next + 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+    },
+  });
+
+  const run = r.ts.start({ prompt: 'test mid-run b rejection', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
+  await bRejected.promise;
+  // Let the event loop turn several times while branch A is still running so any unguarded rejection would surface.
+  await new Promise(res => setTimeout(res, 40));
+  aStep2Gate.resolve();
+
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
+    return ['completed', 'failed'].includes(s.phase) ? s : null;
+  }, 5000);
+  await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
+
+  assert.equal(r.unhandled.length, 0, 'no unhandledRejection should be emitted');
+  assert.equal(done.phase, 'completed');
+  assert.equal(done.a.state, 'done');
+  assert.equal(done.b.state, 'failed');
+  assert.match(done.b.note ?? '', /B stopped: branch B boom/);
+});
+
+test('branch A failure after forking stops bChat and awaits branch B settlement before failed phase and agent.forget', async (t) => {
+  const bEnteredGoal = deferred();
+  const bUnwind = deferred();
+  let bGoalCalls = 0;
+  let aStepCount = 0;
+
+  const r = createMockForkRig(t, {
+    async planGoal(opts, { plans, trace }) {
+      const p = plans.get(opts.chatId);
+      const next = p.steps.findIndex(s => s.state !== 'done');
+      if (opts.chatId.endsWith(':B')) {
+        bGoalCalls += 1;
+        bEnteredGoal.resolve();
+        await bUnwind.promise;
+        trace.push('b:settled');
+        return;
+      }
+      aStepCount += 1;
+      if (aStepCount === 1) {
+        p.steps[next].state = 'done';
+        opts.onFrame?.({ type: 'plan-step', index: 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+        return;
+      }
+      // Wait until B is actively running its step, then fail A.
+      await bEnteredGoal.promise;
+      throw new Error('branch A step 2 failed');
+    },
+    async stop(chatId) {
+      if (chatId.endsWith(':B')) {
+        // Simulate asynchronous unwind after stop is requested.
+        setTimeout(() => bUnwind.resolve(), 25);
+      }
+      return { stopped: true };
+    },
+  });
+
+  const run = r.ts.start({ prompt: 'test a failure after fork', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
+    return ['completed', 'failed'].includes(s.phase) ? s : null;
+  }, 5000);
+  await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
+
+  const bChat = `ts:${run.id}:B`;
+  assert.equal(r.unhandled.length, 0, 'no unhandledRejection should be emitted');
+  assert.equal(done.phase, 'failed');
+  assert.match(done.error ?? '', /branch A step 2 failed/);
+  assert.equal(bGoalCalls, 1, 'branch B must not start another step after abort');
+  assert.ok(r.stoppedChats.some(s => s.chatId === bChat), 'agent.stop(bChat) must be called');
+
+  const stopIdx = r.trace.indexOf(`stop:${bChat}`);
+  const bSettledIdx = r.trace.indexOf('b:settled');
+  const failedPhaseIdx = r.trace.indexOf('phase:failed');
+  const forgetBIdx = r.trace.indexOf(`forget:${bChat}`);
+  assert.ok(stopIdx >= 0 && bSettledIdx > stopIdx, 'bChat stop must trigger branch B settlement');
+  assert.ok(failedPhaseIdx > bSettledIdx, 'branch B must settle before run enters failed phase');
+  assert.ok(forgetBIdx > bSettledIdx, 'branch B must settle before agent.forget(bChat)');
+});
+
+test('branch A failure skips agent.stop(bChat) and preserves branch B state when branch B already settled', async (t) => {
+  const bFinished = deferred();
+  let aStepCount = 0;
+
+  const r = createMockForkRig(t, {
+    async planGoal(opts, { plans }) {
+      const p = plans.get(opts.chatId);
+      const next = p.steps.findIndex(s => s.state !== 'done');
+      if (opts.chatId.endsWith(':B')) {
+        p.steps[next].state = 'done';
+        opts.onFrame?.({ type: 'plan-step', index: next + 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+        if (next === p.steps.length - 1) setTimeout(() => bFinished.resolve(), 15);
+        return;
+      }
+      aStepCount += 1;
+      if (aStepCount === 1) {
+        p.steps[next].state = 'done';
+        opts.onFrame?.({ type: 'plan-step', index: 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+        return;
+      }
+      await bFinished.promise;
+      throw new Error('branch A failed after B done');
+    },
+  });
+
+  const run = r.ts.start({ prompt: 'test a failure after b settled', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
+    return ['completed', 'failed'].includes(s.phase) ? s : null;
+  }, 5000);
+  await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
+
+  const bChat = `ts:${run.id}:B`;
+  assert.equal(r.unhandled.length, 0);
+  assert.equal(done.phase, 'failed');
+  assert.equal(done.b.state, 'done', 'already-completed branch B state must not be overwritten');
+  assert.equal(r.stoppedChats.some(s => s.chatId === bChat), false, 'agent.stop(bChat) should be skipped when B already settled');
+});
+
+test('branch A failure still awaits branch B settlement if agent.stop(bChat) rejects', async (t) => {
+  const bEnteredGoal = deferred();
+  const bUnwind = deferred();
+  let aStepCount = 0;
+
+  const r = createMockForkRig(t, {
+    async planGoal(opts, { plans, trace }) {
+      const p = plans.get(opts.chatId);
+      const next = p.steps.findIndex(s => s.state !== 'done');
+      if (opts.chatId.endsWith(':B')) {
+        bEnteredGoal.resolve();
+        await bUnwind.promise;
+        trace.push('b:settled');
+        return;
+      }
+      aStepCount += 1;
+      if (aStepCount === 1) {
+        p.steps[next].state = 'done';
+        opts.onFrame?.({ type: 'plan-step', index: 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+        return;
+      }
+      await bEnteredGoal.promise;
+      throw new Error('branch A failed');
+    },
+    async stop(chatId) {
+      if (chatId.endsWith(':B')) {
+        setTimeout(() => bUnwind.resolve(), 25);
+        throw new Error('stop rpc timeout');
+      }
+      return { stopped: true };
+    },
+  });
+
+  const run = r.ts.start({ prompt: 'test stop error during cleanup', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
+    return ['completed', 'failed'].includes(s.phase) ? s : null;
+  }, 5000);
+  await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
+
+  const bChat = `ts:${run.id}:B`;
+  assert.equal(r.unhandled.length, 0);
+  assert.equal(done.phase, 'failed');
+  const bSettledIdx = r.trace.indexOf('b:settled');
+  const forgetBIdx = r.trace.indexOf(`forget:${bChat}`);
+  assert.ok(bSettledIdx >= 0 && forgetBIdx > bSettledIdx, 'branch B must settle before agent.forget even when agent.stop rejects');
+});
+
+test('active stop(id) after forking awaits branch B settlement before agent.forget and run directory removal', async (t) => {
+  const bEnteredGoal = deferred();
+  const aStep2Blocked = deferred();
+  const bUnwind = deferred();
+  let aStepCount = 0;
+  let bDirExistedAtSettlement = false;
+
+  const r = createMockForkRig(t, {
+    async planGoal(opts, { plans, trace }) {
+      const p = plans.get(opts.chatId);
+      const next = p.steps.findIndex(s => s.state !== 'done');
+      if (opts.chatId.endsWith(':B')) {
+        bEnteredGoal.resolve();
+        await bUnwind.promise;
+        bDirExistedAtSettlement = existsSync(opts.workspacePath);
+        trace.push('b:settled');
+        throw new Error('B cancelled');
+      }
+      aStepCount += 1;
+      if (aStepCount === 1) {
+        p.steps[next].state = 'done';
+        opts.onFrame?.({ type: 'plan-step', index: 1, total: p.steps.length, text: p.steps[next].text, line: p.steps[next].text, state: 'done', summary: 'ok' });
+        return;
+      }
+      await aStep2Blocked.promise;
+    },
+    async stop(chatId) {
+      if (chatId.endsWith(':A')) aStep2Blocked.resolve();
+      if (chatId.endsWith(':B')) {
+        // Resolve stop RPC immediately while B's turn still takes a few ms to unwind, exercising finally's await bDone.
+        setTimeout(() => bUnwind.resolve(), 30);
+      }
+      return { stopped: true };
+    },
+  });
+
+  const run = r.ts.start({ prompt: 'test active stop after fork', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
+  await bEnteredGoal.promise;
+
+  const stopped = await r.ts.stop(run.id);
+  const bChat = `ts:${run.id}:B`;
+  assert.equal(stopped, true);
+  assert.equal(r.unhandled.length, 0, 'no unhandledRejection should be emitted on stop');
+  assert.equal((await r.ts.status(run.id)).phase, 'cancelled');
+  assert.equal(bDirExistedAtSettlement, true, 'run directory must still exist until branch B settles');
+  assert.equal(existsSync(join(r.tsDir, run.id)), false, 'run directory must be removed after stop resolves');
+  const bSettledIdx = r.trace.indexOf('b:settled');
+  const forgetBIdx = r.trace.indexOf(`forget:${bChat}`);
+  assert.ok(bSettledIdx >= 0 && forgetBIdx > bSettledIdx, 'branch B must settle before agent.forget(bChat)');
+});
