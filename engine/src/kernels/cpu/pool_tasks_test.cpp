@@ -1,7 +1,6 @@
 // CPU-only task partition parity. Optional real expert: pool_tasks_test GU_TYPE DOWN_TYPE BLOB_FILE
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/kq_avx2.hpp"
 #include "ggml.h"
 
 #include <algorithm>
@@ -183,27 +182,6 @@ int main(int argc, char** argv) {
             for (int e = 0; e < ne; e += 3) res[(size_t) e] = 0;
             std::vector<float> px(2 * (size_t) cpu::H);
             for (size_t i = 0; i < px.size(); ++i) px[i] = std::cos((float) i * 0.017f);
-            // Scalar BF16 router dot-product helper parity against bf16_rows_dot_multi on AVX2 hosts.
-            if (n == 7 && cpu::cpu_avx2_ok()) {
-                std::vector<uint16_t> finite_router((size_t) ne * cpu::H);
-                for (size_t i = 0; i < finite_router.size(); ++i)
-                    finite_router[i] = (uint16_t) (0x3c00u + (uint16_t) ((((uint32_t) i) * 2654435761u) >> 24));
-                std::vector<float> out_avx2(2 * (size_t) ne, 0.0f);
-                std::vector<float> out_scalar(2 * (size_t) ne, 0.0f);
-                cpu::bf16_rows_dot_multi(finite_router.data(), ne, cpu::H, px.data(), 2, out_avx2.data());
-                cpu::bf16_rows_dot_multi_scalar(finite_router.data(), ne, cpu::H, px.data(), 2, out_scalar.data());
-                double num = 0.0, den = 0.0;
-                for (size_t i = 0; i < out_avx2.size(); ++i) {
-                    num += std::fabs((double) out_scalar[i] - (double) out_avx2[i]);
-                    den += std::fabs((double) out_avx2[i]);
-                }
-                const double rel = num / (den + 1e-30);
-                if (!(rel < 1e-5)) {
-                    std::fprintf(stderr, "bf16_rows_dot_multi_scalar mismatch vs AVX2: rel=%.3e\n", rel);
-                    return 1;
-                }
-                ++checks;
-            }
             for (bool static_slices : {false, true})
             for (bool host : {false, true}) for (int workers : {2, 3, 5}) for (bool pf : {false, true}) {
                 if (pf && !cpu::cpu_avx2_ok()) continue;
@@ -898,52 +876,6 @@ int main(int argc, char** argv) {
                             ++checks;
                         }
                     }
-                // Q2_0 NativeArithmetic::WindowInvariant bitwise solo parity.
-                if (n == 7) {
-                    std::vector<std::vector<float>> qsolo_ref(cpu::MAXT, std::vector<float>(cpu::H, 0.0f));
-                    {
-                        cpu::ExpertPool solo_pool(2, false, true);
-                        for (int t = 0; t < cpu::MAXT; ++t) {
-                            cpu::ExpertJobMulti sj;
-                            sj.blob = qblob.data();
-                            sj.nt = 1;
-                            sj.nact[0] = qnact[(size_t) t].data();
-                            sj.act[0] = &qact[(size_t) t];
-                            sj.out[0] = qsolo_ref[(size_t) t].data();
-                            nan_h(sj.out[0]);
-                            solo_pool.run_split_multi_native(qf, &sj, 1, cpu::NativeArithmetic::WindowInvariant);
-                            for (float v : qsolo_ref[(size_t) t]) {
-                                if (!std::isfinite(v)) {
-                                    std::fprintf(stderr, "q2 WindowInvariant solo_ref not finite (%d/%d t=%d)\n",
-                                                 gu_type, d_type, t);
-                                    return 1;
-                                }
-                            }
-                        }
-                    }
-                    for (const char* dep : {"0", "1"}) {
-                        put_env("STRATA_POOL_DEP", dep);
-                        for (bool host : {false, true}) for (int workers : {1, 3})
-                        for (int tasks : {0, 1, 41}) for (bool static_slices : {false, true}) {
-                            if (static_slices && workers <= 1) continue;
-                            cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);
-                            pool.set_static_slices(static_slices);
-                            std::fill(qout.begin(), qout.end(), 0.0f);
-                            for (const auto& job : qjobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
-                            pool.run_split_multi_native(qf, qjobs.data(), n, cpu::NativeArithmetic::WindowInvariant);
-                            for (int e = 0; e < n; ++e) {
-                                for (int t = 0; t < qjobs[e].nt; ++t) {
-                                    if (!same_h(qjobs[e].out[t], qsolo_ref[(size_t) t].data())) {
-                                        std::fprintf(stderr, "q2 WindowInvariant mismatch (%d/%d dep=%s workers=%d host=%d tasks=%d static=%d e=%d t=%d)\n",
-                                                     gu_type, d_type, dep, workers, host, tasks, (int) static_slices, e, t);
-                                        return 1;
-                                    }
-                                }
-                            }
-                            ++checks;
-                        }
-                    }
-                }
             }
         }
         unset_env("STRATA_NUMA_POOL");

@@ -177,10 +177,6 @@ struct NumaSplitPlan {
 /// pool exists or the split is off.
 const NumaSplitPlan& active_numa_split();
 
-/// Scalar BF16 router dot-product fallback used by ExpertPool::prefetch_task when AVX2 is unavailable
-/// (or built without STRATA_NATIVE_EXPERTS). Exposed so tests can verify parity against bf16_rows_dot_multi.
-void bf16_rows_dot_multi_scalar(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out);
-
 class ExpertPool {
 public:
     /// `n_workers <= 0` means "every physical core except the first".  Workers are pinned to physical cores

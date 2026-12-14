@@ -1393,22 +1393,12 @@ void ExpertPool::native_gu_rows_for(int e, int r0, int r1) {
     if (q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+        float* gp[MAXT];
+        float* up[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
         const int nbk = (int) (nfmt->n_embd / 64);
-        if (narithmetic_ == NativeArithmetic::WindowInvariant) {
-            for (int t = 0; t < mjobs_[e].nt; ++t) {
-                const ActQ* at = mjobs_[e].act[t];
-                float* gt = gbuf[t];
-                float* ut = ubuf[t];
-                q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, &at, 1, &gt, r0, r1);
-                q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, &at, 1, &ut, r0, r1);
-            }
-        } else {
-            float* gp[MAXT];
-            float* up[MAXT];
-            for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }
-            q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
-            q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
-        }
+        q2_rows_any(mjobs_[e].blob, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
+        q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
         for (int t = 0; t < mjobs_[e].nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
@@ -1427,19 +1417,10 @@ void ExpertPool::native_down_rows_for(int e, int r0, int r1) {
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
     if (q2_native_kernels(nfmt->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
-        const int nbk = (int) (nfmt->n_ff / 64);
-        if (narithmetic_ == NativeArithmetic::WindowInvariant) {
-            for (int t = 0; t < mjobs_[e].nt; ++t) {
-                const ActQ* at = &sb.a2[t];
-                float* ot = mjobs_[e].out[t];
-                q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, nbk, &at, 1, &ot, r0, r1);
-            }
-        } else {
-            const ActQ* a2[MAXT];
-            for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-            q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, nbk, a2,
-                        mjobs_[e].nt, mjobs_[e].out, r0, r1);
-        }
+        const ActQ* a2[MAXT];
+        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
+                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else {
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
@@ -1773,24 +1754,6 @@ void ExpertPool::drain_prefetch() {
     wait_parked("before draining prefetch");
 }
 
-void bf16_rows_dot_multi_scalar(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    for (int t = 0; t < nt; ++t) {
-        const float* xt = x + (size_t) t * (size_t) cols;
-        float* ot = out + (size_t) t * (size_t) rows;
-        for (int r = 0; r < rows; ++r) {
-            const uint16_t* wr = w + (size_t) r * (size_t) cols;
-            float s = 0.0f;
-            for (int k = 0; k < cols; ++k) {
-                const uint32_t u = (uint32_t) wr[k] << 16;
-                float wv;
-                std::memcpy(&wv, &u, sizeof(wv));
-                s += wv * xt[k];
-            }
-            ot[r] = s;
-        }
-    }
-}
-
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
@@ -1811,10 +1774,38 @@ void ExpertPool::prefetch_task(int j) {
             if (cpu_avx2_ok()) {
                 bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp.data());
             } else {
-                bf16_rows_dot_multi_scalar(rw, ne, q.n_embd, rx, nt, tmp.data());
+                for (int t = 0; t < nt; ++t) {
+                    const float* xt = rx + (size_t) t * (size_t) q.n_embd;
+                    float* ot = tmp.data() + (size_t) t * (size_t) ne;
+                    for (int r = 0; r < ne; ++r) {
+                        const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
+                        float s = 0.0f;
+                        for (int k = 0; k < q.n_embd; ++k) {
+                            const uint32_t u = (uint32_t) wr[k] << 16;
+                            float wv;
+                            std::memcpy(&wv, &u, sizeof(wv));
+                            s += wv * xt[k];
+                        }
+                        ot[r] = s;
+                    }
+                }
             }
 #else
-            bf16_rows_dot_multi_scalar(rw, ne, q.n_embd, rx, nt, tmp.data());
+            for (int t = 0; t < nt; ++t) {
+                const float* xt = rx + (size_t) t * (size_t) q.n_embd;
+                float* ot = tmp.data() + (size_t) t * (size_t) ne;
+                for (int r = 0; r < ne; ++r) {
+                    const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
+                    float s = 0.0f;
+                    for (int k = 0; k < q.n_embd; ++k) {
+                        const uint32_t u = (uint32_t) wr[k] << 16;
+                        float wv;
+                        std::memcpy(&wv, &u, sizeof(wv));
+                        s += wv * xt[k];
+                    }
+                    ot[r] = s;
+                }
+            }
 #endif
             for (int t = 0; t < nt; ++t)
                 std::memcpy(pf_logits_.data() + (size_t) (t0 + t) * (size_t) q.n_expert + (size_t) e0,
