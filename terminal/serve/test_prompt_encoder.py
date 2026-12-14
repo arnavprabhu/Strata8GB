@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service  # noqa: E402
-from strata_tokenizer import PromptEncoder, plain_agree_until  # noqa: E402
+from strata_tokenizer import BYTE_TO_UNICODE, PromptEncoder, Tokenizer, common_prefix_len, plain_agree_until  # noqa: E402
 
 
 class ThinkTokenizer(ByteTokenizer):
@@ -77,6 +77,70 @@ class Units(unittest.TestCase):
         # the same text with the quoted </think> no longer plain: nothing before it may be reused past its start
         self.assertEqual(enc.encode(more, ()), tok.encode(more, True, ()))
         self.assertLessEqual(enc.last_reused, plain[0][0])
+
+    def test_exact_prefix_reuses_trailing_special_boundary(self):
+        tok = ThinkTokenizer()
+        enc = PromptEncoder(tok)
+        prefix = "<|im_start|>system\n" + "hello world " * 100 + "<|im_end|>\n"
+        full = prefix + "<|im_start|>user\nquestion<|im_end|>\n<|im_start|>assistant\n"
+        enc.encode(full)
+        kept = list(enc.entries)
+        got = enc.encode(prefix, store=False)
+        self.assertEqual(got, tok.encode(prefix, True))
+        # Exact prefix match exempts margin, reusing up to the trailing <|im_end|> instead of <|im_start|>
+        self.assertEqual(enc.last_reused, len(prefix) - 1)
+        self.assertEqual(enc.entries, kept)
+
+    def test_exact_prefix_with_overlapping_specials(self):
+        base = [BYTE_TO_UNICODE[b] for b in range(256)]
+        lits = ["<|a|>", "<|a|>zz"]
+        tok = Tokenizer(base + lits, [], [1] * len(base) + [3] * len(lits))
+        enc = PromptEncoder(tok)
+        full = "<|a|>hello<|a|>zz"
+        self.assertEqual(enc.encode(full), tok.encode(full, parse_special=True))
+        kept = list(enc.entries)
+        # Cached prompt matched <|a|>zz crossing len(prefix): must exclude that mark and fall back to <|a|>
+        for prefix, want_reused in (
+            ("<|a|>hello<|a|>", len("<|a|>")),
+            ("<|a|>hello<|a|>z", len("<|a|>")),
+            (full, len(full)),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(enc.encode(prefix, store=False), tok.encode(prefix, parse_special=True))
+                self.assertEqual(enc.last_reused, want_reused)
+                self.assertEqual(enc.entries, kept)
+
+    def test_exact_prefix_differing_plain_spans_keeps_margin(self):
+        tok = ThinkTokenizer()
+        enc = PromptEncoder(tok)
+        prefix = "<|im_start|>system\nquoted </think> text<|im_end|>\n"
+        full = prefix + "<|im_start|>user\nhi<|im_end|>\n"
+        idx = prefix.index("</think>")
+        plain = ((idx, idx + len("</think>")),)
+        enc.encode(full, plain)
+        kept = list(enc.entries)
+        # Same plain spans: exact prefix reuses up to trailing <|im_end|>
+        self.assertEqual(enc.encode(prefix, plain, store=False), tok.encode(prefix, True, plain))
+        self.assertEqual(enc.last_reused, len(prefix) - 1)
+        # Differing plain spans: same < len(prefix), so margin applies and reuse stays at or before the difference
+        self.assertEqual(enc.encode(prefix, (), store=False), tok.encode(prefix, True, ()))
+        self.assertLessEqual(enc.last_reused, idx)
+        self.assertEqual(enc.entries, kept)
+
+    def test_common_prefix_len_int_lists(self):
+        self.assertEqual(common_prefix_len([], []), 0)
+        self.assertEqual(common_prefix_len([1, 2, 3], []), 0)
+        self.assertEqual(common_prefix_len([1, 2, 3], [1, 2, 3]), 3)
+        self.assertEqual(common_prefix_len([1, 2, 3], [9, 2, 3]), 0)
+        self.assertEqual(common_prefix_len([1, 2, 3, 4], [1, 2, 9, 4]), 2)
+        self.assertEqual(common_prefix_len([1, 2, 3], [1, 2, 3, 4, 5]), 3)
+        big_a = list(range(12000))
+        big_b = list(range(12000))
+        self.assertEqual(common_prefix_len(big_a, big_b), 12000)
+        for diff_at in (0, 1, 4095, 4096, 4097, 9876, 11999):
+            big_b[diff_at] = -1
+            self.assertEqual(common_prefix_len(big_a, big_b), diff_at)
+            big_b[diff_at] = diff_at
 
 
 class Served(unittest.TestCase):
