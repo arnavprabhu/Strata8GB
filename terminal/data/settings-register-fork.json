@@ -217,14 +217,14 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_ALLOW_HOST_OVERCOMMIT",
+   "name": "STRATA_Q36_STRICT_ADMISSION",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2623,
+     "line": 2588,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -238,7 +238,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN36.md:95"
+    "docs/QWEN36.md:94"
    ],
    "first_commit": null,
    "first_date": null,
@@ -247,7 +247,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "qwen35",
-   "note": "opt-in: =1 bypasses host RAM admission refusal for --kv-resident streamed host KV so users who intentionally rely on swap can start with a warning instead of exiting (engine/include/strata/qwen35/memory_policy.hpp, engine/src/qwen35/q36_engine.cu)",
+   "note": "opt-in: =1 enables startup refusal (exit 1) for --kv-resident single-session VRAM fit and host-RAM headroom checks; unset (default) preserves warning-only host-RAM behavior and existing launches (engine/include/strata/qwen35/memory_policy.hpp, engine/src/qwen35/q36_engine.cu)",
    "retire_after": "",
    "retired_in": ""
   }

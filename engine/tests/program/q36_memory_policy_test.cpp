@@ -284,14 +284,9 @@ void test_arena_pin_budget_and_memory_limit() {
     check(parse_arena_pin_gib("auto") == -2, "parse auto == -2");
     check(parse_arena_pin_gib("0") == 0, "parse 0 == 0");
     check(parse_arena_pin_gib("12") == 12, "parse 12 == 12");
-    // the host-RAM cap is opt-in when non-streaming: unset and no memory limit pins what the driver takes
+    // the host-RAM cap is opt-in: unset and no memory limit pins what the driver takes (the old single allocation)
     check(!arena_pin_host_cap_applies(-1, false), "unset STRATA_ARENA_PIN_GIB, no memory limit: no host-RAM cap");
-    check(!arena_pin_host_cap_applies(-1, false, false),
-          "unset STRATA_ARENA_PIN_GIB, no memory limit, non-streaming: no host-RAM cap");
-    check(arena_pin_host_cap_applies(-1, false, true),
-          "--kv-resident streaming automatically enables host-RAM cap even when STRATA_ARENA_PIN_GIB is unset");
     check(arena_pin_host_cap_applies(-1, true), "--memory-limit-mib turns the host-RAM cap on");
-    check(arena_pin_host_cap_applies(-1, true, false), "--memory-limit-mib turns the host-RAM cap on (non-streaming)");
     check(arena_pin_host_cap_applies(-2, false) && arena_pin_host_cap_applies(0, false) &&
               arena_pin_host_cap_applies(12, false) && arena_pin_host_cap_applies(-3, false),
           "STRATA_ARENA_PIN_GIB=auto / 0 / N / none is an explicit choice");
@@ -305,14 +300,6 @@ void test_arena_pin_budget_and_memory_limit() {
         const auto p = plan_arena_pin_budget(20 * GiB, 12 * GiB, 4 * GiB, -1);
         check(!p.explicit_none && p.host_capped && p.cap_bytes == 8 * GiB,
               "arena pin budget capped by host_avail - headroom");
-    }
-    // Streaming --kv-resident reserves host_kv_total in pin_headroom so pinned experts leave room for host KV.
-    {
-        const uint64_t host_kv_total = 3 * GiB;
-        const uint64_t pin_headroom = 2 * GiB + host_kv_total;
-        const auto p = plan_arena_pin_budget(20 * GiB, 12 * GiB, pin_headroom, -1);
-        check(!p.explicit_none && p.host_capped && p.cap_bytes == 7 * GiB,
-              "streaming pin_headroom reserves host_kv_total alongside OS/checkpoint headroom");
     }
     // STRATA_ARENA_PIN_GIB=none -> 0 bytes pinned.
     {
@@ -459,17 +446,6 @@ void test_splitk_partial_sizing() {
         const auto p_str32 = plan_kv_resident(CTX_262K, 16384, HKV, HD, N_ATTN, KV_K8V4, 32);
         check(p_str32.stream_on && p_str32.splitk_partial_bytes == 258 * MiB,
               "plan_kv_resident streamed 256K n_head=32 reports full-ctx 258 MiB split-K partials");
-
-        // Auto-chunk VRAM accounting adds splitk_partial_bytes to kv_vram_now in both resident and streamed modes.
-        const uint64_t res32_without_sk = p_res32.vram_kv_bytes + p_res32.scratch16_bytes + p_res32.stage_bytes;
-        const uint64_t res32_with_sk = res32_without_sk + p_res32.splitk_partial_bytes;
-        check(res32_with_sk - res32_without_sk == 258 * MiB,
-              "auto-chunk resident kv_vram_now includes 258 MiB split-K partials at 256K n_head=32");
-
-        const uint64_t str16_without_sk = p_str16.vram_kv_bytes + p_str16.scratch16_bytes + p_str16.stage_bytes;
-        const uint64_t str16_with_sk = str16_without_sk + p_str16.splitk_partial_bytes;
-        check(str16_with_sk - str16_without_sk == 129 * MiB,
-              "auto-chunk streamed kv_vram_now includes 129 MiB split-K partials at 256K n_head=16");
     }
 }
 
@@ -479,81 +455,101 @@ void test_host_kv_admission() {
     constexpr int CTX_262K = 262144;
     const uint64_t k8v4_tok = kv_tok_bytes(HKV, HD, N_ATTN, KV_K8V4);  // 11 * 808 = 8888 B/tok (~2.17 GiB @ 262K)
 
-    // Env parser: only explicit "1" enables overcommit bypass.
-    check(!parse_host_overcommit_env(nullptr), "null STRATA_Q36_ALLOW_HOST_OVERCOMMIT == false");
-    check(!parse_host_overcommit_env(""), "empty STRATA_Q36_ALLOW_HOST_OVERCOMMIT == false");
-    check(!parse_host_overcommit_env("0"), "0 STRATA_Q36_ALLOW_HOST_OVERCOMMIT == false");
-    check(!parse_host_overcommit_env("true"), "non-1 STRATA_Q36_ALLOW_HOST_OVERCOMMIT == false");
-    check(parse_host_overcommit_env("1"), "1 STRATA_Q36_ALLOW_HOST_OVERCOMMIT == true");
+    // Env parser: only explicit "1" enables opt-in strict admission.
+    check(!parse_strict_admission_env(nullptr), "null STRATA_Q36_STRICT_ADMISSION == false");
+    check(!parse_strict_admission_env(""), "empty STRATA_Q36_STRICT_ADMISSION == false");
+    check(!parse_strict_admission_env("0"), "0 STRATA_Q36_STRICT_ADMISSION == false");
+    check(!parse_strict_admission_env("true"), "non-1 STRATA_Q36_STRICT_ADMISSION == false");
+    check(parse_strict_admission_env("1"), "1 STRATA_Q36_STRICT_ADMISSION == true");
+
+    // 3-regime host expert arena estimate mirroring place_experts:
+    {
+        const uint64_t main_exp = 19 * GiB;
+        const uint64_t mtp_exp = 512 * MiB;
+        // 1. All experts fit in VRAM (including packed Q8_0 give-back) -> 0 host arena.
+        check(estimate_hybrid_host_arena_bytes(main_exp, mtp_exp, 20 * GiB, 2 * GiB, 0, true) == 0,
+              "all experts fit in VRAM with packed give-back -> 0 host arena");
+        // 2. Main experts fit in VRAM with packed give-back + att_save, only MTP goes to host -> mtp_exp only.
+        check(estimate_hybrid_host_arena_bytes(main_exp, mtp_exp, 18 * GiB, 1536 * MiB, 192 * MiB, true) == mtp_exp,
+              "mtp_only regime counts only MTP layer on host, not the full expert set");
+        // 2b. Same VRAM when mtp_cpu_ok == false -> full hybrid (main + mtp).
+        check(estimate_hybrid_host_arena_bytes(main_exp, mtp_exp, 18 * GiB, 1536 * MiB, 192 * MiB, false) ==
+                  main_exp + mtp_exp,
+              "STRATA_Q36_NO_MTP_CPU disables mtp_only and counts full expert set");
+        // 3. 8 GB card (full hybrid): main + mtp on host.
+        check(estimate_hybrid_host_arena_bytes(main_exp, mtp_exp, 4 * GiB, 512 * MiB, 192 * MiB, true) ==
+                  main_exp + mtp_exp,
+              "8 GB full hybrid counts main + MTP host arena");
+    }
 
     // 30 GB host with 24 GiB available, 19.5 GiB hybrid arena + 1 GiB OS floor = 20.5 GiB headroom -> 3.5 GiB room.
-    // Single-session 262K k8v4 needs ~2.17 GiB -> fits cleanly.
+    // Single-session 262K k8v4 needs ~2.17 GiB -> fits cleanly even under strict admission.
     const uint64_t headroom_30g = (uint64_t) (19.5 * (double) GiB) + 1 * GiB;
     {
-        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 1, 24 * GiB, headroom_30g, false);
+        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 1, 24 * GiB, headroom_30g, true);
         check(!p.over_budget && !p.refuse, "262K k8v4 fits with 3.5 GiB available for KV");
         check(p.host_kv_bytes == k8v4_tok * (uint64_t) CTX_262K, "host_kv_bytes exact");
         check(p.available_for_kv == 24 * GiB - headroom_30g, "available_for_kv exact");
         check(p.fit_ctx >= CTX_262K && p.fit_ctx % 1024 == 0, "fit_ctx is a 1024-token multiple >= requested ctx");
     }
 
-    // Tight host RAM: 22 GiB available - 20.5 GiB headroom = 1.5 GiB room -> 262K (~2.17 GiB) refused with fitting ctx.
+    // Tight host RAM with default (strict_refuse = false): flags over_budget but NEVER refuses.
     {
         const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 1, 22 * GiB, headroom_30g, false);
-        check(p.over_budget && p.refuse, "262K k8v4 refused when only 1.5 GiB is available for KV");
+        check(p.over_budget && !p.refuse, "default (non-strict) host KV check never refuses");
+        check(p.fit_ctx >= 1024 && p.fit_ctx < CTX_262K, "fit_ctx still computed when non-strict");
+    }
+
+    // Same tight host RAM with opt-in strict_refuse = true -> refuses with fitting ctx.
+    {
+        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 1, 22 * GiB, headroom_30g, true);
+        check(p.over_budget && p.refuse, "strict 262K k8v4 refused when only 1.5 GiB is available for KV");
         check(p.fit_ctx >= 1024 && p.fit_ctx < CTX_262K && p.fit_ctx % 1024 == 0,
               "refusal reports largest fitting context in 1024-token steps");
         // Re-running with the suggested fit_ctx must be admitted.
-        const auto p_fit = plan_host_kv_admission(p.fit_ctx, k8v4_tok, 1, 22 * GiB, headroom_30g, false);
+        const auto p_fit = plan_host_kv_admission(p.fit_ctx, k8v4_tok, 1, 22 * GiB, headroom_30g, true);
         check(!p_fit.over_budget && !p_fit.refuse, "suggested fit_ctx is admitted without refusal");
         const std::string line = host_kv_admission_line(CTX_262K, 1, p, 22 * GiB, "MemAvailable");
         check(line.find("tokens fit in host RAM") != std::string::npos &&
-                  line.find("STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1") != std::string::npos,
-              "host KV refusal message names fitting context and overcommit override");
+                  line.find("STRATA_Q36_STRICT_ADMISSION") != std::string::npos,
+              "host KV refusal message names fitting context and strict admission switch");
     }
 
-    // Same tight host RAM with STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1 -> over_budget true, refuse false.
+    // Multi-session scaling under strict_refuse = true: 2 sessions at 262K (~4.34 GiB) exceeds 3.5 GiB room and refuses.
     {
-        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 1, 22 * GiB, headroom_30g, true);
-        check(p.over_budget && !p.refuse, "allow_overcommit bypasses host KV refusal while flagging over_budget");
-        check(p.fit_ctx >= 1024 && p.fit_ctx < CTX_262K, "fit_ctx still computed under overcommit");
-    }
-
-    // Multi-session scaling: 2 sessions at 262K (~4.34 GiB) exceeds 3.5 GiB room and refuses.
-    {
-        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 2, 24 * GiB, headroom_30g, false);
-        check(p.over_budget && p.refuse, "2 sessions at 262K exceed 3.5 GiB room and refuse");
+        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 2, 24 * GiB, headroom_30g, true);
+        check(p.over_budget && p.refuse, "strict 2 sessions at 262K exceed 3.5 GiB room and refuse");
         check(p.host_kv_bytes == k8v4_tok * (uint64_t) CTX_262K * 2, "multi-session host_kv_bytes scales by n_sess");
         check(p.fit_ctx >= 1024 && p.fit_ctx < CTX_262K && p.fit_ctx % 1024 == 0,
               "multi-session fit_ctx accounts for all sessions");
-        const auto p_fit = plan_host_kv_admission(p.fit_ctx, k8v4_tok, 2, 24 * GiB, headroom_30g, false);
+        const auto p_fit = plan_host_kv_admission(p.fit_ctx, k8v4_tok, 2, 24 * GiB, headroom_30g, true);
         check(!p_fit.refuse, "multi-session suggested fit_ctx is admitted");
     }
 
-    // Host RAM completely below headroom (e.g. 16 GB laptop with 12 GiB available < 20.5 GiB headroom):
-    // available_for_kv == 0, fit_ctx == 0, still refuses unless overcommit is enabled.
+    // Host RAM completely below headroom under strict_refuse = true:
+    // available_for_kv == 0, fit_ctx == 0, refuses with actionable message.
     {
-        const auto p = plan_host_kv_admission(65536, k8v4_tok, 1, 12 * GiB, headroom_30g, false);
+        const auto p = plan_host_kv_admission(65536, k8v4_tok, 1, 12 * GiB, headroom_30g, true);
         check(p.over_budget && p.refuse && p.available_for_kv == 0 && p.fit_ctx == 0,
-              "host RAM below headroom refuses with available_for_kv == 0 and fit_ctx == 0");
+              "strict host RAM below headroom refuses with available_for_kv == 0 and fit_ctx == 0");
         const std::string line = host_kv_admission_line(65536, 1, p, 12 * GiB, "MemAvailable");
         check(line.find("Free host RAM") != std::string::npos &&
-                  line.find("STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1") != std::string::npos,
+                  line.find("STRATA_Q36_STRICT_ADMISSION") != std::string::npos,
               "zero-room refusal message gives actionable guidance without bogus 0-token fit");
     }
 
-    // Unknown host memory (nullopt) never refuses.
+    // Unknown host memory (nullopt) never refuses even when strict_refuse = true.
     {
-        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 4, std::nullopt, headroom_30g, false);
+        const auto p = plan_host_kv_admission(CTX_262K, k8v4_tok, 4, std::nullopt, headroom_30g, true);
         check(!p.over_budget && !p.refuse && p.host_kv_bytes == k8v4_tok * (uint64_t) CTX_262K * 4,
               "unknown host memory never refuses");
     }
 
     // Zero / negative ctx or zero kv_tok_bytes are safe no-ops.
     {
-        const auto p0 = plan_host_kv_admission(0, k8v4_tok, 1, 1 * GiB, 2 * GiB, false);
-        const auto pn = plan_host_kv_admission(-1, k8v4_tok, 1, 1 * GiB, 2 * GiB, false);
-        const auto pz = plan_host_kv_admission(CTX_262K, 0, 1, 1 * GiB, 2 * GiB, false);
+        const auto p0 = plan_host_kv_admission(0, k8v4_tok, 1, 1 * GiB, 2 * GiB, true);
+        const auto pn = plan_host_kv_admission(-1, k8v4_tok, 1, 1 * GiB, 2 * GiB, true);
+        const auto pz = plan_host_kv_admission(CTX_262K, 0, 1, 1 * GiB, 2 * GiB, true);
         check(!p0.refuse && !pn.refuse && !pz.refuse, "non-positive ctx or zero kv_tok_bytes never refuse");
     }
 }

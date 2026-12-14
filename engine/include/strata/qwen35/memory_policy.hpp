@@ -137,12 +137,11 @@ inline int parse_arena_pin_gib(const char* env) {
     return (int) v;
 }
 
-/// Whether the arena's pinning is capped by the host's available RAM.  Opt-in when non-streaming: STRATA_ARENA_PIN_GIB
-/// set (auto, 0 or a GiB count) or a memory limit given (--memory-limit-mib / STRATA_MEMORY_LIMIT_MIB).  Automatically
-/// enabled whenever --kv-resident streaming is active so pinned expert slices do not starve the OS or host KV buffers.
-/// Unset without streaming, the engine pins every slice the driver accepts, as the single pinned allocation did before.
-inline bool arena_pin_host_cap_applies(int env_gib, bool memory_limit_set, bool kv_stream_on = false) {
-    return env_gib != -1 || memory_limit_set || kv_stream_on;
+/// Whether the arena's pinning is capped by the host's available RAM.  Opt-in: STRATA_ARENA_PIN_GIB set (auto, 0 or a
+/// GiB count) or a memory limit given (--memory-limit-mib / STRATA_MEMORY_LIMIT_MIB).  Unset, the engine pins every
+/// slice the driver accepts, as the single pinned allocation of the arena did before.
+inline bool arena_pin_host_cap_applies(int env_gib, bool memory_limit_set) {
+    return env_gib != -1 || memory_limit_set;
 }
 
 struct ArenaPinPlan {
@@ -217,9 +216,36 @@ inline GdnCkptPlan plan_gdn_checkpoints(int requested_n,
 
 // ---- Host KV streaming RAM admission (--kv-resident)
 
-/// Parse STRATA_Q36_ALLOW_HOST_OVERCOMMIT: only explicit "1" bypasses host KV refusal (for swap users).
-inline bool parse_host_overcommit_env(const char* env) {
+/// Parse STRATA_Q36_STRICT_ADMISSION: opt-in (=1) enables startup refusal for --kv-resident host-RAM and
+/// single-session VRAM admission checks.  Unset (default), --kv-resident keeps its warning-only host-RAM check and
+/// skips single-session VRAM refusal.
+inline bool parse_strict_admission_env(const char* env) {
     return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+/// Estimate the host-RAM expert arena bytes that place_experts will allocate, mirroring its three placement regimes:
+/// 1. All experts fit in VRAM (accounting for packed Q8_0 give-back and reserve): 0 bytes on host.
+/// 2. Main layers fit in VRAM and only the MTP layer goes to host (`mtp_only`, accounting for packed give-back and
+///    attention-score buffer shrink): `mtp_bytes` on host.
+/// 3. Full hybrid mode: `total_main_bytes + mtp_bytes` on host (place_experts allocates `L.hblobs` per layer).
+inline uint64_t estimate_hybrid_host_arena_bytes(uint64_t total_main_bytes,
+                                                 uint64_t mtp_bytes,
+                                                 uint64_t vram_free_after_kv,
+                                                 uint64_t packed_bytes,
+                                                 uint64_t att_save_bytes,
+                                                 bool mtp_cpu_ok,
+                                                 uint64_t vram_reserve_bytes = (768ull << 20),
+                                                 uint64_t small_reserve_bytes = (256ull << 20)) {
+    const uint64_t total_exp = total_main_bytes + mtp_bytes;
+    const uint64_t fr_with_packed = vram_free_after_kv + packed_bytes;
+    const uint64_t budget_all = fr_with_packed > vram_reserve_bytes ? fr_with_packed - vram_reserve_bytes : 0;
+    if (total_exp <= budget_all && total_exp + (256ull << 20) <= fr_with_packed) return 0;
+    if (mtp_cpu_ok && mtp_bytes > 0) {
+        const uint64_t room_mtp =
+            fr_with_packed + att_save_bytes > small_reserve_bytes ? fr_with_packed + att_save_bytes - small_reserve_bytes : 0;
+        if (total_main_bytes + (64ull << 20) <= room_mtp) return mtp_bytes;
+    }
+    return total_exp;
 }
 
 struct HostKvAdmissionPlan {
@@ -227,19 +253,18 @@ struct HostKvAdmissionPlan {
     uint64_t available_for_kv = 0;  // host_avail - headroom_bytes (clamped to 0; 0 when host_avail is unknown)
     int fit_ctx = 0;                // largest fitting context in 1024-token steps (0 if < 1024 fits or unknown)
     bool over_budget = false;       // true when host_avail is known and host_kv_bytes > available_for_kv
-    bool refuse = false;            // true when over_budget && !allow_overcommit
+    bool refuse = false;            // true when over_budget && strict_refuse
 };
 
 /// Check whether streamed host KV (`kv_tok_bytes * ctx * n_sess`) plus `headroom_bytes` (expected hybrid expert arena,
 /// OS, and staging headroom) fits inside `host_avail` (`sample_host_memory()->available`).
-/// When `host_avail` is nullopt (unknown), never refuses.  When `allow_overcommit` is true, reports `over_budget`
-/// without refusing so callers can log a warning and continue on swap.
+/// When `host_avail` is nullopt (unknown), never refuses.  Refusal is opt-in (`strict_refuse == true`).
 inline HostKvAdmissionPlan plan_host_kv_admission(int ctx,
                                                   uint64_t kv_tok_bytes,
                                                   int n_sess,
                                                   std::optional<uint64_t> host_avail,
                                                   uint64_t headroom_bytes,
-                                                  bool allow_overcommit = false) {
+                                                  bool strict_refuse = false) {
     HostKvAdmissionPlan p;
     if (ctx <= 0 || kv_tok_bytes == 0) return p;
     const uint64_t ns = (uint64_t) std::max(1, n_sess);
@@ -261,7 +286,7 @@ inline HostKvAdmissionPlan plan_host_kv_admission(int ctx,
         p.fit_ctx = (int) std::min<uint64_t>(fit_u64, (uint64_t) std::numeric_limits<int>::max());
     }
     p.over_budget = p.host_kv_bytes > p.available_for_kv;
-    p.refuse = p.over_budget && !allow_overcommit;
+    p.refuse = p.over_budget && strict_refuse;
     return p;
 }
 
@@ -278,14 +303,14 @@ inline std::string host_kv_admission_line(int ctx,
         std::snprintf(buf, sizeof buf,
                       "host KV cache for %d session(s) at ctx %d needs %.2f GiB, exceeding %.2f GiB available for KV "
                       "(%.2f GiB host RAM available, %s). Start it again with a shorter --max-context (%d tokens fit "
-                      "in host RAM), fewer slots (--batch), or set STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1.",
+                      "in host RAM), fewer slots (--batch), or unset STRATA_Q36_STRICT_ADMISSION.",
                       std::max(1, n_sess), ctx, (double) p.host_kv_bytes / GiB, (double) p.available_for_kv / GiB,
                       (double) host_avail_bytes / GiB, src, p.fit_ctx);
     } else {
         std::snprintf(buf, sizeof buf,
                       "host KV cache for %d session(s) at ctx %d needs %.2f GiB, exceeding %.2f GiB available for KV "
-                      "(%.2f GiB host RAM available, %s). Free host RAM, use fewer slots (--batch), or set "
-                      "STRATA_Q36_ALLOW_HOST_OVERCOMMIT=1.",
+                      "(%.2f GiB host RAM available, %s). Free host RAM, use fewer slots (--batch), or unset "
+                      "STRATA_Q36_STRICT_ADMISSION.",
                       std::max(1, n_sess), ctx, (double) p.host_kv_bytes / GiB, (double) p.available_for_kv / GiB,
                       (double) host_avail_bytes / GiB, src);
     }
