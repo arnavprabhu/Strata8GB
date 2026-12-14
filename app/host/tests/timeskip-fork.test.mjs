@@ -28,12 +28,12 @@ test('the lever answer is read strictly; a bad answer gets a fixed rule with its
   assert.match(ip, /IMPROVEMENT PLAN/); assert.match(ip, /Steps 1 to 2 are done/); assert.match(ip, /shape/); assert.match(ip, /\.timeskip\/context\.md/);
 });
 
-test('copyProject leaves out dependency and VCS folders', () => {
+test('copyProject leaves out dependency and VCS folders', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-cp-'));
   try {
     const from = join(dir, 'p'); mkdirSync(join(from, 'node_modules'), { recursive: true }); mkdirSync(join(from, 'src'), { recursive: true }); mkdirSync(join(from, '.git'));
     writeFileSync(join(from, 'node_modules', 'x.js'), 'x'); writeFileSync(join(from, 'src', 'a.txt'), 'a'); writeFileSync(join(from, '.git', 'h'), 'h');
-    copyProject(from, join(dir, 'c'));
+    await copyProject(from, join(dir, 'c'));
     assert.ok(existsSync(join(dir, 'c', 'src', 'a.txt'))); assert.ok(!existsSync(join(dir, 'c', 'node_modules'))); assert.ok(!existsSync(join(dir, 'c', '.git')));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -48,13 +48,13 @@ async function rig(t, slots, opts = {}) {
   t.after(async () => { await bridge.close(); await worker.close(); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
   return { ts, events, project, dir, worker };
 }
-const until = async (fn, ms = 90_000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = fn(); if (v) return v; await new Promise(r => setTimeout(r, 100)); } throw new Error('timed out'); };
+const until = async (fn, ms = 90_000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const v = await fn(); if (v) return v; await new Promise(r => setTimeout(r, 100)); } throw new Error('timed out'); };
 
 test('plan -> lever (with its why) -> A runs every step -> B forks after step 1 with an improvement plan -> A and B are compared, and Keep B changes the folder', { skip }, async (t) => {
   const r = await rig(t, 2);
   const run = r.ts.start({ prompt: 'SCRIPT:planreply', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
   assert.ok(['queued', 'checkpointing'].includes(run.phase), 'a run starts at once and does not wait for the work');
-  const done = await until(() => { const s = r.ts.status(run.id); return ['completed', 'failed'].includes(s.phase) ? s : null; });
+  const done = await until(async () => { const s = await r.ts.status(run.id); return ['completed', 'failed'].includes(s.phase) ? s : null; });
   assert.equal(done.phase, 'completed', done.error);
   assert.equal(done.plan.steps.length, 3);
   assert.deepEqual([done.lever.step, done.lever.total, done.lever.defaulted], [2, 3, false]); assert.match(done.lever.why, /layout/);
@@ -74,20 +74,20 @@ test('plan -> lever (with its why) -> A runs every step -> B forks after step 1 
   assert.match(readFileSync(join(r.dir, 'ts', run.id, 'B', '.timeskip', 'context.md'), 'utf8'), /Why this step: The layout/);
   assert.equal(readFileSync(join(r.project, 'keep.txt'), 'utf8'), 'original');
   // the compare is A against B
-  const found = r.ts.files(run.id);
+  const found = await r.ts.files(run.id);
   assert.ok(Array.isArray(found.files));
   // keep B, then put the original back
-  const kept = r.ts.apply({ id: run.id, which: 'b' });
+  const kept = await r.ts.apply({ id: run.id, which: 'b' });
   assert.equal(kept.applied, 'b');
-  assert.throws(() => r.ts.apply({ id: run.id, which: 'a' }), /already in your files/);
-  assert.deepEqual(r.ts.apply({ id: run.id, restore: true }), { restored: true });
+  await assert.rejects(() => r.ts.apply({ id: run.id, which: 'a' }), /already in your files/);
+  assert.deepEqual(await r.ts.apply({ id: run.id, restore: true }), { restored: true });
   assert.equal(readFileSync(join(r.project, 'keep.txt'), 'utf8'), 'original');
 });
 
 test('with one model slot B waits for A, says so, and still finishes', { skip }, async (t) => {
   const r = await rig(t, 1);
   const run = r.ts.start({ prompt: 'SCRIPT:planreply', workspace: r.project, choice: { instanceId: 'i' }, slots: 1 });
-  const done = await until(() => { const s = r.ts.status(run.id); return ['completed', 'failed'].includes(s.phase) ? s : null; });
+  const done = await until(async () => { const s = await r.ts.status(run.id); return ['completed', 'failed'].includes(s.phase) ? s : null; });
   assert.equal(done.phase, 'completed', done.error);
   assert.ok(r.events.some(e => e.b?.waiting === true), 'B was shown as waiting');
   assert.ok(r.events.some(e => /B waited for A/.test(e.activity?.text ?? '')));
@@ -97,12 +97,12 @@ test('with one model slot B waits for A, says so, and still finishes', { skip },
 test('Stop ends both agents, removes the copies and leaves the folder alone', { skip }, async (t) => {
   const r = await rig(t, 2);
   const run = r.ts.start({ prompt: 'SCRIPT:planreply', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
-  await until(() => r.ts.status(run.id).a.state === 'running');
+  await until(async () => (await r.ts.status(run.id)).a.state === 'running');
   assert.equal(await r.ts.stop(run.id), true);
-  assert.equal(r.ts.status(run.id).phase, 'cancelled');
+  assert.equal((await r.ts.status(run.id)).phase, 'cancelled');
   assert.ok(!existsSync(join(r.dir, 'ts', run.id)));
   assert.equal(readFileSync(join(r.project, 'keep.txt'), 'utf8'), 'original');
-  assert.equal(r.ts.files(run.id), null);
+  assert.equal(await r.ts.files(run.id), null);
 });
 
 test('a step about looking at the page in a browser is recognised, carries the no-hang rule, and the unattended note forbids windows', () => {
@@ -115,7 +115,7 @@ test('a step about looking at the page in a browser is recognised, carries the n
 test('a step that never finishes is stopped after the time limit and left as it is with a plain note; the version still completes', { skip }, async (t) => {
   const r = await rig(t, 2, { stepTimeoutMs: 4000 });
   const run = r.ts.start({ prompt: 'SCRIPT:planslow', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
-  const done = await until(() => { const s = r.ts.status(run.id); return ['completed', 'failed'].includes(s.phase) ? s : null; }, 150_000);
+  const done = await until(async () => { const s = await r.ts.status(run.id); return ['completed', 'failed'].includes(s.phase) ? s : null; }, 150_000);
   assert.equal(done.phase, 'completed', done.error);
   assert.ok(r.events.some(e => /step 2 took too long and was left as it is/.test(e.activity?.text ?? '')), 'the person was told which step was left');
   assert.equal(done.a.state, 'done');
@@ -249,8 +249,8 @@ test('mid-run branch B rejection while branch A is running never emits unhandled
   await new Promise(res => setTimeout(res, 40));
   aStep2Gate.resolve();
 
-  const done = await until(() => {
-    const s = r.ts.status(run.id);
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
     return ['completed', 'failed'].includes(s.phase) ? s : null;
   }, 5000);
   await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
@@ -299,8 +299,8 @@ test('branch A failure after forking stops bChat and awaits branch B settlement 
   });
 
   const run = r.ts.start({ prompt: 'test a failure after fork', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
-  const done = await until(() => {
-    const s = r.ts.status(run.id);
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
     return ['completed', 'failed'].includes(s.phase) ? s : null;
   }, 5000);
   await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
@@ -347,8 +347,8 @@ test('branch A failure skips agent.stop(bChat) and preserves branch B state when
   });
 
   const run = r.ts.start({ prompt: 'test a failure after b settled', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
-  const done = await until(() => {
-    const s = r.ts.status(run.id);
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
     return ['completed', 'failed'].includes(s.phase) ? s : null;
   }, 5000);
   await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
@@ -394,8 +394,8 @@ test('branch A failure still awaits branch B settlement if agent.stop(bChat) rej
   });
 
   const run = r.ts.start({ prompt: 'test stop error during cleanup', workspace: r.project, choice: { instanceId: 'i' }, slots: 2 });
-  const done = await until(() => {
-    const s = r.ts.status(run.id);
+  const done = await until(async () => {
+    const s = await r.ts.status(run.id);
     return ['completed', 'failed'].includes(s.phase) ? s : null;
   }, 5000);
   await until(() => r.forgottenChats.includes(`ts:${run.id}:B`), 5000);
@@ -451,7 +451,7 @@ test('active stop(id) after forking awaits branch B settlement before agent.forg
   const bChat = `ts:${run.id}:B`;
   assert.equal(stopped, true);
   assert.equal(r.unhandled.length, 0, 'no unhandledRejection should be emitted on stop');
-  assert.equal(r.ts.status(run.id).phase, 'cancelled');
+  assert.equal((await r.ts.status(run.id)).phase, 'cancelled');
   assert.equal(bDirExistedAtSettlement, true, 'run directory must still exist until branch B settles');
   assert.equal(existsSync(join(r.tsDir, run.id)), false, 'run directory must be removed after stop resolves');
   const bSettledIdx = r.trace.indexOf('b:settled');
