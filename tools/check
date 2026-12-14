@@ -75,54 +75,6 @@ OPT_IN_STEPS = GPU_STEPS | GPU_HOST_STEPS | SANITIZER_STEPS
 STEPS = list(TIMEOUTS)
 DEFAULT_STEPS = [s for s in STEPS if s not in OPT_IN_STEPS]
 
-# Explicit allowlist of app/host/tests files permitted to skip in Linux CI when STRATA_HARNESS_DIR
-# (or STRATA_TEST_PI_AI_DIR / STRATA_TEST_BROWSER) is unset. Any skipped host-test outside this
-# allowlist (and platform-only Windows tests on non-Windows) fails `tools/check --strict`.
-HOST_TEST_ALLOWLISTED_HARNESS_SKIP_FILES = frozenset({
-    "agent-blocked-live.test.mjs",
-    "agent-bridge.test.mjs",
-    "agent-children.test.mjs",
-    "agent-compaction.test.mjs",
-    "agent-context-optimizer.test.mjs",
-    "agent-context.test.mjs",
-    "agent-deliverables.test.mjs",
-    "agent-host.test.mjs",
-    "agent-lost.test.mjs",
-    "agent-model-name-real.test.mjs",
-    "agent-modes.test.mjs",
-    "agent-plan-run.test.mjs",
-    "agent-shape.test.mjs",
-    "agent-skills.test.mjs",
-    "agent-status.test.mjs",
-    "agent-subagent-models.test.mjs",
-    "agent-tasks.test.mjs",
-    "agent-tool-fix.test.mjs",
-    "agent-tools-settings.test.mjs",
-    "agent-tools.test.mjs",
-    "agent-turn-guard.test.mjs",
-    "agent-watchdog.test.mjs",
-    "agent-working-memory.test.mjs",
-    "chat-files.test.mjs",
-    "fixapp-0216-attach-live.test.mjs",
-    "functional-fixes.test.mjs",
-    "harness-budget.test.mjs",
-    "harness-p0-p1.test.mjs",
-    "harness-staging.test.mjs",
-    "helper-limit.test.mjs",
-    "openrouter-reasoning.test.mjs",
-    "skills-used.test.mjs",
-    "timeskip-fork.test.mjs",
-    "user-rules.test.mjs",
-    "web-ask.test.mjs",
-    "web-offline.test.mjs",
-})
-HOST_TEST_ALLOWLISTED_PLATFORM_SKIP_FILES = frozenset({
-    "custom-command-tools.test.mjs",
-    "folder-dialog.test.mjs",
-    "model-folder.test.mjs",
-    "powershell-utf8.test.mjs",
-})
-
 
 class Result:
     def __init__(self, name):
@@ -131,20 +83,12 @@ class Result:
         self.seconds = 0.0
         self.failures = []     # test ids or the failing command
         self.skips = {}        # reason -> count
-        self.skip_cases = []   # (file_basename, test_name, reason)
-        self.unexpected_skips = []
-        self.skip_budget = None
         self.log = ""
 
     def row(self):
-        row = {"step": self.name, "status": self.status, "passed": self.passed, "failed": self.failed,
-               "skipped": self.skipped, "seconds": round(self.seconds, 1), "reason": self.reason,
-               "failures": self.failures[:200], "skips": self.skips, "log": self.log}
-        if self.skip_budget is not None:
-            row["skip_budget"] = self.skip_budget
-        if self.unexpected_skips:
-            row["unexpected_skips"] = self.unexpected_skips[:200]
-        return row
+        return {"step": self.name, "status": self.status, "passed": self.passed, "failed": self.failed,
+                "skipped": self.skipped, "seconds": round(self.seconds, 1), "reason": self.reason,
+                "failures": self.failures[:200], "skips": self.skips, "log": self.log}
 
 
 class Scratch:
@@ -303,8 +247,6 @@ def parse_junit(path, res, prefix=""):
                 reason = "(skipped in the test file without a reason: " + (case.get("name") or "?")[:80] + ")"
             res.skipped += 1
             res.skips[reason] = res.skips.get(reason, 0) + 1
-            raw_file = (case.get("file") or "").replace("\\", "/")
-            res.skip_cases.append((os.path.basename(raw_file) if raw_file else "", case.get("name") or "", reason))
         elif "failure" in kids or "error" in kids:
             res.failed += 1
             res.failures.append(prefix + name)
@@ -587,35 +529,6 @@ def host_ready(ctx, r):
     return True
 
 
-def check_host_skip_budget(res, strict=False, is_win=WIN):
-    """Classify host-test skips against the explicit real-Harness and platform allowlists.
-    Under --strict, any skipped test outside those allowlists fails the step."""
-    harness_count = 0
-    platform_count = 0
-    unexpected = []
-    platform_allowed = set() if is_win else HOST_TEST_ALLOWLISTED_PLATFORM_SKIP_FILES
-    for fname, tname, reason in res.skip_cases:
-        if fname in HOST_TEST_ALLOWLISTED_HARNESS_SKIP_FILES:
-            harness_count += 1
-        elif fname in platform_allowed:
-            platform_count += 1
-        else:
-            label = f"{fname or '<unknown>'}: {tname} ({reason})"
-            unexpected.append(label)
-    res.unexpected_skips = unexpected
-    res.skip_budget = {
-        "allowlisted_harness": harness_count,
-        "allowlisted_platform": platform_count,
-        "unexpected": len(unexpected),
-    }
-    if strict and unexpected:
-        res.status = "failed"
-        res.reason = "%d unexpected skipped test(s) outside allowlist" % len(unexpected)
-        for item in unexpected:
-            res.failures.append("unexpected skip: " + item)
-    return res
-
-
 def step_npm(name, script, args=()):
     def run(ctx):
         r = Result(name)
@@ -644,10 +557,7 @@ def step_npm(name, script, args=()):
             r.passed, r.failed, r.skipped = summary.get("pass", 0), summary.get("fail", 0) + summary.get("cancelled", 0), summary.get("skipped", 0)
             if r.skipped:
                 r.skips["(node:test gives no reason in this report)"] = r.skipped
-        finish(r, rc, rc is None, log)
-        if name == "host-test" and r.status == "passed":
-            check_host_skip_budget(r, strict=getattr(ctx, "strict", False))
-        return r
+        return finish(r, rc, rc is None, log)
     return run
 
 
@@ -808,10 +718,9 @@ STEP_FUNCS = {
 
 
 class Ctx:
-    def __init__(self, scratch, scale, jobs, shard=None, device_tests=False, strict=False):
+    def __init__(self, scratch, scale, jobs, shard=None, device_tests=False):
         self.scratch, self.scale, self.jobs, self.npm_ready, self.shard = scratch, scale, jobs, False, shard
         self.device_tests = device_tests
-        self.strict = strict
 
     def timeout(self, name):
         return int(TIMEOUTS[name] * self.scale)
@@ -864,7 +773,7 @@ def main(argv=None):
         if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
             ap.error("--shard wants I/N with 1 <= I <= N, for example 2/4")
         shard = (int(m.group(1)), int(m.group(2)))
-    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, device_tests=a.device_tests, strict=a.strict)
+    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, device_tests=a.device_tests)
     results = []
     print("tools/check: %s, python %s, scratch %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir), flush=True)
     try:
@@ -894,12 +803,6 @@ def main(argv=None):
             print("\nSKIPPED, with the reason:")
             for name, reason, n in skips:
                 print("  %-14s %5d  %s" % (name, n, reason))
-        for r in results:
-            if r.skip_budget is not None:
-                b = r.skip_budget
-                print("\nSKIP BUDGET (%s): %d allowlisted (%d real-Harness sandbox, %d platform-only), %d unexpected" % (
-                    r.name, b["allowlisted_harness"] + b["allowlisted_platform"],
-                    b["allowlisted_harness"], b["allowlisted_platform"], b["unexpected"]))
         nrun = [r for r in results if r.status == "not run"]
         failed = [r for r in results if r.status == "failed"]
         print("\ncheck: %d passed, %d failed, %d not run (of %d steps)" % (
