@@ -710,9 +710,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
     const bool singleton_iq = Arithmetic == NativeArithmetic::WindowInvariant && mt_min > 1;
-    // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
-    // size, no #152 rule).  Opt-in, STRATA_KQ256=1: measured no faster in the engine (a window's expert groups hold
-    // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
+    // Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 gate/up: the multi-token kernels are bit-exact against ggml's per-token dot (any
+    // group size, no #152 rule).  Upstream kept them opt-in (the earlier kernels measured 1.01-1.13x in native_expert_parity;
+    // a window's expert groups hold ~1.4 tokens).  Strata8GB: on from STRATA_KQ256_MIN tokens (default 2), STRATA_KQ256=0
+    // turns them off; the register-tiled kernels measured 1.1-1.75x at 2-4 tokens in kq_cpu_bench (i9-13900H).
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && (v == nullptr || std::atoi(v) != 0); }();
     static const int kq256_min = [] { const char* e = std::getenv("STRATA_KQ256_MIN"); return e && e[0] != '\0' ? std::atoi(e) : 2; }();
     // BW-4 (0.2.17): on an AVX-512 VNNI CPU the same rows in 512-bit lanes (kq_avx512.cpp): the integer part of a Q4_K block on vpdpbusd / vpdpwssd, the weights decoded once per row
