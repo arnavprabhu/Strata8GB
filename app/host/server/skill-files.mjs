@@ -7,11 +7,29 @@
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { access, copyFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
 export const SKILL_EXTRAS_LIMITS = { files: 500, bytes: 64 * 1024 * 1024, depth: 6, file: 16 * 1024 * 1024 };
+const ASYNC_CONCURRENCY = 16;
+
+async function runBounded(items, limit, fn) {
+  if (!items.length) return;
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const item = items[idx++];
+      await fn(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
+async function existsAsync(p) {
+  try { await access(p); return true; } catch { return false; }
+}
 
 /**
  * A skill's instructions refer to its own files ("run scripts/build.py", "use the template in assets/"). The agent reads `<agent skills>/<name>/`, so those
@@ -56,6 +74,57 @@ export function copySkillExtras(from, to, limits = SKILL_EXTRAS_LIMITS) {
   const note = JSON.stringify(found);
   let same = false; try { same = readFileSync(join(to, COPIED), 'utf8') === note; } catch { /* not there yet */ }
   if (!same) writeFileSync(join(to, COPIED), note);
+  return found;
+}
+
+/** Async version of `copySkillExtras` using bounded-concurrency `node:fs/promises`. */
+export async function copySkillExtrasAsync(from, to, limits = SKILL_EXTRAS_LIMITS) {
+  const found = [];
+  const stats = new Map();
+  let bytes = 0;
+  const walk = async (dir, rel, depth) => {
+    if (depth > limits.depth) return;
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (found.length >= limits.files) return;
+      const name = entry.name, relative = rel ? `${rel}/${name}` : name;
+      if (!rel && name.toLowerCase() === 'skill.md') continue;
+      if (entry.isDirectory()) {
+        if (name.startsWith('.') || name === 'node_modules') continue;
+        await walk(join(dir, name), relative, depth + 1);
+      } else if (entry.isFile() && !name.startsWith('.')) {
+        const st = await stat(join(dir, name));
+        if (st.size > limits.file || bytes + st.size > limits.bytes) continue;
+        bytes += st.size;
+        found.push(relative);
+        stats.set(relative, st);
+      }
+    }
+  };
+  await walk(from, '', 0);
+  await runBounded(found, ASYNC_CONCURRENCY, async relative => {
+    const source = join(from, ...relative.split('/')), target = join(to, ...relative.split('/'));
+    let current = false;
+    try {
+      const a = stats.get(relative) ?? await stat(source);
+      const b = await stat(target);
+      current = a.size === b.size && b.mtimeMs >= a.mtimeMs;
+    } catch { /* not there yet */ }
+    if (!current) {
+      await mkdir(dirname(target), { recursive: true });
+      await copyFile(source, target);
+    }
+  });
+  let before = [];
+  try { before = JSON.parse(await readFile(join(to, COPIED), 'utf8')); } catch { /* the first copy */ }
+  const now = new Set(found);
+  const toRemove = (Array.isArray(before) ? before : []).filter(relative => typeof relative === 'string' && !now.has(relative) && !relative.includes('..'));
+  await runBounded(toRemove, ASYNC_CONCURRENCY, async relative => {
+    await rm(join(to, ...relative.split('/')), { force: true });
+  });
+  const note = JSON.stringify(found);
+  let same = false; try { same = (await readFile(join(to, COPIED), 'utf8')) === note; } catch { /* not there yet */ }
+  if (!same) await writeFile(join(to, COPIED), note);
   return found;
 }
 
@@ -138,6 +207,44 @@ export function materializeSkills(root, skills, folders = {}) {
     try { moveAside(root, entry.name); } catch (e) { console.warn(`skills · could not move the folder of the removed skill "${entry.name}" aside; it stays:`, e.message); }
   }
   writeOwned(root, [...keep]);
+  return [...keep];
+}
+
+/** Async version of `materializeSkills` using bounded-concurrency `node:fs/promises`. */
+export async function materializeSkillsAsync(root, skills, folders = {}) {
+  const folderOf = id => (folders instanceof Map ? folders.get(id) : folders?.[id]);
+  await mkdir(root, { recursive: true });
+  const manifest = await readOwnedAsync(root);
+  const keep = new Set();
+  const tasks = [];
+  for (const s of skills) {
+    const slug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
+    if (!slug || !s.body?.trim()) continue;
+    let unique = slug, n = 2;
+    while (keep.has(unique) || await isForeignAsync(root, unique, manifest)) unique = `${slug}-${n++}`;
+    keep.add(unique);
+    tasks.push({ s, unique });
+  }
+  await runBounded(tasks, ASYNC_CONCURRENCY, async ({ s, unique }) => {
+    const dir = join(root, unique);
+    await mkdir(dir, { recursive: true });
+    const triggerList = Array.isArray(s.triggers) ? s.triggers.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6) : [];
+    const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
+    const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
+    const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
+    const text = skillFileText({ name: unique, description: fullDesc, body: s.body, hidden: s.enabled === false });
+    const file = join(dir, 'SKILL.md');
+    let same = false; try { same = (await readFile(file, 'utf8')) === text; } catch { /* not there yet */ }
+    if (!same) await writeFile(file, text);
+    const from = folderOf(s.id);
+    if (from) { try { await copySkillExtrasAsync(from, dir); } catch (e) { console.warn(`skills · could not copy the files of "${unique}":`, e.message); } }
+  });
+  const entries = await readdir(root, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory() || keep.has(entry.name) || !(await isOwnedAsync(root, entry.name, manifest))) continue;
+    try { await moveAsideAsync(root, entry.name); } catch (e) { console.warn(`skills · could not move the folder of the removed skill "${entry.name}" aside; it stays:`, e.message); }
+  }
+  await writeOwnedAsync(root, [...keep]);
   return [...keep];
 }
 
@@ -237,4 +344,125 @@ export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REM
 /** Move a folder Strata wrote out of the scanned folder into `skills-removed/<name>-<time>`, so a skill whose source went missing for a moment can be put back. */
 function moveAside(root, name) {
   archiveSkillFolder(join(root, name), join(dirname(root), SKILLS_REMOVED));
+}
+
+async function directoryBytesAsync(root) {
+  let total = 0;
+  let entries;
+  try { entries = await readdir(root, { withFileTypes: true }); } catch { return 0; }
+  for (const entry of entries) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) total += await directoryBytesAsync(full);
+    else if (entry.isFile()) {
+      try { total += (await stat(full)).size; } catch { /* ignore */ }
+    }
+  }
+  return total;
+}
+
+async function readOwnedAsync(root) {
+  try {
+    const note = JSON.parse(await readFile(join(root, OWNED), 'utf8'));
+    if (Array.isArray(note?.folders)) return new Set(note.folders.filter(name => typeof name === 'string' && name && !/[\\/]/.test(name) && name !== '..'));
+  } catch { /* no note yet, or one that cannot be read */ }
+  return null;
+}
+
+async function writeOwnedAsync(root, names) {
+  const note = JSON.stringify({ folders: [...names].sort() });
+  let same = false; try { same = (await readFile(join(root, OWNED), 'utf8')) === note; } catch { /* not there yet */ }
+  if (!same) await writeFile(join(root, OWNED), note);
+}
+
+async function isOwnedAsync(root, name, manifest) {
+  return Boolean(manifest?.has(name)) || await existsAsync(join(root, name, COPIED));
+}
+
+async function looksWrittenAsync(root, name) {
+  try {
+    const text = await readFile(join(root, name, 'SKILL.md'), 'utf8');
+    return text.startsWith(`---\nname: ${name}\n`) && /^---\nname: [^\n]*\n(?:title: "[^\n]*"\n)?description: "[^\n]*"\n(?:disable-model-invocation: true\n)?---\n\n/.test(text);
+  } catch { return false; }
+}
+
+async function isForeignAsync(root, name, manifest) {
+  if (!(await existsAsync(join(root, name)))) return false;
+  if (await isOwnedAsync(root, name, manifest)) return false;
+  return !(manifest === null && await looksWrittenAsync(root, name));
+}
+
+async function archiveSkillFolderAsync(sourceDir, removedRoot, { maxCount = KEEP_REMOVED, maxBytes = MAX_ARCHIVED_SKILLS_BYTES } = {}) {
+  const cleanName = basename(sourceDir).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'skill';
+  await mkdir(removedRoot, { recursive: true });
+  const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
+  try { await rename(sourceDir, to); } catch {
+    await cp(sourceDir, to, { recursive: true });
+    await rm(sourceDir, { recursive: true, force: true });
+  }
+  try {
+    const rawEntries = (await readdir(removedRoot, { withFileTypes: true })).filter(e => e.isDirectory());
+    const entries = await Promise.all(rawEntries.map(async e => {
+      const full = join(removedRoot, e.name);
+      let mtimeMs = 0;
+      try { mtimeMs = (await stat(full)).mtimeMs; } catch { /* ignore */ }
+      return { name: e.name, full, mtimeMs };
+    }));
+    entries.sort((a, b) => a.name.localeCompare(b.name) || a.mtimeMs - b.mtimeMs);
+    while (entries.length > maxCount) {
+      const gone = entries.shift();
+      await rm(gone.full, { recursive: true, force: true });
+    }
+    if (Number.isFinite(maxBytes) && maxBytes >= 0) {
+      const sized = await Promise.all(entries.map(async e => ({ ...e, bytes: await directoryBytesAsync(e.full) })));
+      let totalBytes = sized.reduce((sum, e) => sum + e.bytes, 0);
+      while (sized.length > 0 && totalBytes > maxBytes) {
+        const oldest = sized.shift();
+        await rm(oldest.full, { recursive: true, force: true });
+        totalBytes -= oldest.bytes;
+      }
+    }
+  } catch { /* the backups are a convenience */ }
+  return to;
+}
+
+async function moveAsideAsync(root, name) {
+  await archiveSkillFolderAsync(join(root, name), join(dirname(root), SKILLS_REMOVED));
+}
+
+/**
+ * Serialized async skill sync. Every call writes the agent skills folder again, as the synchronous sync did on every
+ * turn (an extra file changed in a skill's own folder, or a skills folder changed by hand, is picked up on the next
+ * turn); overlapping calls run one after another, never at the same time. `(version, workspaceId)` of the last
+ * completed sync is reported through `onSynced` / `lastSyncedKey`.
+ */
+export function createSkillSync({
+  root,
+  getSkills,
+  getFolders = () => ({}),
+  getVersion,
+  onSynced = null,
+  materialize = materializeSkillsAsync,
+  warn = (msg, err) => console.warn(msg, err),
+}) {
+  let activeWorkspaceId = 'root';
+  let lastSyncedKey = null;
+  let inFlight = Promise.resolve();
+  const sync = (workspaceId = activeWorkspaceId) => {
+    if (workspaceId) activeWorkspaceId = workspaceId;
+    const run = inFlight.then(async () => {
+      const runWorkspaceId = activeWorkspaceId;
+      const runKey = `${getVersion()}:${runWorkspaceId}`;
+      try {
+        const scoped = getSkills().map(s => (s.onlyIn && s.onlyIn !== runWorkspaceId ? { ...s, enabled: false } : s));
+        await materialize(root, scoped, getFolders());
+        lastSyncedKey = runKey;
+        if (onSynced) onSynced(runKey);
+      } catch (e) {
+        warn('skills · could not write the agent skills folder:', e.message);
+      }
+    });
+    inFlight = run;
+    return run;
+  };
+  return { sync, get lastSyncedKey() { return lastSyncedKey; } };
 }
