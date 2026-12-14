@@ -1,7 +1,7 @@
 name: Sanitizers
 
 # Fork-scoped sanitizer CI: only the opt-in CMake presets that `python tools/check` does not run by default.
-# The primary fork workflow for cmake-cpu, Python, host, and docs checks lives in check.yml (#34); this one adds
+# The primary fork workflow for cmake-cpu, Python, host, and docs checks lives in fork-check.yml; this one adds
 # the unique TSan and ASan+UBSan coverage, so the two workflows do not run the same checks twice.
 # No GPU, no model files, and no large container images required.
 

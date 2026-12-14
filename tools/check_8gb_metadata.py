@@ -397,9 +397,12 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
         problems += documented_preset_commands_ok(doc_path.read_text(encoding="utf-8"))
 
     # 4. the spill baseline, documented spill counts, profile parity, and the hardware runner
-    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path.exists() else {}
+    fork_baseline_path = root / "tools" / "cuda_spill_baseline_fork.json"
+    if fork_baseline_path.exists():
+        baseline.update(json.loads(fork_baseline_path.read_text(encoding="utf-8")))
     if "sm_89" not in baseline or not isinstance(baseline["sm_89"], dict) or not isinstance(baseline["sm_89"].get("instances"), list):
-        problems.append("tools/cuda_spill_baseline.json: missing valid 'sm_89' baseline block")
+        problems.append("tools/cuda_spill_baseline_fork.json: missing valid 'sm_89' baseline block")
     if not runner_path.exists():
         problems.append("tools/exp_runner.py: missing 8 GB hardware regression runner")
     if doc_path.exists():

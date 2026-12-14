@@ -37,3 +37,18 @@ engine/third_party/strata-gguf-py/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# Strata8GB fork: keep upstream-only workflows gated to Niko1221/Strata when merge.ours.driver is configured
+.github/workflows/backends.yml merge=ours
+.github/workflows/check.yml merge=ours
+.github/workflows/docker-images.yml merge=ours
+.github/workflows/docs.yml merge=ours
+.github/workflows/intake.yml merge=ours
+.github/workflows/intel-runner.yml merge=ours
+.github/workflows/metal-build.yml merge=ours
+.github/workflows/reopen.yml merge=ours
+.github/workflows/scripts-test.yml merge=ours
+.github/workflows/snapshot.yml merge=ours
+.github/workflows/terminal-minimal-server.yml merge=ours
+.github/workflows/terminal-portable-monitor.yml merge=ours
+.github/workflows/title-area.yml merge=ours

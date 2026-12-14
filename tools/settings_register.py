@@ -36,7 +36,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
-FORK_REGISTER = ROOT / "terminal" / "data" / "settings-register-fork.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
 ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
@@ -49,8 +48,6 @@ STATUSES = ("default", "rollback", "opt-in", "research", "retire-candidate", "un
 HAND_FIELDS = ("status", "owner", "note", "retire_after", "retired_in")
 LAUNCH_KEY = "launch_settings"
 LAUNCH_KINDS = ("launcher-flag", "setup-flag", "engine-flag", "env")
-REGISTER_KEYS = frozenset({"version", "scanned", "launch", "statuses", "settings", LAUNCH_KEY})
-FORK_REGISTER_KEYS = frozenset({"version", "settings", LAUNCH_KEY})
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 # a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
@@ -76,8 +73,8 @@ def _files(rel_paths, exts=None):
             yield base
             continue
         for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", "__pycache__", ".git"))
-            for fn in sorted(filenames):
+            dirnames[:] = [d for d in dirnames if d not in ("node_modules", "__pycache__", ".git")]
+            for fn in filenames:
                 if exts and not fn.endswith(exts):
                     continue
                 yield Path(dirpath) / fn
@@ -634,109 +631,6 @@ def _merge_parse(sites):
     return kind, dstate, dflt
 
 
-def _load_json(path: Path) -> dict:
-    if not path.exists():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def load_register_entries(register_path: Path | None = None, fork_path: Path | None = None) -> list[dict]:
-    """Load settings from the base register and merge any fork overlay entries by name."""
-    reg_path = REGISTER if register_path is None else register_path
-    ov_path = FORK_REGISTER if fork_path is None else fork_path
-    merged = {}
-    for path in (reg_path, ov_path):
-        if not path.exists():
-            continue
-        for e in _load_json(path).get("settings", []):
-            merged[e["name"]] = e
-    return [merged[k] for k in sorted(merged)]
-
-
-def register_key_problems(register_path: Path | None = None, fork_path: Path | None = None) -> list[str]:
-    """Reject unexpected top-level keys in the base register or fork overlay."""
-    reg_path = REGISTER if register_path is None else register_path
-    ov_path = FORK_REGISTER if fork_path is None else fork_path
-    problems = []
-    for path, allowed in ((reg_path, REGISTER_KEYS), (ov_path, FORK_REGISTER_KEYS)):
-        if not path.exists():
-            continue
-        doc = _load_json(path)
-        label = _rel(path) if path.is_relative_to(ROOT) else str(path)
-        for key in sorted(set(doc) - allowed):
-            problems.append(f"{label}: unexpected top-level key {key!r}")
-    return problems
-
-
-def settings_page_problems(entries, page_path: Path | None = None) -> list[str]:
-    """Verify that docs/SETTINGS.md matches render_page(entries)."""
-    path = (ROOT / SETTINGS_PAGE) if page_path is None else page_path
-    expected = render_page(entries)
-    try:
-        actual = path.read_text(encoding="utf-8")
-    except OSError:
-        return [f"{SETTINGS_PAGE} is missing (run: python tools/settings_register.py --docs)"]
-    if actual != expected:
-        return [f"{SETTINGS_PAGE} is out of date (run: python tools/settings_register.py --docs)"]
-    return []
-
-
-def read_path_problems(entries=None, root: Path | None = None) -> list[str]:
-    """Verify that every non-retired setting's reads[].file path exists on disk."""
-    base = ROOT if root is None else root
-    problems = []
-    seen = set()
-    for e in (load_register_entries() if entries is None else entries):
-        if e.get("status") == "retired" and e.get("retired_in"):
-            continue
-        name = e.get("name", "?")
-        for r in e.get("reads") or []:
-            rel = r.get("file")
-            if not rel:
-                continue
-            key = (name, rel)
-            if key in seen:
-                continue
-            seen.add(key)
-            if not (base / rel).exists():
-                problems.append(f"{name}: missing reads[].file {rel}")
-    return problems
-
-
-def fork_register_problems(fork_path: Path | None = None, *, engine_reads=None, doc_mentions=None) -> list[str]:
-    """Verify terminal/data/settings-register-fork.json reads and doc_mentions name the same files as a fresh --no-git scan,
-    and fail if any non-retired fork setting has empty doc_mentions. Upstream settings-register.json is untouched.
-
-    Line numbers are compared by file only: an edit that moves a line in README.md or dflash2.cpp must not fail the docs
-    check. A read or a mention that moves to another file (or disappears) still does."""
-    ov_path = FORK_REGISTER if fork_path is None else fork_path
-    if not ov_path.exists():
-        return []
-    entries = _load_json(ov_path).get("settings", [])
-    if not entries:
-        return []
-    label = _rel(ov_path) if ov_path.is_relative_to(ROOT) else str(ov_path)
-    reads_map = engine_reads if engine_reads is not None else scan_engine()[0]
-    names = {e["name"] for e in entries}
-    docs_map = doc_mentions if doc_mentions is not None else scan_docs(names)
-    problems = []
-    for e in entries:
-        name = e["name"]
-        if e.get("status") == "retired":
-            continue
-        expected_reads = sorted({(s["file"], s["backend"], s["fn"]) for s in reads_map.get(name, [])})
-        actual_reads = sorted({(s.get("file"), s.get("backend"), s.get("fn")) for s in (e.get("reads") or [])})
-        if actual_reads != expected_reads:
-            problems.append(f"{name}: stale reads in {label} (run: python tools/settings_register.py --fork --no-git)")
-        expected_docs = sorted({m.rsplit(":", 1)[0] for m in docs_map.get(name, [])})
-        actual_docs = sorted({m.rsplit(":", 1)[0] for m in (e.get("doc_mentions") or [])})
-        if not actual_docs:
-            problems.append(f"{name}: non-retired fork setting has empty doc_mentions in {label}")
-        if actual_docs != expected_docs:
-            problems.append(f"{name}: stale doc_mentions in {label} (run: python tools/settings_register.py --fork --no-git)")
-    return problems
-
-
 def build(with_git=True):
     reads, esets = scan_engine()
     names = set(reads)
@@ -744,10 +638,12 @@ def build(with_git=True):
     edefs = scan_engine_defaults(names)
     docs = scan_docs(names)
     git = scan_git(names) if with_git else {}
-    try:
-        old = {e["name"]: e for e in load_register_entries()}
-    except (OSError, ValueError, KeyError):
-        old = {}
+    old = {}
+    if REGISTER.exists():
+        try:
+            old = {e["name"]: e for e in json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]}
+        except (OSError, ValueError, KeyError):
+            old = {}
     entries = []
     for nm in sorted(names):
         sites = reads[nm]
@@ -790,12 +686,9 @@ def build(with_git=True):
 
 def launch_settings(doc=None) -> list[dict]:
     """The hand-kept `launch_settings` entries of the register (flags and Python-side variables of a model family)."""
-    if doc is not None:
-        return list(doc.get(LAUNCH_KEY) or [])
-    out = list(_load_json(REGISTER).get(LAUNCH_KEY) or [])
-    if FORK_REGISTER.exists():
-        out.extend(_load_json(FORK_REGISTER).get(LAUNCH_KEY) or [])
-    return out
+    if doc is None:
+        doc = json.loads(REGISTER.read_text(encoding="utf-8")) if REGISTER.exists() else {}
+    return list(doc.get(LAUNCH_KEY) or [])
 
 
 def launch_setting_problems(entries=None) -> list[str]:
@@ -827,23 +720,9 @@ def launch_setting_problems(entries=None) -> list[str]:
     return problems
 
 
-def write(doc, path: Path | None = None):
-    target = REGISTER if path is None else path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-
-
-def build_fork_doc(full_doc: dict) -> dict:
-    """Extract fork-only settings (entries not in REGISTER or already in FORK_REGISTER) into a fork overlay doc."""
-    base_names = {e["name"] for e in _load_json(REGISTER).get("settings", [])}
-    fork_doc_old = _load_json(FORK_REGISTER)
-    fork_names = {e["name"] for e in fork_doc_old.get("settings", [])}
-    entries = [e for e in full_doc["settings"] if e["name"] in fork_names or e["name"] not in base_names]
-    doc = {"version": 1, "settings": entries}
-    fork_launch = list(fork_doc_old.get(LAUNCH_KEY) or [])
-    if fork_launch:
-        doc[LAUNCH_KEY] = fork_launch
-    return doc
+def write(doc):
+    REGISTER.parent.mkdir(parents=True, exist_ok=True)
+    REGISTER.write_text(json.dumps(doc, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
 
 def main(argv=None):
@@ -851,7 +730,6 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--names", action="store_true")
     ap.add_argument("--no-git", action="store_true")
-    ap.add_argument("--fork", action="store_true", help="regenerate only terminal/data/settings-register-fork.json for fork-only entries")
     ap.add_argument("--docs", action="store_true", help="write docs/SETTINGS.md from the register (opt-in and rollback entries)")
     a = ap.parse_args(argv)
     if a.names:
@@ -859,7 +737,7 @@ def main(argv=None):
         return 0
     if a.check:
         have = engine_names()
-        entries = load_register_entries()
+        entries = json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]
         reg = {e["name"] for e in entries}
         retired = {e["name"] for e in entries if e.get("status") == "retired" and e.get("retired_in")}   # kept on purpose: not read any more
         missing, extra = sorted(have - reg), sorted(reg - have - retired)
@@ -870,48 +748,25 @@ def main(argv=None):
         bad = launch_setting_problems()
         for line in bad:
             print("launch_settings:", line)
-        bad_keys = register_key_problems()
-        for line in bad_keys:
-            print("register:", line)
-        bad_fork = fork_register_problems()
-        for line in bad_fork:
-            print("fork register:", line)
-        bad_page = settings_page_problems(entries)
-        for line in bad_page:
-            print("docs:", line)
-        bad_reads = read_path_problems(entries)
-        for line in bad_reads:
-            print("reads:", line)
-        return 1 if (missing or extra or bad or bad_keys or bad_fork or bad_page or bad_reads) else 0
+        return 1 if (missing or extra or bad) else 0
     if a.docs:
-        entries = load_register_entries()
+        entries = json.loads(REGISTER.read_text(encoding="utf-8"))["settings"]
         (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")
         print(f"wrote {ROOT / SETTINGS_PAGE}")
         return 0
-    if a.fork:
-        doc = build(with_git=not a.no_git)
-        fdoc = build_fork_doc(doc)
-        write(fdoc, FORK_REGISTER)
-        print(f"wrote {FORK_REGISTER} with {len(fdoc['settings'])} fork settings")
-        return 0
     doc = build(with_git=not a.no_git)
-    if FORK_REGISTER.exists():
-        fdoc = build_fork_doc(doc)
-        fork_names = {e["name"] for e in fdoc["settings"]}
-        base_doc = dict(doc)
-        base_doc["settings"] = [e for e in doc["settings"] if e["name"] not in fork_names]
-        base_launch = list(_load_json(REGISTER).get(LAUNCH_KEY) or [])
-        if base_launch:
-            base_doc[LAUNCH_KEY] = base_launch
-        elif LAUNCH_KEY in base_doc:
-            del base_doc[LAUNCH_KEY]
-        write(base_doc, REGISTER)
-        write(fdoc, FORK_REGISTER)
-        print(f"wrote {REGISTER} with {len(base_doc['settings'])} settings and {FORK_REGISTER} with {len(fdoc['settings'])} fork settings")
-        return 0
     write(doc)
     print(f"wrote {REGISTER} with {len(doc['settings'])} settings")
     return 0
+
+
+_fork_overlay = Path(__file__).resolve().with_name("fork_settings_register_overlay.py")
+if _fork_overlay.is_file():
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("fork_settings_register_overlay", _fork_overlay)
+    _mod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    _mod.apply(globals())
 
 
 if __name__ == "__main__":

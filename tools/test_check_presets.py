@@ -104,14 +104,14 @@ class TestCudaHostGuardRegistration(unittest.TestCase):
                                     r'ENVIRONMENT "\$\{_strata_spill_unit_env\}"\)')
 
 
-# the explicit --only lists of the fork's Linux CI matrix (PR #34's .github/workflows/check.yml, `only:` per job)
+# the explicit --only lists of the fork's Linux CI matrix (.github/workflows/fork-check.yml, `only:` per job)
 CI_MATRIX_ONLY = ["docs", "cmake-cpu", "py-tests", "py-serve", "py-tools", "app-gate", "host-typecheck,host-test,host-build"]
 JUNIT_XML = '<?xml version="1.0" encoding="UTF-8"?><testsuite tests="1"><testcase classname="c" name="t"/></testsuite>'
 
 
 def ci_matrix_only():
     """The workflow's own `only:` values when it is in this checkout, else the list above."""
-    wf = os.path.join(ROOT, ".github", "workflows", "check.yml")
+    wf = os.path.join(ROOT, ".github", "workflows", "fork-check.yml")
     if os.path.isfile(wf):
         with open(wf, encoding="utf-8") as f:
             found = re.findall(r"only:\s*\"?([a-z0-9,-]+)\"?\s*}", f.read())

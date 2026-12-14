@@ -102,40 +102,48 @@ This section is about the Strata8GB fork only. Two things decide what runs on Gi
   they are off, no workflow runs, a pull request shows no checks, and the per-workflow "active" state in the Actions list changes
   nothing. Run `python tools/check` yourself and put its table in the pull request.
 
-The fork keeps two workflows. Both run on pushes to `main`, on every pull request (no path filter) and by hand
+The fork keeps two active workflows: `fork-check.yml` and `fork-sanitizers.yml`. Both run on pushes to `main`, on every pull request (no path filter) and by hand
 (`workflow_dispatch`). Both have `permissions: contents: read`, run on GitHub-hosted `ubuntu-24.04`, check out with
 `persist-credentials: false`, read no secrets, publish no image or release (a failed job keeps its logs as a run artifact for 7 days), and call `python tools/check --strict`, so a step that cannot start
 fails instead of passing quietly.
 
 | Workflow | Name | Runs |
 |---|---|---|
-| [`check.yml`](workflows/check.yml) ([#34](https://github.com/arnavprabhu/Strata8GB/pull/34)) | Checks | One job per entry: `docs`, `cmake-cpu`, `py-tests`, `py-serve`, `py-tools`, `rust-test`, `app-gate`, and `host-typecheck,host-test,host-build,snapshot` together. That is every step plain `python tools/check` runs, except `py-optional` (it needs torch, which is several GB). Linux only: the Windows and macOS notes above describe upstream's Checks. |
-| `ci.yml` ([#33](https://github.com/arnavprabhu/Strata8GB/pull/33)) | Sanitizers | `cmake-tsan` and `cmake-asan-ubsan`, one job each. These steps are opt-in: plain `python tools/check` does not run them; `--only` does. The job installs `ninja-build` and `ccache`. |
+| [`fork-check.yml`](workflows/fork-check.yml) | Checks | One job per entry: `docs`, `cmake-cpu`, `py-tests`, `py-serve`, `py-tools`, `rust-test`, `app-gate`, and `host-typecheck,host-test,host-build,snapshot` together. That is every step plain `python tools/check` runs, except `py-optional` (it needs torch, which is several GB). Linux only: the Windows and macOS notes above describe upstream's Checks. |
+| [`fork-sanitizers.yml`](workflows/fork-sanitizers.yml) | Sanitizers | `cmake-tsan`, `cmake-asan-ubsan`, `cmake-tsan-offload`, and `cmake-asan-ubsan-offload`, one job each. These steps are opt-in: plain `python tools/check` does not run them; `--only` does. The job installs `ninja-build` and `ccache`. |
 
-Upstream's other workflows are not in the fork: the triage bots (`intake.yml`, `reopen.yml`, `title-area.yml`), the self-hosted
-Intel runner (`intel-runner.yml`), the GHCR image publisher (`docker-images.yml`), and the Windows, macOS, GPU and other matrices
-(`backends.yml`, `docs.yml`, `metal-build.yml`, `scripts-test.yml`, `snapshot.yml`, `terminal-minimal-server.yml`,
-`terminal-portable-monitor.yml`). Without `title-area.yml`, nothing checks the title area here; the [title rule](#titles) still applies.
+Upstream's 13 workflows (`check.yml`, `backends.yml`, `docker-images.yml`, `docs.yml`, `intake.yml`, `intel-runner.yml`,
+`metal-build.yml`, `reopen.yml`, `scripts-test.yml`, `snapshot.yml`, `terminal-minimal-server.yml`,
+`terminal-portable-monitor.yml`, `title-area.yml`) are kept in git history to avoid modify/delete conflicts during upstream
+syncs, with every job strictly gated by `if: github.repository == 'Niko1221/Strata'` (and `.gitattributes` `merge=ours`
+rules) so none of them can execute in the fork. Without `title-area.yml` running here, nothing checks the title area; the
+[title rule](#titles) still applies.
 
-`terminal/tests/terminal/test_fork_ci_contract.py` pins this. It reads the YAML and runs nothing on GitHub, and it is part of the
+Fork-specific test gates and tooling extensions live in stdlib-only overlay modules under `tools/` so upstream scripts stay
+minimal-diff:
+
+- `tools/fork_check_overlay.py` (loaded optionally by `tools/check`): adds `cmake-cuda`, `cmake-q4lite-sm89`, `cmake-hip`, sanitizer steps, `rust-test`, `check_8gb_metadata.py`, extra `py-tools` paths, and `--device-tests`.
+- `tools/fork_cuda_spills_overlay.py` and `tools/cuda_spill_baseline_fork.json` (loaded optionally by `tools/check_cuda_spills.py`): adds `sm_89` toolkit-scoped baselines (`ptxas` `.note.nv.tkinfo` checks) and multi-library stub handling. Fork-only unit tests live in `tools/test_fork_cuda_spills.py`.
+- `tools/fork_settings_register_overlay.py` (loaded optionally by `tools/settings_register.py`): adds `terminal/data/settings-register-fork.json` merging, `--fork` mode, and fork register freshness/docs checks. Fork-only unit tests live in `tools/test_fork_settings_register.py`.
+
+`terminal/tests/terminal/test_fork_ci_contract.py` pins the CI contract. It reads the YAML and runs nothing on GitHub, and it is part of the
 `py-tests` step. It fails when:
 
-- `check.yml` is missing, or `intake.yml`, `reopen.yml`, `title-area.yml`, `intel-runner.yml` or `docker-images.yml` exists (the
-  other upstream files are not named; a workflow added back must pass every rule below);
-- any workflow has a trigger other than `push` to `main`, `pull_request` or `workflow_dispatch`, permissions other than
+- `fork-check.yml` or `fork-sanitizers.yml` is missing, or any upstream workflow in `.github/workflows/` has a job without a strict `if: github.repository == 'Niko1221/Strata'` guard;
+- any active fork workflow has a trigger other than `push` to `main`, `pull_request` or `workflow_dispatch`, permissions other than
   `contents: read` (job-level permissions may only be `read` or `none`), a runner that is not `ubuntu-<n>` or is self-hosted, the text
   `secrets.`, a publishing command, or a checkout that keeps its credentials;
-- `check.yml` leaves out a default `tools/check` step other than `py-optional`, runs a step twice, drops `--strict`, uses `--skip`,
+- `fork-check.yml` leaves out a default `tools/check` step other than `py-optional`, runs a step twice, drops `--strict`, uses `--skip`,
   `--shard` or `continue-on-error`, or lacks the Python, pip packages, Node or time a step needs;
-- any `tools/check` call in any workflow drops `--strict`, or a sanitizer step (`cmake-tsan`, `cmake-asan-ubsan`) does not run in exactly
-  one job across all workflows;
-- where `tools/check` has the GPU steps `cmake-cuda` and `cmake-hip` ([#37](https://github.com/arnavprabhu/Strata8GB/pull/37)): a workflow
-  runs one of them or passes `--device-tests`, or `check.yml` runs a sanitizer step. The GPU steps are opt-in and local-only: they need
+- any `tools/check` call in any active fork workflow drops `--strict`, or a sanitizer step (`cmake-tsan`, `cmake-asan-ubsan`, `cmake-tsan-offload`, `cmake-asan-ubsan-offload`) does not run in exactly
+  one job across all fork workflows;
+- where `tools/check` has the GPU steps `cmake-cuda`, `cmake-q4lite-sm89`, and `cmake-hip`: a fork workflow
+  runs one of them or passes `--device-tests`, or `fork-check.yml` runs a sanitizer step. The GPU steps are opt-in and local-only: they need
   `nvcc` or `hipcc` (and a GPU for `--device-tests`), which a GitHub-hosted runner does not have.
 
 Run it alone with `python -m pytest terminal/tests/terminal/test_fork_ci_contract.py`. Run a sanitizer step with
 `python tools/check --strict --only cmake-tsan` or `--only cmake-asan-ubsan` (they use GCC or Clang `-fsanitize` flags, so not MSVC).
-Where they exist, run the GPU steps on your own machine with `python tools/check --only cmake-cuda` or `--only cmake-hip`.
+Where they exist, run the GPU steps on your own machine with `python tools/check --only cmake-cuda`, `--only cmake-q4lite-sm89`, or `--only cmake-hip`.
 
 ## Show the validation you actually performed
 
