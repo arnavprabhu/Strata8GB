@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
+  <a href="#install--update-strata8gb-required-for-8-gb-optimizations"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
   <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
   <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
@@ -39,6 +39,8 @@
 - **Decoupled shared-L3 prefetch & hybrid worker opt-in** (`STRATA_POOL_STATIC=0` + `STRATA_L3_PF=1`, opt-in `STRATA_POOL_HYBRID_WORKERS=1` in `pool.cpp`/`pool_plan.hpp`/`generate.cpp`) — prevents P-cores from stalling behind E-cores on heterogeneous Intel CPUs and optionally counts all non-LP E-cores.
 - **Serve-loop DFlash2 PLE prefetch overlap, partial-hit reuse & token `madvise`** (`ngram.cpp`/`generate.cpp`, opt-in `STRATA_PLE_TOKEN_MADVISE=1`) — matches `draft_conf` product, overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`), and adds opt-in POSIX per-token `MADV_WILLNEED`.
 - **DFlash2 draft-head trim & mapped deferred-rows ring** (opt-in `STRATA_DF2_MAX_DRAFTS` and `STRATA_DF2_MAPPED_RING=1` in `dflash2.cpp`/`dflash2_draft_limit.hpp`) — trims unused draft rows on non-tree DFlash2 passes when set below `spec - 1`, and optionally replays a mapped pinned deferred-rows ring in batched runs.
+- **Low-RAM arena & GGUF file-cache drop-behind** (Linux opt-in `STRATA_ARENA_CACHE_DROP_HEADROOM=1` in `page_cache_drop.hpp`/`expert_source.cpp`) — drops model file-cache pages behind expert arena and GGUF expert reads when available RAM is short or unknown (off by default; see [docs/DETAILS.md](docs/DETAILS.md)).
+- **Linux kernel AIO for unbuffered reads** (opt-in `STRATA_DIRECT_FILE_AIO=1` in `direct_file.cpp`) — reads the PLE table and the SSD expert tiers through `io_submit` instead of the 16-thread `pread` pool, falling back to the pool when `io_setup` fails. In a read benchmark only (random 4 KiB, queue depth 32, i9-13900H + Samsung 990 EVO Plus) it read 1.8-2.0x as fast at about a quarter of the CPU time; not measured in a model run (see [docs/DETAILS.md](docs/DETAILS.md)).
 - **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
 
 ### Install & Update Strata8GB (Required for 8 GB Optimizations)
@@ -223,7 +225,7 @@ Run **`strata connect`** to see setup instructions for your tool. [Connection gu
 
 ## Help
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
+[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/arnavprabhu/Strata8GB/issues/new/choose) ·
 [Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
 
 ## Sponsors of Strata

@@ -1226,6 +1226,79 @@ void test_atomic_complement_swap_reads() {
     std::cout << "atomic complement swap reads: PASS\n";
 }
 
+// Concurrent override-and-complement swap test (CPU-only, no GPU needed, suitable for TSan):
+// readers acquire-load complement_offsets_ and override_ (single load per slot, matching
+// io_worker/blob/device_alias) while the writer stages an override pointer, commits the
+// resident offset with release ordering, and clears the override strictly afterward.
+void test_atomic_override_swap_reads() {
+    using namespace strata::core::detail;
+    constexpr size_t kExperts = 8;
+    constexpr size_t kBlobBytes = 256;
+    std::vector<uint8_t> host(kBlobBytes, 0x11);
+    std::vector<uint8_t> exchange_buf(kBlobBytes, 0x22);
+    auto offsets = std::make_unique<std::atomic<uint64_t>[]>(kExperts);
+    auto overrides = std::make_unique<std::atomic<const uint8_t*>[]>(kExperts);
+    for (size_t i = 0; i < kExperts; ++i) {
+        offsets[i].store(kNoCacheComplement, std::memory_order_relaxed);
+        overrides[i].store(nullptr, std::memory_order_relaxed);
+    }
+    offsets[0].store(0, std::memory_order_release);
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> bad{false};
+    std::atomic<uint64_t> override_hits{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                for (size_t e = 0; e < kExperts; ++e) {
+                    const uint8_t* res =
+                        cache_complement_blob_or_fallback(e, offsets.get(), kExperts, host.data(), nullptr);
+                    if (res != nullptr && res != host.data()) {
+                        bad.store(true, std::memory_order_release);
+                        return;
+                    }
+                    const uint8_t* ov = overrides[e].load(std::memory_order_acquire);
+                    if (ov != nullptr) {
+                        if (ov != exchange_buf.data()) {
+                            bad.store(true, std::memory_order_release);
+                            return;
+                        }
+                        override_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    size_t cur = 0;
+    for (int round = 0; round < 500; ++round) {
+        const size_t next = (cur + 1) % kExperts;
+        // Stage override for `next` (mirrors stage_exchange)
+        std::memset(exchange_buf.data(), (int) ((round & 0x7f) + 1), kBlobBytes);
+        overrides[next].store(exchange_buf.data(), std::memory_order_release);
+        // Commit exchange: unpublish `cur`, copy bytes, publish `next`, then clear override (mirrors commit_exchanges / commit_flip)
+        offsets[cur].store(kNoCacheComplement, std::memory_order_release);
+        std::memcpy(host.data(), exchange_buf.data(), kBlobBytes);
+        offsets[next].store(0, std::memory_order_release);
+        overrides[next].store(nullptr, std::memory_order_release);
+        cur = next;
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+    require(!bad.load(std::memory_order_acquire), "atomic override reader observed an invalid pointer");
+    require(cache_complement_blob_or_fallback(cur, offsets.get(), kExperts, host.data(), nullptr) == host.data(),
+            "final published expert not resolved after override swap");
+    for (size_t e = 0; e < kExperts; ++e) {
+        require(overrides[e].load(std::memory_order_acquire) == nullptr, "override slot remained non-null");
+        if (e != cur)
+            require(cache_complement_blob_or_fallback(e, offsets.get(), kExperts, host.data(), nullptr) == nullptr,
+                    "evicted expert still resolved after override swap");
+    }
+    std::cout << "atomic override swap reads: PASS\n";
+}
+
 // Concurrent swap-and-read test against FileExpertSource::resident_blob() covering commit_exchanges(),
 // two-phase unpublish_staged_evictions() + commit_copies() + commit_flip(), and replace_resident().
 void test_concurrent_resident_swap_reads() {
@@ -1260,6 +1333,12 @@ void test_concurrent_resident_swap_reads() {
     const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{0,1},{0,2},{0,3},{0,4}};
     require(src.pin_cache_complement(cache, err, false, {}, -1, 0, 2 * bytes, &rank), err);
     require(src.reserve_exchanges(1, err), err);
+#if defined(__linux__)
+    // Exercise Linux io_worker threads reading override_ concurrently with swaps without calling prepare_overrides().
+    src.set_io_prefetch(true, 4);
+    require(src.io_prefetch(), "io prefetch did not turn on for concurrent resident swap reads");
+    const int64_t all_experts[5] = {0, 1, 2, 3, 4};
+#endif
 
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> reads{0};
@@ -1277,7 +1356,13 @@ void test_concurrent_resident_swap_reads() {
         uint8_t* ev = src.exchange_buffer(0);
         const uint8_t* prior = src.blob(0, in);
         require(cudaMemcpy(ev, cache.device_slot(0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H failed");
+#if defined(__linux__)
+        src.warm(0, all_experts, 5);
+#endif
         require(src.stage_exchange(0, in, out, 0), "stage failed");
+#if defined(__linux__)
+        src.warm(0, all_experts, 5);
+#endif
         require(cache.fill_slot_blocking(0, prior, err), err);
         if (round % 2 == 0) {
             require(src.commit_exchanges() == 1, "commit_exchanges failed");
@@ -1299,6 +1384,7 @@ void test_concurrent_resident_swap_reads() {
 
     stop.store(true, std::memory_order_release);
     reader.join();
+    src.close();
     require(reads.load(std::memory_order_relaxed) > 0, "reader performed no resident_blob queries");
     std::cout << "concurrent resident swap reads: PASS\n";
 }
@@ -1309,6 +1395,7 @@ int main(int argc, char** argv) {
     try {
         test_complement_plan();
         test_atomic_complement_swap_reads();
+        test_atomic_override_swap_reads();
         test_resident_lend_region();
         test_split_lend_regions();
         test_resident_exchange();

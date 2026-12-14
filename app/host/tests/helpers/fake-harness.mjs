@@ -10,11 +10,30 @@
  */
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 
 const token = randomUUID().replace(/-/g, '');
 const wakeMs = Number(process.env.FAKE_HARNESS_WAKE_MS ?? 300);
-const sessions = new Map();   // sessionId -> { events, followers:Set, permission, turn }
+const sessions = new Map();   // sessionId -> { id, events, followers:Set, permission, turn, ... }
+const hostEventStreams = new Set();
+const pendingApprovals = new Map(); // eventId -> { resolve }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function emitHostEvent(value) {
+  for (const send of hostEventStreams) send(value);
+}
+
+function makeSession(id, { rejectMode = false } = {}) {
+  const s = {
+    id, events: [], followers: new Set(), permission: 'strata-manual', turn: 0,
+    cancelled: false, activeTurn: false, goal: null, rejectMode,
+    model: null, provider: null, reasoningEffort: null,
+    contextTokens: 2000, contextWindow: 32768,
+  };
+  sessions.set(id, s);
+  return s;
+}
 
 function session(id) { return sessions.get(id); }
 function append(s, type, data) {
@@ -86,8 +105,95 @@ async function play(s, requestId, text) {
   const tool = /^SCRIPT:tool\b/.test(text);
   const thinking = /^SCRIPT:thinking\b/.test(text);
   const err = /^SCRIPT:error\b/.test(text);
+  const approval = /^SCRIPT:approval\b/.test(text);
+  const subagent = /^SCRIPT:subagent\b/.test(text);
+  const hang = /^SCRIPT:hang\b/.test(text);
+  const large = /^SCRIPT:large\b/.test(text);
   const msg = { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text }] };
 
+  if (approval) {
+    await turn(s, msg, async () => {
+      const mode = s.permission ?? 'strata-manual';
+      const callId = `call-${randomUUID().slice(0, 8)}`;
+      append(s, 'tool/call', { turn: s.turn, step: 1, callId, name: 'write', arguments: JSON.stringify({ file_path: 'note.txt', content: 'hello' }) });
+      if (mode === 'strata-bypass') {
+        append(s, 'tool/result', { turn: s.turn, step: 1, message: { role: 'tool', toolCallId: callId, isError: false, content: [{ type: 'text', text: 'Created note.txt' }] } });
+        await reply(s, 'Wrote note.txt directly in bypass mode. ');
+        return;
+      }
+      const eventId = `apr-${randomUUID().slice(0, 8)}`;
+      if (mode === 'strata-plan') {
+        append(s, 'approval/asked', { id: eventId, callId, reason: 'escalate sandbox to workspace-write: write note.txt' });
+        append(s, 'approval/decided', { id: eventId, outcome: 'rejected' });
+        append(s, 'tool/result', { turn: s.turn, step: 1, message: { role: 'tool', toolCallId: callId, isError: true, content: [{ type: 'text', text: 'Error: the user rejected escalating' }] } });
+        await reply(s, 'Cannot write files in plan mode. ');
+        return;
+      }
+      let settled = false;
+      const decision = new Promise(resolve => pendingApprovals.set(eventId, {
+        resolve: value => { if (!settled) { settled = true; resolve(value); } },
+      }));
+      append(s, 'approval/asked', { id: eventId, callId, reason: 'Create or replace the file note.txt' });
+      emitHostEvent({ type: 'waterfall', event: 'approval/request', eventId, agentId: s.id, request: { callId, toolName: 'write', reason: 'Create or replace the file note.txt' } });
+      const outcome = await Promise.race([
+        decision,
+        (async () => {
+          for (let i = 0; i < 400 && !settled && !s.cancelled; i++) await sleep(50);
+          return 'rejected';
+        })(),
+      ]);
+      pendingApprovals.delete(eventId);
+      if (s.cancelled) {
+        emitHostEvent({ type: 'cancel', eventId });
+        return;
+      }
+      append(s, 'approval/decided', { id: eventId, outcome });
+      if (outcome === 'allowed-once') {
+        append(s, 'tool/result', { turn: s.turn, step: 1, message: { role: 'tool', toolCallId: callId, isError: false, content: [{ type: 'text', text: 'Created note.txt' }] } });
+        await reply(s, 'Approved and wrote note.txt. ');
+      } else {
+        append(s, 'tool/result', { turn: s.turn, step: 1, message: { role: 'tool', toolCallId: callId, isError: true, content: [{ type: 'text', text: 'Error: the user rejected tool "write"' }] } });
+        await reply(s, 'Tool write was denied. ');
+      }
+    });
+    return;
+  }
+  if (subagent) {
+    await turn(s, msg, async () => {
+      const childId = randomUUID();
+      const child = makeSession(childId);
+      const callId = `call-${randomUUID().slice(0, 8)}`;
+      append(s, 'tool/call', { turn: s.turn, step: 1, callId, name: 'subagent', arguments: JSON.stringify({ prompt: 'Inspect test suite', description: 'Inspect test suite' }) });
+      append(s, 'subagent/catalog', { childId, label: 'Helper 1', mode: 'continuable', task: 'Inspect test suite' });
+      append(s, 'tool/result', { turn: s.turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: `started subagent ${childId}` }] } });
+      await sleep(60);
+      await turn(child, { source: { kind: 'subagent' }, content: [{ type: 'text', text: 'Inspect test suite' }] }, async () => {
+        const attemptId = `att-${randomUUID()}`;
+        stream(child, { type: 'start', attemptId, turn: child.turn, step: 1 });
+        stream(child, { type: 'chunk', attemptId, index: 0, chunk: { type: 'text-delta', index: 0, text: 'Checking tests. ' } });
+        await sleep(40);
+        stream(child, { type: 'chunk', attemptId, index: 1, chunk: { type: 'usage', usage: { inputTokens: 120, outputTokens: 30 } } });
+        stream(child, { type: 'end', attemptId });
+        append(child, 'assistant/message', { turn: child.turn, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'All checks passed.' }] } });
+      });
+      append(s, 'agent/inbox/spliced', { text: `Background subagent ${childId} completed: All checks passed.` });
+      await reply(s, 'Helper 1 reported all checks passed. ');
+    });
+    return;
+  }
+  if (hang) {
+    await turn(s, msg, async () => {
+      for (let i = 0; i < 600 && !s.cancelled; i++) await sleep(50);
+    });
+    return;
+  }
+  if (large) {
+    await turn(s, msg, async () => {
+      s.contextTokens += 18000;
+      await reply(s, 'Processed large context payload. ');
+    });
+    return;
+  }
   if (tool) {
     await turn(s, msg, async () => {
       const callId = `call-${randomUUID().slice(0, 8)}`;
@@ -121,12 +227,8 @@ function rpc(method, args) {
   switch (method) {
     case 'session/create': {
       const sessionId = randomUUID();
-      sessions.set(sessionId, {
-        events: [], followers: new Set(), permission: null, turn: 0,
-        cancelled: false, activeTurn: false, goal: null,
-        model: null, provider: null, reasoningEffort: null,
-        contextTokens: 2000, contextWindow: 32768,
-      });
+      const rejectMode = !!(r.cwd && existsSync(join(r.cwd, '.fake-reject-mode')));
+      makeSession(sessionId, { rejectMode });
       return { sessionId };
     }
     case 'session/selectModel': {
@@ -147,7 +249,7 @@ function rpc(method, args) {
       const line = String(args.line ?? '');
       const s = session(args.agentId);
       const m = /^\/permission\s+(\S+)/.exec(line);
-      if (m && s) s.permission = m[1];
+      if (m && s && !s.rejectMode) s.permission = m[1];
       if (/^\/strata-context\b/.test(line)) {
         const tokens = s?.contextTokens ?? 2000;
         const window = s?.contextWindow ?? 32768;
@@ -221,7 +323,27 @@ function rpc(method, args) {
       void play(s, r.requestId, (r.content ?? []).map(p => p.text ?? '').join(''));
       return {};
     }
-    default: return null;   // $events/result and other optional endpoints
+    case '$events/result': {
+      const entry = pendingApprovals.get(args.eventId);
+      if (entry) {
+        pendingApprovals.delete(args.eventId);
+        entry.resolve(args.outcome?.value ?? 'rejected');
+      }
+      return { ok: true };
+    }
+    case 'subagents/prompt': {
+      const child = session(r.childSessionId);
+      if (!child) throw Object.assign(new Error('no such subagent'), { code: 'session/not-found' });
+      const text = (r.content ?? []).map(p => p.text ?? '').join('');
+      void turn(child, { source: { kind: 'user', rpcId: r.requestId }, content: [{ type: 'text', text }] }, () => reply(child, `Helper received: ${text} `));
+      return { accepted: true };
+    }
+    case 'subagents/interruptByParent': {
+      const child = session(args.childSessionId ?? r.childSessionId);
+      if (child) child.cancelled = true;
+      return { interrupted: !!child };
+    }
+    default: return null;   // other optional endpoints
   }
 }
 
@@ -290,8 +412,16 @@ server.on('upgrade', (req, socket) => {
     if (m.type === 'cancel') { open.get(m.streamId)?.(); open.delete(m.streamId); return; }
     if (m.type !== 'open') return;
     const send = value => sendText(socket, JSON.stringify({ type: 'item', streamId: m.streamId, value }));
+    if (m.endpoint === '$events') {
+      hostEventStreams.add(send);
+      send({ type: 'ready', clientId: 'fake-client-1' });
+      open.set(m.streamId, () => hostEventStreams.delete(send));
+      return;
+    }
     if (m.endpoint !== 'session/follow') { open.set(m.streamId, () => {}); return; }
-    const s = session(m.payload?.args?.request?.address?.sessionId);
+    const addr = m.payload?.args?.request?.address ?? {};
+    const targetId = addr.kind === 'subagent' ? addr.childSessionId : addr.sessionId;
+    const s = session(targetId);
     if (!s) { sendText(socket, JSON.stringify({ type: 'error', streamId: m.streamId, error: { code: 'session/not-found', message: 'no such session' } })); return; }
     send(snapshot(s));
     s.followers.add(send);

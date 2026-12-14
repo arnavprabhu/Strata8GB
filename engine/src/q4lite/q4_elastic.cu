@@ -1,6 +1,7 @@
 // src/q4lite/q4_elastic.cu - see q4_elastic.hpp.
 #include "q4_elastic.hpp"
 #include "q4_bw.hpp"
+#include "q4_elastic_pin_plan.hpp"
 #include "q4_halo.hpp"
 
 #include "strata/core/vmm.hpp"
@@ -191,6 +192,7 @@ void ElasticExperts::release() {
     if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
     cudaDeviceSynchronize();
+    p_->df.close();
     p_->range.release();
     for (auto& sg : p_->evict_segs) if (sg.ptr) cudaFreeHost(sg.ptr);
     p_->evict_segs.clear();
@@ -200,7 +202,6 @@ void ElasticExperts::release() {
     if (p_->ring) { cudaFreeHost(p_->ring); p_->ring = nullptr; }
     if (p_->h_tab) { cudaFreeHost(const_cast<uint8_t**>(p_->h_tab)); p_->h_tab = nullptr; }
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
-    p_->df.close();
     if (p_->m) { p_->m->stager = nullptr; p_->m->tracker = nullptr; }
     if (p_->swap_stage) { cudaFreeHost(p_->swap_stage); p_->swap_stage = nullptr; }
     if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }
@@ -432,11 +433,12 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; I.arena_dev = nullptr; }
         if (mapped_ >= total_chunks_ && !I.n_ssd) break;   // everything fits on the card: the host copy is made when the first KV chunk asks (take)
         const uint64_t held = R - I.arena_lo + static_cast<uint64_t>(I.n_ssd ? I.stride * static_cast<size_t>(I.slots) : 0);
-        if (attempt >= 14 || held < (256ull << 20)) {
+        const uint64_t next_budget = elastic_retry_budget(held);
+        if (attempt >= 14 || next_budget == 0) {
             err = std::string("the driver could not pin RAM for ") + what + " (" + std::to_string(held >> 20) + " MiB); lower --ram-budget-mib or raise --ram-reserve-mib";
             return false;
         }
-        budget = held - std::max<uint64_t>(held / 6, 512ull << 20);   // 15 % smaller, at least 512 MiB: the coldest experts of the RAM tier go to the drive
+        budget = next_budget;   // 15 % smaller, at least 512 MiB (capped at held / 2 so [256, 512] MiB cannot underflow or wrap to 0)
         std::fprintf(stderr, "q4lite tier: pinning %llu MiB of RAM failed for %s: the RAM tier shrinks to %llu MiB and the coldest experts stay on the drive\n", static_cast<unsigned long long>(held >> 20), what, static_cast<unsigned long long>(budget >> 20));
     }
     if (mapped_ >= total_chunks_ && !I.arena) err.clear();
@@ -767,6 +769,9 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
     }
     if (miss.empty()) return true;
     std::vector<uint32_t> changed;
+    std::vector<platform::ReadRequest> reqs;
+    reqs.reserve(miss.size());
+    uint64_t batch_bytes = 0;
     for (uint32_t k : miss) {
         int slot = -1;
         for (int t = 0; t < I.slots; ++t) {
@@ -784,11 +789,15 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         I.h_tab[k] = dst;
         changed.push_back(k);
         const uint64_t len = (static_cast<uint64_t>(I.m->experts[k].body_bytes) + I.align - 1) / I.align * I.align;
-        std::string serr;
-        if (!I.df.submit(I.file_base + I.file_off[k], dst, static_cast<uint32_t>(len), static_cast<uint64_t>(slot), serr)) { err = "SSD tier: " + serr; return false; }
-        ++I.st_reads;
-        I.st_bytes += len;
+        reqs.push_back(platform::ReadRequest{I.file_base + I.file_off[k], dst, static_cast<uint32_t>(len), static_cast<uint64_t>(slot)});
+        batch_bytes += len;
     }
+    {
+        std::string serr;
+        if (!I.df.submit_batch(reqs.data(), reqs.size(), serr)) { err = "SSD tier: " + serr; return false; }
+    }
+    I.st_reads += reqs.size();
+    I.st_bytes += batch_bytes;
     // every read of the layer in flight at once; wait for all of them
     size_t done = 0;
     std::vector<platform::Completion> comp(64);
