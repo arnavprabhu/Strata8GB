@@ -98,7 +98,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1345",
     "docs/QWEN4_8GB.md:56",
-    "docs/QWEN4_8GB.md:170",
+    "docs/QWEN4_8GB.md:173",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
@@ -141,7 +141,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1346"
+    "docs/DETAILS.md:1346",
+    "docs/QWEN4_8GB.md:69",
+    "README.md:43"
    ],
    "first_commit": "59499c1028",
    "first_date": "2026-12-13",
