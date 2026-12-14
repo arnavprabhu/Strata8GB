@@ -19,20 +19,42 @@
  */
 import { spawn } from 'node:child_process';
 import { endTreeThenKill, ownGroup } from './process-tree.mjs';
-import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { access, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { timeSkipDir } from './platform-paths.mjs';
+
+const IO_CONCURRENCY = 12;
+const COMPARE_CHUNK_BYTES = 64 * 1024;
+
+async function pathExists(p) {
+  try { await access(p); return true; } catch { return false; }
+}
+
+/** Run async work over `items` with at most `limit` concurrent operations, preserving order. */
+export async function mapWithConcurrency(items, limit, fn) {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let next = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 /** Where runs are recorded. Mirrors the CLI's own default resolution. */
 function stateDir(env = process.env) {
   return timeSkipDir(env);
 }
 
-function readRun(root, id) {
+async function readRun(root, id) {
   const file = join(root, id, 'run.json');
-  if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    return JSON.parse(await readFile(file, 'utf8'));
   } catch {
     // A partially written record is not a run: the job writes atomically, so a parse failure means
     // something else touched the file. Report it as missing rather than as an empty run.
@@ -40,12 +62,13 @@ function readRun(root, id) {
   }
 }
 
-function listRuns(root) {
-  if (!existsSync(root)) return [];
+async function listRuns(root) {
+  let entries;
+  try { entries = await readdir(root, { withFileTypes: true }); } catch { return []; }
+  const dirs = entries.filter(e => e.isDirectory()).map(e => e.name);
+  const runs = await mapWithConcurrency(dirs, IO_CONCURRENCY, name => readRun(root, name));
   const out = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const run = readRun(root, entry.name);
+  for (const run of runs) {
     if (run) out.push(summarise(run));
   }
   return out.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
@@ -95,38 +118,84 @@ const MAX_LISTED = 60;
 const MAX_WITH_TEXT = 12;
 
 /** Every file under a folder, as relative forward-slash paths. */
-function walkFiles(root) {
+async function walkFiles(root) {
   const out = [];
-  if (!root || !existsSync(root)) return out;
-  const walk = dir => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (out.length > 5000) return;
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) { if (!SKIP_DIRS.has(entry.name)) walk(full); }
-      else if (entry.isFile()) out.push(relative(root, full).split('\\').join('/'));
-    }
-  };
-  walk(root);
+  if (!root || !(await pathExists(root))) return out;
+  const queue = [root];
+  let idx = 0;
+  let active = 0;
+  await new Promise((resolveDone) => {
+    const pump = () => {
+      if (out.length > 5000 || (idx >= queue.length && active === 0)) {
+        if (active === 0) resolveDone();
+        return;
+      }
+      while (active < IO_CONCURRENCY && idx < queue.length && out.length <= 5000) {
+        const dir = queue[idx++];
+        active += 1;
+        readdir(dir, { withFileTypes: true }).then((entries) => {
+          for (const entry of entries) {
+            if (out.length > 5000) break;
+            const full = join(dir, entry.name);
+            if (entry.isDirectory()) {
+              if (!SKIP_DIRS.has(entry.name)) queue.push(full);
+            } else if (entry.isFile()) {
+              out.push(relative(root, full).split('\\').join('/'));
+            }
+          }
+        }).catch(() => {}).finally(() => {
+          active -= 1;
+          pump();
+        });
+      }
+    };
+    pump();
+  });
   return out.sort();
 }
 
-function readText(path) {
+async function readText(path) {
   try {
-    if (statSync(path).size > MAX_TEXT_BYTES) return { big: true };
-    const buffer = readFileSync(path);
+    if ((await stat(path)).size > MAX_TEXT_BYTES) return { big: true };
+    const buffer = await readFile(path);
     if (buffer.subarray(0, 4096).includes(0)) return { binary: true };
     return { text: buffer.toString('utf8') };
   } catch { return { missing: true }; }
 }
 
-/** Whether two files hold the same bytes (a big file that did not change must not be listed as changed). Files over 64 MB are treated as changed. */
-function sameBytes(a, b) {
+/** Whether two files hold the same bytes (a big file that did not change must not be listed as changed). Files over `maxBytes` (default 64 MB) are treated as changed. */
+export async function sameBytes(a, b, { maxBytes = 64 * 1024 * 1024 } = {}) {
+  let fa = null;
+  let fb = null;
   try {
-    const sa = statSync(a), sb = statSync(b);
+    const [sa, sb] = await Promise.all([stat(a), stat(b)]);
     if (sa.size !== sb.size) return false;
-    if (sa.size > 64 * 1024 * 1024) return false;
-    return readFileSync(a).equals(readFileSync(b));
-  } catch { return false; }
+    if (maxBytes !== null && sa.size > maxBytes) return false;
+    if (sa.size === 0) return true;
+    if (sa.size <= COMPARE_CHUNK_BYTES) {
+      const [ba, bb] = await Promise.all([readFile(a), readFile(b)]);
+      return ba.equals(bb);
+    }
+    [fa, fb] = await Promise.all([open(a, 'r'), open(b, 'r')]);
+    const bufA = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
+    const bufB = Buffer.allocUnsafe(COMPARE_CHUNK_BYTES);
+    let offset = 0;
+    while (offset < sa.size) {
+      const toRead = Math.min(COMPARE_CHUNK_BYTES, sa.size - offset);
+      const [ra, rb] = await Promise.all([
+        fa.read(bufA, 0, toRead, offset),
+        fb.read(bufB, 0, toRead, offset),
+      ]);
+      if (ra.bytesRead !== rb.bytesRead || ra.bytesRead === 0) return false;
+      if (!bufA.subarray(0, ra.bytesRead).equals(bufB.subarray(0, rb.bytesRead))) return false;
+      offset += ra.bytesRead;
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await Promise.allSettled([fa?.close(), fb?.close()]);
+  }
 }
 
 /** What the assistant is told for one revision attempt. It works on a copy, so it is told to stay in it and to say what it did. */
@@ -164,24 +233,59 @@ function killTree(child) {
 }
 
 /** How big a folder is, stopping early once it is clearly too big to copy for a trial. */
-export function measureFolder(root, { maxFiles = 3000, maxBytes = 300 * 1024 * 1024 } = {}) {
+export async function measureFolder(root, { maxFiles = 3000, maxBytes = 300 * 1024 * 1024 } = {}) {
   let files = 0, bytes = 0, tooBig = false;
-  const walk = dir => {
-    if (tooBig) return;
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) { if (!SKIP_DIRS.has(entry.name)) walk(full); }
-      else if (entry.isFile()) {
-        files += 1;
-        try { bytes += statSync(full).size; } catch { /* ignore */ }
-        if (files > maxFiles || bytes > maxBytes) { tooBig = true; return; }
+  const dirQueue = [root];
+  const fileQueue = [];
+  let dirIdx = 0;
+  let fileIdx = 0;
+  let active = 0;
+
+  await new Promise((resolveDone) => {
+    const pump = () => {
+      if (tooBig || (dirIdx >= dirQueue.length && fileIdx >= fileQueue.length && active === 0)) {
+        if (active === 0) resolveDone();
+        return;
       }
-      if (tooBig) return;
-    }
-  };
-  walk(root);
+      while (!tooBig && active < IO_CONCURRENCY) {
+        if (fileIdx < fileQueue.length) {
+          const full = fileQueue[fileIdx++];
+          active += 1;
+          stat(full).then((st) => {
+            if (tooBig) return;
+            bytes += st.size;
+            if (bytes > maxBytes) tooBig = true;
+          }).catch(() => {}).finally(() => {
+            active -= 1;
+            pump();
+          });
+        } else if (dirIdx < dirQueue.length) {
+          const dir = dirQueue[dirIdx++];
+          active += 1;
+          readdir(dir, { withFileTypes: true }).then((entries) => {
+            for (const entry of entries) {
+              if (tooBig) break;
+              const full = join(dir, entry.name);
+              if (entry.isDirectory()) {
+                if (!SKIP_DIRS.has(entry.name)) dirQueue.push(full);
+              } else if (entry.isFile()) {
+                files += 1;
+                if (files > maxFiles) { tooBig = true; break; }
+                fileQueue.push(full);
+              }
+            }
+          }).catch(() => {}).finally(() => {
+            active -= 1;
+            pump();
+          });
+        } else {
+          break;
+        }
+      }
+    };
+    pump();
+  });
+
   return { files, bytes, tooBig };
 }
 
@@ -205,7 +309,7 @@ export function runRoots(record) {
 }
 
 /** The absolute path of one picture of a run, for one side, or null: not a picture, not inside the run's folder, missing or too big. */
-export function runImagePath(record, relPath, version) {
+export async function runImagePath(record, relPath, version) {
   if (!imageTypeOf(relPath)) return null;
   const { baseRoot, updatedRoot } = runRoots(record);
   const root = version === 'original' ? baseRoot : version === 'updated' ? updatedRoot : null;
@@ -215,14 +319,13 @@ export function runImagePath(record, relPath, version) {
   if (!inside || inside.startsWith('..') || isAbsolute(inside)) return null;
   let realRoot, realFull;
   try {
-    realRoot = realpathSync(root);
-    realFull = realpathSync(full);
+    [realRoot, realFull] = await Promise.all([realpath(root), realpath(full)]);
   } catch {
     return null;
   }
   const realInside = relative(realRoot, realFull);
   if (!realInside || realInside.startsWith('..') || isAbsolute(realInside)) return null;
-  try { const st = statSync(realFull); return st.isFile() && st.size <= MAX_IMAGE_BYTES ? realFull : null; } catch { return null; }
+  try { const st = await stat(realFull); return st.isFile() && st.size <= MAX_IMAGE_BYTES ? realFull : null; } catch { return null; }
 }
 
 /**
@@ -244,47 +347,46 @@ function rankOf(entry) {
   return 1;
 }
 
-export function diffRun(record) {
+export async function diffRun(record) {
   // A kept checkpoint is the revision; when nothing was kept (the checks could not decide) the person looks at the last attempt.
   const { baseRoot, updatedRoot, useAttempt, last } = runRoots(record);
   if (!baseRoot || !updatedRoot) return { files: [], applyAttempt: null, more: 0 };
-  const paths = [...new Set([...walkFiles(baseRoot), ...walkFiles(updatedRoot)])].sort();
-  const found = [];
-  for (const path of paths) {
+  const [baseFiles, updatedFiles] = await Promise.all([walkFiles(baseRoot), walkFiles(updatedRoot)]);
+  const paths = [...new Set([...baseFiles, ...updatedFiles])].sort();
+  const entries = await mapWithConcurrency(paths, IO_CONCURRENCY, async (path) => {
     const noise = isNoisePath(path);
+    const A = join(baseRoot, path), B = join(updatedRoot, path);
     // Housekeeping is compared as bytes only (never read as text): a browser profile can hold thousands of files.
     if (noise) {
-      const A = join(baseRoot, path), B = join(updatedRoot, path);
-      const inA = existsSync(A), inB = existsSync(B);
+      const [inA, inB] = await Promise.all([pathExists(A), pathExists(B)]);
       let differs = !inA || !inB;
-      if (!differs) { try { differs = statSync(A).size !== statSync(B).size || !readFileSync(A).equals(readFileSync(B)); } catch { differs = true; } }
-      if (differs) found.push({ path, status: !inA ? 'added' : !inB ? 'removed' : 'changed', unreadable: true, noise: true });
-      continue;
+      if (!differs) differs = !(await sameBytes(A, B));
+      return differs ? { path, status: !inA ? 'added' : !inB ? 'removed' : 'changed', unreadable: true, noise: true } : null;
     }
-    const a = readText(join(baseRoot, path)), b = readText(join(updatedRoot, path));
-    const status = a.missing ? 'added' : b.missing ? 'removed' : null;
-    const same = !status && a.text !== undefined && a.text === b.text;
-    if (same) continue;
-    // A file too big to read as text is the same file when its bytes are the same: it must not show up as a change.
-    if (!status && (a.big || b.big) && sameBytes(join(baseRoot, path), join(updatedRoot, path))) continue;
     if (imageTypeOf(path)) {
       // A picture is compared as bytes and shown from the file itself, never read as text.
-      let differs = true;
-      try { differs = a.missing || b.missing || !readFileSync(join(baseRoot, path)).equals(readFileSync(join(updatedRoot, path))); } catch { /* treat as changed */ }
-      if (!differs) continue;
-      found.push({ path, status: status ?? 'changed', image: true });
-      continue;
+      const [inA, inB] = await Promise.all([pathExists(A), pathExists(B)]);
+      const status = !inA ? 'added' : !inB ? 'removed' : null;
+      if (!status && await sameBytes(A, B)) return null;
+      return { path, status: status ?? 'changed', image: true };
     }
+    const [a, b] = await Promise.all([readText(A), readText(B)]);
+    const status = a.missing ? 'added' : b.missing ? 'removed' : null;
+    const same = !status && a.text !== undefined && a.text === b.text;
+    if (same) return null;
+    // A file too big to read as text is the same file when its bytes are the same: it must not show up as a change.
+    if (!status && (a.big || b.big) && await sameBytes(A, B)) return null;
     if (!status && !a.text && !b.text && !a.big && !b.big) {
-      // Both binary: compare sizes only.
-      try { if (statSync(join(baseRoot, path)).size === statSync(join(updatedRoot, path)).size && readFileSync(join(baseRoot, path)).equals(readFileSync(join(updatedRoot, path)))) continue; } catch { /* treat as changed */ }
+      // Both binary: compare bytes via stat size pre-check + chunked read.
+      if (await sameBytes(A, B)) return null;
     }
     const entry = { path, status: status ?? 'changed' };
     const textual = (a.text !== undefined || a.missing) && (b.text !== undefined || b.missing);
     if (textual) entry._text = { original: a.text ?? '', updated: b.text ?? '' };
     else entry.unreadable = true;
-    found.push(entry);
-  }
+    return entry;
+  });
+  const found = entries.filter(Boolean);
   // Only housekeeping changed (a cache, a browser profile): the assistant changed nothing the person asked about.
   if (found.length && found.every(e => e.noise)) return { files: [], applyAttempt: useAttempt ? (last?.index ?? null) : null, more: 0, housekeeping: found.length };
   found.sort((x, y) => rankOf(x) - rankOf(y) || (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
@@ -387,28 +489,28 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
     stateDir: () => stateDir(env),
 
     /** Every recorded run, newest first. */
-    list: () => listRuns(stateDir(env)).map(withLive),
+    list: async () => (await listRuns(stateDir(env))).map(withLive),
 
     /** One run's durable record, or null. */
-    status: (id) => {
+    status: async (id) => {
       if (!/^[0-9a-f]{8,64}$/.test(String(id ?? ''))) return null;
       if (stopped.has(id)) return { id, phase: 'cancelled', workspace: null, prompt: null, startedAt: null, finishedAt: null, attempts: [], checkpoints: [], selectedCheckpoint: null, decision: null, needsUserReview: false, error: null };
-      const run = readRun(stateDir(env), id);
+      const run = await readRun(stateDir(env), id);
       return run ? withLive(summarise(run)) : null;
     },
 
     /** The changed files of a run (saved original against the revision), for the Compare view. */
-    files: id => {
+    files: async (id) => {
       if (!/^[0-9a-f]{8,64}$/.test(String(id ?? ''))) return null;
-      const run = readRun(stateDir(env), id);
-      return run ? diffRun(run) : null;
+      const run = await readRun(stateDir(env), id);
+      return run ? await diffRun(run) : null;
     },
 
     /** One picture of a run (original or updated), for the Compare view: { path, type } or null. */
-    image: (id, relPath, version) => {
+    image: async (id, relPath, version) => {
       if (!/^[0-9a-f]{8,64}$/.test(String(id ?? ''))) return null;
-      const run = readRun(stateDir(env), id);
-      const full = run ? runImagePath(run, relPath, version) : null;
+      const run = await readRun(stateDir(env), id);
+      const full = run ? await runImagePath(run, relPath, version) : null;
       return full ? { path: full, type: imageTypeOf(relPath) } : null;
     },
 
@@ -423,13 +525,13 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
     async stop(id) {
       if (!/^[0-9a-f]{8,64}$/.test(String(id ?? ''))) return false;
       const folder = join(stateDir(env), id);
-      if (!live.has(id) && !existsSync(folder) && !stopped.has(id)) return false;
+      if (!live.has(id) && !(await pathExists(folder)) && !stopped.has(id)) return false;
       stopped.add(id);
       const child = live.get(id);
       if (child) killTree(child);
       await Promise.race([endedOf.get(id) ?? Promise.resolve(), new Promise(r => setTimeout(r, 8000))]);
-      for (let i = 0; i < 6 && existsSync(folder); i++) {
-        try { rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { await new Promise(r => setTimeout(r, 400)); }
+      for (let i = 0; i < 6 && (await pathExists(folder)); i++) {
+        try { await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { await new Promise(r => setTimeout(r, 400)); }
       }
       return true;
     },
@@ -478,7 +580,7 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
         }
       }
       const root = stateDir(env);
-      const before = new Set(existsSync(root) ? readdirSync(root) : []);
+      const before = new Set(await readdir(root).catch(() => []));
       const args = ['timeskip', 'run', '--workspace', workspace, '--prompt', prompt,
         '--attempts', String(Math.max(0, Math.min(10, Number(attempts) || 0))), '--output', 'json'];
       if (reviseCommand) args.push('--revise-command', reviseCommand);
@@ -496,12 +598,11 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       const deadline = Date.now() + 20_000;
       let id = null;
       while (!id && Date.now() < deadline) {
-        if (existsSync(root)) {
-          for (const name of readdirSync(root)) {
-            if (before.has(name)) continue;
-            const run = readRun(root, name);
-            if (run && run.prompt === prompt) { id = name; break; }
-          }
+        const names = await readdir(root).catch(() => []);
+        for (const name of names) {
+          if (before.has(name)) continue;
+          const run = await readRun(root, name);
+          if (run && run.prompt === prompt) { id = name; break; }
         }
         if (id || closed) break;
         await new Promise(r => setTimeout(r, 100));
@@ -518,7 +619,7 @@ export function createTimeSkip({ repoRoot, python, pythonArgs = [], timeoutMs = 
       // before it settled (afterwards `?? Promise.resolve()` answers at once), so the ended run leaves both. The
       // run's own record on disk is what stays, and `list` reads that.
       void ended.then(() => { live.delete(id); endedOf.delete(id); });
-      return { ok: true, run: withLive(summarise(readRun(root, id))) };
+      return { ok: true, run: withLive(summarise(await readRun(root, id))) };
     },
 
     /** Apply the retained result, or preview it. Refuses when the destination changed. */

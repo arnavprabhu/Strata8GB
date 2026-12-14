@@ -42,10 +42,12 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 
 ## What `Strata8GB` Changes on Top of Upstream `main`
 
-All changes are either bit-exact or opt-in behind environment variables, leaving upstream defaults unchanged:
+All changes are either bit-exact or opt-in behind environment variables, so upstream results are unchanged:
 
-1. **AVX2 in-register scale broadcasts (`engine/src/quant/x86/dot_avx2.cpp`)**
-   - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
+1. **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels (`engine/src/quant/x86/dot_avx2.cpp`, `engine/src/kernels/cpu/kq_dots_avx2.cpp`, `engine/src/kernels/cpu/kq_avx2.cpp`, `engine/src/kernels/cpu/native_expert.cpp`)**
+   - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` single-token CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
+   - Replaces `kq_dots_avx2.cpp` with register-tiled `NT=1..4` multi-token AVX2 kernels for all five formats (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_1`, `Q8_0`), bit-exact against the per-token dot. They are on by default from 2 tokens per expert (`STRATA_KQ256_MIN`, default `2`); `STRATA_KQ256=0` goes back to the per-token `dot_x4`/`dot` path. This changes which kernel runs, not the result.
+   - Measured with `kq_cpu_bench` (512 MB of expert blobs, best of 5 alternating runs) on an i9-13900H: one thread, 2 tokens per expert, 1.11-1.38x the weight throughput of `STRATA_KQ256=0`; 4 tokens, 1.13-1.75x; four threads, 1.19-1.55x at 2 tokens and 1.28-1.76x at 4. One token per expert (most of decode) does not use them. No end-to-end model run was measured.
 2. **Decoupled shared-L3 prefetch (`engine/src/kernels/cpu/pool.cpp`, `engine/src/program/generate.cpp`)**
    - Allows `STRATA_POOL_STATIC=0` with `STRATA_L3_PF=1` so all 14 physical cores (including host P-core 0) run dynamic `STRATA_POOL_DEP` without fast P-cores stalling behind E-cores on static slices.
 3. **PLE partial-hit reuse (`engine/src/kernels/ngram.cpp`)**
@@ -60,8 +62,13 @@ All changes are either bit-exact or opt-in behind environment variables, leaving
    - Opt-in `STRATA_DF2_MAPPED_RING=1` maps the DFlash2 deferred-rows ring in pinned host memory and replays it in contiguous batched runs in `catch_up()`, falling back to the default 8-row replay if mapping fails.
 8. **Per-token PLE `madvise` opt-in (`engine/src/kernels/ngram.cpp`)**
    - Opt-in `STRATA_PLE_TOKEN_MADVISE=1` issues POSIX `madvise(..., MADV_WILLNEED)` for a single token's 16 PLE rows in `prefetch_rows`/`issue`/`gather` (mmap/ram tables). Unmeasured and off by default.
-9. **Qwen3.6 `k8v4` KV streaming & sampled MTP (`engine/src/qwen35/q36_engine.cu`)**
+9. **Low-RAM arena & GGUF file-cache drop-behind (`engine/include/strata/core/page_cache_drop.hpp`, `engine/src/core/expert_source.cpp`)**
+   - Linux opt-in `STRATA_ARENA_CACHE_DROP_HEADROOM=1` drops model file-cache pages behind reads during expert arena and GGUF expert loads when available RAM cannot hold both the arena and the file cache (or is unknown), and releases each file's cache afterward (`STRATA_NO_ARENA_CACHE_DROP=1` still wins). Unmeasured and off by default (see [docs/DETAILS.md](DETAILS.md)).
+10. **Qwen3.6 `k8v4` KV streaming & sampled MTP (`engine/src/qwen35/q36_engine.cu`)**
    - Adds Qwen3.6 host pin-budget accounting, multi-slot GDN accounting, `--kv k8v4` KV format, and `--kv-resident` streaming on `main`, plus opt-in `STRATA_Q36_MTP_SAMPLED=1` for exact host-verified MTP drafts on sampled (`temperature > 0`) and penalized requests (solo `--mtp` and `--batch-mtp`; see [docs/QWEN36.md](QWEN36.md)).
+
+11. **Linux kernel AIO for unbuffered reads (`engine/src/platform/direct_file.cpp`)**
+   - Opt-in `STRATA_DIRECT_FILE_AIO=1` sends `DirectFile` reads (PLE table, SSD expert tiers) through Linux kernel AIO instead of the `pread` thread pool, and falls back to the pool when `io_setup` fails. A read benchmark only (random 4 KiB reads at queue depth 32 on this laptop's Samsung 990 EVO Plus): 1.8-2.0x the reads per second at about a quarter of the CPU time. Closing a file takes about 24 ms with it on. Not measured in a model run and off by default (see [docs/DETAILS.md](DETAILS.md)).
 
 ---
 

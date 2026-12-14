@@ -5566,7 +5566,7 @@ struct Serve {
         const int room = Engine::kVerify - S;
         std::vector<char> cand((size_t) S, 0);
         int nc = 0;
-        static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
+        static const bool mtp_sampled = strata::qwen35::mtp_sampled_enabled(std::getenv("STRATA_Q36_MTP_SAMPLED"));
         for (int k = 0; k < S && nc < room; ++k) {
             const int i = (mtp_turn + k) % S;
             const int b = act[(size_t) i];
@@ -5577,23 +5577,29 @@ struct Serve {
             }
         }
         ++mtp_turn;
-        // a candidate without a proposal gets its first one from the state its last row left
+        // candidates without a proposal get their first one, and non-candidate drafting slots flush cell pos before run_rows
         std::vector<Engine::MtpRow> first;
         std::vector<int> first_of;
         for (int i = 0; i < S; ++i) {
             Slot& sl = slots[(size_t) act[(size_t) i]];
-            if (cand[(size_t) i] && !sl.draft_ready) {
-                Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
+            Engine::Sess& ss = E.sess[(size_t) act[(size_t) i]];
+            if (strata::qwen35::mtp_batch_slot_flushes(sl.smp.needs_logits(), mtp_sampled, sl.draft_ready, ss.pos, E.ctx)) {
                 first.push_back({act[(size_t) i], sl.x, ss.pos, ss.hlast});
                 first_of.push_back(i);
             }
         }
         if (!first.empty()) {
-            E.mtp_rows(first.data(), (int) first.size());
-            for (size_t k = 0; k < first.size(); ++k) {
-                Slot& sl = slots[(size_t) act[(size_t) first_of[k]]];
-                sl.draft = E.mtp_pick[k];
-                sl.draft_ready = true;
+            for (size_t at = 0; at < first.size(); at += Engine::kVerify) {
+                const size_t take = std::min<size_t>(first.size() - at, Engine::kVerify);
+                E.mtp_rows(first.data() + at, (int) take);
+                for (size_t k = 0; k < take; ++k) {
+                    const int i = first_of[at + k];
+                    if (cand[(size_t) i]) {
+                        Slot& sl = slots[(size_t) act[(size_t) i]];
+                        sl.draft = E.mtp_pick[k];
+                        sl.draft_ready = true;
+                    }
+                }
             }
         }
         std::vector<Engine::Group> gr((size_t) S);
@@ -5705,7 +5711,7 @@ struct Serve {
     void window() {
         poll_control();
         if (E.bmtp && E.mtp_d > 0) {   // proposals need a row to spare and an eligible slot
-            static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
+            static const bool mtp_sampled = strata::qwen35::mtp_sampled_enabled(std::getenv("STRATA_Q36_MTP_SAMPLED"));
             int act = 0, elig = 0;
             for (int b = 0; b < E.n_sess; ++b) {
                 const Slot& sl = slots[(size_t) b];
@@ -5726,6 +5732,20 @@ struct Serve {
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
+        if (E.bmtp && E.mtp_d > 0) {
+            static const bool mtp_sampled = strata::qwen35::mtp_sampled_enabled(std::getenv("STRATA_Q36_MTP_SAMPLED"));
+            std::vector<Engine::MtpRow> flush;
+            for (const Engine::Row& r : rows) {
+                const Slot& sl = slots[(size_t) r.slot];
+                const Engine::Sess& ss = E.sess[(size_t) r.slot];
+                if (strata::qwen35::mtp_batch_slot_flushes(sl.smp.needs_logits(), mtp_sampled, sl.draft_ready, ss.pos, E.ctx))
+                    flush.push_back({r.slot, sl.x, ss.pos, ss.hlast});
+            }
+            for (size_t at = 0; at < flush.size(); at += Engine::kVerify) {
+                const size_t take = std::min<size_t>(flush.size() - at, Engine::kVerify);
+                E.mtp_rows(flush.data() + at, (int) take);
+            }
+        }
         E.step_rows(rows.data(), (int) rows.size());
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
@@ -5988,7 +6008,7 @@ struct Serve {
         // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
         // text); sampled / penalized ones, and requests beside others, one token at a time unless STRATA_Q36_MTP_SAMPLED=1
         // (opt-in: penalized greedy verifies each row on host; temperature > 0 uses exact speculative rejection sampling)
-        static const bool mtp_sampled = std::getenv("STRATA_Q36_MTP_SAMPLED") != nullptr && std::string(std::getenv("STRATA_Q36_MTP_SAMPLED")) != "0";
+        static const bool mtp_sampled = strata::qwen35::mtp_sampled_enabled(std::getenv("STRATA_Q36_MTP_SAMPLED"));
         const bool spec = E.mtp_d > 0 && (!smp.needs_logits() || mtp_sampled) && !adm;
         std::vector<int32_t> fix, drafts, spec_h;
         Dist spec_dist;
@@ -6000,7 +6020,7 @@ struct Serve {
             }
             E.host_logits_row(r, lg);
             apply_penalties(lg, smp, spec_h.data(), hist.size() + (size_t) r);
-            return (int32_t) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+            return (int32_t) strata::qwen35::argmax_logit(lg);
         };
         // sampled (temperature > 0): exact speculative sampling; row r returns draft[r] iff accepted, else replacement, or bonus at r == D
         const std::function<int32_t(int)> repick_s = [&](int r) -> int32_t {
@@ -6500,7 +6520,7 @@ int strata::qwen35::run(int argc, char** argv) {
             if ((int) gen.size() >= n_gen) break;
             if (strata::qwen35::mtp_has_room(E.pos, E.mtp_d, E.ctx)) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks);
-                offered += E.mtp_d;
+                offered += (int64_t) drafts.size();
                 accepted += a;
                 fix.assign(drafts.begin(), drafts.begin() + a);
                 for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);

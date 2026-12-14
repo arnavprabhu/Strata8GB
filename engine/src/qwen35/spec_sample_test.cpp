@@ -319,7 +319,7 @@ int main() {
                     for (;;) {
                         std::vector<float> l = L[(size_t) (a == 0 ? x : drafts[(size_t) a - 1])];
                         apply_penalties(l, s, spec_h.data(), hist.size() + (size_t) a);
-                        tok = (int) (std::max_element(l.begin(), l.end()) - l.begin());
+                        tok = argmax_logit(l);
                         if (a == D || tok != drafts[(size_t) a]) break;
                         ++a;
                     }
@@ -604,6 +604,82 @@ int main() {
                     ok &= (ts >= 0 && ts < (int) lg.size());
                 }
                 check(ok, "non-finite guard: all -Inf / -Inf+NaN logits return valid token with finite positive d.tot");
+            }
+
+            // (f) penalized greedy repick_g parity with sample() when logits contain NaN (especially at index 0)
+            {
+                Sampling sp;
+                sp.temperature = 0.f;
+                sp.repeat = 1.2f;
+                sp.freq = 0.3f;
+                sp.present = 1.0f;
+                sp.last_n = -1;
+                const std::vector<int32_t> h = {3, 3, 1};
+                bool ok = true;
+                for (const std::vector<float>& lg : {
+                         std::vector<float>{kNaN, 1.5f, 2.0f, 3.0f, kNaN},
+                         std::vector<float>{kNaN, -kInf, kNaN, 0.5f, 0.4f},
+                         std::vector<float>{kNaN, kNaN, kNaN, kNaN},
+                         std::vector<float>{kNaN, 2.0f, kInf, 3.0f, -1.0f},
+                     }) {
+                    std::vector<float> l_sample = lg, l_repick = lg;
+                    const int want = sample(l_sample, sp, h, rng);
+                    apply_penalties(l_repick, sp, h.data(), h.size());
+                    const int got = argmax_logit(l_repick);
+                    ok &= (got == want && got >= 0 && got < (int) lg.size());
+                }
+                // rolling-history penalized greedy speculative loop with NaN at index 0 matches sample() token-for-token
+                const int LENn = 12;
+                std::vector<std::vector<float>> Ln = {
+                    {kNaN, 2.5f, 1.0f, 3.2f, kNaN, 0.5f},
+                    {kNaN, 0.2f, 3.5f, 1.1f, 2.9f, -1.0f},
+                    {kNaN, 3.0f, 0.1f, kNaN, 2.8f, 1.5f},
+                    {kNaN, 1.2f, 2.4f, 0.8f, 3.1f, 2.7f},
+                    {kNaN, 2.1f, kNaN, 2.9f, 0.3f, 3.4f},
+                    {kNaN, 3.3f, 2.2f, 1.4f, 0.9f, kNaN},
+                };
+                std::vector<int32_t> ref_hist = {2, 3}, ref_out;
+                int last = 3;
+                for (int step = 0; step < LENn; ++step) {
+                    std::vector<float> l = Ln[(size_t) last];
+                    const int tok = sample(l, sp, ref_hist, rng);
+                    ref_out.push_back(tok);
+                    ref_hist.push_back(tok);
+                    last = tok;
+                }
+                for (int D = 1; D <= 3; ++D) {
+                    std::vector<int32_t> hist = {2, 3}, out;
+                    int x = 3;
+                    while ((int) out.size() < LENn) {
+                        std::vector<int32_t> drafts;
+                        int prev = x;
+                        for (int j = 0; j < D; ++j) {
+                            drafts.push_back(argmax_logit(Ln[(size_t) prev]));
+                            prev = drafts.back();
+                        }
+                        std::vector<int32_t> spec_h = hist;
+                        spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+                        int a = 0, tok = 0;
+                        for (;;) {
+                            std::vector<float> l = Ln[(size_t) (a == 0 ? x : drafts[(size_t) a - 1])];
+                            apply_penalties(l, sp, spec_h.data(), hist.size() + (size_t) a);
+                            tok = argmax_logit(l);
+                            if (a == D || tok != drafts[(size_t) a]) break;
+                            ++a;
+                        }
+                        for (int j = 0; j < a && (int) out.size() < LENn; ++j) {
+                            out.push_back(drafts[(size_t) j]);
+                            hist.push_back(drafts[(size_t) j]);
+                        }
+                        if ((int) out.size() < LENn) {
+                            out.push_back(tok);
+                            hist.push_back(tok);
+                        }
+                        x = tok;
+                    }
+                    ok &= (out == ref_out);
+                }
+                check(ok, "penalized greedy NaN parity: repick_g (argmax_logit) matches sample() with NaN at index 0");
             }
         }
     }

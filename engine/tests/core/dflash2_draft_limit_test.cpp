@@ -1,12 +1,25 @@
 #include "strata/core/dflash2_draft_limit.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
-int main() {
+int main(int argc, char** argv) {
     using strata::core::dflash2_effective_drafts;
+    using strata::core::dflash2_env_max_drafts;
     using strata::core::dflash2_mask_outputs;
 
     constexpr int kDrafts = 7;
+
+    if (argc > 1) {
+        const int expected_env = std::atoi(argv[1]);
+        const int got_env = dflash2_env_max_drafts();
+        if (got_env != expected_env) return 16;
+        // Cached static value must stay stable on repeated calls.
+        if (dflash2_env_max_drafts() != got_env) return 17;
+        const int expected_eff = (expected_env >= 1 && expected_env < kDrafts) ? expected_env : kDrafts;
+        if (dflash2_effective_drafts(kDrafts, false, got_env) != expected_eff) return 18;
+        if (dflash2_effective_drafts(kDrafts, true, got_env) != kDrafts) return 19;
+    }
 
     // Unset / zero / negative cap keeps full ndraft.
     if (dflash2_effective_drafts(kDrafts, false, 0) != kDrafts ||

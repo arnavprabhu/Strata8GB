@@ -235,6 +235,11 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(dflash2_draft_limit_test tests/core/dflash2_draft_limit_test.cpp)
   target_include_directories(dflash2_draft_limit_test PRIVATE include)
   add_test(NAME dflash2_draft_limit_test COMMAND dflash2_draft_limit_test)
+  add_test(NAME dflash2_draft_limit_env_unset COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_DF2_MAX_DRAFTS $<TARGET_FILE:dflash2_draft_limit_test> 0)
+  add_test(NAME dflash2_draft_limit_env_3 COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=3 $<TARGET_FILE:dflash2_draft_limit_test> 3)
+  add_test(NAME dflash2_draft_limit_env_0 COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=0 $<TARGET_FILE:dflash2_draft_limit_test> 0)
+  add_test(NAME dflash2_draft_limit_env_neg COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=-2 $<TARGET_FILE:dflash2_draft_limit_test> -2)
+  add_test(NAME dflash2_draft_limit_env_invalid COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=abc $<TARGET_FILE:dflash2_draft_limit_test> 0)
   # DFlash2 max-drafts cap clamping, tree_mode transition zeroing, and choose_window bounds (header-only, CPU)
   add_executable(dflash2_max_drafts_test tests/core/dflash2_max_drafts_test.cpp)
   target_include_directories(dflash2_max_drafts_test PRIVATE include)
@@ -689,6 +694,36 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+
+    if(NOT STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+      if(NOT TARGET strata_zstd_dec)
+        enable_language(C)
+        set(_l32_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
+        add_library(strata_zstd_dec STATIC
+          ${_l32_zstd_dir}/common/debug.c ${_l32_zstd_dir}/common/entropy_common.c ${_l32_zstd_dir}/common/error_private.c
+          ${_l32_zstd_dir}/common/fse_decompress.c ${_l32_zstd_dir}/common/xxhash.c ${_l32_zstd_dir}/common/zstd_common.c
+          ${_l32_zstd_dir}/decompress/huf_decompress.c ${_l32_zstd_dir}/decompress/zstd_ddict.c
+          ${_l32_zstd_dir}/decompress/zstd_decompress.c ${_l32_zstd_dir}/decompress/zstd_decompress_block.c)
+        target_include_directories(strata_zstd_dec PUBLIC ${_l32_zstd_dir} ${_l32_zstd_dir}/common ${_l32_zstd_dir}/decompress)
+        target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+      endif()
+      set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/ling32_tier_store.cu PROPERTIES LANGUAGE CXX)
+      add_executable(ling32_tier_store_teardown_test
+        tests/ling32/ling32_tier_store_teardown_test.cpp
+        src/ling32/ling32_tier_store.cu
+        src/ling32/ling32_file.cpp
+        src/ling32/ling32_cpu_expert.cpp
+        src/artifact/strata_reader.cpp
+        src/quant/sk_codecs.cpp
+        src/platform/direct_file.cpp)
+      target_include_directories(ling32_tier_store_teardown_test BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/ling32/mock_cuda)
+      target_include_directories(ling32_tier_store_teardown_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
+      target_link_libraries(ling32_tier_store_teardown_test PRIVATE strata_artifact strata_zstd_dec Threads::Threads)
+      add_test(NAME ling32_tier_store_teardown_test COMMAND ling32_tier_store_teardown_test)
+    endif()
   endif()
   if(WIN32)
     # #8132: DirectFile::open of a path in the ANSI code page (what main() gets from the command line) and of a UTF-8 path
@@ -711,6 +746,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q4_8gb_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_8gb_budget_test COMMAND q4_8gb_budget_test)
 
+  # Elastic host-pin retry budget regression gate (header-only, no GPU, no weights)
+  add_executable(q4_elastic_pin_plan_test tests/q4lite/q4_elastic_pin_plan_test.cpp)
+  target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+  add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
+
   # Plan v0.3 P2: CPU-only PLE reader & PleTable selftest (no GPU runtime needed; GPU builds define ple_reader_test
   # in strata_gpu_engine.cmake). Fast mode runs in CPU presets/CI; set STRATA_CPU_PLE_SELFTEST_FULL=ON for the 500k-row stress test.
   option(STRATA_CPU_PLE_SELFTEST "Build and register the CPU-only fast PLE reader selftests (standard and RDNA2/3)" OFF)
@@ -731,6 +771,8 @@ if(STRATA_BUILD_TESTS)
     set_tests_properties(ple_reader_selftest_fast PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS "offload-sanitizer")
     add_test(NAME ple_reader_selftest_rdna23 COMMAND ple_reader_test --selftest-fast)
     set_tests_properties(ple_reader_selftest_rdna23 PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE ENVIRONMENT "STRATA_RDNA23=1" LABELS "offload-sanitizer")
+    add_test(NAME ple_reader_selftest_token_madvise COMMAND ple_reader_test --selftest-fast)
+    set_tests_properties(ple_reader_selftest_token_madvise PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE ENVIRONMENT "STRATA_PLE_TOKEN_MADVISE=1" LABELS "offload-sanitizer")
     if(STRATA_CPU_PLE_SELFTEST_FULL)
       add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
       set_tests_properties(ple_reader_selftest PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE LABELS "offload-sanitizer")

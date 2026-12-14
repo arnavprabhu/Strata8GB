@@ -24,6 +24,7 @@ const fitUrl = `data:text/javascript;base64,${Buffer.from((await transform(readF
 const ctx = await load('src/lib/default-context.ts', { "'./native-fit'": `'${fitUrl}'` });
 
 const SIZES = ['UD-Q4_K_XL', 'UD-Q6_K_XL', 'Q8_0'];
+const ORNITH_SIZES = ['Q4_K_M', 'Q5_K_M', 'Q6_K', 'Q8_0'];
 const CARDS = [8, 10, 11.94, 12, 15.93, 16, 23.99, 32];
 const CONTEXTS = [8192, 32768, 49152, 65536, 100000, 131072, 204800, 262144];
 
@@ -58,6 +59,34 @@ test('the app\'s Qwen3.6 context rule is own_path_fit.py\'s on 8 to 32 GB cards'
     }));
     CONTEXTS.forEach((c, j) => assert.ok(Math.abs(fit.contextCacheGb(c, 'int8', f) - py[m].cache[j]) < 1e-5, `${c}`));
   }
+});
+
+test('the app\'s Ornith-1.5-35B-A3B context rule is own_path_fit.py\'s across Q4_K_M, Q5_K_M, Q6_K, and Q8_0', { skip: !python() && 'no python here' }, () => {
+  const script = 'import json,sys; sys.path.insert(0, sys.argv[1]); from strata_control import own_path_fit as F; '
+    + 'sizes=json.loads(sys.argv[2]); cards=json.loads(sys.argv[3]); ctxs=json.loads(sys.argv[4]); '
+    + 'out={m: {"in": F.inputs("ornith-1.5-35b-a3b", m), "by_name": F.from_model_name(f"ornith-1.5-35b-a3b-{m.lower()}"), '
+    + '"fits": [[F.fits(F.inputs("ornith-1.5-35b-a3b", m), v, c) for c in ctxs] for v in cards], '
+    + '"cache": [round(F.cache_gib(c), 6) for c in ctxs]} for m in sizes}; print(json.dumps(out))';
+  const r = spawnSync(python(), ['-I', '-B', '-c', script, repo, JSON.stringify(ORNITH_SIZES), JSON.stringify(CARDS), JSON.stringify(CONTEXTS)], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const py = JSON.parse(r.stdout);
+  for (const m of ORNITH_SIZES) {
+    const f = py[m].in;
+    assert.ok(f && f.bytes_per_token === 47104, m);
+    assert.deepEqual(py[m].by_name, f, `from_model_name matches inputs for ${m}`);
+    CARDS.forEach((v, i) => CONTEXTS.forEach((c, j) => {
+      assert.equal(fit.ownPathFits(f, v, c), py[m].fits[i][j], `ornith ${m} ${v} GB ${c}`);
+      assert.equal(ctx.contextIsTight(v, c, 'int8', f), !py[m].fits[i][j], `ornith ${m} ${v} GB ${c}: the warning`);
+    }));
+    CONTEXTS.forEach((c, j) => assert.ok(Math.abs(fit.contextCacheGb(c, 'int8', f) - py[m].cache[j]) < 1e-5, `ornith ${m} ${c}`));
+  }
+  // Ornith's dense GPU footprint scales with quant: Q4_K_M < Q5_K_M < Q6_K < Q8_0
+  assert.ok(py.Q4_K_M.in.fixed_gb < py.Q5_K_M.in.fixed_gb);
+  assert.ok(py.Q5_K_M.in.fixed_gb < py.Q6_K.in.fixed_gb);
+  assert.ok(py.Q6_K.in.fixed_gb < py.Q8_0.in.fixed_gb);
+  // On a 12 GB card, Q4_K_M fits 64K while Q8_0 does not
+  assert.equal(fit.ownPathFits(py.Q4_K_M.in, 12, 65536), true);
+  assert.equal(fit.ownPathFits(py.Q8_0.in, 12, 65536), false);
 });
 
 test('#5715: an RTX 5070 at 128K gets the warning with the real figure; 32K none; other models keep the Flash-Next rule', () => {

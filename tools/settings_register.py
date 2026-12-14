@@ -734,6 +734,12 @@ def fork_register_problems(fork_path: Path | None = None, *, engine_reads=None, 
             problems.append(f"{name}: non-retired fork setting has empty doc_mentions in {label}")
         if actual_docs != expected_docs:
             problems.append(f"{name}: stale doc_mentions in {label} (run: python tools/settings_register.py --fork --no-git)")
+        missing_prov = [k for k in ("first_commit", "first_date", "last_commit", "last_date") if not e.get(k)]
+        if missing_prov:
+            problems.append(
+                f"{name}: missing provenance ({', '.join(missing_prov)}) in {label} "
+                f"(commit the change first, then run: python tools/settings_register.py --fork)"
+            )
     return problems
 
 

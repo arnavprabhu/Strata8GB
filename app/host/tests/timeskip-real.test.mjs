@@ -31,19 +31,19 @@ test('the revision request tells the assistant to stay in the copy and to say wh
   assert.match(text, /make a launch plan$/);
 });
 
-test('measureFolder stops early on a folder that is too big to copy', () => {
+test('measureFolder stops early on a folder that is too big to copy', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ts-measure-'));
   try {
     for (let i = 0; i < 30; i++) writeFileSync(join(dir, `f${i}.txt`), 'x');
-    assert.equal(measureFolder(dir).tooBig, false);
-    assert.equal(measureFolder(dir, { maxFiles: 10 }).tooBig, true);
+    assert.equal((await measureFolder(dir)).tooBig, false);
+    assert.equal((await measureFolder(dir, { maxFiles: 10 })).tooBig, true);
     mkdirSync(join(dir, 'node_modules'));
     writeFileSync(join(dir, 'node_modules', 'big.txt'), 'y'.repeat(1000));
-    assert.equal(measureFolder(dir, { maxBytes: 100 }).tooBig, false, 'node_modules is not copied for a trial, so it does not count');
+    assert.equal((await measureFolder(dir, { maxBytes: 100 })).tooBig, false, 'node_modules is not copied for a trial, so it does not count');
   } finally { cleanup(dir); }
 });
 
-test('diffRun lists added, changed and removed files and says which revision to apply', () => {
+test('diffRun lists added, changed and removed files and says which revision to apply', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ts-diff-'));
   try {
     const base = join(dir, 'base'), cand = join(dir, 'cand');
@@ -52,7 +52,7 @@ test('diffRun lists added, changed and removed files and says which revision to 
     writeFileSync(join(base, 'edit.txt'), 'one'); writeFileSync(join(cand, 'edit.txt'), 'one two');
     writeFileSync(join(base, 'gone.txt'), 'bye');
     writeFileSync(join(cand, 'new.md'), '# new');
-    const found = diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
+    const found = await diffRun({ checkpoints: [{ id: 'cp1-baseline', label: 'baseline', path: base }], selected_checkpoint: 'cp1-baseline', attempts: [{ index: 1, path: cand }] });
     assert.deepEqual(found.files.map(f => [f.path, f.status]), [['edit.txt', 'changed'], ['gone.txt', 'removed'], ['new.md', 'added']]);
     assert.equal(found.files[0].original, 'one'); assert.equal(found.files[0].updated, 'one two');
     assert.equal(found.applyAttempt, 1, 'nothing was kept by the checks, so the person applies the last revision');
@@ -73,13 +73,13 @@ test('a run starts without the caller waiting, shows its changed files, and appl
     const result = await ts.startDetached({ workspace, prompt: 'extend the plan', attempts: 1, reviseCommand: `"${process.execPath}" "${script}"` });
     assert.ok(result.ok, JSON.stringify(result));
     const id = result.run.id;
-    assert.notEqual(ts.status(id).phase, 'completed', 'the call returned while the revision was still running (its step cannot finish before the file below exists)');
+    assert.notEqual((await ts.status(id)).phase, 'completed', 'the call returned while the revision was still running (its step cannot finish before the file below exists)');
     writeFileSync(go, 'go');
     let run;
-    for (let i = 0; i < 400; i++) { run = ts.status(id); if (['completed', 'failed'].includes(run.phase)) break; await sleep(300); }
+    for (let i = 0; i < 400; i++) { run = await ts.status(id); if (['completed', 'failed'].includes(run.phase)) break; await sleep(300); }
     assert.equal(run.phase, 'completed', JSON.stringify(run));
     assert.equal(run.needsUserReview, true, 'no checks were declared, so the person decides');
-    const files = ts.files(id);
+    const files = await ts.files(id);
     assert.deepEqual(files.files.map(f => [f.path, f.status]), [['extra.md', 'added'], ['plan.md', 'changed']]);
     assert.equal(files.applyAttempt, 1);
     assert.equal(readFileSync(join(workspace, 'plan.md'), 'utf8'), 'first draft\n', 'the person\'s files are untouched until they choose');
@@ -100,7 +100,7 @@ test('a run whose host is gone reads as interrupted, not as still working', { sk
     mkdirSync(join(state, id), { recursive: true });
     writeFileSync(join(state, id, 'run.json'), JSON.stringify({ id, state: 'generating', workspace: dir, prompt: 'x', checkpoints: [], attempts: [] }));
     const ts = createTimeSkip({ repoRoot: REPO, python: PYTHON, env: { ...process.env, STRATA_TIMESKIP_DIR: state } });
-    assert.equal(ts.status(id).phase, 'interrupted');
+    assert.equal((await ts.status(id)).phase, 'interrupted');
   } finally { cleanup(dir); }
 });
 
@@ -120,10 +120,10 @@ test('Stop ends the job and everything it started, deletes the copies, leaves th
     for (let i = 0; i < 300 && !existsSync(pidFile); i++) await sleep(200);
     assert.ok(existsSync(pidFile), 'the revision step is running');
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    assert.equal(ts.status(id).phase, 'generating');
+    assert.equal((await ts.status(id)).phase, 'generating');
     assert.equal(await ts.stop(id), true);
     assert.equal(existsSync(join(state, id)), false, 'the copies are deleted');
-    assert.equal(ts.status(id).phase, 'cancelled');
+    assert.equal((await ts.status(id)).phase, 'cancelled');
     let alive = true; for (let i = 0; i < 200 && alive; i++) { try { process.kill(pid, 0); await sleep(150); } catch { alive = false; } }
     assert.equal(alive, false, 'the revision command (a grandchild of the job) was ended too');
     assert.equal(readFileSync(join(workspace, 'plan.md'), 'utf8'), 'first draft\n');
@@ -199,7 +199,7 @@ test('startDetached refuses untrusted .strata/checks.json command checks unless 
     const allowed = await ts.startDetached({ workspace, prompt: 'check trust', attempts: 0, trustChecksDigest: digest });
     assert.equal(allowed.ok, true, JSON.stringify(allowed));
     let run;
-    for (let i = 0; i < 100; i++) { run = ts.status(allowed.run.id); if (['completed', 'failed'].includes(run.phase)) break; await sleep(100); }
+    for (let i = 0; i < 100; i++) { run = await ts.status(allowed.run.id); if (['completed', 'failed'].includes(run.phase)) break; await sleep(100); }
     assert.equal(run.phase, 'completed', JSON.stringify(run));
   } finally { cleanup(dir); }
 });
