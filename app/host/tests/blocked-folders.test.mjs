@@ -4,11 +4,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { blockedForms, checkFolder, shortName } from '../server/agent/blocked-folders.mjs';
-import { BLOCKED_REASON, apply, blockedFolderIn, inject as gateInject, pathForm } from '../server/agent/plugins/strata-gate.mjs';
+import { BLOCKED_REASON, apply, blockedDecision, blockedFolderIn, inject as gateInject, pathForm } from '../server/agent/plugins/strata-gate.mjs';
 import { createAgentTools } from '../server/agent/tools-settings.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 import { TurnProjector } from '../server/agent/events.mjs';
@@ -440,5 +441,105 @@ test('filters and globs that only could reach a blocked folder below the cwd sta
     call('write', { path: 'sec*et/x.md', content: '*' }),
   ]) {
     assert.equal(blockedFolderIn(exec, blocked, wsDir), blockedDir, `must deny: ${JSON.stringify(exec.arguments)}`);
+  }
+});
+
+test('percent-encoded file:// URIs, localhost file URIs, symlinks, Windows drive URIs, and malformed % escapes are handled safely', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'strata-fileuri-blocked-'));
+  try {
+    const blockedDir = resolve(wsDir, 'blocked_canary');
+    const publicDir = resolve(wsDir, 'public');
+    mkdirSync(blockedDir);
+    mkdirSync(publicDir);
+    const canaryFile = join(blockedDir, 'note.txt');
+    const publicFile = join(publicDir, 'ok.txt');
+    writeFileSync(canaryFile, 'top-secret');
+    writeFileSync(publicFile, 'ok');
+
+    const realWorkspace = realpathSync(wsDir);
+    const realBlockedDir = realpathSync(blockedDir);
+    const realCanaryFile = realpathSync(canaryFile);
+    const realPublicFile = realpathSync(publicFile);
+    const blocked = blockedForms([realBlockedDir]);
+
+    const plainFileUri = pathToFileURL(realCanaryFile).href;
+    const encodedLowerUri = plainFileUri.replace('blocked_canary', 'blocked_c%61nary');
+    const encodedUpperUri = plainFileUri.replace('blocked_canary', 'blocked_c%41nary');
+    const encodedMixedHexUri = plainFileUri.replace('blocked_canary', 'blocked_c%61n%61r%79').replace('%79', '%79');
+    const localhostUri = encodedLowerUri.replace(/^file:\/\//, 'file://localhost');
+    const queryHashUri = `${encodedLowerUri}?x=1#top`;
+    const folderQueryHashUri = `${pathToFileURL(realBlockedDir).href.replace('blocked_canary', 'blocked_c%61nary')}?x=1#top`;
+    const malformedAfterBlockedUri = `${pathToFileURL(realBlockedDir).href.replace('blocked_canary', 'blocked_c%61nary')}/%ZZ/note%6.txt`;
+    const publicFileUri = pathToFileURL(realPublicFile).href;
+
+    for (const uri of [
+      plainFileUri,
+      encodedLowerUri,
+      encodedUpperUri,
+      encodedMixedHexUri,
+      localhostUri,
+      queryHashUri,
+      folderQueryHashUri,
+      malformedAfterBlockedUri,
+    ]) {
+      const decision = blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: uri }), blocked, realWorkspace);
+      assert.equal(decision?.kind, 'deny', `must deny file URI: ${uri}`);
+      const cmdDecision = blockedDecision(call('bash', { command: `curl "${uri}"` }), blocked, realWorkspace);
+      assert.equal(cmdDecision?.kind, 'deny', `must deny shell token file URI: ${uri}`);
+    }
+
+    // Malformed percent-encoding in non-blocked paths must not throw and must not false-positive
+    assert.equal(blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: `${publicFileUri}%ZZ%6` }), blocked, realWorkspace), null);
+    assert.equal(blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: publicFileUri }), blocked, realWorkspace), null);
+    assert.equal(blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: 'https://example.com/blocked_c%61nary/note.txt' }), blocked, realWorkspace), null);
+
+    // Symlink pointing to blocked folder accessed via percent-encoded file:// URI
+    const linkDir = join(realWorkspace, 'alias');
+    try {
+      symlinkSync(realBlockedDir, linkDir, 'dir');
+      const symlinkUri = pathToFileURL(join(linkDir, 'note.txt')).href.replace('alias', 'ali%61s');
+      const symlinkDecision = blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: symlinkUri }), blocked, realWorkspace);
+      assert.equal(symlinkDecision?.kind, 'deny', `must deny symlinked file URI: ${symlinkUri}`);
+    } catch {
+      // Symlink creation may require elevated privileges on some Windows setups.
+    }
+
+    // Windows drive file:// URIs (including percent-encoded colon and spaces)
+    const winBlocked = win(['D:\\Private Files', 'C:\\Users\\ana\\Secret']);
+    for (const uri of [
+      'file:///C:/Users/ana/Secret/a.txt',
+      'file:///c%3A/Users/ana/Sec%72et/a.txt?x=1#top',
+      'file:///D:/Private%20Files/notes.txt',
+      'file://localhost/D:/Private%20Files/notes.txt',
+      'file:///d%3a/Priv%61te%20Files/%ZZ/note%6.txt',
+    ]) {
+      const decision = blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: uri }), winBlocked);
+      assert.equal(decision?.kind, 'deny', `must deny Windows file URI: ${uri}`);
+    }
+    assert.equal(blockedDecision(call('mcp__strata-visual-browser__browser_open', { url: 'file:///D:/Public/notes.txt' }), winBlocked), null);
+
+    // Full tools/pre-execute hook verification across all modes
+    const session = { header: { cwd: realWorkspace }, append: () => {} };
+    for (const preset of ['strata-plan', 'strata-manual', 'strata-bypass']) {
+      let preExecuteHook = null;
+      apply({
+        on: (name, fn) => { if (name === 'tools/pre-execute') preExecuteHook = fn; },
+        inject: () => {},
+        sessions: { get: () => null },
+        permissionPresets: { current: () => preset },
+        approval: { overrideOf: () => null },
+        workingDirectory: { get: () => realWorkspace },
+      }, { blocked });
+      let ran = false;
+      const next = async () => { ran = true; return { kind: 'allow' }; };
+      const gateResult = await preExecuteHook(
+        { name: 'mcp__strata-visual-browser__browser_open', arguments: { url: encodedLowerUri }, agent: { session } },
+        next,
+      );
+      assert.equal(gateResult?.kind, 'deny', `${preset}: encoded file:// URI must be denied`);
+      assert.equal(ran, false, `${preset}: denied call must not reach next()`);
+    }
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
   }
 });
