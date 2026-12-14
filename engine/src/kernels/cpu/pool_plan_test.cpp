@@ -378,20 +378,6 @@ int main() {
             expect(!cpu::hybrid_cpu_is_lowpower(12, 600, 600, {}), "uniform E-cores have no LP-E");
         }
 
-        // Windows LP-E detection helper (three-tier efficiency classes and two-tier L3-less fallback)
-        {
-            expect(cpu::windows_hybrid_core_is_lowpower(0, 0, 1, false, false),
-                   "Windows 3-tier: LP-E (eff 0 < max_e_eff 1) is lowpower");
-            expect(!cpu::windows_hybrid_core_is_lowpower(1, 0, 1, false, false),
-                   "Windows 3-tier: standard E (eff 1 == max_e_eff 1) is not lowpower");
-            expect(cpu::windows_hybrid_core_is_lowpower(0, 0, 0, true, false),
-                   "Windows 2-tier P+LP-E: E-core without L3 while P-cores have L3 is lowpower");
-            expect(!cpu::windows_hybrid_core_is_lowpower(0, 0, 0, true, true),
-                   "Windows 2-tier P+E: E-core with L3 is not lowpower");
-            expect(!cpu::windows_hybrid_core_is_lowpower(0, 0, 0, false, false),
-                   "Windows 2-tier VM/no-L3: missing P-core L3 never misclassifies E-cores as lowpower");
-        }
-
         // Dynamic vs static E-core planning under PoolAffinity::All
         {
             auto h68 = cpu_of(20, {14});
@@ -422,60 +408,65 @@ int main() {
             expect(p255_stat.workers == 10 && p255_stat.limit[0] != '\0',
                    "6P+8E+2LP-E dynamic_dep=false -> 10 workers (e_cores / 2)");
 
-            // 4P+4LP-E (e.g. Lunar Lake): e_cores <= p_cores, all E-cores are LP-E -> 3 workers in both modes
+            // 4P+4LP-E (e.g. Lunar Lake): default stays unchanged (7); dynamic_dep opt-in excludes LP-E (3)
             auto h44 = cpu_of(8, {8});
             h44.p_cores = 4;
             h44.e_cores = 4;
             h44.lp_e_cores = 4;
             h44.affinity = cpu::PoolAffinity::All;
-            for (bool dyn : {false, true}) {
-                h44.dynamic_dep = dyn;
-                const auto p44 = cpu::plan_pool_workers(h44);
-                expect(p44.workers == 3 && std::string(p44.limit) == "the performance and non-LP efficiency cores",
-                       "4P+4LP-E -> 3 non-LP workers");
-            }
+            h44.dynamic_dep = false;
+            expect(cpu::plan_pool_workers(h44).workers == 7, "4P+4LP-E dynamic_dep=false -> 7 workers (default unchanged)");
+            h44.dynamic_dep = true;
+            const auto p44_dyn = cpu::plan_pool_workers(h44);
+            expect(p44_dyn.workers == 3 &&
+                       std::string(p44_dyn.limit) ==
+                           "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)",
+                   "4P+4LP-E dynamic_dep=true -> 3 non-LP workers");
 
-            // 6P+4E+2LP-E: e_cores <= p_cores -> 9 workers (5 P + 4 E, excluding 2 LP-E)
+            // 6P+4E+2LP-E: default stays unchanged (11); dynamic_dep opt-in excludes 2 LP-E (9)
             auto h642 = cpu_of(12, {12});
             h642.p_cores = 6;
             h642.e_cores = 6;
             h642.lp_e_cores = 2;
             h642.affinity = cpu::PoolAffinity::All;
-            for (bool dyn : {false, true}) {
-                h642.dynamic_dep = dyn;
-                const auto p642 = cpu::plan_pool_workers(h642);
-                expect(p642.workers == 9 && std::string(p642.limit) == "the performance and non-LP efficiency cores",
-                       "6P+4E+2LP-E -> 9 non-LP workers");
-            }
+            h642.dynamic_dep = false;
+            expect(cpu::plan_pool_workers(h642).workers == 11, "6P+4E+2LP-E dynamic_dep=false -> 11 workers (default unchanged)");
+            h642.dynamic_dep = true;
+            const auto p642_dyn = cpu::plan_pool_workers(h642);
+            expect(p642_dyn.workers == 9 &&
+                       std::string(p642_dyn.limit) ==
+                           "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)",
+                   "6P+4E+2LP-E dynamic_dep=true -> 9 non-LP workers");
 
-            // 2P+2E+4LP-E: e_cores > p_cores and e_cores / 2 (3) > usable_e (2) -> 3 workers in both modes
+            // 2P+2E+4LP-E: default stays unchanged (e_cores / 2 -> 4); dynamic_dep opt-in excludes 4 LP-E (3)
             auto h224 = cpu_of(8, {8});
             h224.p_cores = 2;
             h224.e_cores = 6;
             h224.lp_e_cores = 4;
             h224.affinity = cpu::PoolAffinity::All;
             h224.dynamic_dep = false;
-            const auto p224_stat = cpu::plan_pool_workers(h224);
-            expect(p224_stat.workers == 3 &&
-                       std::string(p224_stat.limit) == "the performance and non-LP efficiency cores",
-                   "2P+2E+4LP-E dynamic_dep=false -> 3 non-LP workers");
+            expect(cpu::plan_pool_workers(h224).workers == 4, "2P+2E+4LP-E dynamic_dep=false -> 4 workers (default unchanged)");
             h224.dynamic_dep = true;
             const auto p224_dyn = cpu::plan_pool_workers(h224);
             expect(p224_dyn.workers == 3 &&
-                       std::string(p224_dyn.limit) == "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)",
+                       std::string(p224_dyn.limit) ==
+                           "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)",
                    "2P+2E+4LP-E dynamic_dep=true -> 3 non-LP workers");
 
-            // Edge cases: 1P + all LP-E floors at 1 worker; malformed lp_e_cores > e_cores clamps safely
+            // Edge cases under dynamic_dep opt-in: 1P + all LP-E floors at 1 worker; malformed lp_e_cores > e_cores clamps safely
             auto h14 = cpu_of(5, {5});
             h14.p_cores = 1;
             h14.e_cores = 4;
             h14.lp_e_cores = 4;
-            expect(cpu::plan_pool_workers(h14).workers == 1, "1P+4LP-E -> 1 worker (never 0)");
+            h14.dynamic_dep = true;
+            expect(cpu::plan_pool_workers(h14).workers == 1, "1P+4LP-E dynamic_dep=true -> 1 worker (never 0)");
             auto hbad = cpu_of(8, {8});
             hbad.p_cores = 4;
             hbad.e_cores = 4;
             hbad.lp_e_cores = 99;
-            expect(cpu::plan_pool_workers(hbad).workers == 3, "malformed lp_e_cores > e_cores clamps safely to 3");
+            hbad.dynamic_dep = true;
+            expect(cpu::plan_pool_workers(hbad).workers == 3,
+                   "malformed lp_e_cores > e_cores under dynamic_dep=true clamps safely to 3");
         }
 
         // Hybrid All / Auto / PCores: cpu_quota, kPoolReserve, kPoolWorkersCap, and non-empty limit
@@ -597,7 +588,7 @@ int main() {
             p.workers = std::max(1, n);
             return p;
         };
-        int checked = 0, differ = 0, lp_checked = 0, lp_exceed = 0;
+        int checked = 0, differ = 0;
         for (int pc = 0; pc <= 24; ++pc)
             for (int ec = 0; ec <= 40; ec += (ec < 20 ? 1 : 4))
                 for (int lp = 0; lp <= 2; lp += 2)
@@ -614,19 +605,11 @@ int main() {
                                 in.affinity = cpu::PoolAffinity::All;
                                 in.dynamic_dep = false;
                                 const cpu::PoolPlan a = cpu::plan_pool_workers(in), b = before(in);
-                                if (in.lp_e_cores == 0) {
-                                    ++checked;
-                                    if (a.workers != b.workers || std::string(a.limit) != b.limit) ++differ;
-                                } else {
-                                    ++lp_checked;
-                                    const int non_lp = std::max(1, pc - 1 + (ec - lp));
-                                    if (a.workers > non_lp) ++lp_exceed;
-                                }
+                                ++checked;
+                                if (a.workers != b.workers || std::string(a.limit) != b.limit) ++differ;
                             }
-        std::printf("  default plan against the plan before (lp_e_cores == 0): %d shapes, %d differ; lp_e_cores > 0: %d shapes, %d exceed\n",
-                    checked, differ, lp_checked, lp_exceed);
-        expect(differ == 0, "default plan (All, no opt-in, lp_e_cores == 0): the same count and limit as before on every shape");
-        expect(lp_exceed == 0, "default plan (All, no opt-in, lp_e_cores > 0): workers <= max(1, p_cores - 1 + (e_cores - lp_e_cores))");
+        std::printf("  default plan against the plan before: %d shapes, %d differ\n", checked, differ);
+        expect(differ == 0, "default plan (All, no opt-in): the same count and limit as before on every shape");
 
         // the counts named in the review, without the opt-in
         struct Shape { const char* name; int p, e, lp, workers; };

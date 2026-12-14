@@ -62,9 +62,9 @@ struct PoolPlanInput {
     /// reserve, the container quota and the cap below.  `All` (the default): the plan as it always was.
     PoolAffinity affinity = PoolAffinity::All;
     /// Opt-in (pool_dynamic_dep_opt_in): STRATA_POOL_HYBRID_WORKERS=1, STRATA_POOL_STATIC=0, both written out, and
-    /// STRATA_POOL_DEP not turned off.  On a hybrid CPU with more E-cores than P-cores and `All` affinity the default then
-    /// counts every physical core but the host's and the low-power E-cores instead of half of the E-cores.  Not measured
-    /// as a default; false: the plan unchanged.
+    /// STRATA_POOL_DEP not turned off.  On a hybrid CPU with `All` affinity the default then counts every physical
+    /// core but the host's and the low-power E-cores (instead of half of the E-cores when E-cores > P-cores, or
+    /// all cores including LP-E when E-cores <= P-cores).  Not measured as a default; false: the plan unchanged.
     bool dynamic_dep = false;
 };
 
@@ -109,14 +109,6 @@ inline bool hybrid_cpu_is_efficiency(int cpu, long cap, long max_cap, bool pmu, 
 inline bool hybrid_cpu_is_lowpower(int cpu, long cap, long max_e_cap, const std::vector<int>& pmu_lowpower) {
     if (std::find(pmu_lowpower.begin(), pmu_lowpower.end(), cpu) != pmu_lowpower.end()) return true;
     return max_e_cap > 0 && cap > 0 && cap * 10 < max_e_cap * 7;
-}
-
-/// Whether a Windows efficiency-class core is a low-power E-core:
-/// - three-tier topologies (`max_e_eff > min_eff`): efficiency class is below the standard E-cores;
-/// - two-tier P + LP-E topologies (e.g. Lunar Lake 4P + 4LP-E): P-cores have an L3 cache while LP-E cores do not.
-inline bool windows_hybrid_core_is_lowpower(int eff, int min_eff, int max_e_eff, bool any_p_has_l3,
-                                            bool core_has_l3) {
-    return (max_e_eff > min_eff && eff < max_e_eff) || (any_p_has_l3 && !core_has_l3);
 }
 
 /// One physical core of a hybrid CPU, platform-independent (for unit-tested ordering in pool_plan.hpp).
@@ -237,27 +229,21 @@ inline PoolPlan plan_pool_workers(const PoolPlanInput& in) {
                                                           : "the performance cores (--pool-affinity auto)";
         }
     } else if (hybrid) {
-        const int lp_e = std::clamp(in.lp_e_cores, 0, in.e_cores);
-        const int usable_e = std::max(0, in.e_cores - lp_e);
-        const int non_lp = std::max(1, in.p_cores - 1 + usable_e);
-        if (in.e_cores > in.p_cores) {   // a hybrid CPU with more E-cores than P-cores
-            if (in.dynamic_dep) {
-                // opt-in (STRATA_POOL_HYBRID_WORKERS=1, STRATA_POOL_STATIC=0, STRATA_POOL_DEP on): every non-LP-E core but the host's
-                if (non_lp < n) {
-                    n = non_lp;
-                    p.limit = "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)";
-                }
-            } else {
-                const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);
-                if (h < n) {
-                    n = h;
-                    p.limit = "the performance cores and half of the efficiency cores";
-                }
+        if (in.dynamic_dep) {
+            // opt-in (STRATA_POOL_HYBRID_WORKERS=1, STRATA_POOL_STATIC=0, STRATA_POOL_DEP on): every non-LP-E core but the host's
+            const int lp_e = std::clamp(in.lp_e_cores, 0, in.e_cores);
+            const int usable_e = std::max(0, in.e_cores - lp_e);
+            const int non_lp = std::max(1, in.p_cores - 1 + usable_e);
+            if (non_lp < n) {
+                n = non_lp;
+                p.limit = "the performance and non-LP efficiency cores (STRATA_POOL_HYBRID_WORKERS=1)";
             }
-        }
-        if (lp_e > 0 && non_lp < n) {
-            n = non_lp;
-            p.limit = "the performance and non-LP efficiency cores";
+        } else if (in.e_cores > in.p_cores) {   // a hybrid CPU with more E-cores than P-cores
+            const int h = std::max(1, in.p_cores - 1 + in.e_cores / 2);
+            if (h < n) {
+                n = h;
+                p.limit = "the performance cores and half of the efficiency cores";
+            }
         }
     }
     if (in.cpu_quota > 0.0) {

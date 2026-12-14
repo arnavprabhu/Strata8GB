@@ -477,53 +477,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         for (const auto& c : descs) {
             if (c.efficiency < max_eff) max_e_eff = (std::max)(max_e_eff, c.efficiency);
         }
-        struct L3Mask {
-            WORD group = 0;
-            KAFFINITY mask = 0;
-        };
-        std::vector<L3Mask> l3_masks;
-        if (max_e_eff == min_eff) {
-            DWORD clen = 0;
-            GetLogicalProcessorInformationEx(RelationCache, nullptr, &clen);
-            if (clen > 0) {
-                std::vector<char> cbuf(clen);
-                if (GetLogicalProcessorInformationEx(RelationCache,
-                                                     (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) cbuf.data(), &clen)) {
-                    const char* cp = cbuf.data();
-                    const char* cend = cp + clen;
-                    while (cp < cend) {
-                        const auto* ce = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) cp;
-                        if (ce->Size == 0) break;
-                        if (ce->Relationship == RelationCache && ce->Cache.Level == 3) {
-                            l3_masks.push_back({ce->Cache.GroupMask.Group, ce->Cache.GroupMask.Mask});
-                        }
-                        cp += ce->Size;
-                    }
-                }
-            }
-        }
-        auto core_has_l3 = [&](const CoreDesc& c) -> bool {
-            if (l3_masks.empty()) return false;
-            for (int lp : c.lps) {
-                if (lp < 0) continue;
-                const WORD group = (WORD) (lp / 64);
-                const int bit = lp % 64;
-                const KAFFINITY bit_mask = KAFFINITY(1) << bit;
-                for (const auto& m : l3_masks) {
-                    if (m.group == group && (m.mask & bit_mask)) return true;
-                }
-            }
-            return false;
-        };
-        bool any_p_has_l3 = false;
-        if (!l3_masks.empty()) {
-            for (const auto& c : descs) {
-                if (c.efficiency == max_eff && core_has_l3(c)) {
-                    any_p_has_l3 = true;
-                    break;
-                }
-            }
-        }
         std::vector<HybridCoreDesc> hybrid_cores;
         hybrid_cores.reserve(descs.size());
         for (const auto& c : descs) {
@@ -531,9 +484,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             hc.lps = c.lps;
             hc.perf = (long) c.efficiency;
             hc.is_efficiency = (c.efficiency < max_eff);
-            hc.is_lowpower = hc.is_efficiency &&
-                             windows_hybrid_core_is_lowpower((int) c.efficiency, (int) min_eff, (int) max_e_eff,
-                                                             any_p_has_l3, core_has_l3(c));
+            hc.is_lowpower = hc.is_efficiency && (max_e_eff > min_eff) && (c.efficiency < max_e_eff);
             if (hc.is_lowpower) topo.lp_e_cores++;
             hybrid_cores.push_back(std::move(hc));
         }
