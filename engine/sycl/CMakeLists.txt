@@ -403,6 +403,8 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   enable_testing()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
+  add_executable(sycl_peer_prefill_teardown_test ${STRATA_ROOT}/tests/prefill/sycl_peer_prefill_teardown_test.cpp)
+  add_test(NAME sycl_peer_prefill_teardown_test COMMAND sycl_peer_prefill_teardown_test)
   add_test(NAME bmg_expert_defaults_test COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS --unset=STRATA_SYCL_BMG_EXPERT_WINDOW
     $<TARGET_FILE:bmg_expert_window_plan_test> experts auto)

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { blockedForms } from '../server/agent/blocked-folders.mjs';
-import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
+import { createPinnedProxyServer, createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -1319,5 +1319,212 @@ test('validateBrowserTarget, validateBrowserTargetWithDns, and manager.open enfo
     }
   } finally {
     rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('createPinnedProxyServer contains malformed CONNECT authorities, client TCP resets during pending waits, and aborted HTTP requests', async () => {
+  const net = await import('node:net');
+  const http = await import('node:http');
+
+  const fatalErrors = [];
+  const onUncaught = (err) => fatalErrors.push({ type: 'uncaughtException', err });
+  const onRejection = (err) => fatalErrors.push({ type: 'unhandledRejection', err });
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onRejection);
+
+  // Local upstream TCP echo server for CONNECT tunnel verification
+  const upstreamTcpSockets = new Set();
+  const tcpServer = net.createServer(sock => {
+    upstreamTcpSockets.add(sock);
+    sock.on('error', () => {});
+    sock.once('close', () => upstreamTcpSockets.delete(sock));
+    sock.on('data', chunk => {
+      if (!sock.destroyed && sock.writable) sock.write(chunk);
+    });
+  });
+  await new Promise(r => tcpServer.listen(0, '127.0.0.1', r));
+  const tcpPort = tcpServer.address().port;
+
+  // Local upstream HTTP server with a slow endpoint and a fast endpoint
+  let releaseSlowResponse = null;
+  let slowRequestReachedUpstream = null;
+  const slowRequestPromise = new Promise(r => { slowRequestReachedUpstream = r; });
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/slow') {
+      slowRequestReachedUpstream();
+      const finish = () => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('SLOW_OK');
+        }
+      };
+      releaseSlowResponse = finish;
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('PROXY_HTTP_OK');
+  });
+  await new Promise(r => httpServer.listen(0, '127.0.0.1', r));
+  const httpPort = httpServer.address().port;
+
+  // Controllable DNS lookup for deterministic pending-wait tests
+  let pendingLookupResolve = null;
+  let pendingLookupCalled = null;
+  const resetPendingLookup = () => {
+    pendingLookupResolve = null;
+    return new Promise(r => { pendingLookupCalled = r; });
+  };
+
+  let lookupCalledPromise = resetPendingLookup();
+  const proxy = await createPinnedProxyServer({
+    getPolicy: () => ({ hostPort: 18791, forbiddenPorts: [], loopbackPolicy: 'all' }),
+    lookup: async (host) => {
+      if (host === 'pending-connect.example' || host === 'pending-http.example') {
+        if (pendingLookupCalled) pendingLookupCalled();
+        return await new Promise(resolve => { pendingLookupResolve = resolve; });
+      }
+      return [{ address: '127.0.0.1', family: 4 }];
+    },
+    connectTimeoutMs: 1500,
+  });
+
+  const sendRawRequest = (raw) => new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    let data = '';
+    sock.setEncoding('utf8');
+    sock.on('data', chunk => { data += chunk; });
+    sock.on('error', () => {});
+    sock.once('close', () => resolve(data));
+    sock.once('connect', () => sock.write(raw));
+    setTimeout(() => {
+      if (!sock.destroyed) sock.destroy();
+      reject(new Error(`Timed out waiting for raw proxy response (got: ${JSON.stringify(data)})`));
+    }, 3000).unref();
+  });
+
+  try {
+    // 1. Malformed bracketed IPv6 authority in CONNECT returns 400 Bad Request without unhandledRejection
+    const badIpv6Resp = await sendRawRequest('CONNECT [::1::2]:443 HTTP/1.1\r\nHost: [::1::2]:443\r\n\r\n');
+    assert.match(badIpv6Resp, /^HTTP\/1\.1 400 Bad Request\r\n/);
+
+    // 2. Client TCP reset (RST) during pending CONNECT DNS lookup wait does not emit uncaughtException
+    const resetConnectSock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    resetConnectSock.on('error', () => {});
+    await new Promise(r => resetConnectSock.once('connect', r));
+    resetConnectSock.write(`CONNECT pending-connect.example:${tcpPort} HTTP/1.1\r\nHost: pending-connect.example:${tcpPort}\r\n\r\n`);
+    await lookupCalledPromise;
+    resetConnectSock.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 30));
+    pendingLookupResolve([{ address: '127.0.0.1', family: 4 }]);
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(upstreamTcpSockets.size, 0, 'no upstream TCP socket should be opened or leaked after client reset');
+
+    // 3. Valid CONNECT tunnel still works and cleans up upstream socket on mid-tunnel client reset
+    const tunnelSock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    tunnelSock.on('error', () => {});
+    await new Promise(r => tunnelSock.once('connect', r));
+    const tunnelEstablished = await new Promise((resolve, reject) => {
+      let buf = '';
+      const onData = (chunk) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('\r\n\r\n')) {
+          tunnelSock.off('data', onData);
+          resolve(buf);
+        }
+      };
+      tunnelSock.on('data', onData);
+      tunnelSock.write(`CONNECT 127.0.0.1:${tcpPort} HTTP/1.1\r\nHost: 127.0.0.1:${tcpPort}\r\n\r\n`);
+      setTimeout(() => reject(new Error('CONNECT tunnel timed out')), 2000).unref();
+    });
+    assert.match(tunnelEstablished, /^HTTP\/1\.1 200 Connection Established\r\n/);
+    const echoed = await new Promise((resolve, reject) => {
+      tunnelSock.once('data', chunk => resolve(chunk.toString('utf8')));
+      tunnelSock.write('PING_TUNNEL');
+      setTimeout(() => reject(new Error('tunnel echo timed out')), 2000).unref();
+    });
+    assert.equal(echoed, 'PING_TUNNEL');
+    tunnelSock.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(upstreamTcpSockets.size, 0, 'upstream TCP socket must be destroyed when tunnel client resets');
+
+    // 4. Aborted HTTP proxy request during pending DNS lookup
+    lookupCalledPromise = resetPendingLookup();
+    const abortedLookupHttp = net.connect({ host: '127.0.0.1', port: proxy.port });
+    abortedLookupHttp.on('error', () => {});
+    await new Promise(r => abortedLookupHttp.once('connect', r));
+    abortedLookupHttp.write(`GET http://pending-http.example:${httpPort}/ok HTTP/1.1\r\nHost: pending-http.example:${httpPort}\r\nConnection: close\r\n\r\n`);
+    await lookupCalledPromise;
+    abortedLookupHttp.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 30));
+    pendingLookupResolve([{ address: '127.0.0.1', family: 4 }]);
+    await new Promise(r => setTimeout(r, 40));
+
+    // 5. Aborted HTTP proxy request while upstream response is pending
+    const abortedUpstreamHttp = net.connect({ host: '127.0.0.1', port: proxy.port });
+    abortedUpstreamHttp.on('error', () => {});
+    await new Promise(r => abortedUpstreamHttp.once('connect', r));
+    abortedUpstreamHttp.write(`GET http://127.0.0.1:${httpPort}/slow HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\nConnection: close\r\n\r\n`);
+    await slowRequestPromise;
+    abortedUpstreamHttp.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 30));
+    if (releaseSlowResponse) releaseSlowResponse();
+    await new Promise(r => setTimeout(r, 40));
+
+    // 6. Proxy remains healthy and serves a normal HTTP request
+    const okHttpResp = await sendRawRequest(`GET http://127.0.0.1:${httpPort}/ok HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\nConnection: close\r\n\r\n`);
+    assert.match(okHttpResp, /^HTTP\/1\.1 200 OK\r\n/);
+    assert.match(okHttpResp, /PROXY_HTTP_OK/);
+
+    assert.deepEqual(fatalErrors, [], `expected no uncaughtException/unhandledRejection, got: ${fatalErrors.map(e => `${e.type}: ${e.err?.message}`).join('; ')}`);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onRejection);
+    await proxy.close();
+    await new Promise(r => httpServer.close(r));
+    await new Promise(r => tcpServer.close(r));
+  }
+});
+
+test('createPinnedProxyServer outer async catch blocks return 502 cleanly when callbacks throw', async () => {
+  const net = await import('node:net');
+
+  const fatalErrors = [];
+  const onUncaught = (err) => fatalErrors.push({ type: 'uncaughtException', err });
+  const onRejection = (err) => fatalErrors.push({ type: 'unhandledRejection', err });
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onRejection);
+
+  const proxy = await createPinnedProxyServer({
+    getPolicy: () => { throw new Error('policy unavailable'); },
+    onBlocked: () => { throw new Error('onBlocked callback failed'); },
+  });
+
+  const sendRawRequest = (raw) => new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    let data = '';
+    sock.setEncoding('utf8');
+    sock.on('data', chunk => { data += chunk; });
+    sock.on('error', () => {});
+    sock.once('close', () => resolve(data));
+    sock.once('connect', () => sock.write(raw));
+    setTimeout(() => {
+      if (!sock.destroyed) sock.destroy();
+      reject(new Error('Timed out waiting for 502 response'));
+    }, 3000).unref();
+  });
+
+  try {
+    const httpResp = await sendRawRequest('GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n');
+    assert.match(httpResp, /^HTTP\/1\.1 502 /);
+
+    const connectResp = await sendRawRequest('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+    assert.match(connectResp, /^HTTP\/1\.1 502 Bad Gateway\r\n/);
+
+    await new Promise(r => setTimeout(r, 30));
+    assert.deepEqual(fatalErrors, [], `expected no uncaughtException/unhandledRejection, got: ${fatalErrors.map(e => `${e.type}: ${e.err?.message}`).join('; ')}`);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onRejection);
+    await proxy.close();
   }
 });
