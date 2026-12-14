@@ -59,7 +59,7 @@ public:
     void wake();
 
     /// Allocation helpers for aligned read buffers (page-aligned, never touched by the cache manager).
-    static void* alloc_aligned(size_t bytes);
+    static void* alloc_aligned(size_t bytes, size_t align = alignment());
     static void free_aligned(void* p);
 
 private:

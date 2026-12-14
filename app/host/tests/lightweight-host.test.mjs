@@ -377,15 +377,15 @@ test('sweepPreviews, sweepIncomingEngines, cloneOrCopyFile, archiveSkillFolder b
     }));
 
     const forkTs = createForkTimeskip({ agent: {}, dir: tsDir });
+    assert.equal(await forkTs.has('done1'), true, 'completed recent run reloaded on startup');
     assert.equal(existsSync(orphanDir), false, 'dead-session orphan run swept on startup');
-    assert.equal(forkTs.has('done1'), true, 'completed recent run reloaded on startup');
 
-    const applied = forkTs.apply({ id: 'done1', which: 'b' });
+    const applied = await forkTs.apply({ id: 'done1', which: 'b' });
     assert.equal(applied.applied, 'b');
     assert.equal(existsSync(join(completedDir, 'A')), false, 'A/ copy deleted after apply()');
     assert.equal(existsSync(join(completedDir, 'B')), false, 'B/ copy deleted after apply()');
     assert.equal(existsSync(join(completedDir, 'rollback')), true, 'rollback preserved after apply()');
-    assert.deepEqual(forkTs.apply({ id: 'done1', restore: true }), { restored: true });
+    assert.deepEqual(await forkTs.apply({ id: 'done1', restore: true }), { restored: true });
 
     // 5. findBrowser caches lookup for 60s when cache: true
     clearBrowserCache();

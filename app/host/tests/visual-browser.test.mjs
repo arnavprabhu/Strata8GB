@@ -1,11 +1,13 @@
 import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
+import { pathToFileURL } from 'node:url';
+import { blockedForms } from '../server/agent/blocked-folders.mjs';
+import { createPinnedProxyServer, createVisualBrowserManager, stageResponseHeaders, validateBrowserTarget, validateBrowserTargetWithDns, readDevToolsPortFile, writeWorkspaceHtmlFile } from '../server/visual-browser.mjs';
 import {
   extractLatestHtmlFromHistory,
   shouldUseVisualBrowser,
@@ -1225,5 +1227,622 @@ test('browser_update_html rejects symlink escapes, non-HTML extensions, and bloc
   } finally {
     await manager.close();
     await new Promise(r => server.close(r));
+  }
+});
+
+test('validateBrowserTarget, validateBrowserTargetWithDns, and manager.open enforce blockedFolders for local files and percent-encoded file:// URIs', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'strata-vb-blocked-'));
+  try {
+    const blockedDir = join(ws, 'blocked_canary');
+    const publicDir = join(ws, 'public');
+    mkdirSync(blockedDir);
+    mkdirSync(publicDir);
+    const canaryTxt = join(blockedDir, 'note.txt');
+    const canaryHtml = join(blockedDir, 'secret.html');
+    const publicHtml = join(publicDir, 'ok.html');
+    writeFileSync(canaryTxt, 'TOP_SECRET', 'utf8');
+    writeFileSync(canaryHtml, '<!doctype html><html><body>SECRET</body></html>', 'utf8');
+    writeFileSync(publicHtml, '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+    const realWorkspace = realpathSync(ws);
+    const realBlockedDir = realpathSync(blockedDir);
+    const realCanaryTxt = realpathSync(canaryTxt);
+    const realPublicHtml = realpathSync(publicHtml);
+    const blocked = blockedForms([realBlockedDir]);
+
+    const plainFileUri = pathToFileURL(realCanaryTxt).href;
+    const encodedFileUri = plainFileUri.replace('blocked_canary', 'blocked_c%61nary');
+    const localhostEncodedUri = encodedFileUri.replace(/^file:\/\//, 'file://localhost');
+    const queryHashEncodedUri = `${encodedFileUri}?x=1#top`;
+    const publicFileUri = pathToFileURL(realPublicHtml).href;
+
+    for (const uri of [plainFileUri, encodedFileUri, localhostEncodedUri, queryHashEncodedUri]) {
+      assert.throws(
+        () => validateBrowserTarget(uri, { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+        `validateBrowserTarget must reject ${uri}`,
+      );
+      await assert.rejects(
+        () => validateBrowserTargetWithDns(uri, { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+        `validateBrowserTargetWithDns must reject ${uri}`,
+      );
+    }
+
+    // Bare relative workspace path inside blocked folder is also rejected
+    assert.throws(
+      () => validateBrowserTarget('blocked_canary/secret.html', { workspacePath: realWorkspace, blockedFolders: blocked }),
+      /blocked folder/i,
+    );
+
+    // Symlink inside workspace pointing to blocked folder is rejected
+    const linkDir = join(realWorkspace, 'alias');
+    let linked = true;
+    try {
+      symlinkSync(realBlockedDir, linkDir, 'dir');
+    } catch (err) {
+      // Symlink creation may require elevated privileges on some Windows setups.
+      if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+      linked = false;
+    }
+    if (linked) {
+      const symlinkUri = pathToFileURL(join(linkDir, 'note.txt')).href.replace('alias', 'ali%61s');
+      assert.throws(
+        () => validateBrowserTarget(symlinkUri, { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+      );
+      assert.throws(
+        () => validateBrowserTarget('alias/secret.html', { workspacePath: realWorkspace, blockedFolders: blocked }),
+        /blocked folder/i,
+      );
+    }
+
+    // Non-blocked workspace file:// URI, relative path, and HTTP(S) URLs stay allowed
+    const okFile = validateBrowserTarget(publicFileUri, { workspacePath: realWorkspace, blockedFolders: blocked });
+    assert.equal(okFile.localFile, realPublicHtml);
+    const okRel = validateBrowserTarget('public/ok.html', { workspacePath: realWorkspace, blockedFolders: blocked });
+    assert.equal(okRel.localFile, realPublicHtml);
+    const okHttp = validateBrowserTarget('https://example.com/docs', { workspacePath: realWorkspace, blockedFolders: blocked });
+    assert.equal(okHttp.url, 'https://example.com/docs');
+
+    // manager.open enforces blockedFolders on both direct workspace HTML files and percent-encoded file:// URIs
+    const manager = createVisualBrowserManager({
+      hostPort: () => 18791,
+      blockedFolders: () => blocked,
+    });
+    try {
+      await assert.rejects(
+        () => manager.open('s_blocked_read', { url: 'blocked_canary/secret.html', workspacePath: realWorkspace }),
+        /blocked folder/i,
+      );
+      await assert.rejects(
+        () => manager.open('s_blocked_read', { url: encodedFileUri, workspacePath: realWorkspace }),
+        /blocked folder/i,
+      );
+    } finally {
+      await manager.close();
+    }
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('validateBrowserTarget and validateBrowserTargetWithDns reject relative paths, file:// URLs, percent-encoded URLs, and symlinks inside blocked folders', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-blocked-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspaceDir = join(dir, 'workspace');
+  const allowedDir = join(workspaceDir, 'allowed');
+  const blockedDir = join(workspaceDir, 'blocked_canary');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const allowedHtml = join(allowedDir, 'ok.html');
+  const blockedHtml = join(blockedDir, 'note.html');
+  const blockedTxt = join(blockedDir, 'note.txt');
+  writeFileSync(allowedHtml, '<!doctype html><html><body><h1>Allowed</h1></body></html>', 'utf8');
+  writeFileSync(blockedHtml, '<!doctype html><html><body><h1>Blocked Canary</h1></body></html>', 'utf8');
+  writeFileSync(blockedTxt, 'CANARY_SECRET_TEXT', 'utf8');
+
+  let symlinksCreated = true;
+  const linkToBlockedHtml = join(allowedDir, 'link-blocked.html');
+  const linkToBlockedTxt = join(allowedDir, 'link-blocked.txt');
+  const linkInsideBlockedToAllowed = join(blockedDir, 'link-allowed.html');
+  try {
+    symlinkSync(blockedHtml, linkToBlockedHtml);
+    symlinkSync(blockedTxt, linkToBlockedTxt);
+    symlinkSync(allowedHtml, linkInsideBlockedToAllowed);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksCreated = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const realBlockedHtmlUrl = pathToFileURL(realpathSync(blockedHtml)).href;
+  const realBlockedTxtUrl = pathToFileURL(realpathSync(blockedTxt)).href;
+  const encodedBlockedTxtUrl = realBlockedTxtUrl.replace('blocked_canary', 'blocked%5Fcanary');
+  const realAllowedHtmlUrl = pathToFileURL(realpathSync(allowedHtml)).href;
+
+  for (const blockedFolders of [[blockedDir], blockedForms([blockedDir])]) {
+    const opts = { hostPort: 18791, forbiddenPorts: [], workspacePath: workspaceDir, blockedFolders };
+
+    // Relative paths inside blocked folder
+    assert.throws(() => validateBrowserTarget('blocked_canary/note.html', opts), /blocked folder/i);
+    assert.throws(() => validateBrowserTarget('blocked_canary/note.txt', opts), /blocked folder/i);
+    await assert.rejects(() => validateBrowserTargetWithDns('blocked_canary/note.html', opts), /blocked folder/i);
+    await assert.rejects(() => validateBrowserTargetWithDns('blocked_canary/note.txt', opts), /blocked folder/i);
+
+    // file:// URLs (plain and percent-encoded) inside blocked folder
+    assert.throws(() => validateBrowserTarget(realBlockedHtmlUrl, opts), /blocked folder/i);
+    assert.throws(() => validateBrowserTarget(realBlockedTxtUrl, opts), /blocked folder/i);
+    assert.throws(() => validateBrowserTarget(encodedBlockedTxtUrl, opts), /blocked folder/i);
+    await assert.rejects(() => validateBrowserTargetWithDns(realBlockedTxtUrl, opts), /blocked folder/i);
+    await assert.rejects(() => validateBrowserTargetWithDns(encodedBlockedTxtUrl, opts), /blocked folder/i);
+
+    if (symlinksCreated) {
+      // Symlinks from allowed folder into blocked folder
+      assert.throws(() => validateBrowserTarget('allowed/link-blocked.html', opts), /blocked folder/i);
+      assert.throws(() => validateBrowserTarget('allowed/link-blocked.txt', opts), /blocked folder/i);
+      assert.throws(() => validateBrowserTarget(pathToFileURL(linkToBlockedHtml).href, opts), /blocked folder/i);
+      assert.throws(() => validateBrowserTarget(pathToFileURL(linkToBlockedTxt).href, opts), /blocked folder/i);
+      await assert.rejects(() => validateBrowserTargetWithDns('allowed/link-blocked.html', opts), /blocked folder/i);
+      await assert.rejects(() => validateBrowserTargetWithDns(pathToFileURL(linkToBlockedTxt).href, opts), /blocked folder/i);
+
+      // Symlink located inside blocked folder pointing to allowed folder
+      assert.throws(() => validateBrowserTarget('blocked_canary/link-allowed.html', opts), /blocked folder/i);
+      assert.throws(() => validateBrowserTarget(pathToFileURL(linkInsideBlockedToAllowed).href, opts), /blocked folder/i);
+    }
+
+    // Non-blocked workspace files and public URLs still succeed
+    const okRel = validateBrowserTarget('allowed/ok.html', opts);
+    assert.equal(okRel.localFile, realpathSync(allowedHtml));
+    const okFile = validateBrowserTarget(realAllowedHtmlUrl, opts);
+    assert.equal(okFile.localFile, realpathSync(allowedHtml));
+    const okPublic = await validateBrowserTargetWithDns('https://example.com/docs', {
+      ...opts,
+      lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    assert.equal(okPublic.url, 'https://example.com/docs');
+  }
+});
+
+test('browser_open enforces blocked folders for relative HTML paths, file:// URLs, percent-encoded URLs, and symlinks', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-vb-open-blocked-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspaceDir = join(dir, 'workspace');
+  const allowedDir = join(workspaceDir, 'allowed');
+  const blockedDir = join(workspaceDir, 'blocked_canary');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const allowedHtml = join(allowedDir, 'ok.html');
+  const blockedHtml = join(blockedDir, 'note.html');
+  const blockedTxt = join(blockedDir, 'note.txt');
+  writeFileSync(allowedHtml, '<!doctype html><html><head><title>Allowed</title></head><body><h1>Allowed Page</h1></body></html>', 'utf8');
+  writeFileSync(blockedHtml, '<!doctype html><html><head><title>Secret</title></head><body><h1>SECRET_HTML_CANARY</h1></body></html>', 'utf8');
+  writeFileSync(blockedTxt, 'SECRET_TXT_CANARY', 'utf8');
+
+  let symlinksCreated = true;
+  const linkToBlockedHtml = join(allowedDir, 'link-blocked.html');
+  const linkToBlockedTxt = join(allowedDir, 'link-blocked.txt');
+  try {
+    symlinkSync(blockedHtml, linkToBlockedHtml);
+    symlinkSync(blockedTxt, linkToBlockedTxt);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksCreated = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const blockedEntries = blockedForms([blockedDir]);
+  let browserSpawned = false;
+  const manager = createVisualBrowserManager({
+    hostPort: () => 18791,
+    forbiddenPorts: () => [],
+    blockedFolders: () => blockedEntries,
+    findBrowserImpl: () => {
+      browserSpawned = true;
+      return { found: false, name: '', path: '' };
+    },
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_html',
+        name: 'browser_open',
+        args: { url: 'blocked_canary/note.html' },
+        workspacePath: workspaceDir,
+      }),
+      /blocked folder/i,
+    );
+
+    const blockedTxtFileUrl = pathToFileURL(realpathSync(blockedTxt)).href;
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_file',
+        name: 'browser_open',
+        args: { url: blockedTxtFileUrl },
+        workspacePath: workspaceDir,
+      }),
+      /blocked folder/i,
+    );
+
+    await assert.rejects(
+      () => executeVisualBrowserTool(manager, {
+        sessionId: 's_encoded',
+        name: 'browser_open',
+        args: { url: blockedTxtFileUrl.replace('blocked_canary', 'blocked%5Fcanary') },
+        workspacePath: workspaceDir,
+      }),
+      /blocked folder/i,
+    );
+
+    if (symlinksCreated) {
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_sym_html',
+          name: 'browser_open',
+          args: { url: 'allowed/link-blocked.html' },
+          workspacePath: workspaceDir,
+        }),
+        /blocked folder/i,
+      );
+      await assert.rejects(
+        () => executeVisualBrowserTool(manager, {
+          sessionId: 's_sym_file',
+          name: 'browser_open',
+          args: { url: pathToFileURL(linkToBlockedTxt).href },
+          workspacePath: workspaceDir,
+        }),
+        /blocked folder/i,
+      );
+    }
+
+    assert.equal(browserSpawned, false, 'blocked folder targets must be rejected before launching a browser');
+  } finally {
+    await manager.close();
+  }
+});
+
+test('Fetch.requestPaused fails requests targeting blocked folders and allows non-blocked workspace files', async (t) => {
+  const http = await import('node:http');
+  const workDir = mkdtempSync(join(tmpdir(), 'strata-vb-fetch-blocked-'));
+  t.after(() => rmSync(workDir, { recursive: true, force: true }));
+
+  const workspaceDir = join(workDir, 'workspace');
+  const allowedDir = join(workspaceDir, 'allowed');
+  const blockedDir = join(workspaceDir, 'blocked_canary');
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const allowedHtml = join(allowedDir, 'ok.html');
+  const blockedTxt = join(blockedDir, 'note.txt');
+  writeFileSync(allowedHtml, '<!doctype html><html><body><h1>OK</h1></body></html>', 'utf8');
+  writeFileSync(blockedTxt, 'CANARY_FETCH_SECRET', 'utf8');
+
+  const allowedUrl = pathToFileURL(realpathSync(allowedHtml)).href;
+  const blockedUrl = pathToFileURL(realpathSync(blockedTxt)).href;
+  const encodedBlockedUrl = blockedUrl.replace('blocked_canary', 'blocked%5Fcanary');
+
+  const fetchDecisions = new Map();
+  let decisionResolve;
+  let expectedDecisions = 0;
+  const waitForDecisions = (count) => new Promise(resolve => {
+    expectedDecisions = count;
+    if (fetchDecisions.size >= count) { resolve(); return; }
+    decisionResolve = resolve;
+  });
+
+  let pageSocket = null;
+  const cdpServer = http.createServer((req, res) => {
+    const port = cdpServer.address().port;
+    if (req.url === '/json/list') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify([{ type: 'page', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/fetch-blocked` }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const closeSockets = attachMockCdpWebSocketServer(cdpServer, (msg, reply, socket) => {
+    pageSocket = socket;
+    if (msg.method === 'Fetch.failRequest' || msg.method === 'Fetch.continueRequest') {
+      fetchDecisions.set(msg.params.requestId, { method: msg.method, errorReason: msg.params.errorReason ?? null });
+      reply({ id: msg.id, result: {} });
+      if (decisionResolve && fetchDecisions.size >= expectedDecisions) {
+        const r = decisionResolve;
+        decisionResolve = null;
+        r();
+      }
+      return;
+    }
+    if (msg.method === 'Runtime.evaluate') {
+      reply({
+        id: msg.id,
+        result: {
+          result: {
+            value: {
+              title: 'OK',
+              url: 'http://127.0.0.1:18791/api/visual-browser/stage/mock',
+              text: 'OK',
+              viewport: { width: 1280, height: 800 },
+              elements: [],
+            },
+          },
+        },
+      });
+      return;
+    }
+    if (msg.method === 'Page.captureScreenshot') {
+      reply({ id: msg.id, result: { data: Buffer.from('jpg').toString('base64') } });
+      return;
+    }
+    reply({ id: msg.id, result: {} });
+  });
+
+  await new Promise(r => cdpServer.listen(0, '127.0.0.1', r));
+  const cdpPort = cdpServer.address().port;
+
+  const mockBrowser = createMockBrowserExecutable(workDir, 'mock-fetch-blocked', `
+    process.stderr.write('DevTools listening on ws://127.0.0.1:${cdpPort}/devtools/browser/mock-fetch-blocked\\n');
+    setInterval(() => {}, 1000);
+  `);
+
+  const manager = createVisualBrowserManager({
+    hostPort: () => 18791,
+    forbiddenPorts: () => [],
+    blockedFolders: () => blockedForms([blockedDir]),
+    findBrowserImpl: () => ({ found: true, name: 'MockBrowser', path: mockBrowser }),
+    animationDelayMs: 0,
+    sweepOnInit: false,
+  });
+
+  try {
+    // Open an allowed HTML file to establish the session and workspacePath
+    await executeVisualBrowserTool(manager, {
+      sessionId: 's_fetch_blocked',
+      name: 'browser_open',
+      args: { url: 'allowed/ok.html' },
+      workspacePath: workspaceDir,
+    });
+    assert.ok(pageSocket, 'expected active mock CDP socket');
+
+    const allDone = waitForDecisions(3);
+    sendWsText(pageSocket, JSON.stringify({
+      method: 'Fetch.requestPaused',
+      params: { requestId: 'req-blocked', resourceType: 'Document', request: { url: blockedUrl } },
+    }));
+    sendWsText(pageSocket, JSON.stringify({
+      method: 'Fetch.requestPaused',
+      params: { requestId: 'req-encoded', resourceType: 'Document', request: { url: encodedBlockedUrl } },
+    }));
+    sendWsText(pageSocket, JSON.stringify({
+      method: 'Fetch.requestPaused',
+      params: { requestId: 'req-allowed', resourceType: 'Document', request: { url: allowedUrl } },
+    }));
+    await allDone;
+
+    assert.deepEqual(fetchDecisions.get('req-blocked'), { method: 'Fetch.failRequest', errorReason: 'AccessDenied' });
+    assert.deepEqual(fetchDecisions.get('req-encoded'), { method: 'Fetch.failRequest', errorReason: 'AccessDenied' });
+    assert.deepEqual(fetchDecisions.get('req-allowed'), { method: 'Fetch.continueRequest', errorReason: null });
+  } finally {
+    await manager.close();
+    closeSockets();
+    cdpServer.closeAllConnections?.();
+    await new Promise(r => cdpServer.close(r));
+  }
+});
+
+test('createPinnedProxyServer contains malformed CONNECT authorities, client TCP resets during pending waits, and aborted HTTP requests', async () => {
+  const net = await import('node:net');
+  const http = await import('node:http');
+
+  const fatalErrors = [];
+  const onUncaught = (err) => fatalErrors.push({ type: 'uncaughtException', err });
+  const onRejection = (err) => fatalErrors.push({ type: 'unhandledRejection', err });
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onRejection);
+
+  // Local upstream TCP echo server for CONNECT tunnel verification
+  const upstreamTcpSockets = new Set();
+  const tcpServer = net.createServer(sock => {
+    upstreamTcpSockets.add(sock);
+    sock.on('error', () => {});
+    sock.once('close', () => upstreamTcpSockets.delete(sock));
+    sock.on('data', chunk => {
+      if (!sock.destroyed && sock.writable) sock.write(chunk);
+    });
+  });
+  await new Promise(r => tcpServer.listen(0, '127.0.0.1', r));
+  const tcpPort = tcpServer.address().port;
+
+  // Local upstream HTTP server with a slow endpoint and a fast endpoint
+  let releaseSlowResponse = null;
+  let slowRequestReachedUpstream = null;
+  const slowRequestPromise = new Promise(r => { slowRequestReachedUpstream = r; });
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/slow') {
+      slowRequestReachedUpstream();
+      const finish = () => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('SLOW_OK');
+        }
+      };
+      releaseSlowResponse = finish;
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('PROXY_HTTP_OK');
+  });
+  await new Promise(r => httpServer.listen(0, '127.0.0.1', r));
+  const httpPort = httpServer.address().port;
+
+  // Controllable DNS lookup for deterministic pending-wait tests
+  let pendingLookupResolve = null;
+  let pendingLookupCalled = null;
+  const resetPendingLookup = () => {
+    pendingLookupResolve = null;
+    return new Promise(r => { pendingLookupCalled = r; });
+  };
+
+  let lookupCalledPromise = resetPendingLookup();
+  const proxy = await createPinnedProxyServer({
+    getPolicy: () => ({ hostPort: 18791, forbiddenPorts: [], loopbackPolicy: 'all' }),
+    lookup: async (host) => {
+      if (host === 'pending-connect.example' || host === 'pending-http.example') {
+        if (pendingLookupCalled) pendingLookupCalled();
+        return await new Promise(resolve => { pendingLookupResolve = resolve; });
+      }
+      return [{ address: '127.0.0.1', family: 4 }];
+    },
+    connectTimeoutMs: 1500,
+  });
+
+  const sendRawRequest = (raw) => new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    let data = '';
+    sock.setEncoding('utf8');
+    sock.on('data', chunk => { data += chunk; });
+    sock.on('error', () => {});
+    sock.once('close', () => resolve(data));
+    sock.once('connect', () => sock.write(raw));
+    setTimeout(() => {
+      if (!sock.destroyed) sock.destroy();
+      reject(new Error(`Timed out waiting for raw proxy response (got: ${JSON.stringify(data)})`));
+    }, 3000).unref();
+  });
+
+  try {
+    // 1. Malformed bracketed IPv6 authority in CONNECT returns 400 Bad Request without unhandledRejection
+    const badIpv6Resp = await sendRawRequest('CONNECT [::1::2]:443 HTTP/1.1\r\nHost: [::1::2]:443\r\n\r\n');
+    assert.match(badIpv6Resp, /^HTTP\/1\.1 400 Bad Request\r\n/);
+
+    // 2. Client TCP reset (RST) during pending CONNECT DNS lookup wait does not emit uncaughtException
+    const resetConnectSock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    resetConnectSock.on('error', () => {});
+    await new Promise(r => resetConnectSock.once('connect', r));
+    resetConnectSock.write(`CONNECT pending-connect.example:${tcpPort} HTTP/1.1\r\nHost: pending-connect.example:${tcpPort}\r\n\r\n`);
+    await lookupCalledPromise;
+    resetConnectSock.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 30));
+    pendingLookupResolve([{ address: '127.0.0.1', family: 4 }]);
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(upstreamTcpSockets.size, 0, 'no upstream TCP socket should be opened or leaked after client reset');
+
+    // 3. Valid CONNECT tunnel still works and cleans up upstream socket on mid-tunnel client reset
+    const tunnelSock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    tunnelSock.on('error', () => {});
+    await new Promise(r => tunnelSock.once('connect', r));
+    const tunnelEstablished = await new Promise((resolve, reject) => {
+      let buf = '';
+      const onData = (chunk) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('\r\n\r\n')) {
+          tunnelSock.off('data', onData);
+          resolve(buf);
+        }
+      };
+      tunnelSock.on('data', onData);
+      tunnelSock.write(`CONNECT 127.0.0.1:${tcpPort} HTTP/1.1\r\nHost: 127.0.0.1:${tcpPort}\r\n\r\n`);
+      setTimeout(() => reject(new Error('CONNECT tunnel timed out')), 2000).unref();
+    });
+    assert.match(tunnelEstablished, /^HTTP\/1\.1 200 Connection Established\r\n/);
+    const echoed = await new Promise((resolve, reject) => {
+      tunnelSock.once('data', chunk => resolve(chunk.toString('utf8')));
+      tunnelSock.write('PING_TUNNEL');
+      setTimeout(() => reject(new Error('tunnel echo timed out')), 2000).unref();
+    });
+    assert.equal(echoed, 'PING_TUNNEL');
+    tunnelSock.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(upstreamTcpSockets.size, 0, 'upstream TCP socket must be destroyed when tunnel client resets');
+
+    // 4. Aborted HTTP proxy request during pending DNS lookup
+    lookupCalledPromise = resetPendingLookup();
+    const abortedLookupHttp = net.connect({ host: '127.0.0.1', port: proxy.port });
+    abortedLookupHttp.on('error', () => {});
+    await new Promise(r => abortedLookupHttp.once('connect', r));
+    abortedLookupHttp.write(`GET http://pending-http.example:${httpPort}/ok HTTP/1.1\r\nHost: pending-http.example:${httpPort}\r\nConnection: close\r\n\r\n`);
+    await lookupCalledPromise;
+    abortedLookupHttp.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 30));
+    pendingLookupResolve([{ address: '127.0.0.1', family: 4 }]);
+    await new Promise(r => setTimeout(r, 40));
+
+    // 5. Aborted HTTP proxy request while upstream response is pending
+    const abortedUpstreamHttp = net.connect({ host: '127.0.0.1', port: proxy.port });
+    abortedUpstreamHttp.on('error', () => {});
+    await new Promise(r => abortedUpstreamHttp.once('connect', r));
+    abortedUpstreamHttp.write(`GET http://127.0.0.1:${httpPort}/slow HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\nConnection: close\r\n\r\n`);
+    await slowRequestPromise;
+    abortedUpstreamHttp.resetAndDestroy();
+    await new Promise(r => setTimeout(r, 30));
+    if (releaseSlowResponse) releaseSlowResponse();
+    await new Promise(r => setTimeout(r, 40));
+
+    // 6. Proxy remains healthy and serves a normal HTTP request
+    const okHttpResp = await sendRawRequest(`GET http://127.0.0.1:${httpPort}/ok HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\nConnection: close\r\n\r\n`);
+    assert.match(okHttpResp, /^HTTP\/1\.1 200 OK\r\n/);
+    assert.match(okHttpResp, /PROXY_HTTP_OK/);
+
+    assert.deepEqual(fatalErrors, [], `expected no uncaughtException/unhandledRejection, got: ${fatalErrors.map(e => `${e.type}: ${e.err?.message}`).join('; ')}`);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onRejection);
+    await proxy.close();
+    await new Promise(r => httpServer.close(r));
+    await new Promise(r => tcpServer.close(r));
+  }
+});
+
+test('createPinnedProxyServer outer async catch blocks return 502 cleanly when callbacks throw', async () => {
+  const net = await import('node:net');
+
+  const fatalErrors = [];
+  const onUncaught = (err) => fatalErrors.push({ type: 'uncaughtException', err });
+  const onRejection = (err) => fatalErrors.push({ type: 'unhandledRejection', err });
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onRejection);
+
+  const proxy = await createPinnedProxyServer({
+    getPolicy: () => { throw new Error('policy unavailable'); },
+    onBlocked: () => { throw new Error('onBlocked callback failed'); },
+  });
+
+  const sendRawRequest = (raw) => new Promise((resolve, reject) => {
+    const sock = net.connect({ host: '127.0.0.1', port: proxy.port });
+    let data = '';
+    sock.setEncoding('utf8');
+    sock.on('data', chunk => { data += chunk; });
+    sock.on('error', () => {});
+    sock.once('close', () => resolve(data));
+    sock.once('connect', () => sock.write(raw));
+    setTimeout(() => {
+      if (!sock.destroyed) sock.destroy();
+      reject(new Error('Timed out waiting for 502 response'));
+    }, 3000).unref();
+  });
+
+  try {
+    const httpResp = await sendRawRequest('GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n');
+    assert.match(httpResp, /^HTTP\/1\.1 502 /);
+
+    const connectResp = await sendRawRequest('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+    assert.match(connectResp, /^HTTP\/1\.1 502 Bad Gateway\r\n/);
+
+    await new Promise(r => setTimeout(r, 30));
+    assert.deepEqual(fatalErrors, [], `expected no uncaughtException/unhandledRejection, got: ${fatalErrors.map(e => `${e.type}: ${e.err?.message}`).join('; ')}`);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onRejection);
+    await proxy.close();
   }
 });

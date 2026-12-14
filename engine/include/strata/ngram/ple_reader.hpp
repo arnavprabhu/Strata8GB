@@ -67,6 +67,7 @@ public:
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, bool io_thread = true, uint32_t row_bytes = ROW_BYTES);
     uint32_t row_bytes() const;
+    uint32_t page_bytes() const;
     void close();
     bool is_open() const;
 
