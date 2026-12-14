@@ -21,6 +21,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import bisect
+from collections.abc import Sequence
 import json
 import pathlib
 import sys
@@ -521,8 +522,8 @@ class Tokenizer:
 
 
 # ------------------------------------------------------------------ incremental prompts (#567)
-def common_prefix_len(a: str, b: str) -> int:
-    """Length of the longest common prefix, by slices (C speed) rather than a loop over characters."""
+def common_prefix_len(a: Sequence, b: Sequence) -> int:
+    """Length of the longest common prefix of two sequences (e.g. str or list[int]), by slices (C speed) rather than a Python loop."""
     n = min(len(a), len(b))
     lo, step = 0, 4096
     while lo < n:                                       # whole chunks first, doubling
@@ -595,7 +596,8 @@ class PromptEncoder:
         src, cut_k = None, -1
         for e in entries:
             same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
-            k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
+            bound = same if same == len(text) else same - margin
+            k = bisect.bisect_right(e[3], bound) - 1           # the last boundary c with c <= bound
             if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
                 src, cut_k = e, k
         if src is None:

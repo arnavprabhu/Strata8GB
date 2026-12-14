@@ -6705,13 +6705,7 @@ class Service:
             return {}
         what = ",".join(f"{k}={v}" for k, v in spec.items())
 
-        def lcp(a, b):
-            n = 0
-            for x, y in zip(a, b):
-                if x != y:
-                    break
-                n += 1
-            return n
+        from strata_tokenizer import common_prefix_len
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
@@ -6730,10 +6724,13 @@ class Service:
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
+            plain = ()
             if changed:
                 text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+            if self.prompts is not None:
+                return self.prompts.encode(text, plain, store=False)
+            return self.tok.encode(text, parse_special=True, plain=plain) if plain else \
+                self.tok.encode(text, parse_special=True)
 
         def safe_head_ids(msgs):
             """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
@@ -6755,7 +6752,7 @@ class Service:
             head = safe_head_ids(messages[:k])
             if head is None:
                 return {}
-            n = lcp(head, ids)
+            n = common_prefix_len(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None
@@ -6766,7 +6763,7 @@ class Service:
             head = safe_head_ids(cut)
             if head is None:
                 return {}
-            n = lcp(head, ids)
+            n = common_prefix_len(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
                   f"(common start {n})", flush=True)

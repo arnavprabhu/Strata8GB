@@ -857,7 +857,15 @@ public:
     bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q);
     /// --pipeline-windows: size the exchange table now, so a `stage_exchange` on the adaptive tier's thread never
     /// reallocates it under a concurrent `blob` (the pool reads it while windows are in flight).
-    void prepare_overrides() { if (override_.empty()) override_.assign((size_t) blobs_, nullptr); }
+    /// Safe idempotent no-op when `open()` has already pre-allocated `override_`.
+    void prepare_overrides() {
+        if (!override_ && blobs_ > 0) {
+            override_count_ = (size_t) blobs_;
+            override_ = std::make_unique<std::atomic<const uint8_t*>[]>(override_count_);
+            for (size_t i = 0; i < override_count_; ++i)
+                override_[i].store(nullptr, std::memory_order_relaxed);
+        }
+    }
     /// After the GPU copies of every staged swap have landed.  Returns how many exchanges were applied.
     int64_t commit_exchanges();
     /// 0.1.43 (STRATA_ADAPT_OVERLAP): BEFORE the GPU copies of the staged swaps have landed, make each staged `out` look to the
@@ -1066,6 +1074,9 @@ public:
 
 private:
     const uint8_t* resident_blob(size_t index) const;
+    const uint8_t* override_blob(size_t index) const {
+        return override_ && index < override_count_ ? override_[index].load(std::memory_order_acquire) : nullptr;
+    }
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
@@ -1309,7 +1320,8 @@ private:
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     bool budget_automatic_ = false;           ///< budget_is_automatic
-    std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
+    std::unique_ptr<std::atomic<const uint8_t*>[]> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
+    size_t override_count_ = 0;
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; uint64_t at = kNoComplement; };
     std::vector<Exchange> staged_;
     std::atomic<ForesightSwap*> fs_swap_{nullptr};   ///< set_foresight_swap
