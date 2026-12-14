@@ -291,6 +291,155 @@ void test_cancel_slot_synchronizes_late_bind() {
     std::printf("ssd_stream_test: cancel_slot late-bind synchronization PASS\n");
 }
 
+void test_same_slot_demand_after_span_publish_no_deadlock() {
+    constexpr size_t kBlob = 1536 * 1024;  // 1.5 MiB: gate+up = 1.0 MiB, down = 512 KiB
+    constexpr size_t kDnOff = 1024 * 1024;
+    std::vector<uint8_t> disk(kBlob);
+    for (size_t i = 0; i < disk.size(); ++i) disk[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFFu);
+    std::vector<uint8_t> slot_mem(2 * kBlob, 0);
+
+    std::atomic<bool> down_read_started{false};
+    std::atomic<bool> allow_down_finish{false};
+    std::atomic<int> read_calls{0};
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(
+        2, 2,
+        [&](int /*file_idx*/, uint64_t off, uint8_t* dst, size_t len) -> bool {
+            read_calls.fetch_add(1, std::memory_order_relaxed);
+            if (off >= kDnOff) {
+                down_read_started.store(true, std::memory_order_release);
+                while (!allow_down_finish.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+            }
+            std::memcpy(dst, disk.data() + off, len);
+            return true;
+        });
+
+    auto pf = StreamExpertReq::make_contiguous_split(
+        42, 1, 1, 0, slot_mem.data(), 0, 0, kBlob, kDnOff);
+    CHECK(sched.enqueue_prefetch(pf));
+
+    // Wait until gate+up (spans 0 & 1) are published and down (span 2) is in-flight.
+    CHECK(sched.slot_state(0)->wait_gate_up());
+    while (!down_read_started.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    // Same-slot enqueue_demand must promote in place without resetting already-published proj_ready[0..1].
+    auto dem = StreamExpertReq::make_contiguous_split(
+        42, 1, 1, 0, slot_mem.data(), 0, 0, kBlob, kDnOff);
+    CHECK(!sched.enqueue_demand(dem));
+    CHECK(sched.slot_state(0)->proj_ready[0].load(std::memory_order_acquire) == kProjReady);
+    CHECK(sched.slot_state(0)->proj_ready[1].load(std::memory_order_acquire) == kProjReady);
+
+    allow_down_finish.store(true, std::memory_order_release);
+    CHECK(sched.slot_state(0)->wait_all());
+    sched.wait_all();
+
+    CHECK(std::memcmp(slot_mem.data(), disk.data(), kBlob) == 0);
+    const auto st = sched.stats();
+    CHECK(st.prefetch_promoted == 1);
+    CHECK(st.prefetch_completed == 1);
+    CHECK(st.demand_completed == 0);
+    CHECK(read_calls.load() == 3);  // 2 x 512 KiB chunks for span 0 + 1 x 512 KiB chunk for span 2
+    sched.stop();
+    std::printf("ssd_stream_test: same-slot enqueue_demand after span publish PASS\n");
+}
+
+void test_late_bind_prefetch_race_preserves_demand_inflight() {
+    constexpr size_t kBlob = 64 * 1024;
+    std::vector<uint8_t> slot_mem(2 * kBlob, 0);
+
+    std::atomic<bool> bind_entered{false};
+    std::atomic<bool> allow_bind_finish{false};
+    std::atomic<bool> demand_read_entered{false};
+    std::atomic<bool> allow_demand_read_finish{false};
+    std::atomic<int> read_calls{0};
+    std::atomic<int> pf_complete_calls{0};
+    std::atomic<bool> pf_complete_ok{true};
+
+    TwoPriorityExpertScheduler sched;
+    sched.start(
+        2, 2,
+        [&](int /*file_idx*/, uint64_t /*off*/, uint8_t* dst, size_t len) -> bool {
+            read_calls.fetch_add(1, std::memory_order_release);
+            demand_read_entered.store(true, std::memory_order_release);
+            while (!allow_demand_read_finish.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            std::memset(dst, 0xA5, len);
+            return true;
+        },
+        [&](const StreamExpertReq& /*req*/, int& out_slot, uint8_t*& out_dst) -> bool {
+            bind_entered.store(true, std::memory_order_release);
+            while (!allow_bind_finish.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            // Return slot 0 (already owned by concurrent demand) to also verify post-bind abort guard.
+            out_slot = 0;
+            out_dst = slot_mem.data();
+            return true;
+        },
+        [&](const StreamExpertReq& /*req*/, bool ok, bool was_pf) {
+            if (was_pf) {
+                pf_complete_ok.store(ok, std::memory_order_release);
+                pf_complete_calls.fetch_add(1, std::memory_order_release);
+            }
+        });
+
+    auto pf = StreamExpertReq::make_contiguous_split(77, 2, 1, -1, nullptr, 0, 0, kBlob, 0);
+    CHECK(sched.enqueue_prefetch(pf));
+    while (!bind_entered.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    // Demand for the same key starts on worker 2 while late-bound prefetch is paused in bind_fn_.
+    auto dem = StreamExpertReq::make_contiguous_split(77, 2, 1, 0, slot_mem.data(), 0, 0, kBlob, 0);
+    CHECK(sched.enqueue_demand(dem));
+    while (!demand_read_entered.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    // Release bind_fn_: prefetch must abort and erase ONLY its own op_id, leaving demand in inflight_.
+    allow_bind_finish.store(true, std::memory_order_release);
+    while (sched.pending_prefetch() > 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    CHECK(pf_complete_calls.load(std::memory_order_acquire) == 1);
+    CHECK(!pf_complete_ok.load(std::memory_order_acquire));
+
+    // Demand must still be tracked in inflight_: duplicate enqueue_prefetch is blocked and slot 0 is not kProjError.
+    CHECK(!sched.enqueue_prefetch(pf));
+    CHECK(sched.slot_state(0)->proj_ready[0].load(std::memory_order_acquire) == kProjPending);
+
+    // cancel_slot(0) must block until the active demand finishes.
+    std::atomic<bool> cancel_returned{false};
+    std::thread cancel_thr([&]() {
+        sched.cancel_slot(0);
+        cancel_returned.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(!cancel_returned.load(std::memory_order_acquire));
+
+    allow_demand_read_finish.store(true, std::memory_order_release);
+    cancel_thr.join();
+    CHECK(cancel_returned.load(std::memory_order_acquire));
+    CHECK(sched.slot_state(0)->wait_all());
+    sched.wait_all();
+
+    CHECK(read_calls.load(std::memory_order_acquire) == 1);
+    for (size_t i = 0; i < kBlob; ++i) {
+        CHECK(slot_mem[i] == 0xA5);
+    }
+    const auto st = sched.stats();
+    CHECK(st.demand_completed == 1);
+    CHECK(st.prefetch_dropped == 1);
+    sched.stop();
+    std::printf("ssd_stream_test: late-bind prefetch race preserves demand inflight PASS\n");
+}
+
 void test_moe_wave_plan_pe128() {
     // Prompt of T=512 tokens, top_k=2, 32 experts; cache S=12 slots, 4 already resident.
     constexpr int T = 512, K = 2, E = 32;
@@ -392,9 +541,11 @@ int main() {
     test_demand_preempts_chunked_prefetch_and_drop_stale();
     test_promote_to_demand();
     test_cancel_slot_synchronizes_late_bind();
+    test_same_slot_demand_after_span_publish_no_deadlock();
+    test_late_bind_prefetch_race_preserves_demand_inflight();
     test_moe_wave_plan_pe128();
     test_copyback_and_idle_preloader();
     test_router_lookahead_v2();
-    std::printf("ssd_stream_test: ALL 7 SUITES PASSED\n");
+    std::printf("ssd_stream_test: ALL 9 SUITES PASSED\n");
     return 0;
 }
