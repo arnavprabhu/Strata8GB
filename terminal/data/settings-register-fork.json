@@ -24,7 +24,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:895",
-    "docs/QWEN4_8GB.md:65",
+    "docs/QWEN4_8GB.md:66",
     "README.md:42"
    ],
    "first_commit": "fe1fbf601f",
@@ -60,7 +60,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:61",
+    "docs/QWEN4_8GB.md:62",
     "README.md:41"
    ],
    "first_commit": "5eb6212f7b",
@@ -97,8 +97,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1345",
-    "docs/QWEN4_8GB.md:57",
-    "docs/QWEN4_8GB.md:174",
+    "docs/QWEN4_8GB.md:58",
+    "docs/QWEN4_8GB.md:175",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
@@ -142,7 +142,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1346",
-    "docs/QWEN4_8GB.md:70",
+    "docs/QWEN4_8GB.md:71",
     "README.md:43"
    ],
    "first_commit": "59499c1028",
@@ -164,13 +164,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 717,
+     "line": 718,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 864,
+     "line": 865,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -185,11 +185,17 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_8GB.md:49",
+    "docs/UNSLOTH_Q4.md:232",
     "README.md:38"
    ],
+   "first_commit": "15ce72186d",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "f8a0332c65",
+   "last_date": "2026-12-14",
    "status": "default",
    "owner": "kernels/cpu",
-   "note": "minimum token batch size for register-tiled multi-token AVX2 K-quant/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 disables and falls back to single-token dot_x4/dot.dot) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp)",
+   "note": "fewest tokens per expert for the register-tiled multi-token AVX2 Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 turns them off and goes back to the per-token dot_x4/dot path, same bits) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -215,7 +221,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:63",
+    "docs/QWEN4_8GB.md:64",
     "README.md:40"
    ],
    "first_commit": "c376c45c04",
@@ -285,7 +291,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1344",
-    "docs/QWEN4_8GB.md:59",
+    "docs/QWEN4_8GB.md:60",
     "README.md:39"
    ],
    "first_commit": "4d447e1e77",
