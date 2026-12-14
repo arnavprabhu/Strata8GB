@@ -711,7 +711,7 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q4_8gb_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_8gb_budget_test COMMAND q4_8gb_budget_test)
 
-  # Elastic host-pin planner regression gate (header-only, no GPU, no weights)
+  # Elastic host-pin retry budget regression gate (header-only, no GPU, no weights)
   add_executable(q4_elastic_pin_plan_test tests/q4lite/q4_elastic_pin_plan_test.cpp)
   target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
