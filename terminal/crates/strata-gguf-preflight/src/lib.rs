@@ -154,6 +154,7 @@ fn ggml_type_geometry(type_id: u32) -> Option<(&'static str, u64, u64)> {
         39 => Some(("MXFP4", 32, 17)),
         40 => Some(("NVFP4", 64, 36)),
         42 => Some(("Q2_0", 64, 18)),
+        43 => Some(("F8_E4M3", 1, 1)),
         143 => Some(("PTQ1_0", 128, 28)),
         144 => Some(("TQ2_T", 128, 34)),
         145 => Some(("TQK6", 128, 26)),
@@ -642,5 +643,68 @@ mod tests {
             err.message,
             "single-tensor GGUF shard has unexplained trailing bytes"
         );
+    }
+
+    #[test]
+    fn valid_single_tensor_f8_e4m3_shard() {
+        let p = temp_path("f8_e4m3_single");
+        // F8_E4M3 (type 43): (1, 1) block geometry -> 4 * 8 = 32 elements = 32 B at off 0
+        let data = build_gguf(&[("blk.0.attn_q.weight", &[4, 8], 43, 0)], Some("qwen3next"), 32);
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let rep = inspect_metadata(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert_eq!(rep.tensor_count_reported, 1);
+        assert_eq!(rep.tensor_count_scanned, 1);
+        assert_eq!(rep.tensor_types.get("F8_E4M3"), Some(&1));
+        assert!(rep.expert_tensor_types.is_empty());
+        assert_eq!(rep.payload_bytes_required, 32);
+        assert!(rep.payload_extent_valid);
+    }
+
+    #[test]
+    fn valid_multi_tensor_f8_e4m3_shard() {
+        let p = temp_path("f8_e4m3_multi");
+        // Tensor 1: F8_E4M3 16 elems = 16 B at off 0
+        // Tensor 2: F8_E4M3 expert (_exps) 64 elems = 64 B at off 32 -> end 96
+        // Tensor 3: F8_E4M3 expert (.experts.) 32 elems = 32 B at off 96 -> end 128
+        // Tensor 4: F32 4 elems = 16 B at off 128 -> end 144
+        let data = build_gguf(
+            &[
+                ("blk.0.attn_k.weight", &[16], 43, 0),
+                ("blk.0.ffn_gate_exps.weight", &[8, 8], 43, 32),
+                ("blk.0.experts.0.up.weight", &[32], 43, 96),
+                ("blk.0.norm.weight", &[4], 0, 128),
+            ],
+            Some("qwen3next"),
+            144,
+        );
+        File::create(&p).unwrap().write_all(&data).unwrap();
+        let rep = inspect_metadata(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        assert_eq!(rep.tensor_count_reported, 4);
+        assert_eq!(rep.tensor_count_scanned, 4);
+        assert_eq!(rep.tensor_types.get("F8_E4M3"), Some(&3));
+        assert_eq!(rep.tensor_types.get("F32"), Some(&1));
+        assert_eq!(rep.expert_tensor_types.get("F8_E4M3"), Some(&2));
+        assert_eq!(rep.expert_tensor_types.get("F32"), None);
+        assert_eq!(rep.payload_bytes_required, 144);
+        assert!(rep.payload_extent_valid);
+    }
+
+    #[test]
+    fn rejects_unsupported_type_ids() {
+        for type_id in [4u32, 5, 34, 41, 44, 999] {
+            let p = temp_path(&format!("unsupported_{type_id}"));
+            let data = build_gguf(&[("blk.0.weight", &[32], type_id, 0)], None, 64);
+            File::create(&p).unwrap().write_all(&data).unwrap();
+            let err = inspect_metadata(&p).unwrap_err();
+            let _ = fs::remove_file(&p);
+            assert_eq!(err.code, 5, "unexpected error code for type_id {type_id}");
+            assert_eq!(
+                err.message,
+                "GGUF tensor has an unsupported encoding or shape",
+                "unexpected error message for type_id {type_id}"
+            );
+        }
     }
 }

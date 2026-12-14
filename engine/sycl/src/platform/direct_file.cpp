@@ -29,12 +29,14 @@ double now_us() {
     return (double) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
 }
 
-void* DirectFile::alloc_aligned(size_t bytes) {
+void* DirectFile::alloc_aligned(size_t bytes, size_t align) {
 #if defined(_WIN32)
+    (void) align;
     return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
+    const size_t eff = std::max<size_t>(align, alignment());
     void* p = nullptr;
-    return posix_memalign(&p, alignment(), bytes) == 0 ? p : nullptr;
+    return posix_memalign(&p, eff, bytes) == 0 ? p : nullptr;
 #endif
 }
 
@@ -252,7 +254,8 @@ uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }
@@ -362,6 +365,16 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+    struct statx stx{};
+    if (statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 && (stx.stx_mask & STATX_DIOALIGN) != 0) {
+        impl_->sector_align = round_up_sector_alignment(stx.stx_dio_offset_align, stx.stx_dio_mem_align);
+    } else {
+        impl_->sector_align = alignment();
+    }
+#else
+    impl_->sector_align = alignment();
+#endif
     // SYCL port (the B70 box, 2026-09-30): the PLE rows of a 2,184-token prompt are ~27k random 4 KB O_DIRECT reads; with
     // 16 threads they took 466 ms (p50 1.0 ms per read), with 64 332 ms (0.7 ms) - the drive wants a deeper queue than
     // 16 blocking threads give it. STRATA_IO_THREADS still overrides.
@@ -375,6 +388,7 @@ void DirectFile::close() {
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->done.clear();
     impl_->queue.clear();
 }
@@ -384,7 +398,8 @@ uint64_t DirectFile::size() const { return impl_->size; }
 uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    const uint32_t align = impl_->sector_align;
+    if (offset % align || length % align || ((uintptr_t) buffer) % align || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
     }

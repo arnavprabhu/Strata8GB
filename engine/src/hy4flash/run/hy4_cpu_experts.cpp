@@ -2211,9 +2211,9 @@ void CpuExperts::Impl::plan(const Job& J, int t0, int Tc) {
             if (Tc > 1) {
                 w_pe = strata::core::compute_pe128_scores(J.idx + (size_t)t0 * TOPK, Tc, TOPK, E);
             }
+            cs->sched.drop_stale(J.layer, cs->gen);
             {
                 std::lock_guard<std::mutex> lk(cs->slot_mu);
-                cs->sched.drop_stale(J.layer, cs->gen);
                 for (int a = 0; a < nact; ++a) {
                     const int e = act_e[a];
                     const Rec& r = lr[e];
@@ -2553,6 +2553,31 @@ void CpuExperts::Impl::cold_advance(int w) {
         cur_a0 = 0;
         cur_a1 = nA;
         wave_finished = false;
+        bool any_cold_slot = false;
+        for (int a = 0; a < nA; ++a) {
+            if (act_slot[a] >= 0) { any_cold_slot = true; break; }
+        }
+        if (any_cold_slot) {
+            const double t0 = now_s();
+            for (int a = 0; a < nA; ++a) {
+                const int sl = act_slot[a];
+                if (sl >= 0) {
+                    if (auto* stp = cs->sched.slot_state(sl)) stp->wait_gate_up();
+                }
+            }
+            st.cold_wait_s += now_s() - t0;
+            if (cs->err.load()) {
+                st.cold_errors += 1;
+                if (!cold_err_reported) {
+                    std::fprintf(stderr, "[cpuexp] cold: a read from the .strata file failed; results of this job are invalid\n");
+                    cold_err_reported = true;
+                }
+                std::lock_guard<std::mutex> lk(cs->slot_mu);
+                for (int a = 0; a < nA; ++a)
+                    if (act_slot[a] >= 0) { cs->where.erase(cs->slots[act_slot[a]].key); cs->slots[act_slot[a]].key = -1; }
+                cs->err.store(false);
+            }
+        }
         return;
     }
     {

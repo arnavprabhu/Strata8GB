@@ -1057,8 +1057,10 @@ struct ExpertStore::Impl {
         stop = true;
         df.wake();
         if (worker.joinable()) worker.join();
+        df.close();
         cudaDeviceSynchronize();
         if (pf) cudaStreamDestroy(pf);
+        if (route_ev) { cudaEventDestroy(route_ev); route_ev = nullptr; }
         for (auto& d : dyn) if (d.ev) cudaEventDestroy(d.ev);
         for (auto& r : ring) if (r.ev) cudaEventDestroy(r.ev);
         if (h_rwt) cudaFreeHost(h_rwt);

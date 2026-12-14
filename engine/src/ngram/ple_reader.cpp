@@ -112,6 +112,7 @@ struct PleReader::Impl {
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
+    uint32_t page_bytes = PAGE;
     uint32_t max_inflight = 0;
     uint8_t* slab = nullptr;              // max_inflight slots of 2 pages
     std::vector<uint32_t> free_slots;
@@ -140,7 +141,7 @@ struct PleReader::Impl {
     std::condition_variable cv_done;      // collectors: a ticket may have completed
     std::thread worker;
 
-    uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
+    uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * page_bytes; }
     bool busy() const { return free_slots.size() < max_inflight || !delayed.empty(); }
     bool has_queued() const { return !urgent_queue.empty() || !prefetch_queue.empty(); }
 
@@ -212,10 +213,10 @@ struct PleReader::Impl {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
+        const uint64_t first = table_offset / page_bytes, end = (table_offset + n_rows * (uint64_t) row_bytes) / page_bytes;
         Job j;
-        j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
-        j.length = PAGE;
+        j.offset = (first + (end > first ? rng % (end - first) : 0)) * page_bytes;
+        j.length = page_bytes;
         j.keepalive = true;
         prefetch_queue.push_back(std::move(j));
     }
@@ -373,8 +374,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
+    impl_->page_bytes = std::max<uint32_t>(PAGE, impl_->file.sector_alignment());
     impl_->max_inflight = max_inflight;
-    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * PAGE);
+    impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * 2 * impl_->page_bytes, impl_->page_bytes);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
     impl_->inflight.assign(max_inflight, Job{});
     impl_->free_slots.clear();
@@ -444,6 +446,7 @@ void PleReader::close() {
     m.inflight.clear();
     m.free_slots.clear();
     m.cache.init(0);
+    m.page_bytes = PAGE;
     m.threaded = false;
     m.stop = false;
     m.keep_us = 0;
@@ -452,6 +455,7 @@ void PleReader::close() {
 
 bool PleReader::is_open() const { return impl_->file.is_open(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
+uint32_t PleReader::page_bytes() const { return impl_->page_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio) {
     Impl& m = *impl_;
@@ -501,8 +505,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 continue;
             }
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
-            const uint64_t first = at / PAGE * PAGE;
-            const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
+            const uint64_t first = at / m.page_bytes * m.page_bytes;
+            const uint32_t length = (uint32_t) ((at + rb - 1) / m.page_bytes * m.page_bytes - first + m.page_bytes);
             misses[n_miss++] = Miss{first, length, rows[i], (uint32_t) (at - first), (uint32_t) i, dst};
         }
         // Sorted by offset: prefill chunks then read the SSD in near-sequential order, and equal pages sit adjacent.
@@ -546,8 +550,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 continue;
             }
             const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
-            const uint64_t first = at / PAGE * PAGE;
-            const uint32_t length = (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE);
+            const uint64_t first = at / m.page_bytes * m.page_bytes;
+            const uint32_t length = (uint32_t) ((at + rb - 1) / m.page_bytes * m.page_bytes - first + m.page_bytes);
             auto f = by_page.find(first);
             if (f != by_page.end()) {
                 Job& j = jobs[f->second];
