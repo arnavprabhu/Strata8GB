@@ -38,8 +38,15 @@ public:
     int64_t mapped_count() const;
     uint64_t mapped_bytes() const { return (uint64_t) mapped_count() * vmm_granularity(); }
     /// Maps chunks [lo, hi) that are not mapped yet, each to `take()` or, when that returns 0, to a new chunk.
-    /// Readable and writable when it returns; false: out of memory (what was mapped stays mapped).
-    template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
+    /// Readable and writable when it returns. When `atomic` is false (default), false means out of memory and what
+    /// was mapped stays mapped; when `atomic` is true, every chunk newly mapped during this call is unmapped and
+    /// freed on failure.
+    template <class Take> bool map_range(int64_t lo, int64_t hi, Take take, bool atomic = false);
+    /// Atomic mapping with custom rollback for donated chunks: on failure, every chunk newly mapped during this call
+    /// is unmapped; chunks returned by `take()` are passed to `give_back(h)`, while chunks allocated by
+    /// `vmm_chunk_new()` are released with `vmm_chunk_free(h)`.
+    template <class Take, class GiveBack>
+    bool map_range_atomic(int64_t lo, int64_t hi, Take take, GiveBack give_back);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
 
@@ -53,7 +60,60 @@ private:
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 
-template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take) {
+template <class Take, class GiveBack>
+bool VmmRange::map_range_atomic(int64_t lo, int64_t hi, Take take, GiveBack give_back) {
+    lo = lo < 0 ? 0 : lo;
+    hi = hi > chunks() ? chunks() : hi;
+    struct Added {
+        int64_t idx;
+        bool from_take;
+    };
+    std::vector<Added> added;
+    auto rollback = [&]() {
+        for (auto it = added.rbegin(); it != added.rend(); ++it) {
+            const VmmChunk h = unmap(it->idx);
+            if (h != 0) {
+                if (it->from_take) give_back(h);
+                else vmm_chunk_free(h);
+            }
+        }
+        added.clear();
+    };
+    int64_t run = -1;
+    for (int64_t i = lo; i < hi; ++i) {
+        if (mapped(i)) {
+            if (run >= 0 && !set_access(run, i)) {
+                rollback();
+                return false;
+            }
+            run = -1;
+            continue;
+        }
+        VmmChunk h = take();
+        const bool from_take = (h != 0);
+        if (!from_take) h = vmm_chunk_new();
+        if (h == 0 || !map_one(i, h)) {
+            if (h != 0) {
+                if (from_take) give_back(h);
+                else vmm_chunk_free(h);
+            }
+            rollback();
+            return false;
+        }
+        added.push_back({i, from_take});
+        if (run < 0) run = i;
+    }
+    if (run >= 0 && !set_access(run, hi)) {
+        rollback();
+        return false;
+    }
+    return true;
+}
+
+template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take, bool atomic) {
+    if (atomic) {
+        return map_range_atomic(lo, hi, take, [](VmmChunk h) { vmm_chunk_free(h); });
+    }
     lo = lo < 0 ? 0 : lo;
     hi = hi > chunks() ? chunks() : hi;
     int64_t run = -1;   // access is set once per run of newly mapped chunks (it costs as much as the map)

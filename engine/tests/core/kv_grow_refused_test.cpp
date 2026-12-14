@@ -58,6 +58,12 @@ int main(int argc, char** argv) {
     QsaState st;
     CHECK(qsa_state_init(g, max_cells, base, st) > 0);
     CHECK(st.kv_elastic >= 0 && st.k_q != nullptr && st.v_scale != nullptr);
+    // Second QSA state so multi-pool elastic grow and transactional rollback are exercised together.
+    void* base2 = nullptr;
+    CHECK(cudaMalloc(&base2, qsa_state_bytes(g, max_cells)) == cudaSuccess);
+    QsaState st2;
+    CHECK(qsa_state_init(g, max_cells, base2, st2, &st) > 0);
+    CHECK(st2.kv_elastic >= 0 && st2.k_q != nullptr && st2.v_scale != nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     const int64_t cells0 = qsa_kv_elastic_cells();
     std::printf("kv_grow_refused_test: first mapping %lld of %lld cells (%.1f of %.1f MiB)\n", (long long) cells0,
@@ -65,6 +71,7 @@ int main(int argc, char** argv) {
                 (double) qsa_kv_elastic_full_bytes() / 1048576.0);
     CHECK(cells0 >= init && cells0 < max_cells);
     CHECK(fill_and_check(st, s, cells0, 0x11));
+    CHECK(fill_and_check(st2, s, cells0, 0x12));
 
     // the refused state of BLOCK 6: --expert-cache 100 (128 slots, the floor), pools elastic
     const KvGrowStart r = kv_grow_start(qsa_kv_elastic(), true, true, true, 128, 128);
@@ -78,14 +85,22 @@ int main(int argc, char** argv) {
     CHECK(qsa_kv_elastic_grow(target, [&] { ++fresh; return (VmmChunk) 0; }));
     CHECK(fresh > 0 && qsa_kv_elastic_need(target) == 0);
     const int64_t cells1 = qsa_kv_elastic_cells();
+    const uint64_t mapped1 = qsa_kv_elastic_mapped_bytes();
     CHECK(cells1 >= target);
     CHECK(fill_and_check(st, s, cells1, 0x22));
+    CHECK(fill_and_check(st2, s, cells1, 0x23));
     // --full-card (not in ctest: it takes every free byte of the card for a moment): with no new VRAM either, the grow
-    // reports false (generate.cpp's callers then end the request with their "no VRAM is left" line), the cells mapped
-    // so far stay mapped and usable, the device has no sticky error, and the grow succeeds once memory is free again
+    // reports false (generate.cpp's callers then end the request with their "no VRAM is left" line), all newly mapped
+    // chunks across every pool are rolled back (cells and mapped_bytes stay identical), the device has no sticky error,
+    // and the grow succeeds once memory is free again
     bool full_card = false;
     for (int i = 1; i < argc; ++i) full_card = full_card || std::string(argv[i]) == "--full-card";
     if (full_card) {
+        // Donate one chunk into the failing grow to verify give_back returns it on rollback.
+        const VmmChunk donated = vmm_chunk_new();
+        std::vector<VmmChunk> spare;
+        if (donated != 0) spare.push_back(donated);
+        std::vector<VmmChunk> returned;
         std::vector<void*> hog;
         for (const size_t block : {(size_t) 256 << 20, (size_t) 2 << 20}) {
             void* p = nullptr;
@@ -95,20 +110,35 @@ int main(int argc, char** argv) {
         size_t free_b = 0, total_b = 0;
         (void) cudaMemGetInfo(&free_b, &total_b);
         std::printf("kv_grow_refused_test: full card: %zu blocks taken, %.1f MiB free\n", hog.size(), (double) free_b / 1048576.0);
-        const bool grew = qsa_kv_elastic_grow(max_cells, [] { return (VmmChunk) 0; });
+        const bool grew = qsa_kv_elastic_grow(
+            max_cells,
+            [&]() -> VmmChunk {
+                if (spare.empty()) return 0;
+                const VmmChunk h = spare.back();
+                spare.pop_back();
+                return h;
+            },
+            [&](VmmChunk h) { returned.push_back(h); });
         (void) cudaGetLastError();
-        std::printf("kv_grow_refused_test: full card: the grow to %lld cells returned %s; %lld cells mapped\n",
-                    (long long) max_cells, grew ? "true" : "false", (long long) qsa_kv_elastic_cells());
+        std::printf("kv_grow_refused_test: full card: the grow to %lld cells returned %s; %lld cells mapped (%.1f MiB)\n",
+                    (long long) max_cells, grew ? "true" : "false", (long long) qsa_kv_elastic_cells(),
+                    (double) qsa_kv_elastic_mapped_bytes() / 1048576.0);
         CHECK(!grew);
-        CHECK(qsa_kv_elastic_cells() >= cells1);
+        CHECK(qsa_kv_elastic_cells() == cells1);
+        CHECK(qsa_kv_elastic_mapped_bytes() == mapped1);
+        if (donated != 0) CHECK(returned.size() == 1 && returned[0] == donated);
+        for (VmmChunk h : returned) vmm_chunk_free(h);
+        for (VmmChunk h : spare) vmm_chunk_free(h);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(fill_and_check(st, s, cells1, 0x44));
+        CHECK(fill_and_check(st2, s, cells1, 0x45));
         for (void* p : hog) (void)cudaFree(p);
     }
     // the whole context: every cell of --max-context can be mapped the same way
     CHECK(qsa_kv_elastic_grow(max_cells, [] { return (VmmChunk) 0; }));
     CHECK(qsa_kv_elastic_cells() >= max_cells && qsa_kv_elastic_need(max_cells) == 0);
     CHECK(fill_and_check(st, s, max_cells, 0x33));
+    CHECK(fill_and_check(st2, s, max_cells, 0x34));
     std::printf("kv_grow_refused_test: grown from new VRAM to %lld then %lld cells (%lld new chunks for the first grow)\n",
                 (long long) cells1, (long long) qsa_kv_elastic_cells(), (long long) fresh);
     CHECK(cudaGetLastError() == cudaSuccess);

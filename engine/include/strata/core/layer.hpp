@@ -326,8 +326,10 @@ int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.
 int64_t qsa_kv_elastic_need(int64_t cells);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
-/// the device.  false: out of memory.
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
+/// the device.  false: out of memory (all chunks newly mapped during this call are rolled back; donated chunks are
+/// returned via `give_back` if provided, else freed).
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take,
+                         const std::function<void(VmmChunk)>& give_back = nullptr);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.

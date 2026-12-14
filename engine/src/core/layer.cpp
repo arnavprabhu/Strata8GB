@@ -688,19 +688,42 @@ int64_t pool_slots_mapped(const ElasticPool& p) {
     }
     return slots;
 }
-bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
+struct GrowChunkRecord {
+    ElasticPool* pool = nullptr;
+    int64_t chunk = 0;
+    bool from_take = false;
+};
+bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::VmmChunk()>& take,
+               const std::function<void(strata::core::VmmChunk)>& give_back = nullptr,
+               std::vector<GrowChunkRecord>* log = nullptr) {
     const uint64_t G = strata::core::vmm_granularity();
     const int64_t slots = pool_slots(p, cells);
+    auto return_chunk = [&](strata::core::VmmChunk h) {
+        if (give_back) give_back(h);
+        else strata::core::vmm_chunk_free(h);
+    };
     for (size_t a = 0; a < p.off.size(); ++a) {
         const int64_t c0 = (int64_t) (p.off[a] / G), c1 = c0 + pool_chunks(p, a, slots);
         std::vector<int64_t> fresh;
         for (int64_t c = c0; c < c1; ++c)
             if (!p.range.mapped(c)) fresh.push_back(c);
         if (fresh.empty()) continue;
-        if (!p.range.map_range(c0, c1, take)) {
+        std::vector<bool> chunk_from_take;
+        chunk_from_take.reserve(fresh.size());
+        auto tracked_take = [&]() -> strata::core::VmmChunk {
+            const strata::core::VmmChunk h = take ? take() : 0;
+            chunk_from_take.push_back(h != 0);
+            return h;
+        };
+        if (!p.range.map_range_atomic(c0, c1, tracked_take, return_chunk)) {
             std::fprintf(stderr, "strata: the elastic K/V could not map %zu chunks (the driver has no VRAM left)\n",
                          fresh.size());
             return false;
+        }
+        if (log != nullptr) {
+            for (size_t k = 0; k < fresh.size(); ++k) {
+                log->push_back({&p, fresh[k], k < chunk_from_take.size() && chunk_from_take[k]});
+            }
         }
         // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
         for (const int64_t c : fresh)
@@ -736,10 +759,33 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     }
     return n;
 }
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take) {
-    for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
-    return cudaDeviceSynchronize() == cudaSuccess;
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<strata::core::VmmChunk()>& take,
+                         const std::function<void(strata::core::VmmChunk)>& give_back) {
+    std::vector<GrowChunkRecord> log;
+    auto rollback_all = [&]() {
+        // Drain any in-flight async cudaMemset before unmapping chunks so no device fault sticks.
+        (void) cudaDeviceSynchronize();
+        (void) cudaGetLastError();
+        for (auto it = log.rbegin(); it != log.rend(); ++it) {
+            const strata::core::VmmChunk h = it->pool->range.unmap(it->chunk);
+            if (h != 0) {
+                if (it->from_take && give_back) give_back(h);
+                else strata::core::vmm_chunk_free(h);
+            }
+        }
+        log.clear();
+    };
+    for (auto& p : g_pools) {
+        if (!pool_grow(*p, cells, take, give_back, &log)) {
+            rollback_all();
+            return false;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        rollback_all();
+        return false;
+    }
+    return true;
 }
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::core::VmmChunk)>& give) {
     const uint64_t G = strata::core::vmm_granularity();
