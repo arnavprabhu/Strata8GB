@@ -86,6 +86,8 @@ public:
     /// that many rows only (DF-04): the first `n` drafts and probabilities are bitwise the ones a full block makes; draft() returns token 0 with
     /// probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
+    /// Effective number of draft tokens produced per round after applying STRATA_DF2_MAX_DRAFTS.
+    int effective_drafts() const;
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }

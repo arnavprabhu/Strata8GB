@@ -1,9 +1,17 @@
 // RTX CUDA regression. Run this executable twice, with STRATA_DF2_ATTN_TC=0 and =1.
 // Optional directory argument enables DF2P/graph tests (temporary pack removed on success).
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/spec/ubtree.hpp"
 
 #include <cuda_runtime.h>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -218,7 +226,12 @@ void make_pack(const std::filesystem::path& path, Shape s) {
 }
 
 void graph(const std::filesystem::path& dir, Shape s) {
-    const auto pack = dir / ("synthetic-df2-" + std::to_string(s.hidden) + ".pack");
+#if defined(_WIN32)
+    const long pid = (long) _getpid();
+#else
+    const long pid = (long) getpid();
+#endif
+    const auto pack = dir / ("synthetic-df2-" + std::to_string(s.hidden) + "-" + std::to_string(pid) + ".pack");
     make_pack(pack, s);
     constexpr int vocab = 1024, ctx = 17;
     const size_t tap_width = 5 * s.hidden;
@@ -241,6 +254,15 @@ void graph(const std::filesystem::path& dir, Shape s) {
     }, weights.p, 8, vocab, {}, err), err);
     require(d.prepare(taps.p, err), err);
     require(d.ms_capture > 0 && d.n_embd() == s.hidden, "graphs not captured");
+    const int env_cap = strata::core::dflash2_env_max_drafts();
+    const int linear_eff = strata::core::dflash2_effective_drafts(rows - 1, false, env_cap);
+    require(d.effective_drafts() == linear_eff, "linear effective_drafts mismatch");
+    auto check_outputs = [&](const int32_t* draft, const float* prob, int eff, const char* what) {
+        for (int i = 0; i < eff; ++i)
+            require(draft[i] >= 0 && draft[i] < vocab && prob[i] > 0 && prob[i] <= 1, std::string(what) + ": invalid active selector result");
+        for (int i = eff; i < rows - 1; ++i)
+            require(draft[i] == 0 && prob[i] == 0.0f, std::string(what) + ": trailing masked slot not zeroed");
+    };
     require(d.context(taps.p, ctx, 0, err), err); // 64-row batch scratch, including the ring log
     std::vector<int32_t> tokens(ctx, 3);
     d.note_rows(tokens.data(), ctx, 0);
@@ -250,13 +272,56 @@ void graph(const std::filesystem::path& dir, Shape s) {
         int32_t draft[rows - 1];
         float prob[rows - 1];
         require(d.draft(taps.p, n, pos, 5, draft, prob, err), err);
-        for (int i = 0; i < rows - 1; ++i)
-            require(draft[i] >= 0 && draft[i] < vocab && prob[i] > 0 && prob[i] <= 1, "invalid selector result");
+        check_outputs(draft, prob, linear_eff, "draft");
         hash = digest(draft, sizeof(draft), digest(prob, sizeof(prob), hash));
         std::vector<float> output;
         require(d.debug_rows(output, err), err);
         hash = digest(output.data(), output.size() * sizeof(float), hash);
         pos += n;
+    }
+    // Split draft_launch / draft_finish with STRATA_DF2_MAX_DRAFTS, tree/non-tree graph switching, and wide commits (n_new > kRows).
+    {
+        int32_t draft[rows - 1];
+        float prob[rows - 1];
+        // 1. Linear split draft_launch + draft_finish.
+        require(d.draft_launch(taps.p, 3, pos, 5, err), err);
+        require(d.draft_finish(draft, prob, err), err);
+        check_outputs(draft, prob, linear_eff, "linear draft_launch/finish");
+        pos += 3;
+
+        // 2. Switch to tree mode: ignores STRATA_DF2_MAX_DRAFTS and captures/runs exec_tree_.
+        d.set_tree_mode(true);
+        require(d.tree_mode() && d.effective_drafts() == rows - 1, "tree_mode must ignore STRATA_DF2_MAX_DRAFTS");
+        require(d.draft_launch(taps.p, 2, pos, 5, err), err);
+        require(d.draft_finish(draft, prob, err), err);
+        check_outputs(draft, prob, rows - 1, "tree draft_launch/finish");
+        strata::spec::TreePlan tree;
+        d.last_tree(tree);
+        require(tree.T >= 1 && tree.T <= rows, "invalid tree plan size");
+        pos += 2;
+
+        // 3. Switch back to non-tree mode: trailing slots must be masked to 0 / 0.0f.
+        d.set_tree_mode(false);
+        require(!d.tree_mode() && d.effective_drafts() == linear_eff, "non-tree switch effective_drafts mismatch");
+        require(d.draft_launch(taps.p, 2, pos, 5, err), err);
+        require(d.draft_finish(draft, prob, err), err);
+        check_outputs(draft, prob, linear_eff, "post-tree linear draft_launch/finish");
+        pos += 2;
+
+        // 4. Wide commit (n_new > kRows): flushes context rows then runs block-only exec_[0].
+        const int wide_n = rows + 3; // 11 <= ctx (17)
+        require(d.draft_launch(taps.p, wide_n, pos, 5, err), err);
+        require(d.draft_finish(draft, prob, err), err);
+        check_outputs(draft, prob, linear_eff, "wide linear draft_launch/finish");
+        pos += wide_n;
+
+        // 5. Wide commit in tree mode: flushes context rows then runs block-only exec_tree_[0].
+        d.set_tree_mode(true);
+        require(d.draft_launch(taps.p, wide_n, pos, 5, err), err);
+        require(d.draft_finish(draft, prob, err), err);
+        check_outputs(draft, prob, rows - 1, "wide tree draft_launch/finish");
+        d.set_tree_mode(false);
+        pos += wide_n;
     }
     check(cudaDeviceSynchronize());
     check(cudaGetLastError());
@@ -276,6 +341,12 @@ void graph(const std::filesystem::path& dir, Shape s) {
 } // namespace
 
 int main(int argc, char** argv) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev <= 0) {
+        (void) cudaGetLastError();
+        std::printf("dflash2_q4lite_test: no CUDA device, skipped\n");
+        return 77;
+    }
     try {
         const char* env = std::getenv("STRATA_DF2_ATTN_TC");
         const bool tc = !env || env[0] != '0';
