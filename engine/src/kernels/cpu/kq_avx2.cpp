@@ -51,7 +51,8 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
             const uint16_t* wr = w + (size_t) r * (size_t) cols;
             __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(),
                    a3 = _mm256_setzero_ps();
-            for (int c = 0; c + 8 <= cols; c += 8) {
+            int c = 0;
+            for (; c + 8 <= cols; c += 8) {
                 const __m256 wf = _mm256_castsi256_ps(
                     _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) (wr + c))), 16));
                 a0 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x0 + c), a0);
@@ -59,10 +60,23 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
                 if (m > 2) a2 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x2 + c), a2);
                 if (m > 3) a3 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x3 + c), a3);
             }
-            out[(size_t) t0 * rows + r] = bf16_hsum8(a0);
-            if (m > 1) out[(size_t) (t0 + 1) * rows + r] = bf16_hsum8(a1);
-            if (m > 2) out[(size_t) (t0 + 2) * rows + r] = bf16_hsum8(a2);
-            if (m > 3) out[(size_t) (t0 + 3) * rows + r] = bf16_hsum8(a3);
+            float s0 = bf16_hsum8(a0);
+            float s1 = m > 1 ? bf16_hsum8(a1) : 0.f;
+            float s2 = m > 2 ? bf16_hsum8(a2) : 0.f;
+            float s3 = m > 3 ? bf16_hsum8(a3) : 0.f;
+            for (; c < cols; ++c) {
+                const uint32_t b = (uint32_t) wr[c] << 16;
+                float f;
+                std::memcpy(&f, &b, 4);
+                s0 += f * x0[c];
+                if (m > 1) s1 += f * x1[c];
+                if (m > 2) s2 += f * x2[c];
+                if (m > 3) s3 += f * x3[c];
+            }
+            out[(size_t) t0 * rows + r] = s0;
+            if (m > 1) out[(size_t) (t0 + 1) * rows + r] = s1;
+            if (m > 2) out[(size_t) (t0 + 2) * rows + r] = s2;
+            if (m > 3) out[(size_t) (t0 + 3) * rows + r] = s3;
         }
     }
 }

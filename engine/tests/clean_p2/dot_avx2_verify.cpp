@@ -172,7 +172,17 @@ int main(int argc, char** argv) {
                         put_half(p, special_half(rng));
                         for (int i = 0; i < 32; ++i) p[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
                     } else {
-                        const float d = (rng() % 8 == 0) ? 0.f : std::ldexp(0.5f + (float)(rng() % 1000) / 1000.f, (int)(rng() % 20) - 14) * ((rng() & 1) ? 1.f : -1.f);
+                        static const float extreme_d[] = {
+                            0.0f, -0.0f,
+                            1.17549435e-38f, -1.17549435e-38f,  // FLT_MIN (normal/subnormal boundary)
+                            1.40129846e-45f, -1.40129846e-45f,  // smallest subnormal
+                            3.40282347e+38f, -3.40282347e+38f,  // FLT_MAX (overflow boundary)
+                            1.0e+36f, -1.0e+36f                 // near overflow boundary (overflows before * 0.25f)
+                        };
+                        const uint64_t dk = rng() % 16;
+                        const float d = (dk < sizeof(extreme_d) / sizeof(extreme_d[0]))
+                            ? extreme_d[dk]
+                            : std::ldexp(0.5f + (float)(rng() % 1000) / 1000.f, (int)(rng() % 20) - 14) * ((rng() & 1) ? 1.f : -1.f);
                         std::memcpy(p, &d, 4);
                         for (int i = 0; i < 256; ++i) p[4 + i] = (style == 3) ? 0x80 : (style == 4 ? 0x7f : (uint8_t)rng());
                         for (int k = 0; k < 16; ++k) {   // consistent bsums
