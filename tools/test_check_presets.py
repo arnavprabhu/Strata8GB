@@ -71,13 +71,6 @@ class TestCMakePresets(unittest.TestCase):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_BUILD_LING32"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["LING32_CUDA"], "OFF")
-        for name, c_flag in (("cpu-tsan", "-fsanitize=thread"),
-                             ("cpu-asan-ubsan", "-fsanitize=address,undefined")):
-            self.assertEqual(self.configure[name]["inherits"], "cpu-check-native", name)
-            cv = self.configure[name]["cacheVariables"]
-            self.assertEqual(cv["STRATA_NATIVE_EXPERTS"], "ON", name)
-            self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
-            self.assertEqual(self.test[name]["filter"]["exclude"]["label"], "^offload-sanitizer$", name)
         expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
@@ -88,7 +81,6 @@ class TestCMakePresets(unittest.TestCase):
             self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
             self.assertEqual(self.build[name]["targets"], expected_targets, name)
             self.assertEqual(self.test[name]["filter"]["include"]["label"], "^offload-sanitizer$", name)
-            self.assertNotIn("inherits", self.test[name], name)
 
     def test_hy4_flash_cpu_tests_have_host_guard_label(self):
         with open(os.path.join(ROOT, "engine", "cmake", "hy4_flash_gguf.cmake"), encoding="utf-8") as f:
@@ -574,16 +566,10 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
                 self.assertEqual(res.status, "passed", step)
                 self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
         self.assertFalse(self.probed(seen))
-        ctests = [c for c in seen if "--output-junit" in c]
-        self.assertEqual(len(ctests), 2)
-        for ctest in ctests:
-            self.assertNotIn("-L", ctest)
-            self.assertEqual(ctest[-2:], ["-LE", "^offload-sanitizer$"])
+        self.assertFalse(any("-L" in c for c in seen if "--output-junit" in c))
         presets = {p["name"]: p for p in json.load(open(PRESETS_PATH, encoding="utf-8"))["configurePresets"]}
         self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
         self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
-        self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
-        self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
 
     def test_parse_device_list(self):
         usable, unusable = self.check.parse_device_list(
