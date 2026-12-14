@@ -643,6 +643,53 @@ static int test_cold(const std::string& path, int nth) {
         std::printf("  GPU-owned experts skipped: pairs %llu (expected 8), skipped %llu (expected 8)\n", (unsigned long long)s.pairs, (unsigned long long)s.skipped_unresident);
         if (s.pairs != 8 || s.skipped_unresident != 8) ++bad;
     }
+    {   // preempted prefetch_cold cleanup on later layers (must not deadlock in plan() -> drop_stale())
+        std::vector<int32_t> pf0(pool[0].begin(), pool[0].begin() + 16);
+        std::vector<int> dem0_pool(pool[0].begin() + 16, pool[0].begin() + 32);
+        bool ok = true;
+        for (int iter = 0; iter < 16; ++iter) {
+            Batch b0 = make_batch(rng, 2, dem0_pool);
+            Batch b1 = make_batch(rng, 2, pool[1]);
+            std::vector<float> oA1((size_t)b1.T * 1536, 1.f), oC0((size_t)b0.T * 1536, 2.f), oC1((size_t)b1.T * 1536, 3.f);
+            C.prefetch_cold(layers[0], pf0.data(), (int)pf0.size());
+            if (iter % 2 == 1) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            // demand reads on layers[0] preempt bound prefetches back into q_prefetch_
+            C.submit(layers[0], b0.T, b0.z.data(), b0.idx.data(), b0.w.data(), nullptr, oC0.data());
+            C.wait();
+            // moving to layers[1] triggers plan() -> drop_stale(layers[1], gen) on any remaining bound prefetches
+            A.submit(layers[1], b1.T, b1.z.data(), b1.idx.data(), b1.w.data(), nullptr, oA1.data());
+            A.wait();
+            C.submit(layers[1], b1.T, b1.z.data(), b1.idx.data(), b1.w.data(), nullptr, oC1.data());
+            C.wait();
+            if (std::memcmp(oA1.data(), oC1.data(), oA1.size() * 4) != 0) ok = false;
+        }
+        std::printf("  preempted stale prefetch cleanup (layer %d -> %d): %s\n", layers[0], layers[1], ok ? "bit-exact" : "DIFFERENT");
+        if (!ok) ++bad;
+    }
+    {   // promoted wave-0 prefetches must finish gate/up I/O before gu_unit() reads weights (bit-exact)
+        bool ok_b = true, ok_c = true;
+        for (int iter = 0; iter < 16; ++iter) {
+            const int k = iter % 2;
+            const int start = (iter / 2 * 16) % 32;  // rotate disjoint 16-expert slices so slots are evicted and re-fetched
+            std::vector<int> sub(pool[k].begin() + start, pool[k].begin() + start + 16);
+            std::vector<int32_t> pf(sub.begin(), sub.end());
+            Batch b = make_batch(rng, 2, sub);
+            std::vector<float> oA((size_t)b.T * 1536, 1.f), oB((size_t)b.T * 1536, 2.f), oC((size_t)b.T * 1536, 3.f);
+            A.submit(layers[k], b.T, b.z.data(), b.idx.data(), b.w.data(), nullptr, oA.data());
+            A.wait();
+            B.prefetch_cold(layers[k], pf.data(), (int)pf.size());
+            C.prefetch_cold(layers[k], pf.data(), (int)pf.size());
+            if (iter % 2 == 1) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            B.submit(layers[k], b.T, b.z.data(), b.idx.data(), b.w.data(), nullptr, oB.data());
+            B.wait();
+            C.submit(layers[k], b.T, b.z.data(), b.idx.data(), b.w.data(), nullptr, oC.data());
+            C.wait();
+            if (std::memcmp(oA.data(), oB.data(), oA.size() * 4) != 0) ok_b = false;
+            if (std::memcmp(oA.data(), oC.data(), oA.size() * 4) != 0) ok_c = false;
+        }
+        std::printf("  promoted wave-0 prefetch: half-cold vs resident %s, all-cold vs resident %s\n", ok_b ? "bit-exact" : "DIFFERENT", ok_c ? "bit-exact" : "DIFFERENT");
+        if (!ok_b || !ok_c) ++bad;
+    }
     print_cold_stats("B half-cold", B.stats());
     print_cold_stats("C all-cold ", C.stats());
     if (B.stats().cold_errors || C.stats().cold_errors) ++bad;

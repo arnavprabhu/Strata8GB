@@ -39,11 +39,23 @@ inline bool mtp_has_room(int64_t pos, int mtp_d, int64_t ctx) {
     return mtp_d > 0 && pos >= 0 && pos + static_cast<int64_t>(mtp_d) + 1 <= ctx;
 }
 
+/// Parse `STRATA_Q36_MTP_SAMPLED`: false when unset, empty, or `"0"`; true otherwise.
+inline bool mtp_sampled_enabled(const char* env) {
+    return env != nullptr && env[0] != '\0' && (env[0] != '0' || env[1] != '\0');
+}
+
 /// True when an active batch slot at `pos` is eligible to verify a 1-draft (2-row) MTP proposal in
 /// `Serve::window_mtp`: it must either be greedy or have `STRATA_Q36_MTP_SAMPLED=1`, and both rows
 /// `[pos, pos + 1]` must fit inside `[0, ctx)`.
 inline bool mtp_window_slot_eligible(bool needs_logits, bool mtp_sampled, int64_t pos, int64_t ctx) {
     return (!needs_logits || mtp_sampled) && mtp_has_room(pos, 1, ctx);
+}
+
+/// True when an active batch slot at `pos` needs an MTP KV write before its next main-model step
+/// advances `pos` and overwrites `hlast`: it is a drafting slot (greedy, or sampled with
+/// `STRATA_Q36_MTP_SAMPLED=1`), has not already written cell `pos` (`!draft_ready`), and `pos` is in `[0, ctx)`.
+inline bool mtp_batch_slot_flushes(bool needs_logits, bool mtp_sampled, bool draft_ready, int64_t pos, int64_t ctx) {
+    return (!needs_logits || mtp_sampled) && !draft_ready && pos >= 0 && pos < ctx;
 }
 
 /// True when a single-token fallback of the Serve loop runs `Engine::flush_mtp` before `E.process`: only for a request

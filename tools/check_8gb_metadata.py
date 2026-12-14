@@ -306,6 +306,63 @@ def check_profile_parity(root: Path, doc: str) -> list[str]:
     return problems
 
 
+def check_fork_settings_docs(root: Path, doc_text: str | None = None, readme_text: str | None = None) -> list[str]:
+    """Verify every non-retired fork setting in terminal/data/settings-register-fork.json appears in docs/QWEN4_8GB.md and README.md."""
+    fork_path = root / "terminal" / "data" / "settings-register-fork.json"
+    if not fork_path.exists():
+        return []
+    try:
+        data = json.loads(fork_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return [f"terminal/data/settings-register-fork.json: failed to parse ({e})"]
+    entries = data.get("settings")
+    if not isinstance(entries, list):
+        return ["terminal/data/settings-register-fork.json: missing 'settings' list"]
+
+    if doc_text is None:
+        doc_path = root / "docs" / "QWEN4_8GB.md"
+        doc_text = doc_path.read_text(encoding="utf-8") if doc_path.exists() else ""
+    if readme_text is None:
+        readme_path = root / "README.md"
+        readme_text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
+
+    problems: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") == "retired":
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            continue
+        pat = re.compile(rf"\b{re.escape(name)}\b")
+        if doc_text and not pat.search(doc_text):
+            problems.append(f"docs/QWEN4_8GB.md: missing fork setting {name} from terminal/data/settings-register-fork.json")
+        if readme_text and not pat.search(readme_text):
+            problems.append(f"README.md: missing fork setting {name} from terminal/data/settings-register-fork.json")
+    return problems
+
+
+def check_fork_routing_links(root: Path, readme_text: str | None = None) -> list[str]:
+    """Reject upstream Niko1221/Strata release/issue routing URLs on Strata8GB entry points."""
+    problems: list[str] = []
+    if readme_text is None:
+        readme_path = root / "README.md"
+        readme_text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
+
+    if readme_text:
+        if re.search(r'<a\s+href="https://github\.com/Niko1221/Strata/[^"]*"[^>]*>\s*<img\b[^>]*alt="Download Strata"', readme_text):
+            problems.append("README.md: top Download Strata badge still links to Niko1221/Strata instead of #install--update-strata8gb-required-for-8-gb-optimizations")
+        if re.search(r"\[Report a bug\]\(https://github\.com/Niko1221/Strata/[^)]*\)", readme_text):
+            problems.append("README.md: 'Report a bug' link still points to Niko1221/Strata instead of arnavprabhu/Strata8GB")
+
+    config_path = root / ".github" / "ISSUE_TEMPLATE" / "config.yml"
+    if config_path.exists():
+        cfg_text = config_path.read_text(encoding="utf-8")
+        if "https://github.com/Niko1221/Strata" in cfg_text:
+            problems.append(".github/ISSUE_TEMPLATE/config.yml: still links to Niko1221/Strata instead of arnavprabhu/Strata8GB")
+
+    return problems
+
+
 def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
     problems: list[str] = []
     notes: list[str] = []
@@ -406,6 +463,12 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
         doc_text = doc_path.read_text(encoding="utf-8")
         problems += documented_sm89_spill_counts_ok(doc_text, baseline)
         problems += check_profile_parity(root, doc_text)
+    else:
+        doc_text = ""
+
+    readme_text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
+    problems += check_fork_settings_docs(root, doc_text=doc_text, readme_text=readme_text)
+    problems += check_fork_routing_links(root, readme_text=readme_text)
 
     check_repo.notes = notes  # type: ignore[attr-defined]
     return problems
