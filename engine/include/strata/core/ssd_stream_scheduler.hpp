@@ -210,6 +210,7 @@ public:
             q_demand_.clear();
             q_prefetch_.clear();
             inflight_.clear();
+            next_op_id_ = 1;
             slot_cancel_seq_ = 0;
             slot_last_cancel_seq_.assign(static_cast<size_t>(n_slots_), 0);
         }
@@ -259,26 +260,30 @@ public:
     /// If `key` was queued in `q_prefetch`, promotes it to demand without duplicating I/O.
     /// Returns true if newly enqueued or promoted; false if already in-flight as demand/promoted.
     bool enqueue_demand(StreamExpertReq req) {
-        if (req.slot >= 0 && req.slot < n_slots_) {
-            slots_[req.slot].reset_for_load(req.key);
-        }
         bool notify = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            // 1. Check if already in-flight (e.g., as a prefetch): promote priority so it stops yielding!
-            auto it_inf = inflight_.find(req.key);
-            if (it_inf != inflight_.end()) {
-                if (it_inf->second.is_prefetch) {
-                    it_inf->second.promoted_to_demand = true;
-                    if (it_inf->second.slot == req.slot && req.slot >= 0 && req.slot < n_slots_) {
-                        // Already reading into the exact same slot! Do not duplicate I/O.
+            // 1. Check if already in-flight: if an active job already targets req.slot,
+            //    promote priority (if prefetch) and return without resetting proj_ready.
+            for (auto& kv : inflight_) {
+                auto& meta = kv.second;
+                if (meta.key != req.key || meta.cancelled) continue;
+                if (meta.slot == req.slot && req.slot >= 0 && req.slot < n_slots_) {
+                    if (meta.is_prefetch && !meta.promoted_to_demand) {
+                        meta.promoted_to_demand = true;
                         stats_.prefetch_promoted++;
-                        return false;
                     }
-                    // Different slot requested: cancel the prefetch so demand reads cleanly into req.slot.
-                    if (it_inf->second.slot >= 0 && it_inf->second.slot < n_slots_) {
-                        slots_[it_inf->second.slot].cancelled.store(true, std::memory_order_release);
-                    }
+                    return false;
+                }
+            }
+            // Cancel any other in-flight prefetch matching req.key (different slot or late-bound slot < 0).
+            for (auto& kv : inflight_) {
+                auto& meta = kv.second;
+                if (meta.key != req.key || meta.cancelled || !meta.is_prefetch) continue;
+                meta.cancelled = true;
+                cancel_epoch_.fetch_add(1, std::memory_order_release);
+                if (meta.slot >= 0 && meta.slot < n_slots_) {
+                    slots_[meta.slot].cancelled.store(true, std::memory_order_release);
                 }
             }
             // 2. Remove any unstarted duplicate from q_prefetch (promotion!)
@@ -294,6 +299,9 @@ public:
                 } else {
                     ++it;
                 }
+            }
+            if (req.slot >= 0 && req.slot < n_slots_) {
+                slots_[req.slot].reset_for_load(req.key);
             }
             q_demand_.push_back(std::move(req));
             demand_waiting_.fetch_add(1, std::memory_order_release);
@@ -316,7 +324,9 @@ public:
         bool notify = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (inflight_.find(req.key) != inflight_.end()) return false;
+            for (const auto& kv : inflight_) {
+                if (kv.second.key == req.key) return false;
+            }
             for (const auto& d : q_demand_) {
                 if (d.key == req.key) return false;
             }
@@ -341,14 +351,16 @@ public:
     /// Returns true if `key` was found in `q_prefetch` or `inflight_`.
     bool promote_to_demand(int64_t key, int bound_slot = -1, uint8_t* bound_dst = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
-        auto it_inf = inflight_.find(key);
-        if (it_inf != inflight_.end()) {
-            if (it_inf->second.is_prefetch) {
-                it_inf->second.promoted_to_demand = true;
+        bool found_inflight = false;
+        for (auto& kv : inflight_) {
+            if (kv.second.key != key || kv.second.cancelled) continue;
+            if (kv.second.is_prefetch && !kv.second.promoted_to_demand) {
+                kv.second.promoted_to_demand = true;
                 stats_.prefetch_promoted++;
             }
-            return true;
+            found_inflight = true;
         }
+        if (found_inflight) return true;
         for (auto it = q_prefetch_.begin(); it != q_prefetch_.end(); ++it) {
             if (it->req.key == key) {
                 StreamExpertReq req = std::move(it->req);
@@ -470,6 +482,7 @@ private:
     };
 
     struct InflightMeta {
+        int64_t  key                = -1;
         int      slot               = -1;
         int64_t  layer              = 0;
         uint64_t gen                = 0;
@@ -496,6 +509,7 @@ private:
     void worker_loop() {
         for (;;) {
             bool is_demand = false;
+            uint64_t op_id = 0;
             StreamExpertReq dreq{};
             PrefetchItem pitem{};
 
@@ -512,24 +526,26 @@ private:
                     dreq = std::move(q_demand_.front());
                     q_demand_.pop_front();
                     demand_waiting_.fetch_sub(1, std::memory_order_relaxed);
-                    inflight_[dreq.key] = {dreq.slot, dreq.layer, dreq.gen, false, true, false, 0};
+                    op_id = next_op_id_++;
+                    inflight_[op_id] = {dreq.key, dreq.slot, dreq.layer, dreq.gen, false, true, false, 0};
                 } else {
                     is_demand = false;
                     pitem = std::move(q_prefetch_.front());
                     q_prefetch_.pop_front();
-                    inflight_[pitem.req.key] = {pitem.req.slot, pitem.req.layer, pitem.req.gen, true, false, false, slot_cancel_seq_};
+                    op_id = next_op_id_++;
+                    inflight_[op_id] = {pitem.req.key, pitem.req.slot, pitem.req.layer, pitem.req.gen, true, false, false, slot_cancel_seq_};
                 }
             }
 
             if (is_demand) {
-                run_demand(dreq);
+                run_demand(op_id, dreq);
             } else {
-                run_prefetch(pitem);
+                run_prefetch(op_id, std::move(pitem));
             }
         }
     }
 
-    void run_demand(const StreamExpertReq& req) {
+    void run_demand(uint64_t op_id, const StreamExpertReq& req) {
         bool all_ok = true;
         uint64_t bytes = 0;
         const int ns = std::max(1, req.n_spans);
@@ -547,7 +563,7 @@ private:
 
         {
             std::unique_lock<std::mutex> lk(mu_);
-            inflight_.erase(req.key);
+            inflight_.erase(op_id);
             stats_.demand_completed++;
             stats_.bytes_read += bytes;
             if (!all_ok) stats_.io_errors++;
@@ -556,30 +572,45 @@ private:
         done_cv_.notify_all();
     }
 
-    void run_prefetch(PrefetchItem item) {
+    void run_prefetch(uint64_t op_id, PrefetchItem item) {
         // Late slot binding: acquire physical slot ONLY when actually starting I/O!
         if (!item.bound && item.req.slot < 0) {
             if (!bind_fn_) {
-                finish_prefetch(item.req, false, 0, true);
+                finish_prefetch(op_id, item.req, false, 0, true);
                 return;
             }
             int bound_slot = -1;
             uint8_t* bound_dst = nullptr;
             if (!bind_fn_(item.req, bound_slot, bound_dst) || bound_slot < 0 || !bound_dst) {
-                finish_prefetch(item.req, false, 0, true);
+                finish_prefetch(op_id, item.req, false, 0, true);
                 return;
             }
             item.req.slot = bound_slot;
             item.req.dst  = bound_dst;
             item.bound    = true;
             bool abort_bind = false;
+            bool slot_owned_by_other = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                auto it = inflight_.find(item.req.key);
+                auto it = inflight_.find(op_id);
                 if (stopping_ || it == inflight_.end() || it->second.cancelled ||
                     (bound_slot < n_slots_ &&
                      slot_last_cancel_seq_[static_cast<size_t>(bound_slot)] > it->second.bind_cancel_seq)) {
                     abort_bind = true;
+                    for (const auto& kv : inflight_) {
+                        if (kv.first != op_id && !kv.second.cancelled && kv.second.slot == bound_slot) {
+                            slot_owned_by_other = true;
+                            break;
+                        }
+                    }
+                    if (!slot_owned_by_other) {
+                        for (const auto& d : q_demand_) {
+                            if (d.slot == bound_slot) {
+                                slot_owned_by_other = true;
+                                break;
+                            }
+                        }
+                    }
                 } else {
                     it->second.slot = bound_slot;
                     if (bound_slot < n_slots_ &&
@@ -589,11 +620,13 @@ private:
                 }
             }
             if (abort_bind) {
-                const int ns = std::max(1, item.req.n_spans);
-                for (int s = 0; s < ns; ++s) {
-                    publish_span_ready(item.req.slot, s, ns, false);
+                if (!slot_owned_by_other) {
+                    const int ns = std::max(1, item.req.n_spans);
+                    for (int s = 0; s < ns; ++s) {
+                        publish_span_ready(item.req.slot, s, ns, false);
+                    }
                 }
-                finish_prefetch(item.req, false, 0, true);
+                finish_prefetch(op_id, item.req, false, 0, true);
                 return;
             }
             done_cv_.notify_all();
@@ -624,7 +657,7 @@ private:
                 if (!cancelled && (cur_cancel != seen_cancel || demand_waiting_.load(std::memory_order_acquire) > 0)) {
                     seen_cancel = cur_cancel;
                     std::lock_guard<std::mutex> lk(mu_);
-                    auto it = inflight_.find(item.req.key);
+                    auto it = inflight_.find(op_id);
                     if (it != inflight_.end()) {
                         cancelled = it->second.cancelled;
                         preempt   = !cancelled && !it->second.promoted_to_demand && !q_demand_.empty();
@@ -633,7 +666,7 @@ private:
                 if (cancelled) {
                     publish_span_ready(item.req.slot, s, ns, false);
                     for (int rem = s + 1; rem < ns; ++rem) publish_span_ready(item.req.slot, rem, ns, false);
-                    finish_prefetch(item.req, false, bytes, true, chunks);
+                    finish_prefetch(op_id, item.req, false, bytes, true, chunks);
                     return;
                 }
                 if (preempt) {
@@ -643,7 +676,7 @@ private:
                     item.span_off = off;
                     {
                         std::lock_guard<std::mutex> lk(mu_);
-                        inflight_.erase(item.req.key);
+                        inflight_.erase(op_id);
                         stats_.prefetch_preempted++;
                         stats_.prefetch_chunks += chunks;
                         stats_.bytes_read += bytes;
@@ -666,14 +699,14 @@ private:
             publish_span_ready(item.req.slot, s, ns, sp_ok);
         }
 
-        finish_prefetch(item.req, all_ok, bytes, false, chunks);
+        finish_prefetch(op_id, item.req, all_ok, bytes, false, chunks);
     }
 
-    void finish_prefetch(const StreamExpertReq& req, bool ok, uint64_t bytes, bool dropped, uint64_t chunks = 0) {
+    void finish_prefetch(uint64_t op_id, const StreamExpertReq& req, bool ok, uint64_t bytes, bool dropped, uint64_t chunks = 0) {
         if (complete_fn_ && (!dropped || req.slot >= 0)) complete_fn_(req, ok && !dropped, true);
         {
             std::unique_lock<std::mutex> lk(mu_);
-            inflight_.erase(req.key);
+            inflight_.erase(op_id);
             if (dropped) stats_.prefetch_dropped++;
             else stats_.prefetch_completed++;
             stats_.prefetch_chunks += chunks;
@@ -697,7 +730,8 @@ private:
     bool stopping_ = false;
     std::deque<StreamExpertReq> q_demand_;
     std::deque<PrefetchItem>    q_prefetch_;
-    std::unordered_map<int64_t, InflightMeta> inflight_;
+    std::unordered_map<uint64_t, InflightMeta> inflight_;
+    uint64_t next_op_id_ = 1;
     uint64_t slot_cancel_seq_ = 0;
     std::vector<uint64_t> slot_last_cancel_seq_;
     std::atomic<int> demand_waiting_{0};
