@@ -37,12 +37,14 @@ double now_us() {
     return (double) duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 1000.0;
 }
 
-void* DirectFile::alloc_aligned(size_t bytes) {
+void* DirectFile::alloc_aligned(size_t bytes, size_t align) {
 #if defined(_WIN32)
+    (void) align;
     return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
+    const size_t eff = std::max<size_t>(align, alignment());
     void* p = nullptr;
-    return posix_memalign(&p, alignment(), bytes) == 0 ? p : nullptr;
+    return posix_memalign(&p, eff, bytes) == 0 ? p : nullptr;
 #endif
 }
 
@@ -235,6 +237,7 @@ void DirectFile::close() {
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
     impl_->size = 0;
+    impl_->sector_align = alignment();
     impl_->immediate.clear();
     impl_->queue.clear();
 }
@@ -530,6 +533,16 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+    struct statx stx{};
+    if (statx(impl_->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 && (stx.stx_mask & STATX_DIOALIGN) != 0) {
+        impl_->sector_align = round_up_sector_alignment(stx.stx_dio_offset_align, stx.stx_dio_mem_align);
+    } else {
+        impl_->sector_align = alignment();
+    }
+#else
+    impl_->sector_align = alignment();
+#endif
 #if defined(__linux__)
     if (direct_file_aio_enabled() && impl_->try_init_aio()) {
         return true;

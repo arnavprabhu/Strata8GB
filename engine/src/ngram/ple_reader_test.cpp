@@ -97,10 +97,12 @@ bool check_coalescing(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint
     const ng::ReaderStats before = rd.snapshot();
     if (!check_rows(rd, rows, n_rows, rb, what)) return false;
     const ng::ReaderStats after = rd.snapshot();
+    const uint64_t page = rd.page_bytes();
+    CHECK(page >= ng::PAGE && (page & (page - 1)) == 0, "%s: invalid page_bytes %llu", what, (unsigned long long) page);
     std::set<uint64_t> pages;
     size_t misses = 0;
     for (uint32_t r : rows)
-        if (r < n_rows) { ++misses; pages.insert((HEADER + (uint64_t) r * rb) / 4096 * 4096); }
+        if (r < n_rows) { ++misses; pages.insert((HEADER + (uint64_t) r * rb) / page * page); }
     CHECK(after.requests - before.requests == rows.size(), "%s: requests grew by %llu, not %zu", what,
           (unsigned long long) (after.requests - before.requests), rows.size());
     CHECK(after.dedup_rows - before.dedup_rows == misses - pages.size(), "%s: dedup_rows grew by %llu, not %zu", what,
@@ -1181,6 +1183,77 @@ void priority_and_cancel_tests(const std::string& dir) {
             CHECK(ssd_reads > 0 && ssd_reads <= 40,
                   "discarded drafts were not cancelled before submission: %llu SSD reads (%s)", ssd_reads, rep.c_str());
         }
+        // 3b. n_tokens == 0 with pending prefetches cancels them cleanly and resets n_prefetch.
+        if (g_fail == 0) {
+            direct.set_injected_delay_us(0.0);
+            const auto r1 = tok_rows(1), r2 = tok_rows(2);
+            direct.prefetch_rows(r1.data());
+            direct.prefetch_rows(r2.data());
+            CHECK(direct.gather_batch(nullptr, 0, nullptr, err), "zero-token gather_batch with pending prefetches: %s", err.c_str());
+            // Subsequent gather_batch must still return exact bytes.
+            std::vector<float> got(tok, -1.0f), ref(tok, -2.0f);
+            CHECK(direct.gather_batch(r1.data(), 1, got.data(), err), "post-zero-token gather_batch: %s", err.c_str());
+            CHECK(mapped.gather_batch(r1.data(), 1, ref.data(), err), "post-zero-token ref gather_batch: %s", err.c_str());
+            CHECK(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0, "post-zero-token gather_batch bytes differ");
+        }
+        // 3c. Duplicate hit tokens sharing one prefetch slot (both all-hit and partial-hit with a miss).
+        if (g_fail == 0) {
+            const auto ra = tok_rows(3), rb_tok = tok_rows(4);
+            // All-hit duplicate: prefetch A once, gather [A, A].
+            direct.prefetch_rows(ra.data());
+            std::vector<uint32_t> dup_hit;
+            dup_hit.insert(dup_hit.end(), ra.begin(), ra.end());
+            dup_hit.insert(dup_hit.end(), ra.begin(), ra.end());
+            std::vector<float> got2(2 * tok, -1.0f), ref2(2 * tok, -2.0f);
+            CHECK(direct.gather_batch(dup_hit.data(), 2, got2.data(), err), "dup all-hit gather_batch: %s", err.c_str());
+            CHECK(mapped.gather_batch(dup_hit.data(), 2, ref2.data(), err), "dup all-hit ref gather_batch: %s", err.c_str());
+            CHECK(std::memcmp(got2.data(), ref2.data(), ref2.size() * sizeof(float)) == 0, "dup all-hit gather_batch bytes differ");
+
+            // Partial-hit duplicate: prefetch A once, gather [A, A, B].
+            direct.prefetch_rows(ra.data());
+            std::vector<uint32_t> dup_partial = dup_hit;
+            dup_partial.insert(dup_partial.end(), rb_tok.begin(), rb_tok.end());
+            std::vector<float> got3(3 * tok, -1.0f), ref3(3 * tok, -2.0f);
+            CHECK(direct.gather_batch(dup_partial.data(), 3, got3.data(), err), "dup partial-hit gather_batch: %s", err.c_str());
+            CHECK(mapped.gather_batch(dup_partial.data(), 3, ref3.data(), err), "dup partial-hit ref gather_batch: %s", err.c_str());
+            CHECK(std::memcmp(got3.data(), ref3.data(), ref3.size() * sizeof(float)) == 0, "dup partial-hit gather_batch bytes differ");
+        }
+        // 3d. Collect failure on a matched prefetch slot while miss_ticket is in flight must drain miss_ticket and close cleanly.
+        if (g_fail == 0) {
+            const std::string trunc_path = dir + "/ple_trunc_fail.gguf";
+            std::error_code cp_ec;
+            std::filesystem::copy_file(path, trunc_path, std::filesystem::copy_options::overwrite_existing, cp_ec);
+            CHECK(!cp_ec, "cannot copy table for collect-failure test: %s", cp_ec.message().c_str());
+            if (!cp_ec) {
+                k::PleTable fail_tbl;
+                k::PleIoOptions fio;
+                fio.mode = k::PleIo::Direct;
+                fio.max_inflight = 4;
+                fio.cache_rows = 0;
+                fio.io_thread = true;
+                std::string ferr;
+                CHECK(fail_tbl.open(trunc_path, ferr, fio), "collect-fail open: %s", ferr.c_str());
+                if (fail_tbl.is_open()) {
+                    std::error_code tr_ec;
+                    std::filesystem::resize_file(trunc_path, 4096, tr_ec);
+                    if (!tr_ec) {
+                        const auto r_hit = tok_rows(5), r_miss = tok_rows(6);
+                        fail_tbl.prefetch_rows(r_hit.data());
+                        std::vector<uint32_t> batch_rows;
+                        batch_rows.insert(batch_rows.end(), r_hit.begin(), r_hit.end());
+                        batch_rows.insert(batch_rows.end(), r_miss.begin(), r_miss.end());
+                        std::vector<float> out_fail(2 * tok, -1.0f);
+                        ferr.clear();
+                        CHECK(!fail_tbl.gather_batch(batch_rows.data(), 2, out_fail.data(), ferr),
+                              "collect-fail gather_batch unexpectedly succeeded");
+                        CHECK(!ferr.empty(), "collect-fail gather_batch returned empty error");
+                    }
+                    fail_tbl.close();
+                }
+                std::error_code rm_ec;
+                std::filesystem::remove(trunc_path, rm_ec);
+            }
+        }
         // Mmap prefetch_rows / issue / gather with g_ple_prefetch enabled and disabled, including out-of-range rows.
         if (g_fail == 0) {
             std::vector<uint32_t> r_mix = tok_rows(0);
@@ -1361,11 +1434,13 @@ int selftest(const std::string& dir, uint32_t rb, bool fast = false) {
                 for (auto& r : rows) r = rng() % N;
                 check_rows(rd, rows, N, rb, "decode");
             }
-            // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
+            // rows that straddle a page boundary: byte offset of row r is HEADER + rb * r
+            const uint64_t page = rd.page_bytes();
+            CHECK(page >= ng::PAGE && (page & (page - 1)) == 0, "invalid page_bytes %llu", (unsigned long long) page);
             std::vector<uint32_t> straddle;
             for (uint32_t r = 0; r < N && straddle.size() < max_straddle; ++r) {
                 const uint64_t a = HEADER + (uint64_t) r * rb;
-                if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
+                if (a / page != (a + rb - 1) / page) straddle.push_back(r);
             }
             check_rows(rd, straddle, N, rb, "straddle");
             // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
@@ -1392,7 +1467,7 @@ int selftest(const std::string& dir, uint32_t rb, bool fast = false) {
                 std::vector<uint32_t> straddle_dup;                        // rows that cross a page, each twice, interleaved
                 for (uint32_t r = 0; r < N && straddle_dup.size() < max_straddle_dup; ++r) {
                     const uint64_t at = HEADER + (uint64_t) r * rb;
-                    if (at / 4096 != (at + rb - 1) / 4096) { straddle_dup.push_back(r); straddle_dup.push_back(r); }
+                    if (at / page != (at + rb - 1) / page) { straddle_dup.push_back(r); straddle_dup.push_back(r); }
                 }
                 check_coalescing(rd, straddle_dup, N, rb, "straddle twice");
             }

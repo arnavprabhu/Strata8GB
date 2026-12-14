@@ -822,6 +822,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(gp100_prompt_default_test PRIVATE include)
   add_test(NAME gp100_prompt_default_test COMMAND gp100_prompt_default_test)
 
+  # SYCL PeerPrefill teardown: drain s, s_out, and s_cp before destroying events/ctx or freeing owned USM (header-only, no GPU)
+  add_executable(sycl_peer_prefill_teardown_test tests/prefill/sycl_peer_prefill_teardown_test.cpp)
+  target_include_directories(sycl_peer_prefill_teardown_test PRIVATE include)
+  add_test(NAME sycl_peer_prefill_teardown_test COMMAND sycl_peer_prefill_teardown_test)
+
   # PR #4844: the adaptive tier's copy-in range across serial, pipelined and drained rounds (header-only, no GPU)
   add_executable(adaptive_range_test tests/program/adaptive_range_test.cpp)
   target_include_directories(adaptive_range_test PRIVATE include)

@@ -536,7 +536,7 @@ function connectPinnedSocket(ips, port, timeoutMs = 8_000) {
  * validates every returned A/AAAA record with `assertIpAllowed`, and connects upstream
  * directly to the pinned IP address so Chromium cannot bypass validation via DNS rebinding.
  */
-async function createPinnedProxyServer({
+export async function createPinnedProxyServer({
   getPolicy,
   lookup = dnsLookup,
   onBlocked = () => {},
@@ -589,68 +589,150 @@ async function createPinnedProxyServer({
   }
 
   const server = createHttpServer((clientReq, clientRes) => {
-    void (async () => {
-      let parsed;
+    let upstreamSocket = null;
+    let upstreamReq = null;
+    let upstreamRes = null;
+    let clientClosed = false;
+
+    const cleanupHttp = () => {
+      if (upstreamReq && !upstreamReq.destroyed) {
+        try { upstreamReq.destroy(); } catch {}
+      }
+      if (upstreamRes && !upstreamRes.destroyed) {
+        try { upstreamRes.destroy(); } catch {}
+      }
+      if (upstreamSocket && !upstreamSocket.destroyed) {
+        try { upstreamSocket.destroy(); } catch {}
+      }
+    };
+
+    const safeSendHttpError = (statusCode, message) => {
+      if (clientClosed || clientRes.destroyed || clientRes.writableEnded) return;
       try {
-        parsed = new URL(clientReq.url ?? '');
-      } catch {
-        clientRes.writeHead(400, { 'content-type': 'text/plain', connection: 'close' });
-        clientRes.end('Bad proxy request');
-        return;
-      }
-      if (parsed.protocol !== 'http:') {
-        clientRes.writeHead(403, { 'content-type': 'text/plain', connection: 'close' });
-        clientRes.end('Unsupported proxy protocol');
-        return;
-      }
-      const port = Number(parsed.port || 80);
-      let pinnedIps;
-      try {
-        pinnedIps = await resolveAndValidate(parsed.hostname, parsed);
-      } catch (err) {
-        onBlocked(parsed.href, err?.message || 'Navigation to blocked address was denied.');
-        clientRes.writeHead(403, { 'content-type': 'text/plain', connection: 'close' });
-        clientRes.end(err?.message || 'Blocked by visual browser proxy');
-        return;
-      }
-
-      let upstreamSocket;
-      try {
-        upstreamSocket = await connectPinnedSocket(pinnedIps, port, connectTimeoutMs);
-      } catch (err) {
-        clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
-        clientRes.end(err?.message || 'Upstream connection failed');
-        return;
-      }
-      activeSockets.add(upstreamSocket);
-      upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
-
-      const headers = {};
-      for (const [k, v] of Object.entries(clientReq.headers)) {
-        const lower = k.toLowerCase();
-        if (lower === 'proxy-connection' || lower === 'proxy-authorization' || lower === 'proxy-authenticate') continue;
-        headers[k] = v;
-      }
-      headers.host = parsed.host;
-
-      const upstreamReq = httpRequest({
-        method: clientReq.method,
-        path: `${parsed.pathname}${parsed.search}`,
-        headers,
-        createConnection: () => upstreamSocket,
-      }, upstreamRes => {
-        clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-        upstreamRes.pipe(clientRes);
-      });
-
-      upstreamReq.on('error', () => {
-        if (!clientRes.headersSent) {
-          clientRes.writeHead(502, { 'content-type': 'text/plain', connection: 'close' });
+        if (!clientRes.headersSent && clientRes.writable) {
+          clientRes.writeHead(statusCode, { 'content-type': 'text/plain', connection: 'close' });
         }
-        clientRes.end();
-      });
-      clientReq.on('aborted', () => upstreamReq.destroy());
-      clientReq.pipe(upstreamReq);
+        if (clientRes.writable && !clientRes.writableEnded) {
+          clientRes.end(message);
+        }
+      } catch {
+        try {
+          if (!clientRes.destroyed) clientRes.destroy();
+        } catch {}
+      }
+    };
+
+    clientReq.on('error', () => {
+      clientClosed = true;
+      cleanupHttp();
+    });
+    clientRes.on('error', () => {
+      clientClosed = true;
+      cleanupHttp();
+    });
+    clientReq.on('aborted', () => {
+      clientClosed = true;
+      cleanupHttp();
+    });
+    clientRes.on('close', () => {
+      if (!clientRes.writableEnded) {
+        clientClosed = true;
+        cleanupHttp();
+      }
+    });
+
+    void (async () => {
+      try {
+        let parsed;
+        try {
+          parsed = new URL(clientReq.url ?? '');
+        } catch {
+          safeSendHttpError(400, 'Bad proxy request');
+          return;
+        }
+        if (parsed.protocol !== 'http:') {
+          safeSendHttpError(403, 'Unsupported proxy protocol');
+          return;
+        }
+        const port = Number(parsed.port || 80);
+        let pinnedIps;
+        try {
+          pinnedIps = await resolveAndValidate(parsed.hostname, parsed);
+        } catch (err) {
+          onBlocked(parsed.href, err?.message || 'Navigation to blocked address was denied.');
+          safeSendHttpError(403, err?.message || 'Blocked by visual browser proxy');
+          return;
+        }
+        if (clientClosed || clientRes.destroyed || clientRes.writableEnded) return;
+
+        let connectedSocket;
+        try {
+          connectedSocket = await connectPinnedSocket(pinnedIps, port, connectTimeoutMs);
+        } catch (err) {
+          safeSendHttpError(502, err?.message || 'Upstream connection failed');
+          return;
+        }
+        if (clientClosed || clientRes.destroyed || clientRes.writableEnded) {
+          connectedSocket.destroy();
+          return;
+        }
+        upstreamSocket = connectedSocket;
+        activeSockets.add(upstreamSocket);
+        upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+
+        const headers = {};
+        for (const [k, v] of Object.entries(clientReq.headers)) {
+          const lower = k.toLowerCase();
+          if (lower === 'proxy-connection' || lower === 'proxy-authorization' || lower === 'proxy-authenticate') continue;
+          headers[k] = v;
+        }
+        headers.host = parsed.host;
+
+        upstreamReq = httpRequest({
+          method: clientReq.method,
+          path: `${parsed.pathname}${parsed.search}`,
+          headers,
+          createConnection: () => upstreamSocket,
+        }, res => {
+          upstreamRes = res;
+          upstreamRes.on('error', () => {
+            safeSendHttpError(502, '');
+            cleanupHttp();
+          });
+          if (clientClosed || clientRes.destroyed || clientRes.writableEnded) {
+            upstreamRes.destroy();
+            return;
+          }
+          try {
+            if (!clientRes.headersSent && clientRes.writable) {
+              clientRes.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+            }
+            if (clientRes.writable && !clientRes.writableEnded) {
+              upstreamRes.pipe(clientRes);
+            } else {
+              upstreamRes.destroy();
+            }
+          } catch {
+            cleanupHttp();
+            try {
+              if (!clientRes.destroyed) clientRes.destroy();
+            } catch {}
+          }
+        });
+
+        upstreamReq.on('error', () => {
+          safeSendHttpError(502, '');
+          cleanupHttp();
+        });
+        if (clientClosed || clientReq.destroyed || clientRes.destroyed) {
+          cleanupHttp();
+          return;
+        }
+        clientReq.pipe(upstreamReq);
+      } catch {
+        safeSendHttpError(502, 'Proxy error');
+        cleanupHttp();
+      }
     })();
   });
 
@@ -661,50 +743,90 @@ async function createPinnedProxyServer({
 
   server.on('connect', (clientReq, clientSocket, head) => {
     activeSockets.add(clientSocket);
-    clientSocket.once('close', () => activeSockets.delete(clientSocket));
+    let upstreamSocket = null;
+    let closed = false;
+
+    const teardown = () => {
+      closed = true;
+      activeSockets.delete(clientSocket);
+      if (upstreamSocket) {
+        activeSockets.delete(upstreamSocket);
+        if (!upstreamSocket.destroyed) {
+          try { upstreamSocket.destroy(); } catch {}
+        }
+      }
+      if (!clientSocket.destroyed) {
+        try { clientSocket.destroy(); } catch {}
+      }
+    };
+
+    const safeEndConnect = (payload) => {
+      if (closed || clientSocket.destroyed || !clientSocket.writable) return;
+      try {
+        clientSocket.end(payload);
+      } catch {
+        teardown();
+      }
+    };
+
+    clientSocket.on('error', teardown);
+    clientSocket.once('close', teardown);
 
     void (async () => {
-      const authority = parseConnectAuthority(clientReq.url);
-      if (!authority) {
-        clientSocket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-        return;
-      }
-      const hostFormatted = authority.host.includes(':') ? `[${authority.host}]` : authority.host;
-      const syntheticUrl = new URL(`https://${hostFormatted}:${authority.port}/`);
-      let pinnedIps;
       try {
-        pinnedIps = await resolveAndValidate(authority.host, syntheticUrl);
-      } catch (err) {
-        onBlocked(syntheticUrl.href, err?.message || 'Navigation to blocked address was denied.');
-        clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        return;
-      }
+        const authority = parseConnectAuthority(clientReq.url);
+        if (!authority) {
+          safeEndConnect('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        const hostFormatted = authority.host.includes(':') ? `[${authority.host}]` : authority.host;
+        let syntheticUrl;
+        try {
+          syntheticUrl = new URL(`https://${hostFormatted}:${authority.port}/`);
+        } catch {
+          safeEndConnect('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        let pinnedIps;
+        try {
+          pinnedIps = await resolveAndValidate(authority.host, syntheticUrl);
+        } catch (err) {
+          onBlocked(syntheticUrl.href, err?.message || 'Navigation to blocked address was denied.');
+          safeEndConnect('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        if (closed || clientSocket.destroyed || !clientSocket.writable) return;
 
-      let upstreamSocket;
-      try {
-        upstreamSocket = await connectPinnedSocket(pinnedIps, authority.port, connectTimeoutMs);
+        let connectedSocket;
+        try {
+          connectedSocket = await connectPinnedSocket(pinnedIps, authority.port, connectTimeoutMs);
+        } catch {
+          safeEndConnect('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        if (closed || clientSocket.destroyed || !clientSocket.writable) {
+          connectedSocket.destroy();
+          return;
+        }
+        upstreamSocket = connectedSocket;
+        activeSockets.add(upstreamSocket);
+        upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+        upstreamSocket.on('error', teardown);
+
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length) upstreamSocket.write(head);
+        upstreamSocket.pipe(clientSocket);
+        clientSocket.pipe(upstreamSocket);
       } catch {
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-        return;
+        if (upstreamSocket && !upstreamSocket.destroyed) {
+          try { upstreamSocket.destroy(); } catch {}
+        }
+        if (!closed && !clientSocket.destroyed && clientSocket.writable) {
+          safeEndConnect('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        } else {
+          teardown();
+        }
       }
-      activeSockets.add(upstreamSocket);
-      upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
-
-      if (clientSocket.destroyed) {
-        upstreamSocket.destroy();
-        return;
-      }
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head && head.length) upstreamSocket.write(head);
-      upstreamSocket.pipe(clientSocket);
-      clientSocket.pipe(upstreamSocket);
-
-      const teardown = () => {
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-        if (!clientSocket.destroyed) clientSocket.destroy();
-      };
-      upstreamSocket.once('error', teardown);
-      clientSocket.once('error', teardown);
     })();
   });
 
