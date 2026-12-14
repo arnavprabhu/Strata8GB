@@ -216,8 +216,12 @@ void dot_q5_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
         const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
         const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
-        summs = _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(summs),
-                              _mm_mul_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), _mm_extract_epi32(hsum, 0)))));
+        const int mtot = _mm_extract_epi32(hsum, 0);
+#if defined(_MSC_VER) && !defined(__clang__)
+        summs = summs + dmin * (float) mtot;
+#else
+        summs = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), mtot), _mm_set_ss(summs)));
+#endif
 
         const __m512i scales512 = _mm512_broadcast_i32x4(_mm256_castsi256_si128(mins_and_scales));
         const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x[i].qh));
@@ -631,7 +635,8 @@ void dot_mxfp4_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, 
     __m256 acc1[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     __m256 acc2[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
 
-    for (int ib = 0; ib + 1 < nb; ib += 2) {
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
         if (ib + 4 < nb) {
             _mm_prefetch((const char*) &x0[ib + 4], _MM_HINT_T0);
             _mm_prefetch((const char*) &x1[ib + 4], _MM_HINT_T0);
@@ -665,6 +670,23 @@ void dot_mxfp4_q8_0_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, 
         step_row(x3, 3);
     }
     for (int r = 0; r < 4; ++r) out[r] = hsum_float_8(_mm256_add_ps(acc1[r], acc2[r]));
+    if (ib < nb) {
+        const block_mxfp4* rows[4] = {x0, x1, x2, x3};
+        for (int r = 0; r < 4; ++r) {
+            float sumf = out[r];
+            for (int k = ib; k < nb; ++k) {
+                const float d = h2f(y[k].d) * e8m0_to_fp32_half(rows[r][k].e);
+                int sumi1 = 0;
+                int sumi2 = 0;
+                for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+                    sumi1 += y[k].qs[j + 0] * kvalues_fp4[rows[r][k].qs[j] & 0xf];
+                    sumi2 += y[k].qs[j + QK_MXFP4 / 2] * kvalues_fp4[rows[r][k].qs[j] >> 4];
+                }
+                sumf += d * (sumi1 + sumi2);
+            }
+            out[r] = sumf;
+        }
+    }
 }
 
 void dot_q4_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
@@ -804,8 +826,12 @@ void dot_q5_K_q8_K_x4(int n, float out[4], const void* STRATA_RESTRICT w_base, s
             const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
             const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
             const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
-            summs[r] = _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(summs[r]),
-                                     _mm_mul_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), _mm_extract_epi32(hsum, 0)))));
+            const int mtot = _mm_extract_epi32(hsum, 0);
+#if defined(_MSC_VER) && !defined(__clang__)
+            summs[r] = summs[r] + dmin * (float) mtot;
+#else
+            summs[r] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), mtot), _mm_set_ss(summs[r])));
+#endif
 
             const __m512i scales512 = _mm512_broadcast_i32x4(_mm256_castsi256_si128(mins_and_scales));
             const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) bx.qh));

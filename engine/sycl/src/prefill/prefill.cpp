@@ -50,6 +50,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "bmg_expert_rows.hpp"
 #include "bmg_expert_window_plan.hpp"
+#include "peer_prefill_teardown.hpp"
 #include "../bmg_prefill_options.hpp"
 #include "../bmg_window_session.hpp"
 #ifdef STRATA_HAS_TLA_EXPERT_GU
@@ -661,13 +662,13 @@ struct PeerPrefill {
     core::PeerExperts* peer = nullptr;
     int dev = -1;
     int64_t cap_rows = 0, T_max = 0;
-    dpct::queue_ptr s = &dpct::get_in_order_queue();
+    dpct::queue_ptr s = nullptr;
     dpct::event_ptr ev_in =
         nullptr; // on the primary: the activations and the row tables are ready
     dpct::event_ptr ev_done =
         nullptr; // on the peer: its rows have landed in the primary's Dm
     // multi-GPU: the result rows go back group by group on a second stream while the next group computes
-    dpct::queue_ptr s_out = &dpct::get_in_order_queue();
+    dpct::queue_ptr s_out = nullptr;
     static constexpr int kGrpEv = NE / 16 + 2;
     dpct::event_ptr ev_grp[kGrpEv] = {};
     bool out_pending = false;       // s_out may still read Dm (the next layer's products wait for it)
@@ -692,7 +693,7 @@ struct PeerPrefill {
     std::vector<uint8_t*> pstage;
     std::vector<dpct::event_ptr> pcopied, pused;
     std::vector<char> plive;
-    dpct::queue_ptr s_cp = &dpct::get_in_order_queue();
+    dpct::queue_ptr s_cp = nullptr;
     struct PsEntry { int32_t l, e; const uint8_t* blob; };
     std::vector<PsEntry> pseq;            // this chunk's peer-streamed experts, layer by layer in id order
     std::vector<size_t> pseq_start;
@@ -723,38 +724,31 @@ struct PeerPrefill {
     std::vector<void*> owned;
     int64_t layers = 0, experts = 0, rows = 0, over_cap = 0;   // stats
     ~PeerPrefill() {
-        if (dev < 0) return;
-        int prev = 0;
-        prev = dpct::get_current_device_id();
-        /*
-        DPCT1093: The "dev" device may be not the one intended for use.
-        Adjust the selected device if needed.
-        */
-        dpct::select_device(dev);
-        if (s) s->wait();
-        ctx.reset();
-        for (void *p : owned)
-            DPCT_CHECK_ERROR(sycl::free(p, dpct::get_in_order_queue()));
-        if (ev_done) dpct::destroy_event(ev_done);
-        if (s_out) s_out->wait();
-        for (dpct::event_ptr e : ev_grp) if (e) dpct::destroy_event(e);
-        for (dpct::event_ptr e : ev_dm) if (e) dpct::destroy_event(e);
-        if (s_cp) s_cp->wait();
-        for (dpct::event_ptr e : pcopied) if (e) dpct::destroy_event(e);
-        for (dpct::event_ptr e : pused) if (e) dpct::destroy_event(e);
-        if (s_cp) dpct::get_current_device().destroy_queue(s_cp);
-        if (s_out) dpct::get_current_device().destroy_queue(s_out);
-        if (s) dpct::get_current_device().destroy_queue(s);
-        /*
-        DPCT1093: The "prev" device may be not the one intended for use.
-        Adjust the selected device if needed.
-        */
-        dpct::select_device(prev);
-        if (ev_in) dpct::destroy_event(ev_in);
-        if (host_x) sycl::free(host_x, dpct::get_in_order_queue());
-        if (host_rows) sycl::free(host_rows, dpct::get_in_order_queue());
-        if (host_src) sycl::free(host_src, dpct::get_in_order_queue());
-        if (host_bounds) sycl::free(host_bounds, dpct::get_in_order_queue());
+        struct Ops {
+            int get_current_device_id() const { return dpct::get_current_device_id(); }
+            void select_device(int d) const {
+                /*
+                DPCT1093: The "d" device may be not the one intended for use.
+                Adjust the selected device if needed.
+                */
+                dpct::select_device(d);
+            }
+            void wait_queue(dpct::queue_ptr q) const { q->wait(); }
+            void on_wait_exception(sycl::exception const &exc) const {
+                std::cerr << exc.what() << std::endl;
+            }
+            void destroy_event(dpct::event_ptr e) const { dpct::destroy_event(e); }
+            void free_owned(void *p) const {
+                DPCT_CHECK_ERROR(sycl::free(p, dpct::get_in_order_queue()));
+            }
+            void destroy_queue(dpct::queue_ptr &q) const {
+                dpct::get_current_device().destroy_queue(q);
+            }
+            void free_host(void *p) const {
+                sycl::free(p, dpct::get_in_order_queue());
+            }
+        };
+        teardown_peer_prefill<sycl::exception>(*this, Ops{});
     }
 };
 
