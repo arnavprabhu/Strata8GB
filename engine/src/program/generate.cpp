@@ -16922,8 +16922,8 @@ int main(int argc, char** argv) {
                             if (a_ram_due[hi] && a_gap_seq[hi] <= a_ram_mark[hi]) return true;
                     std::fill(a_ram_due.begin(), a_ram_due.end(), (uint8_t) 0);
                     astate = AState::Commit;
-                    if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
                     pool.drain_prefetch();
+                    if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
                     src.unpublish_staged_evictions();
                     ajob->post([&] { src.commit_copies(); });
                     if (!drain) return true;
