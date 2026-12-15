@@ -63,19 +63,30 @@ struct ScopedEnv {
 };
 
 int main(int argc, char** argv) {
-    if (argc != 1 && argc != 4) return 2;
+    bool strict = false;
+    std::vector<const char*> pos;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--strict") == 0) strict = true;
+        else pos.push_back(argv[i]);
+    }
+    if (pos.size() != 0 && pos.size() != 3) return 2;
+    const bool has_blob_arg = pos.size() == 3;
+    int required_skips = 0;
     // its activation quantiser is the AVX one at least (act_quant_any): a CPU without AVX (Westmere) would stop on an illegal instruction
-    if (!cpu::cpu_avx1_ok()) { std::printf("pool_tasks_test: no AVX on this CPU, skipped\n"); return 0; }
+    if (!cpu::cpu_avx1_ok()) {
+        std::printf("pool_tasks_test: no AVX on this CPU, skipped\n");
+        return strict ? 1 : 0;
+    }
     cpu::NativeFmt f;
     std::string err;
-    if (!cpu::native_fmt(argc == 4 ? std::atoi(argv[1]) : GGML_TYPE_Q4_0,
-                         argc == 4 ? std::atoi(argv[2]) : GGML_TYPE_Q4_0, cpu::H, cpu::FF, f, err)) {
+    if (!cpu::native_fmt(has_blob_arg ? std::atoi(pos[0]) : GGML_TYPE_Q4_0,
+                         has_blob_arg ? std::atoi(pos[1]) : GGML_TYPE_Q4_0, cpu::H, cpu::FF, f, err)) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }
     std::vector<uint8_t> blob(f.bytes);
-    if (argc == 4) {
-        std::FILE* file = std::fopen(argv[3], "rb");
+    if (has_blob_arg) {
+        std::FILE* file = std::fopen(pos[2], "rb");
         if (!file) return 2;
         const size_t got = std::fread(blob.data(), 1, blob.size(), file);
         std::fclose(file);
@@ -688,13 +699,41 @@ int main(int argc, char** argv) {
                 }
                 pool.diag(stderr);
             }
-        // The split with modes 0-4 between the native batches, on one pool: a mode-0..4 batch lives on `head_`, a
-        // native one on the slice heads, so this alternates the two families of heads (a stale claim must fail on
-        // the other family) and runs the per-slice `parked` through the non-native modes.  The Strata-form kernels
-        // need AVX-512 VBMI, the oracle contract included (a Xeon Gold 6226 stops on vpmultishiftqb inside
-        // s2_expert_vnni_q with the oracle on), so a CPU without it skips this part.
-        // CBA: no coverage on a VBMI-free CPU (the 6226 box); a test-only kernel seam in the pool if it must have it.
+        // Cross-head interleaving under NUMA split: native modes 5/6 live on the per-slice heads while
+        // run_range() (mode 8) and modes 0-4 live on `head_`. Always alternate modes 5/6 with run_range()
+        // on AVX2+ hosts, and also alternate modes 0-4 on AVX-512 VBMI hosts.
         const cpu::CpuFeatures feat = cpu::cpu_features();
+        if (n == 7) {
+            constexpr int kRangeTasks = 17;
+            for (bool host : {false, true}) for (int workers : {1, 2, 3, 5})
+                for (int tasks : {0, 41}) {
+                    cpu::ExpertPool pool(workers, false, host, cpu::PoolAffinity::All, tasks);
+                    for (int repeat = 0; repeat < 3; ++repeat)
+                        for (int step = 0; step < 4; ++step) {
+                            bool ok = true;
+                            if (step % 2 == 0) {   // mode 8 on `head_`
+                                std::vector<std::atomic<int>> hits(kRangeTasks);
+                                for (auto& h : hits) h.store(0, std::memory_order_relaxed);
+                                pool.run_range(kRangeTasks, [](void* ctx, int i) {
+                                    auto* arr = static_cast<std::atomic<int>*>(ctx);
+                                    arr[i].fetch_add(1, std::memory_order_relaxed);
+                                }, hits.data());
+                                for (int i = 0; i < kRangeTasks; ++i)
+                                    ok = ok && hits[(size_t) i].load(std::memory_order_relaxed) == 1;
+                            } else {   // modes 5/6 on slice heads
+                                for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t) nan_h(job.out[t]);
+                                pool.run_split_multi_native(f, jobs.data(), n);
+                                ok = std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) == 0;
+                            }
+                            if (!ok) {
+                                std::fprintf(stderr, "numa-split cross-head run_range mismatch step=%d workers=%d host=%d "
+                                                     "tasks=%d repeat=%d\n", step, workers, host, tasks, repeat);
+                                return 1;
+                            }
+                            ++mixed_checks;
+                        }
+                }
+        }
         if (n == 7 && feat.usable()) {
             std::mt19937 rng(7);
             std::vector<std::vector<uint8_t>> s2(3, std::vector<uint8_t>(cpu::BLOB));
@@ -755,13 +794,13 @@ int main(int argc, char** argv) {
                     pool.diag(stderr);
                 }
         } else if (n == 7) {
-            std::printf("pool tasks: modes 0-4 interleaved under the split SKIPPED (%s)\n", feat.reason());
+            std::printf("pool tasks: cross-head run_range (mode 8) interleaved under the split; AVX-512 VBMI modes 0-4 unavailable (%s)\n", feat.reason());
         }
         unset_env("STRATA_NUMA_SPLIT");
         unset_env("STRATA_POOL_SPIN_US");
         if (cpu::active_numa_split().on) { std::fprintf(stderr, "numa-split plan outlived its pool\n"); return 1; }
     }
-    if (argc == 1) {
+    if (!has_blob_arg) {
         // Q2_0/Q2_0 and mixed Q4_0/Q2_0: STRATA_POOL_DEP=1 must execute single-batch mode_ == 7
         // (zero two-phase quant/down timers) and match STRATA_POOL_DEP=0 bit for bit.
         std::vector<float> q2_weights((size_t) cpu::H * cpu::FF);
@@ -918,15 +957,69 @@ int main(int argc, char** argv) {
     {   // 0.2.2: a made-up two-node machine (STRATA_TEST_SYSFS_ROOT): the pool's own node lookup, the automatic split, its log lines
         const std::vector<int> cores = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All).worker_cores;
         const int host = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All).host_core;
-        if (cores.size() < 4 || host < 0) {
-            std::printf("pool tasks: fake two-node machine SKIPPED (needs 4 worker cores and a host core)\n");
+        if (cores.size() < 3 || host < 0) {
+            std::printf("pool tasks: fake two-node machine SKIPPED (needs 3 worker cores and a host core)\n");
+            ++required_skips;
         } else {
             namespace fs = std::filesystem;
             const fs::path root = fs::temp_directory_path() / ("strata_pool_fake_sysfs_" + std::to_string((long long) std::time(nullptr)));
+            // Snapshot real topology files before overriding STRATA_TEST_SYSFS_ROOT so detect_cpu_topology
+            // observes the exact same physical-core layout under the fake sysfs tree.  The hybrid files go along
+            // (cpu_capacity and the cpu_core / cpu_atom / cpu_lowpower lists): without them a hybrid CPU looks
+            // uniform under the fake root, and the one-node comparison below then sees different worker cores.
+            struct SavedTopo { int cpu; long pkg; long core; long cap; };
+            std::vector<SavedTopo> real_topo;
+            const char* const pmu_lists[] = {"devices/cpu_core/cpus", "devices/cpu_atom/cpus", "devices/cpu_lowpower/cpus"};
+            std::string real_pmu[3];
+            for (int i = 0; i < 3; ++i) {
+                std::ifstream in(std::string("/sys/") + pmu_lists[i]);
+                if (in) std::getline(in, real_pmu[i]);
+            }
+            for (const auto& l : cpu::logical_cpu_layout()) {
+                auto read_sys = [](int c, const char* what) -> long {
+                    char p[96];
+                    std::snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/%s", c, what);
+                    long v = -1;
+                    if (std::FILE* fp = std::fopen(p, "r")) {
+                        if (std::fscanf(fp, "%ld", &v) != 1) v = -1;
+                        std::fclose(fp);
+                    }
+                    return v;
+                };
+                long cap = -1;
+                {
+                    char p[96];
+                    std::snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", l.cpu);
+                    if (std::FILE* fp = std::fopen(p, "r")) {
+                        if (std::fscanf(fp, "%ld", &cap) != 1) cap = -1;
+                        std::fclose(fp);
+                    }
+                }
+                real_topo.push_back({l.cpu, read_sys(l.cpu, "physical_package_id"), read_sys(l.cpu, "core_id"), cap});
+            }
             // node k of worker core i: the workers alternate between the nodes, the host core is on node 0
             auto build = [&](int n_nodes) {
                 fs::remove_all(root);
                 fs::create_directories(root / "devices/system/node");
+                for (const auto& st : real_topo) {
+                    if (st.pkg >= 0 && st.core >= 0) {
+                        const fs::path tdir = root / "devices/system/cpu" / ("cpu" + std::to_string(st.cpu)) / "topology";
+                        fs::create_directories(tdir);
+                        std::ofstream(tdir / "physical_package_id") << st.pkg << "\n";
+                        std::ofstream(tdir / "core_id") << st.core << "\n";
+                    }
+                    if (st.cap >= 0) {
+                        const fs::path cdir = root / "devices/system/cpu" / ("cpu" + std::to_string(st.cpu));
+                        fs::create_directories(cdir);
+                        std::ofstream(cdir / "cpu_capacity") << st.cap << "\n";
+                    }
+                }
+                for (int i = 0; i < 3; ++i)
+                    if (!real_pmu[i].empty()) {
+                        const fs::path f = root / pmu_lists[i];
+                        fs::create_directories(f.parent_path());
+                        std::ofstream(f) << real_pmu[i] << "\n";
+                    }
                 std::vector<std::string> list((size_t) n_nodes);
                 auto put = [&](int cpu, int node) {
                     fs::create_directories(root / "devices/system/cpu" / ("cpu" + std::to_string(cpu)) / ("node" + std::to_string(node)));
@@ -942,14 +1035,29 @@ int main(int argc, char** argv) {
             put_env("STRATA_TEST_SYSFS_ROOT", root.string().c_str());
             unset_env("STRATA_NUMA_SPLIT");
             unset_env("STRATA_NUMA_POOL");
+            if (!cpu::numa_slices_balanced(2, 1)) {
+                std::fprintf(stderr, "numa_slices_balanced(2, 1) unexpectedly returned false\n");
+                return 1;
+            }
             const int workers = (int) std::min<size_t>(cores.size(), 8) & ~1;   // even: the nodes get the same count
 
-            build(2);   // two nodes, nothing set: the split runs by itself
+            build(2);   // two nodes, nothing set: the split runs by itself (including balanced 2+1 with 2 workers + host)
+            {
+                cpu::ExpertPool pool(2, true, true);
+                const auto& plan = cpu::active_numa_split();
+                const bool ok = plan.on && !plan.test && plan.nodes[0] == 0 && plan.nodes[1] == 1 && pool.numa_slices() == 2 &&
+                                plan.cores[0].size() == 2 && plan.cores[1].size() == 1 &&
+                                cpu::numa_slices_balanced((int) plan.cores[0].size(), (int) plan.cores[1].size());
+                std::printf("pool tasks: fake two nodes (2+1), nothing set: split %s (%zu + %zu cores)\n",
+                            plan.on ? "on" : "off", plan.cores[0].size(), plan.cores[1].size());
+                if (!ok) { std::fprintf(stderr, "the automatic 2+1 split did not run on a two-node machine\n"); return 1; }
+            }
             {
                 cpu::ExpertPool pool(workers, true, true);
                 const auto& plan = cpu::active_numa_split();
                 const bool ok = plan.on && !plan.test && plan.nodes[0] == 0 && plan.nodes[1] == 1 && pool.numa_slices() == 2 &&
-                                !plan.cores[0].empty() && !plan.cores[1].empty();
+                                !plan.cores[0].empty() && !plan.cores[1].empty() &&
+                                cpu::numa_slices_balanced((int) plan.cores[0].size(), (int) plan.cores[1].size());
                 std::printf("pool tasks: fake two nodes, nothing set: split %s (%zu + %zu cores)\n", plan.on ? "on" : "off",
                             plan.cores[0].size(), plan.cores[1].size());
                 if (!ok) { std::fprintf(stderr, "the automatic split did not run on a two-node machine\n"); return 1; }
@@ -971,7 +1079,8 @@ int main(int argc, char** argv) {
             unset_env("STRATA_EXCHANGE_ROTATE");
             for (int nodes : {1, 3}) {   // one node: the pool before the split; three: not supported, the pool as it was
                 build(nodes);
-                cpu::ExpertPool pool(workers, true, true);
+                const int w = nodes == 3 ? std::max(workers, 3) : workers;
+                cpu::ExpertPool pool(w, true, true);
                 if (cpu::active_numa_split().on || pool.numa_slices() != 0) { std::fprintf(stderr, "split on a %d-node machine\n", nodes); return 1; }
             }
             {   // the default worker count and cores of a one-node machine do not depend on the split code at all
@@ -996,7 +1105,12 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    std::printf("pool tasks: %d bitwise comparisons passed, %d of them in NUMA-split mode (%d with modes 0-4 "
+    if (mixed_checks == 0) ++required_skips;
+    std::printf("pool tasks: %d bitwise comparisons passed, %d of them in NUMA-split mode (%d cross-head "
                 "interleaved)\n", checks + split_checks + mixed_checks, split_checks + mixed_checks, mixed_checks);
+    if (strict && required_skips > 0) {
+        std::fprintf(stderr, "pool_tasks_test: strict mode failed (%d required sub-suite(s) skipped)\n", required_skips);
+        return 1;
+    }
     return 0;
 }

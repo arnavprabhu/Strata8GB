@@ -6,8 +6,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace cpu = strata::kernels::cpu;
 
@@ -425,6 +431,129 @@ int main() {
         set3(nullptr, nullptr, nullptr);
         unset_env("STRATA_NUMA_POOL");
     }
+
+#if defined(__linux__)
+    // 8. Linux hybrid topology detection via STRATA_TEST_SYSFS_ROOT: exercises hybrid PMU
+    //    (cpu_core / cpu_atom / cpu_lowpower), SMT sibling deduplication, and cpu_capacity fallback
+    //    on any non-hybrid Linux host.
+    {
+        std::vector<int> allowed;
+        for (const auto& l : layout) allowed.push_back(l.cpu);
+        std::sort(allowed.begin(), allowed.end());
+        allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
+        if (allowed.size() >= 4) {
+            namespace fs = std::filesystem;
+            const fs::path root = fs::temp_directory_path() /
+                                  ("strata_hybrid_topo_" + std::to_string((long long) std::time(nullptr)) + "_" +
+                                   std::to_string((long long) getpid()));
+            struct SysfsGuard {
+                fs::path dir;
+                const char* prev;
+                std::string prev_val;
+                explicit SysfsGuard(fs::path d) : dir(std::move(d)), prev(std::getenv("STRATA_TEST_SYSFS_ROOT")) {
+                    if (prev) prev_val = prev;
+                }
+                ~SysfsGuard() {
+                    if (prev) put_env("STRATA_TEST_SYSFS_ROOT", prev_val.c_str());
+                    else unset_env("STRATA_TEST_SYSFS_ROOT");
+                    std::error_code ec;
+                    fs::remove_all(dir, ec);
+                }
+            } guard(root);
+
+            auto write_txt = [&](const fs::path& rel, const std::string& text) {
+                const fs::path p = root / rel;
+                fs::create_directories(p.parent_path());
+                std::ofstream(p) << text << "\n";
+            };
+            auto write_topo = [&](int cpu, int pkg, int core) {
+                const fs::path base = fs::path("devices/system/cpu") / ("cpu" + std::to_string(cpu)) / "topology";
+                write_txt(base / "physical_package_id", std::to_string(pkg));
+                write_txt(base / "core_id", std::to_string(core));
+            };
+
+            const int c0 = allowed[0], c1 = allowed[1], c2 = allowed[2], c3 = allowed[3];
+            const int extra = (int) allowed.size() - 4;
+            std::string atom_list = std::to_string(c2);
+            for (size_t i = 4; i < allowed.size(); ++i) atom_list += "," + std::to_string(allowed[i]);
+
+            // 8a. Hybrid PMU: 2 P-cores (c0, c1), 1+ E-core (c2, ...), 1 LP-E-core (c3)
+            fs::remove_all(root);
+            for (size_t i = 0; i < allowed.size(); ++i) write_topo(allowed[i], 0, (int) i);
+            write_txt("devices/cpu_core/cpus", std::to_string(c0) + "," + std::to_string(c1));
+            write_txt("devices/cpu_atom/cpus", atom_list);
+            write_txt("devices/cpu_lowpower/cpus", std::to_string(c3));
+            put_env("STRATA_TEST_SYSFS_ROOT", root.string().c_str());
+            {
+                const cpu::CpuTopology ht = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+                expect(ht.is_hybrid, "sysfs PMU: detected hybrid");
+                expect(ht.p_cores == 2 && ht.p_threads == 2, "sysfs PMU: 2 P-cores / 2 P-threads");
+                expect(ht.e_cores == 2 + extra && ht.lp_e_cores == 1, "sysfs PMU: E-cores and 1 LP-E-core");
+                expect(ht.host_core == c0, "sysfs PMU: host on first P-core");
+                expect(ht.worker_cores.size() == (size_t) (3 + extra), "sysfs PMU: all non-host cores are workers");
+                if (ht.worker_cores.size() >= 3) {
+                    expect(ht.worker_cores.front() == c1, "sysfs PMU: remaining P-core ordered first");
+                    expect(ht.worker_cores[1] == c2, "sysfs PMU: regular E-core ordered before LP-E");
+                    expect(ht.worker_cores.back() == c3, "sysfs PMU: LP-E-core ordered last");
+                }
+                const cpu::CpuTopology p_only = cpu::detect_cpu_topology(true, cpu::PoolAffinity::PCores);
+                expect(p_only.is_hybrid && p_only.host_core == c0, "sysfs PMU PCores: hybrid host on c0");
+                expect(p_only.worker_cores == std::vector<int>({c1}), "sysfs PMU PCores: only non-host P-core");
+            }
+
+            // 8b. Hybrid PMU with SMT siblings on the P-core (c0 and c1 share core_id 0)
+            fs::remove_all(root);
+            write_topo(c0, 0, 0);
+            write_topo(c1, 0, 0);
+            write_topo(c2, 0, 1);
+            write_topo(c3, 0, 2);
+            for (size_t i = 4; i < allowed.size(); ++i) write_topo(allowed[i], 0, (int) (i - 1));
+            write_txt("devices/cpu_core/cpus", std::to_string(c0) + "," + std::to_string(c1));
+            write_txt("devices/cpu_atom/cpus", atom_list);
+            write_txt("devices/cpu_lowpower/cpus", std::to_string(c3));
+            {
+                const cpu::CpuTopology ht = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+                expect(ht.is_hybrid, "sysfs PMU SMT: detected hybrid");
+                expect(ht.p_cores == 1 && ht.p_threads == 2, "sysfs PMU SMT: 1 P-core with 2 threads");
+                expect(ht.e_cores == 2 + extra && ht.lp_e_cores == 1, "sysfs PMU SMT: E-cores and 1 LP-E-core");
+                expect(ht.host_core == c0 && ht.host_sibling == c1, "sysfs PMU SMT: host and host_sibling");
+                expect(std::find(ht.worker_cores.begin(), ht.worker_cores.end(), c1) == ht.worker_cores.end(),
+                       "sysfs PMU SMT: host SMT sibling excluded from worker_cores");
+                if (ht.worker_cores.size() >= 2) {
+                    expect(ht.worker_cores.front() == c2, "sysfs PMU SMT: E-core first");
+                    expect(ht.worker_cores.back() == c3, "sysfs PMU SMT: LP-E-core last");
+                }
+            }
+
+            // 8c. cpu_capacity fallback (no PMU files): favored P-core (1024), non-favored P-core (1012 >= 90%),
+            //     E-core (774), and LP-E-core (312).
+            fs::remove_all(root);
+            for (size_t i = 0; i < allowed.size(); ++i) write_topo(allowed[i], 0, (int) i);
+            auto write_cap = [&](int cpu, int cap) {
+                write_txt(fs::path("devices/system/cpu") / ("cpu" + std::to_string(cpu)) / "cpu_capacity",
+                          std::to_string(cap));
+            };
+            write_cap(c0, 1024);
+            write_cap(c1, 1012);
+            write_cap(c2, 774);
+            write_cap(c3, 312);
+            for (size_t i = 4; i < allowed.size(); ++i) write_cap(allowed[i], 774);
+            {
+                const cpu::CpuTopology ht = cpu::detect_cpu_topology(true, cpu::PoolAffinity::All);
+                expect(ht.is_hybrid, "sysfs cpu_capacity: detected hybrid");
+                expect(ht.p_cores == 2 && ht.p_threads == 2, "sysfs cpu_capacity: 1024 and 1012 both P-cores");
+                expect(ht.e_cores == 2 + extra && ht.lp_e_cores == 1, "sysfs cpu_capacity: E-cores and 1 LP-E-core");
+                expect(ht.host_core == c0, "sysfs cpu_capacity: host on highest-capacity P-core");
+                if (ht.worker_cores.size() >= 3) {
+                    expect(ht.worker_cores.front() == c1, "sysfs cpu_capacity: second P-core first");
+                    expect(ht.worker_cores[1] == c2, "sysfs cpu_capacity: regular E-core before LP-E");
+                    expect(ht.worker_cores.back() == c3, "sysfs cpu_capacity: LP-E-core last");
+                }
+            }
+            std::printf("  sysfs hybrid topology (PMU + SMT + cpu_capacity): OK\n");
+        }
+    }
+#endif
 
     if (g_fail) {
         std::fprintf(stderr, "pool_cores_test: %d failure(s)\n", g_fail);

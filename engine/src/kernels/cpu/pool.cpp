@@ -106,6 +106,20 @@ uint64_t umwait_escalate() {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+
+#if !defined(_WIN32)
+// Where sysfs topology / NUMA / hybrid PMU files are read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads
+// <dir>/devices/... instead, so tests can exercise two-node NUMA and hybrid CPU topologies on any Linux host;
+// nobody sets it for real.
+std::string sysfs_root() {
+#if defined(__linux__)
+    const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
+    return e != nullptr && *e != '\0' ? std::string(e) : std::string("/sys");
+#else
+    return std::string("/sys");
+#endif
+}
+#endif
 }  // namespace
 
 namespace {
@@ -149,11 +163,11 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
     std::vector<unsigned long> mask;
     std::vector<int> allowed;
     if (detail::get_thread_affinity(mask, &allowed) != 0) return out;
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const std::string root = sysfs_root();
+    auto read = [&root](int cpu, const char* what) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
@@ -259,11 +273,11 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     std::vector<int> allowed;
     topo.logical = detail::get_thread_affinity(mask, &allowed) == 0 ? (int) allowed.size()
                                                                      : (int) std::thread::hardware_concurrency();
-    auto read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const std::string root = sysfs_root();
+    auto read = [&root](int cpu, const char* what) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
@@ -499,21 +513,20 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
     // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
     // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
-    auto topo_read = [](int cpu, const char* what) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    const std::string root = sysfs_root();
+    auto topo_read = [&root](int cpu, const char* what) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
         return v;
     };
-    auto cap_read = [](int cpu) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+    auto cap_read = [&root](int cpu) -> long {
+        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity";
         long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
             if (std::fscanf(f, "%ld", &v) != 1) v = -1;
             std::fclose(f);
         }
@@ -589,9 +602,9 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // #3262: Meteor Lake and Arrow Lake-H list their LP-E cores (SoC tile, no L3, ~2.5 GHz) in a third set,
     // /sys/devices/cpu_lowpower/cpus, that is in neither of the other two; they are E-cores too (and sort last).
     std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
-    const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
-                     cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
-    cpulist_read("/sys/devices/cpu_lowpower/cpus", pmu_lowpower);
+    const bool pmu = cpulist_read((root + "/devices/cpu_core/cpus").c_str(), pmu_core) &&
+                     cpulist_read((root + "/devices/cpu_atom/cpus").c_str(), pmu_atom);
+    cpulist_read((root + "/devices/cpu_lowpower/cpus").c_str(), pmu_lowpower);
     auto is_e = [&](const CoreLinux& cl) {
         return hybrid_cpu_is_efficiency(cl.cpu, cl.cap, max_cap, pmu, pmu_core, pmu_atom, pmu_lowpower);
     };
@@ -692,13 +705,6 @@ bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
 }
 
 #if defined(__linux__)
-// Where the NUMA topology is read from: /sys. STRATA_TEST_SYSFS_ROOT=<dir> reads <dir>/devices/system/{node,cpu} instead,
-// so a test can give the pool a made-up two-node machine (pool_tasks_test); nobody sets it for real.
-std::string sysfs_root() {
-    const char* e = std::getenv("STRATA_TEST_SYSFS_ROOT");
-    return e != nullptr && *e != '\0' ? std::string(e) : std::string("/sys");
-}
-
 // The NUMA node of a logical CPU (sysfs), or -1.
 int cpu_numa_node(int cpu) {
     if (cpu < 0) return -1;
