@@ -821,6 +821,12 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
+    if (fl_active_ || (cs_ != nullptr && [&] {
+            const OnDevice on_device(device_);
+            return cudaStreamQuery(cs_) == cudaErrorNotReady;
+        }())) {
+        (void) release_gpu_waits(5000);
+    }
     owned_.cs.sync();
     owned_.sh_cs.sync();
     owned_.copy.sync();
@@ -5019,18 +5025,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
         // before the call returns, and what a call that has not returned looks like after 50 ms ... 10 s (STRIX-TDR).
-        std::atomic<bool> probe_done{false};
-        std::thread probe_th;
+        LaunchProbeGuard probe;
         if (probe_this) {
             probe_t0 = Clock::now();
             size_t fm = 0, tm = 0;
             (void) cudaMemGetInfo(&fm, &tm);
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d pos=%lld: t=%.0f ms since start, %.0f MiB free, launching%s\n", probe_idx, T,
                          (long long) pos0, ms_since(probe_proc_t0()), (double) fm / 1048576.0, threaded_launch ? " (helper thread)" : "");
-            probe_th = std::thread([this, &probe_done, probe_t0, probe_idx, T] {
+            probe.th = std::thread([this, &probe, probe_t0, probe_idx, T] {
                 static const double marks[] = {50, 250, 500, 1000, 2000, 3000, 5000, 10000, 30000};
                 size_t mi = 0;
-                while (!probe_done.load(std::memory_order_acquire) && mi < sizeof marks / sizeof marks[0]) {
+                while (!probe.done.load(std::memory_order_acquire) && mi < sizeof marks / sizeof marks[0]) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     if (ms_since(probe_t0) < marks[mi]) continue;
                     std::fprintf(stderr,
@@ -5055,8 +5060,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
-            probe_done.store(true, std::memory_order_release);
-            probe_th.join();
+            probe.stop();
             std::fprintf(stderr, "strata tdr-probe: window %d T=%d: launch call %s in %.2f ms; the GPU had rung %u layer(s) and the host served %u at the return\n",
                          probe_idx, T, threaded_launch ? "handed to the helper" : "returned", ms_since(probe_t0),
                          h_seq_ ? *(volatile uint32_t*) h_seq_ : 0u, h_flag_ ? *(volatile uint32_t*) h_flag_ : 0u);
@@ -5126,7 +5130,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                err += released_note(release_gpu_waits(5000));
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -5222,7 +5229,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && l >= 0 &&
             (((size_t) l < adapt_gate_->has.size() && adapt_gate_->has[(size_t) l] != 0) ||
              ((size_t) l < adapt_gate_->peer_has.size() && adapt_gate_->peer_has[(size_t) l] != 0)) &&
-            !adapt_gate_wait((int32_t) l, err)) return false;
+            !adapt_gate_wait((int32_t) l, err)) {
+            err += released_note(release_gpu_waits(5000));
+            return false;
+        }
         cur_layer_ = want - 1;
         set_plan_slot(grp);
         sink_.want_flag = (k == 0 && do_ple) ? 0u : want;
@@ -5263,7 +5273,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                err += released_note(release_gpu_waits(5000));
+                return false;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -5284,12 +5297,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ++windows;
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
+#if defined(STRATA_VERIFY_HGL)
+        const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
+#endif
         const cudaError_t se = cudaStreamSynchronize(cs_);
         if (copy_used_) {
             cudaStreamSynchronize(copy_);
             copy_used_ = false;
         }
         if (!ok) return false;
+#if defined(STRATA_VERIFY_HGL)
+        if (launch_result != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(launch_result); return false; }
+#endif
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
@@ -7595,7 +7614,10 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) {
+        err = "verify: event record failed" + released_note(release_gpu_waits(5000));
+        return false;
+    }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
@@ -7635,14 +7657,20 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     };
     if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
-        if (!gather_ple()) return -1;
+        if (!gather_ple()) {
+            err += released_note(release_gpu_waits(5000));
+            return -1;
+        }
         *(volatile uint32_t*) h_flag_ = 1;
         fl_k_ = fl_total_;
         progress_tick();
         return 1;
     }
     if (peer_autonomous_) {
-        if (fl_k_ == 0 && !gather_ple()) return -1;
+        if (fl_k_ == 0 && !gather_ple()) {
+            err += released_note(release_gpu_waits(5000));
+            return -1;
+        }
         if (*(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
             const double now = now_ms();
             if (now - fl_flush_ms_ > 2.0) {
@@ -7650,7 +7678,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
                 (void) cudaStreamQuery(cs_);
             }
             if (now - fl_since_ms_ > 20000.0) {
-                err = "verify: autonomous window timed out";
+                err = "verify: autonomous window timed out" + released_note(release_gpu_waits(5000));
                 return -1;
             }
             return 0;
@@ -7711,7 +7739,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
-        if (fl_k_ == 0 && !gather_ple()) return -1;
+        if (fl_k_ == 0 && !gather_ple()) {
+            err += released_note(release_gpu_waits(5000));
+            return -1;
+        }
         if (!sink_.peer_signals_flag) *(volatile uint32_t*) h_flag_ = want;
         ++fl_k_;
         ms_pool += ms_since(b);
