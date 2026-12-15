@@ -442,6 +442,10 @@ macro(strata_cpu_native_experts)
              STRATA_NO_NVFP4_512=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_nvfp4_ggml COMMAND ${CMAKE_COMMAND} -E env
              STRATA_NO_NVFP4_512=1 STRATA_NO_NVFP4_256=1 $<TARGET_FILE:native_arithmetic_parity>)
+    add_test(NAME native_arithmetic_parity_dot_x4_off COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_DOT_X4=0 $<TARGET_FILE:native_arithmetic_parity>)
+    add_test(NAME native_arithmetic_parity_dot_x4_on COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_DOT_X4=1 $<TARGET_FILE:native_arithmetic_parity>)
     # the pool's native rows are deterministic: repeats, thread counts, row splits and buffer pre-fills never change a bit (OWN-2A)
     add_executable(pool_determinism src/kernels/cpu/pool_determinism.cpp)
     target_link_libraries(pool_determinism PRIVATE strata_kernels_cpu)
