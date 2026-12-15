@@ -3,8 +3,8 @@
 // What is here: the registration table of the Avx2 contract (the plain kernels `avx2::dot_<N>` come from x86_dots.inc, which is included below
 // and is also each optimised kernel's bit oracle) and Strata's optimised kernels
 //
-//     dot_{q8_0_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq1_m_q8_K, iq3_xxs_q8_K, iq3_s_q8_K, iq4_xs_q8_K}_opt  one weight row x one activation row
-//     dot_{q2_0_q8_0, q8_0_q8_0, q4_K_q8_K, iq1_m_q8_K, iq4_xs_q8_K}_x4_avx2                                    four weight rows x one activation row
+//     dot_{q8_0_q8_0, mxfp4_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq1_m_q8_K, iq2_xxs_q8_K, iq2_xs_q8_K, iq3_xxs_q8_K, iq3_s_q8_K, iq4_xs_q8_K}_opt  one weight row x one activation row
+//     dot_{q2_0_q8_0, q8_0_q8_0, mxfp4_q8_0, q4_K_q8_K, iq1_m_q8_K, iq4_xs_q8_K}_x4_avx2                                    four weight rows x one activation row
 //
 // All of them compute the same bits as the plain kernel of the same name.  What was measured on the plain kernels (probe_*.cpp / model_*.cpp in
 // tests/clean_p2) and is reproduced here:
@@ -69,11 +69,15 @@ inline __m256i madd_group(__m256i u8, __m256i s8, __m256i scale16) { return _mm2
 inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd_ps(_mm256_set1_ps(D), _mm256_cvtepi32_ps(lanes), acc); }
 
 #ifndef D2_NO_PREFETCH
+inline void prefetch1(const void* p) {
+    _mm_prefetch((const char*)p, _MM_HINT_T0);
+}
 inline void prefetch2(const uint8_t* p) {
     _mm_prefetch((const char*)p, _MM_HINT_T0);
     _mm_prefetch((const char*)p + 64, _MM_HINT_T0);
 }
 #else
+inline void prefetch1(const void*) {}
 inline void prefetch2(const uint8_t*) {}
 #endif
 
@@ -345,6 +349,19 @@ inline void iq1_m_delta_neg(uint32_t qh32, __m256i& neg1, __m256i& neg2) {
     const __m256i d32 = _mm256_srai_epi32(_mm256_sllv_epi32(_mm256_set1_epi32((int)qh32), sgn_shift), 31);
     neg1 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32));
     neg2 = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32, 1));
+}
+
+// ============================================================================================================================================
+// IQ2_XS x Q8_K : 74-byte blocks: d half, qs[32] uint16 (9-bit grid idx + 7-bit sign idx), scales[8] (two 4-bit scales per byte)
+// ============================================================================================================================================
+// Unpack 8 scale bytes into 16 x int16: low 128-bit lane holds lo_0..7, high 128-bit lane holds hi_0..7 (each 2*nibble + 1).
+inline __m256i iq2_xs_scales(const uint8_t* scb) {
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    const __m128i raw = _mm_loadl_epi64((const __m128i*)scb);
+    const __m128i lo8 = _mm_and_si128(raw, m0f);
+    const __m128i hi8 = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+    const __m256i sc = _mm256_set_m128i(_mm_cvtepu8_epi16(hi8), _mm_cvtepu8_epi16(lo8));
+    return _mm256_add_epi16(_mm256_slli_epi16(sc, 1), _mm256_set1_epi16(1));
 }
 
 }  // namespace d2_
@@ -651,9 +668,9 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
             const __m256i t = d2_::madd_group(grid, sy, _mm256_set1_epi16((short)(2 * (wg >> 28) + 1)));
             if (g & 1) s1 = _mm256_add_epi32(s1, t); else s0 = _mm256_add_epi32(s0, t);
         }
-        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb) * 0.25f, _mm256_add_epi32(s0, s1));
+        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb), _mm256_add_epi32(s0, s1));
     }
-    *s = d2_::tree8(acc);
+    *s = 0.25f * d2_::tree8(acc);
 }
 
 // ============================================================================================================================================
@@ -897,6 +914,254 @@ void dot_iq1_m_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_b
     for (int r = 0; r < 4; ++r) out[r] = d2_::tree8(accum1[r]) + IQ1M_DELTA * d2_::tree8(accum2[r]);
 }
 
+// ============================================================================================================================================
+// IQ2_XXS x Q8_K : 66-byte blocks: d half, qs[32] uint16 (8 groups of 4 grid index bytes + 4-byte packed signs & scale)
+// ============================================================================================================================================
+void dot_iq2_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const uint8_t* x = (const uint8_t*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / QK_K;
+    const uint64_t* signs64 = (const uint64_t*)keven_signs_q2xs;
+
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = x + (size_t)i * 66;
+        const uint8_t* yb = y + (size_t)i * 292;
+        d2_::prefetch2(xb + 4 * 66);
+
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        D2_UNROLL8
+        for (int g = 0; g < 8; ++g) {
+            const uint8_t* qp = xb + 2 + 8 * g;
+            const uint32_t idx = d2_::ld32(qp);
+            const uint32_t wg = d2_::ld32(qp + 4);
+            const __m256i q2 = _mm256_set_epi64x(
+                (long long)iq2xxs_grid[idx >> 24],
+                (long long)iq2xxs_grid[(idx >> 16) & 0xffu],
+                (long long)iq2xxs_grid[(idx >> 8) & 0xffu],
+                (long long)iq2xxs_grid[idx & 0xffu]);
+            const __m256i s2 = _mm256_set_epi64x(
+                (long long)signs64[(wg >> 21) & 127u],
+                (long long)signs64[(wg >> 14) & 127u],
+                (long long)signs64[(wg >> 7) & 127u],
+                (long long)signs64[wg & 127u]);
+            const __m256i q8s = _mm256_sign_epi8(d2_::ld256(yb + 4 + 32 * g), s2);
+            const __m256i p = d2_::madd_group(q2, q8s, _mm256_set1_epi16((short)(2 * (wg >> 28) + 1)));
+            if (g & 1) s1 = _mm256_add_epi32(s1, p); else s0 = _mm256_add_epi32(s0, p);
+        }
+
+        const float d = h2f(d2_::ld16(xb)) * d2_::ldf(yb);
+        accumf = d2_::acc_step(accumf, d, _mm256_add_epi32(s0, s1));
+    }
+
+    *s = 0.125f * d2_::tree8(accumf);
+}
+
+// ============================================================================================================================================
+// IQ2_XS x Q8_K : 74-byte blocks: d half, qs[32] uint16 (9-bit grid idx + 7-bit sign idx), scales[8]
+// ============================================================================================================================================
+void dot_iq2_xs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const uint8_t* x = (const uint8_t*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / QK_K;
+    const uint64_t* signs64 = (const uint64_t*)keven_signs_q2xs;
+    const __m256i base_sidx = _mm256_set1_epi16(0x0100);
+    const __m256i two8 = _mm256_set1_epi8(2);
+
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = x + (size_t)i * 74;
+        const uint8_t* yb = y + (size_t)i * 292;
+        d2_::prefetch2(xb + 4 * 74);
+
+        const __m256i scales = d2_::iq2_xs_scales(xb + 66);
+        __m256i sidx = base_sidx;
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        D2_UNROLL8
+        for (int g = 0; g < 8; ++g) {
+            const uint64_t q64 = d2_::ld64(xb + 2 + 8 * g);
+            const uint32_t w0 = (uint32_t)(q64 & 0xffffu);
+            const uint32_t w1 = (uint32_t)((q64 >> 16) & 0xffffu);
+            const uint32_t w2 = (uint32_t)((q64 >> 32) & 0xffffu);
+            const uint32_t w3 = (uint32_t)(q64 >> 48);
+            const __m256i q2 = _mm256_set_epi64x(
+                (long long)iq2xs_grid[w3 & 511u],
+                (long long)iq2xs_grid[w2 & 511u],
+                (long long)iq2xs_grid[w1 & 511u],
+                (long long)iq2xs_grid[w0 & 511u]);
+            const __m256i s2 = _mm256_set_epi64x(
+                (long long)signs64[w3 >> 9],
+                (long long)signs64[w2 >> 9],
+                (long long)signs64[w1 >> 9],
+                (long long)signs64[w0 >> 9]);
+            const __m256i q8s = _mm256_sign_epi8(d2_::ld256(yb + 4 + 32 * g), s2);
+            const __m256i sc = _mm256_shuffle_epi8(scales, sidx);
+            sidx = _mm256_add_epi8(sidx, two8);
+            const __m256i p = d2_::madd_group(q2, q8s, sc);
+            if (g & 1) s1 = _mm256_add_epi32(s1, p); else s0 = _mm256_add_epi32(s0, p);
+        }
+
+        const float d = h2f(d2_::ld16(xb)) * d2_::ldf(yb);
+        accumf = d2_::acc_step(accumf, d, _mm256_add_epi32(s0, s1));
+    }
+
+    *s = 0.125f * d2_::tree8(accumf);
+}
+
+// ============================================================================================================================================
+// MXFP4 x Q8_0 : 17-byte blocks: e8m0 scale + qs[16]
+// ============================================================================================================================================
+void dot_mxfp4_q8_0_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_MXFP4 == 0);
+    static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
+
+    const block_mxfp4* STRATA_RESTRICT x = (const block_mxfp4*)vx;
+    const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*)vy;
+    const int nb = n / QK_MXFP4;
+
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_fp4));
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    const __m256i mone = _mm256_set1_epi16(1);
+
+    __m256 accum1 = _mm256_setzero_ps();
+    __m256 accum2 = _mm256_setzero_ps();
+
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 8 < nb) d2_::prefetch1(&x[ib + 8]);
+        const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
+        const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
+        const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)y[ib + 0].qs);
+        const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)y[ib + 1].qs);
+        const __m256i nib_1 = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(q4bits_1, 4), q4bits_1), m4b);
+        const __m256i nib_2 = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(q4bits_2, 4), q4bits_2), m4b);
+        const __m256i q4b_1 = _mm256_shuffle_epi8(lut, nib_1);
+        const __m256i q4b_2 = _mm256_shuffle_epi8(lut, nib_2);
+        const __m256i p16_1 = mul_add_epi8(q4b_1, q8b_1);
+        const __m256i p16_2 = mul_add_epi8(q4b_2, q8b_2);
+        const __m256i p_1 = _mm256_madd_epi16(p16_1, mone);
+        const __m256i p_2 = _mm256_madd_epi16(p16_2, mone);
+        const __m256 scale0 = _mm256_set1_ps(h2f(y[ib + 0].d) * e8m0_to_fp32_half(x[ib + 0].e));
+        const __m256 scale1 = _mm256_set1_ps(h2f(y[ib + 1].d) * e8m0_to_fp32_half(x[ib + 1].e));
+        accum1 = _mm256_fmadd_ps(scale0, _mm256_cvtepi32_ps(p_1), accum1);
+        accum2 = _mm256_fmadd_ps(scale1, _mm256_cvtepi32_ps(p_2), accum2);
+    }
+
+    float sumf = d2_::tree8(_mm256_add_ps(accum1, accum2));
+
+    for (; ib < nb; ++ib) {
+        const float d = h2f(y[ib].d) * e8m0_to_fp32_half(x[ib].e);
+        int sumi1 = 0;
+        int sumi2 = 0;
+        for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+            sumi1 += y[ib].qs[j + 0] * kvalues_fp4[x[ib].qs[j] & 0xf];
+            sumi2 += y[ib].qs[j + QK_MXFP4 / 2] * kvalues_fp4[x[ib].qs[j] >> 4];
+        }
+        sumf += d * (sumi1 + sumi2);
+    }
+    *s = sumf;
+}
+
+void dot_mxfp4_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_MXFP4 == 0);
+    static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
+
+    const int nb = n / QK_MXFP4;
+    const uint8_t* wb = (const uint8_t*)w_base;
+    const block_mxfp4* x0 = (const block_mxfp4*)(wb + 0 * row_bytes);
+    const block_mxfp4* x1 = (const block_mxfp4*)(wb + 1 * row_bytes);
+    const block_mxfp4* x2 = (const block_mxfp4*)(wb + 2 * row_bytes);
+    const block_mxfp4* x3 = (const block_mxfp4*)(wb + 3 * row_bytes);
+    const block_q8_0* STRATA_RESTRICT y = (const block_q8_0*)vy;
+
+    static constexpr uint8_t kFp4Plus12[16] = {
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10,  9,  8,  6,  4,  0,
+    };
+    const __m256i lut_u = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kFp4Plus12));
+    const __m256i m4b = _mm256_set1_epi8(0x0f);
+    const __m256i mone = _mm256_set1_epi16(1);
+
+    __m256 a1_0 = _mm256_setzero_ps(), a1_1 = _mm256_setzero_ps(), a1_2 = _mm256_setzero_ps(), a1_3 = _mm256_setzero_ps();
+    __m256 a2_0 = _mm256_setzero_ps(), a2_1 = _mm256_setzero_ps(), a2_2 = _mm256_setzero_ps(), a2_3 = _mm256_setzero_ps();
+
+    auto step_block = [&](int k, __m256& r0, __m256& r1, __m256& r2, __m256& r3) {
+        const float dy = h2f(y[k].d);
+        const __m256i q8 = _mm256_loadu_si256((const __m256i*)y[k].qs);
+        const __m256i is_m128 = _mm256_cmpeq_epi8(q8, _mm256_set1_epi8((char)0x80));
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_expect(_mm256_testz_si256(is_m128, is_m128), 1)) {
+#else
+        if (_mm256_testz_si256(is_m128, is_m128)) {
+#endif
+            const __m256i bias = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(12), q8), mone);
+            auto row_fast = [&](const block_mxfp4& blk, __m256& acc) {
+                const __m128i raw = _mm_loadu_si128((const __m128i*)blk.qs);
+                const __m256i nib = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(raw, 4), raw), m4b);
+                const __m256i u = _mm256_shuffle_epi8(lut_u, nib);
+                const __m256i p = _mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(u, q8), mone), bias);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dy * e8m0_to_fp32_half(blk.e)), _mm256_cvtepi32_ps(p), acc);
+            };
+            row_fast(x0[k], r0);
+            row_fast(x1[k], r1);
+            row_fast(x2[k], r2);
+            row_fast(x3[k], r3);
+        } else {
+            const __m256i lut_s = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_fp4));
+            auto row_slow = [&](const block_mxfp4& blk, __m256& acc) {
+                const __m128i raw = _mm_loadu_si128((const __m128i*)blk.qs);
+                const __m256i nib = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(raw, 4), raw), m4b);
+                const __m256i q4 = _mm256_shuffle_epi8(lut_s, nib);
+                const __m256i p = _mm256_madd_epi16(mul_add_epi8(q4, q8), mone);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dy * e8m0_to_fp32_half(blk.e)), _mm256_cvtepi32_ps(p), acc);
+            };
+            row_slow(x0[k], r0);
+            row_slow(x1[k], r1);
+            row_slow(x2[k], r2);
+            row_slow(x3[k], r3);
+        }
+    };
+
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if (ib + 8 < nb) {
+            d2_::prefetch1(&x0[ib + 8]);
+            d2_::prefetch1(&x1[ib + 8]);
+            d2_::prefetch1(&x2[ib + 8]);
+            d2_::prefetch1(&x3[ib + 8]);
+        }
+        step_block(ib + 0, a1_0, a1_1, a1_2, a1_3);
+        step_block(ib + 1, a2_0, a2_1, a2_2, a2_3);
+    }
+
+    const block_mxfp4* rows[4] = {x0, x1, x2, x3};
+    const __m256 sums[4] = {
+        _mm256_add_ps(a1_0, a2_0),
+        _mm256_add_ps(a1_1, a2_1),
+        _mm256_add_ps(a1_2, a2_2),
+        _mm256_add_ps(a1_3, a2_3),
+    };
+    for (int r = 0; r < 4; ++r) {
+        float sumf = d2_::tree8(sums[r]);
+        const block_mxfp4* xr = rows[r];
+        for (int t = ib; t < nb; ++t) {
+            const float d = h2f(y[t].d) * e8m0_to_fp32_half(xr[t].e);
+            int sumi1 = 0;
+            int sumi2 = 0;
+            for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+                sumi1 += y[t].qs[j + 0] * kvalues_fp4[xr[t].qs[j] & 0xf];
+                sumi2 += y[t].qs[j + QK_MXFP4 / 2] * kvalues_fp4[xr[t].qs[j] >> 4];
+            }
+            sumf += d * (sumi1 + sumi2);
+        }
+        out[r] = sumf;
+    }
+}
+
 }  // namespace avx2
 
 namespace {
@@ -912,7 +1177,7 @@ const DotKernel kTable[] = {
     ENTRY(Q5_1, Q8_1, q5_1_q8_1),
     ENTRY(Q8_0, Q8_0, q8_0_q8_0),   // the plain kernel: the optimised one measures at the same latency floor (measured), so no slowdown risk
     ENTRY(IQ4_NL, Q8_0, iq4_nl_q8_0),
-    ENTRY(MXFP4, Q8_0, mxfp4_q8_0),
+    ENTRY_OPT(MXFP4, Q8_0, mxfp4_q8_0),
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
     ENTRY(Q2_K, Q8_K, q2_K_q8_K),
     ENTRY(Q3_K, Q8_K, q3_K_q8_K),
@@ -921,8 +1186,8 @@ const DotKernel kTable[] = {
     ENTRY_OPT(Q6_K, Q8_K, q6_K_q8_K),
     ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),
     ENTRY_OPT(IQ1_M, Q8_K, iq1_m_q8_K),
-    ENTRY(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
-    ENTRY(IQ2_XS, Q8_K, iq2_xs_q8_K),
+    ENTRY_OPT(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
+    ENTRY_OPT(IQ2_XS, Q8_K, iq2_xs_q8_K),
     ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
     ENTRY_OPT(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
     ENTRY_OPT(IQ3_S, Q8_K, iq3_s_q8_K),
@@ -933,6 +1198,7 @@ const DotKernel kTable[] = {
 const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q2_0, Q8_0, q2_0_q8_0),
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
+    ENTRY_X4(MXFP4, Q8_0, mxfp4_q8_0),
     ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
     ENTRY_X4(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),

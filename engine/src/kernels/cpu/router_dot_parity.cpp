@@ -65,6 +65,52 @@ int main() {
                 (int) cpu::cpu_avx1_ok());
     if (cpu::cpu_avx2_ok()) run("avx2", cpu::bf16_rows_dot_multi);
     if (cpu::cpu_avx1_ok()) run("avx", cpu::bf16_rows_dot_multi_avx1);
+
+    // Non-multiple-of-8 column counts (cols % 8 != 0) across 1..MAXT tokens
+    auto run_tail = [&](const char* tag, void (*fn)(const uint16_t*, int, int, const float*, int, float*)) {
+        constexpr int TR = 17;
+        for (int tc : {1, 3, 7, 9, 11, 15, 2557}) {
+            std::vector<uint16_t> tw((size_t) TR * tc);
+            for (auto& v : tw) {
+                const float f = nd(rng);
+                uint32_t b;
+                std::memcpy(&b, &f, 4);
+                v = (uint16_t) (b >> 16);
+            }
+            std::vector<float> tx((size_t) MAXT * tc);
+            for (auto& v : tx) v = nd(rng) * 20.f;
+            std::vector<double> tref((size_t) MAXT * TR);
+            for (int t = 0; t < MAXT; ++t)
+                for (int r = 0; r < TR; ++r) {
+                    double s = 0;
+                    for (int c = 0; c < tc; ++c) {
+                        const uint32_t b = (uint32_t) tw[(size_t) r * tc + c] << 16;
+                        float f;
+                        std::memcpy(&f, &b, 4);
+                        s += (double) f * tx[(size_t) t * tc + c];
+                    }
+                    tref[(size_t) t * TR + r] = s;
+                }
+            std::vector<float> tout((size_t) MAXT * TR);
+            for (int nt = 1; nt <= MAXT; ++nt) {
+                std::fill(tout.begin(), tout.end(), 0.f);
+                fn(tw.data(), TR, tc, tx.data(), nt, tout.data());
+                double num = 0, den = 0;
+                for (int i = 0; i < nt * TR; ++i) {
+                    num += std::fabs(tout[(size_t) i] - tref[(size_t) i]);
+                    den += std::fabs(tref[(size_t) i]);
+                }
+                const double rel = num / (den + 1e-30);
+                if (!(rel < 1e-5)) {
+                    std::printf("  %-5s cols=%d nt=%d MISMATCH rel %.2e\n", tag, tc, nt, rel);
+                    ++failures;
+                }
+            }
+        }
+    };
+    if (cpu::cpu_avx2_ok()) run_tail("avx2", cpu::bf16_rows_dot_multi);
+    if (cpu::cpu_avx1_ok()) run_tail("avx", cpu::bf16_rows_dot_multi_avx1);
+
     std::printf("router_dot_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

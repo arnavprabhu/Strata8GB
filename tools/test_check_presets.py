@@ -68,6 +68,7 @@ class TestCMakePresets(unittest.TestCase):
 
     def test_offload_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
         expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
@@ -78,6 +79,32 @@ class TestCMakePresets(unittest.TestCase):
             self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
             self.assertEqual(self.build[name]["targets"], expected_targets, name)
             self.assertEqual(self.test[name]["filter"]["include"]["label"], "^offload-sanitizer$", name)
+
+    def test_hy4_flash_cpu_tests_have_host_guard_label(self):
+        with open(os.path.join(ROOT, "engine", "cmake", "hy4_flash_gguf.cmake"), encoding="utf-8") as f:
+            text = f.read()
+        for test_name in (
+            "hy4_flash_act_rule_accuracy_test",
+            "hy4_flash_sampler_test",
+            "hy4_flash_expert_resources_test",
+            "hy4_flash_cpu_split_fit_test",
+            "hy4_flash_dfly_policy_test",
+            "hy4_flash_geometry_test",
+            "hy4_flash_pack_index_test",
+            "hy4_flash_cpu_experts_test",
+            "hy4_flash_own_rows_test",
+            "hy4_flash_engram_hash_test",
+        ):
+            self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "host-guard"\)')
+
+    def test_cpu_and_inkling2_ctest_registrations(self):
+        with open(os.path.join(ROOT, "engine", "CMakeLists.txt"), encoding="utf-8") as f:
+            root_text = f.read()
+        self.assertRegex(root_text, r'add_test\(NAME kv_fp8_test COMMAND kv_fp8_test\)')
+        self.assertRegex(root_text, r'add_test\(NAME loop_adapter_test COMMAND loop_adapter_test\)')
+        with open(os.path.join(ROOT, "engine", "src", "inkling2", "CMakeLists.txt"), encoding="utf-8") as f:
+            ink_text = f.read()
+        self.assertRegex(ink_text, r'add_test\(NAME strata_v1_1_inkling2_test\b')
 
     def test_cpu_cmake_labels_offload_sanitizer_tests(self):
         with open(os.path.join(ROOT, "engine", "cmake", "backends", "cpu.cmake"), encoding="utf-8") as f:

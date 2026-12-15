@@ -43,8 +43,10 @@ void verify_x4_type(Type wt, Type at, int n) {
         return;
     }
 
-    const DotKernel* k1 = dot_kernel(wt, Arith::Avx2);
+    const DotKernel* k1 = dot_kernel(wt, Arith::Avx2, Isa::Avx2);
     assert(k1 != nullptr && k1->fn != nullptr);
+    const DotKernel* k1_best = dot_kernel(wt, Arith::Avx2);
+    assert(k1_best != nullptr && k1_best->fn != nullptr);
 
     const size_t w_row = row_bytes((int) wt, n);
     const size_t a_row = row_bytes((int) at, n);
@@ -157,6 +159,22 @@ void verify_x4_type(Type wt, Type at, int n) {
             k1->fn(n, &ref[r], w.data() + (size_t) r * w_row, a.data());
         }
 
+        if (k1_best != k1) {
+            for (int r = 0; r < 4; ++r) {
+                float got1 = 0.0f;
+                k1_best->fn(n, &got1, w.data() + (size_t) r * w_row, a.data());
+                const bool both_nan = std::isnan(got1) && std::isnan(ref[r]);
+                const bool nan_allowed = edge_trial && both_nan;
+                if (!nan_allowed && (std::isnan(got1) || std::isnan(ref[r]) || std::memcmp(&got1, &ref[r], sizeof(float)) != 0)) {
+                    std::fprintf(stderr,
+                                 "dot_x4_test FAIL: %s (%s vs %s) [1-row] trial=%d row=%d ref=%.9g (%08x) got=%.9g (%08x)\n",
+                                 wi->name, k1_best->name, k1->name, trial, r, ref[r], float_bits(ref[r]), got1,
+                                 float_bits(got1));
+                    std::abort();
+                }
+            }
+        }
+
         for (const DotX4Kernel* k4 : run4) {
             const struct {
                 const char* label;
@@ -183,6 +201,9 @@ void verify_x4_type(Type wt, Type at, int n) {
             }
         }
     }
+    if (k1_best != k1) {
+        std::printf("dot_x4_test: %s (%s) vs %s PASS (n=%d, %dx4 rows, 1-row, -128)\n", wi->name, k1_best->name, k1->name, n, kTrials);
+    }
     for (const DotX4Kernel* k4 : run4) {
         std::printf("dot_x4_test: %s (%s) vs %s PASS (n=%d, %dx4 rows, contiguous+padded, -128)\n", wi->name, k4->name, k1->name, n, kTrials);
     }
@@ -191,19 +212,34 @@ void verify_x4_type(Type wt, Type at, int n) {
 }  // namespace
 
 int main() {
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 2048);
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 1152);
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 64);
-    verify_x4_type(Type::Q2_0,    Type::Q8_0, 192);
-    verify_x4_type(Type::Q4_0,    Type::Q8_0, 2048);
-    verify_x4_type(Type::Q8_0,    Type::Q8_0, 2048);
-    verify_x4_type(Type::MXFP4,   Type::Q8_0, 2048);
-    verify_x4_type(Type::Q4_K,    Type::Q8_K, 2048);
-    verify_x4_type(Type::Q5_K,    Type::Q8_K, 2048);
-    verify_x4_type(Type::Q6_K,    Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ4_XS,  Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ3_XXS, Type::Q8_K, 2048);
-    verify_x4_type(Type::IQ1_M,   Type::Q8_K, 2048);
+    const struct {
+        Type wt;
+        Type at;
+    } suites[] = {
+        {Type::Q2_0,    Type::Q8_0},
+        {Type::Q4_0,    Type::Q8_0},
+        {Type::Q8_0,    Type::Q8_0},
+        {Type::MXFP4,   Type::Q8_0},
+        {Type::Q4_K,    Type::Q8_K},
+        {Type::Q5_K,    Type::Q8_K},
+        {Type::Q6_K,    Type::Q8_K},
+        {Type::IQ4_XS,  Type::Q8_K},
+        {Type::IQ3_XXS, Type::Q8_K},
+        {Type::IQ1_M,   Type::Q8_K},
+    };
+    for (const auto& s : suites) {
+        const TypeInfo* wi = strata::quant::type_info(s.wt);
+        assert(wi != nullptr);
+        for (int nb : {1, 3, 5}) {
+            verify_x4_type(s.wt, s.at, nb * wi->blck);
+        }
+        if (s.wt == Type::Q2_0) {
+            verify_x4_type(s.wt, s.at, 1152);
+        } else if (s.wt == Type::MXFP4) {
+            verify_x4_type(s.wt, s.at, 2016);
+        }
+        verify_x4_type(s.wt, s.at, 2048);
+    }
     std::printf("dot_x4_test: ALL SUITES PASSED\n");
     return 0;
 }

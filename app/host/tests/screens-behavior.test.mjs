@@ -1,7 +1,8 @@
 /**
- * Behavioral rendering and DOM-mounting tests for ModelRun.tsx, Monitor.tsx, Serving.tsx, and Tasks.tsx.
- * Renders the real React screen components via esbuild + react-dom/server and mounts TasksScreen in
- * headless Chromium via playwright-core instead of scanning source files with readFileSync.
+ * Behavioral rendering and DOM-mounting tests for all 10 screens in src/screens/:
+ * ModelRun.tsx, Monitor.tsx, Serving.tsx, Tasks.tsx, Tuning.tsx, Models.tsx, Chat.tsx, Settings.tsx, Setup.tsx, and Skills.tsx.
+ * Renders the real React screen components via esbuild + react-dom/server and mounts TasksScreen, TuningScreen,
+ * and ModelsScreen in headless Chromium via playwright-core instead of scanning source files with readFileSync.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,6 +44,17 @@ const ssrStubs = {
     useStore: 'sel => sel(globalThis.__store)',
     getState: '() => globalThis.__store',
     useLifecycle: '() => globalThis.__lifecycle ?? { allowed: true, reason: "" }',
+    lifecycleAvailable: '() => (globalThis.__lifecycle?.allowed ?? true)',
+    useLiveMessage: '() => null',
+    isSessionHydrated: '() => true',
+    CHAT_MODE_CHOICES: '["chat", "manual", "plan", "bypass"]',
+    CHAT_EFFORT_CHOICES: '["Off", "Low", "Medium", "High", "Max"]',
+    CHAT_BUDGET_CHOICES: '[0, 2048, 8192, 32768]',
+    CHAT_DEFAULTS: '{ mode: "manual", thinking: "Medium", thinkingBudget: 0 }',
+    UI_SCALES: '[0.9, 1, 1.1, 1.25, 1.5, 1.75, 2]',
+    CONTENT_FONT_RANGE: '{ min: 13, max: 22 }',
+    ARCHIVED_CHAT_RETENTION_MS: '604800000',
+    bootstrapTiming: '{ timeoutMs: 8000, tries: 3, backoffMs: 400 }',
   }),
   client: stubFor('client.ts', {
     api: '{ get: () => Promise.resolve({ tasks: [] }), post: () => Promise.resolve({}), patch: () => Promise.resolve({}), del: () => Promise.resolve({}) }',
@@ -55,6 +67,25 @@ const ssrStubs = {
   'kept-state': stubFor('kept-state.ts', {
     useKept: '(key, initial) => [globalThis.__kept?.[key] ?? initial, () => {}]',
   }),
+  'chat-photos': stubFor('chat-photos.ts', {
+    useChatPhotos: '() => []',
+  }),
+  plan: stubFor('plan.ts', {
+    usePlan: '() => null',
+    usePlanQuiet: '() => null',
+  }),
+  'browser-view': stubFor('browser-view.ts', {
+    useBrowserView: '() => null',
+    browserTabId: 'id => `browser:${id}`',
+  }),
+  'live-status': stubFor('live-status.ts', {
+    useLiveStatus: '() => null',
+  }),
+  'shortcut-bindings': stubFor('shortcut-bindings.ts', {
+    useBindings: '() => ({})',
+    bindingKeys: '() => []',
+    composerSends: '() => false',
+  }),
 };
 
 let ssrDir;
@@ -66,7 +97,9 @@ async function loadSsr() {
   const stubPlugin = {
     name: 'stubs',
     setup(b) {
-      b.onResolve({ filter: /\/lib\/(native|store|client|router|kept-state)$/ }, args => ({
+      b.onResolve({ filter: /\?url$/ }, args => ({ path: args.path, namespace: 'vite-url' }));
+      b.onLoad({ filter: /.*/, namespace: 'vite-url' }, () => ({ contents: 'export default "";', loader: 'js' }));
+      b.onResolve({ filter: /\/lib\/(native|store|client|router|kept-state|chat-photos|plan|browser-view|live-status|shortcut-bindings)$/ }, args => ({
         path: args.path.split('/').pop(),
         namespace: 'stub',
       }));
@@ -85,6 +118,12 @@ async function loadSsr() {
         export { MonitorScreen } from ${JSON.stringify(resolve(root, 'src/screens/Monitor.tsx'))};
         export { ServingScreen } from ${JSON.stringify(resolve(root, 'src/screens/Serving.tsx'))};
         export { TasksScreen } from ${JSON.stringify(resolve(root, 'src/screens/Tasks.tsx'))};
+        export { TuningScreen } from ${JSON.stringify(resolve(root, 'src/screens/Tuning.tsx'))};
+        export { ModelsScreen } from ${JSON.stringify(resolve(root, 'src/screens/Models.tsx'))};
+        export { ChatScreen } from ${JSON.stringify(resolve(root, 'src/screens/Chat.tsx'))};
+        export { SettingsScreen } from ${JSON.stringify(resolve(root, 'src/screens/Settings.tsx'))};
+        export { SetupScreen } from ${JSON.stringify(resolve(root, 'src/screens/Setup.tsx'))};
+        export { SkillsScreen } from ${JSON.stringify(resolve(root, 'src/screens/Skills.tsx'))};
         export { renderToString } from 'react-dom/server';
         export { createElement } from 'react';
       `,
@@ -629,4 +668,552 @@ test('TasksScreen mounts in headless Chromium, loads /api/tasks, filters by sear
     await new Promise(r => server.close(r));
     rmSync(mountDir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------------------------------------------ Tuning.tsx
+
+function makeTuningEngine(overrides = {}) {
+  return {
+    variantId: 'qwen-iq3',
+    engine: { version: '0.2.28', backend: 'cuda' },
+    beginner: { priority: 'balanced', contextLength: '64k', readImages: false, gpuIdle: 'never' },
+    headroom: 'shared',
+    batchAutomatic: true,
+    predicted: { notes: ['Balanced preset for 16 GB VRAM.'] },
+    expert: [
+      { id: 'ctx.length', value: '64K', recommended: '64K', type: 'select', options: ['32K', '64K', '128K', '256K'], group: 'Context', label: 'Context length', effect: 'Maximum conversation history.', applies: 'Applies on next model load' },
+      { id: 'gpu.layers', value: 'Automatic', recommended: 'Automatic', type: 'select', options: ['Automatic', 'CPU only'], group: 'GPU', label: 'GPU layers', effect: 'Layers offloaded to GPU.', applies: 'Applies on next model load' },
+      { id: 'perf.threads', value: 12, recommended: 12, type: 'number', group: 'CPU', label: 'CPU threads', effect: 'Worker threads for CPU experts.', applies: 'Applies on next model load' },
+      { id: 'mem.mmap', value: true, recommended: true, type: 'toggle', group: 'Memory', label: 'Memory map', effect: 'Map model file directly.', applies: 'Applies on next model load' },
+    ],
+    ...overrides,
+  };
+}
+
+test('TuningScreen renders disconnected/loading fallback, beginner mode controls, and dirty/invalid draft states', async () => {
+  const m = await loadSsr();
+  globalThis.__native = null;
+
+  globalThis.__store = { connection: 'offline', engine: null, hardware: null, library: null, configDraft: null, actionError: null };
+  assert.match(m.renderToString(m.createElement(m.TuningScreen)), /Connect the engine to edit its settings/);
+
+  globalThis.__store = { ...globalThis.__store, connection: 'live' };
+  assert.match(m.renderToString(m.createElement(m.TuningScreen)), /Loading settings/);
+
+  const engine = makeTuningEngine();
+  globalThis.__store = {
+    connection: 'live',
+    engine,
+    hardware: makeHardware(),
+    library: makeLibrary({ label: 'Qwen3.8 · IQ3_S', contextMax: 131072 }),
+    configDraft: null,
+    actionError: null,
+  };
+  const beginnerHtml = m.renderToString(m.createElement(m.TuningScreen));
+  assert.match(beginnerHtml, /Make the most of this computer/);
+  assert.match(beginnerHtml, /Auto-tune for my PC/);
+  assert.match(beginnerHtml, /Conversation context/);
+  assert.match(beginnerHtml, /Leave room for other apps/);
+  assert.match(beginnerHtml, /Full speed/);
+  assert.match(beginnerHtml, /Expert mode/);
+  assert.doesNotMatch(beginnerHtml, /config-savebar/);
+
+  // Dirty draft shows savebar
+  const dirtyDraft = JSON.stringify({
+    version: 1,
+    headroom: 'full',
+    batchAutomatic: true,
+    beginner: engine.beginner,
+    expert: { 'ctx.length': '128K', 'gpu.layers': 'Automatic', 'perf.threads': 12, 'mem.mmap': true },
+  }, null, 2);
+  globalThis.__store = { ...globalThis.__store, configDraft: dirtyDraft };
+  const dirtyHtml = m.renderToString(m.createElement(m.TuningScreen));
+  assert.match(dirtyHtml, /config-savebar/);
+  assert.match(dirtyHtml, /Discard/);
+  assert.match(dirtyHtml, /Save/);
+
+  // Invalid JSON draft shows validation error notice and disables Save
+  globalThis.__store = { ...globalThis.__store, configDraft: '{ invalid json' };
+  const invalidHtml = m.renderToString(m.createElement(m.TuningScreen));
+  assert.match(invalidHtml, /id="config-errors"/);
+  assert.match(invalidHtml, /data-tone="error"/);
+  assert.match(invalidHtml, /disabled=""[^>]*>Save<\/button>/);
+});
+
+test('TuningScreen mounts in headless Chromium, toggles Expert mode, filters parameters, and edits draft', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const mountDir = mkdtempSync(join(tmpdir(), 'strata-tuning-dom-'));
+  const bundleOut = join(mountDir, 'tuning-mount.js');
+  const engineData = makeTuningEngine();
+  const hwData = makeHardware();
+  const libData = makeLibrary({ label: 'Qwen3.8 · IQ3_S', contextMax: 131072 });
+
+  const mountStubs = {
+    native: stubFor('native.ts', {
+      useNative: '() => null',
+      nativeState: '() => null',
+    }),
+    store: stubFor('store.ts', {
+      useStore: `(() => {
+        const listeners = new Set();
+        globalThis.__tuningState = {
+          connection: 'live',
+          engine: ${JSON.stringify(engineData)},
+          hardware: ${JSON.stringify(hwData)},
+          library: ${JSON.stringify(libData)},
+          configDraft: null,
+          actionError: null,
+        };
+        globalThis.__setTuningDraft = (next) => {
+          globalThis.__tuningState = { ...globalThis.__tuningState, configDraft: next };
+          for (const fn of listeners) fn();
+        };
+        return function useStore(sel) {
+          return ReactSync.useSyncExternalStore(
+            fn => { listeners.add(fn); return () => listeners.delete(fn); },
+            () => sel(globalThis.__tuningState),
+          );
+        };
+      })()`,
+      setConfigDraft: '(draft) => globalThis.__setTuningDraft(draft)',
+      useLifecycle: '() => ({ allowed: true, reason: "" })',
+      lifecycleAvailable: '() => true',
+      validateEngine: '() => Promise.resolve({ ok: true, issues: [], predicted: { notes: [] } })',
+      saveEngine: '() => Promise.resolve()',
+      restartEngine: '() => Promise.resolve()',
+      pushToast: '() => ""',
+    }),
+  };
+
+  const mountPlugin = {
+    name: 'tuning-mount-stubs',
+    setup(b) {
+      b.onResolve({ filter: /\/lib\/(native|store)$/ }, args => ({
+        path: args.path.split('/').pop(),
+        namespace: 'stub',
+      }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({
+        contents: (args.path === 'store' ? "import * as ReactSync from 'react';\n" : '') + mountStubs[args.path],
+        loader: 'js',
+        resolveDir: root,
+      }));
+    },
+  };
+
+  await build({
+    stdin: {
+      contents: `
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { TuningScreen } from ${JSON.stringify(resolve(root, 'src/screens/Tuning.tsx'))};
+        createRoot(document.getElementById('root')).render(React.createElement(TuningScreen));
+      `,
+      resolveDir: root,
+      sourcefile: 'mount-tuning.tsx',
+      loader: 'tsx',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    outfile: bundleOut,
+    jsx: 'automatic',
+    logLevel: 'silent',
+    plugins: [mountPlugin],
+    loader: { '.svg': 'dataurl', '.png': 'dataurl', '.css': 'empty' },
+  });
+
+  const jsCode = readFileSync(bundleOut, 'utf8');
+  const server = createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+    res.end(jsCode);
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({
+    executablePath: probe.path,
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+
+  try {
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.tuning[data-mode="beginner"]');
+
+    // Click Full speed resource card to make draft dirty and reveal savebar
+    await page.locator('button', { hasText: 'Full speed' }).click();
+    await page.waitForSelector('.config-savebar');
+
+    // Toggle to Expert mode and search parameters
+    await page.locator('button', { hasText: 'Expert mode' }).click();
+    await page.waitForSelector('.tuning[data-mode="expert"]');
+    assert.equal(await page.locator('.parameter-row').count(), 4);
+
+    await page.getByLabel('Search parameters').fill('threads');
+    assert.equal(await page.locator('.parameter-row').count(), 1);
+    assert.match(await page.locator('.parameter-row').first().textContent(), /CPU threads/);
+
+    // Switch to Raw config tab
+    await page.getByRole('tab', { name: 'Raw config' }).click();
+    await page.waitForSelector('textarea.config-editor');
+
+    // Open Discard dialog from savebar and cancel it
+    await page.locator('.config-savebar button', { hasText: 'Discard' }).click();
+    await page.waitForSelector('text=Discard configuration changes?');
+    await page.locator('button', { hasText: 'Keep editing' }).click();
+  } finally {
+    await browser.close();
+    await new Promise(r => server.close(r));
+    rmSync(mountDir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------------------------------------ Models.tsx
+
+function makeMultiVariantLibrary(overrides = {}) {
+  return {
+    mode: 'simulated',
+    loaded: 'qwen-iq3',
+    disk: { modelsDir: '/tmp/models', usedGb: 85.4, freeGb: 200 },
+    variants: [
+      { id: 'qwen-iq3', family: 'Qwen3.8-Flash-Next', name: 'Balanced', quant: 'IQ3_S', state: 'loaded', diskGb: 48.2, downloadGb: 48.2, contextMax: 131072, installedAt: '2026-01-01T00:00:00Z' },
+      { id: 'qwen-q4', family: 'Qwen3.8-Flash-Next', name: 'High Quality', quant: 'UD-Q4_K_XL', state: 'installed', diskGb: 37.2, downloadGb: 37.2, contextMax: 131072, installedAt: '2026-01-02T00:00:00Z' },
+      { id: 'qwen-q6', family: 'Qwen3.8-Flash-Next', name: 'Ultra', quant: 'UD-Q6_K_XL', state: 'available', diskGb: 54.0, downloadGb: 54.0, contextMax: 131072, installedAt: null },
+    ],
+    ...overrides,
+  };
+}
+
+test('ModelsScreen renders loading/empty states, version ladder, hardware notice, and embedded mode', async () => {
+  const m = await loadSsr();
+  globalThis.__native = null;
+
+  globalThis.__store = { library: null, hardware: null, engine: null, actionError: null };
+  assert.match(m.renderToString(m.createElement(m.ModelsScreen)), /Loading model versions/);
+
+  globalThis.__store = { library: { mode: 'simulated', loaded: null, disk: { usedGb: 0, freeGb: 100 }, variants: [] }, hardware: makeHardware(), engine: makeEngine(), actionError: null };
+  assert.match(m.renderToString(m.createElement(m.ModelsScreen)), /No model versions are available/);
+
+  globalThis.__store = { library: makeMultiVariantLibrary(), hardware: makeHardware(), engine: makeEngine(), actionError: null };
+  const html = m.renderToString(m.createElement(m.ModelsScreen));
+  assert.match(html, /Choose a version/);
+  assert.match(html, /Balanced/);
+  assert.match(html, /High Quality/);
+  assert.match(html, /Unload model/);
+  assert.match(html, /On this computer/);
+
+  // Missing hardware shows guided setup notice
+  globalThis.__store = { ...globalThis.__store, hardware: null };
+  const noHwHtml = m.renderToString(m.createElement(m.ModelsScreen));
+  assert.match(noHwHtml, /Hardware has not been detected/);
+  assert.match(noHwHtml, /Run guided setup/);
+});
+
+test('ModelsScreen mounts in headless Chromium, selects another version, and opens Switch confirmation dialog', async (t) => {
+  const probe = findBrowser();
+  if (!probe.found) {
+    t.skip('No Chrome/Edge/Chromium installed on test host');
+    return;
+  }
+
+  const mountDir = mkdtempSync(join(tmpdir(), 'strata-models-dom-'));
+  const bundleOut = join(mountDir, 'models-mount.js');
+  const libData = makeMultiVariantLibrary();
+  const hwData = makeHardware();
+  const engineData = makeEngine();
+
+  const mountStubs = {
+    native: stubFor('native.ts', {
+      useNative: '() => null',
+      nativeState: '() => null',
+    }),
+    store: stubFor('store.ts', {
+      useStore: `sel => sel({ library: ${JSON.stringify(libData)}, hardware: ${JSON.stringify(hwData)}, engine: ${JSON.stringify(engineData)}, actionError: null })`,
+      useLifecycle: '() => ({ allowed: true, reason: "" })',
+      loadVariant: '() => Promise.resolve(true)',
+      removeVariant: '() => Promise.resolve(true)',
+      unloadModel: '() => Promise.resolve(true)',
+      installVariant: '() => Promise.resolve(true)',
+      cancelInstall: '() => Promise.resolve(true)',
+      go: '() => {}',
+    }),
+  };
+
+  const mountPlugin = {
+    name: 'models-mount-stubs',
+    setup(b) {
+      b.onResolve({ filter: /\/lib\/(native|store)$/ }, args => ({
+        path: args.path.split('/').pop(),
+        namespace: 'stub',
+      }));
+      b.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({
+        contents: mountStubs[args.path],
+        loader: 'js',
+        resolveDir: root,
+      }));
+    },
+  };
+
+  await build({
+    stdin: {
+      contents: `
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ModelsScreen } from ${JSON.stringify(resolve(root, 'src/screens/Models.tsx'))};
+        createRoot(document.getElementById('root')).render(React.createElement(ModelsScreen));
+      `,
+      resolveDir: root,
+      sourcefile: 'mount-models.tsx',
+      loader: 'tsx',
+    },
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    outfile: bundleOut,
+    jsx: 'automatic',
+    logLevel: 'silent',
+    plugins: [mountPlugin],
+    loader: { '.svg': 'dataurl', '.png': 'dataurl', '.css': 'empty' },
+  });
+
+  const jsCode = readFileSync(bundleOut, 'utf8');
+  const server = createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' });
+    res.end(jsCode);
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const { chromium } = await import('playwright-core');
+  const browser = await chromium.launch({
+    executablePath: probe.path,
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  });
+
+  try {
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#model-version-details');
+    assert.match(await page.locator('#model-version-details').textContent(), /Balanced/);
+
+    // Select the installed "High Quality" version
+    await page.locator('.model-version-layout button', { hasText: 'High Quality' }).first().click();
+    assert.match(await page.locator('#model-version-details').textContent(), /High Quality/);
+    await page.locator('#model-version-details button', { hasText: 'Switch to High Quality' }).click();
+    await page.waitForSelector('text=Switch to High Quality?');
+    await page.locator('button', { hasText: 'Cancel' }).click();
+  } finally {
+    await browser.close();
+    await new Promise(r => server.close(r));
+    rmSync(mountDir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------------------------------------ Chat.tsx
+
+function makeChatStore(overrides = {}) {
+  const session = {
+    id: 's1',
+    title: 'Test chat',
+    updatedAt: '2026-12-12T10:00:00Z',
+    messages: [],
+    preferences: { mode: 'chat' },
+  };
+  return {
+    sessions: [session],
+    activeSession: 's1',
+    library: makeLibrary({ state: 'loaded' }),
+    streaming: false,
+    whileBusy: 'wait',
+    numberQuotes: false,
+    setup: { complete: true, dismissed: false, choices: {} },
+    setupOpen: false,
+    parked: {},
+    quotes: {},
+    agentAsks: {},
+    approvals: {},
+    goals: {},
+    plans: {},
+    workspaces: [{ id: 'w1', name: 'Workspace', path: '/tmp/ws' }],
+    activeWorkspace: 'w1',
+    chatDefaults: { mode: 'manual', thinking: 'Medium', thinkingBudget: 0 },
+    remoteModel: null,
+    providers: { connections: [], catalog: [] },
+    language: 'en',
+    connection: 'live',
+    hideFailedTools: false,
+    skills: [],
+    runtime: { mode: 'real', instances: [{ id: 'inst-1', family: 'Qwen3.8', name: 'IQ3_S', status: 'ready' }] },
+    hardware: makeHardware(),
+    ...overrides,
+  };
+}
+
+test('ChatScreen renders empty composer, no-model placeholder, messages with reasoning/error, and streaming stop button', async () => {
+  const m = await loadSsr();
+  globalThis.__native = null;
+  globalThis.__location = { screen: 'chat', route: 'chat', param: 's1', query: new URLSearchParams() };
+
+  // Empty chat with loaded model
+  globalThis.__store = makeChatStore();
+  const readyHtml = m.renderToString(m.createElement(m.ChatScreen));
+  assert.match(readyHtml, /Message Strata/);
+
+  // No model loaded placeholder
+  globalThis.__store = makeChatStore({ library: makeLibrary({ state: 'available', installedAt: null }), runtime: { mode: 'real', instances: [] } });
+  const noModelHtml = m.renderToString(m.createElement(m.ChatScreen));
+  assert.match(noModelHtml, /Load a model to start chatting/);
+
+  // Conversation with user + assistant message (reasoning + error) and streaming state
+  globalThis.__store = makeChatStore({
+    streaming: true,
+    sessions: [{
+      id: 's1',
+      title: 'Debug chat',
+      updatedAt: '2026-12-12T10:00:00Z',
+      preferences: { mode: 'chat' },
+      messages: [
+        { id: 'm1', role: 'user', content: 'Check the build status', at: '2026-12-12T10:00:00Z' },
+        { id: 'm2', role: 'assistant', content: 'Build passed with 0 errors.', reasoning: 'Inspecting CMake output.', at: '2026-12-12T10:00:05Z', tokens: 42, tps: 50, durationMs: 840 },
+      ],
+    }],
+  });
+  const convoHtml = m.renderToString(m.createElement(m.ChatScreen));
+  assert.match(convoHtml, /Check the build status/);
+  assert.match(convoHtml, /Build passed with 0 errors/);
+  assert.match(convoHtml, /aria-label="Stop"/);
+});
+
+// ------------------------------------------------------------------------------------------------ Settings.tsx
+
+function makeSettingsStore(overrides = {}) {
+  return {
+    settingsSection: 'Appearance',
+    language: 'en',
+    whileBusy: 'wait',
+    theme: 'system',
+    contentFontSize: 15,
+    uiScale: 1,
+    replyWidth: 'comfortable',
+    density: 'comfortable',
+    motion: 'system',
+    transparency: 'translucent',
+    focus: false,
+    fontFamily: '',
+    electricityPrice: 0,
+    electricityCurrency: 'USD',
+    numberQuotes: false,
+    hideFailedTools: false,
+    chatDefaults: { mode: 'manual', thinking: 'Medium', thinkingBudget: 0 },
+    providers: { connections: [], catalog: [] },
+    library: makeLibrary(),
+    hardware: makeHardware(),
+    runtime: { mode: 'real', instances: [] },
+    connection: 'live',
+    ...overrides,
+  };
+}
+
+test('SettingsScreen renders section tabs and switches between Appearance, Context and memory, and About panels', async () => {
+  const m = await loadSsr();
+  globalThis.__native = null;
+
+  globalThis.__store = makeSettingsStore({ settingsSection: 'Appearance' });
+  const appearanceHtml = m.renderToString(m.createElement(m.SettingsScreen));
+  assert.match(appearanceHtml, /Search settings/);
+  assert.match(appearanceHtml, /Appearance/);
+  assert.match(appearanceHtml, /Context and memory/);
+  assert.match(appearanceHtml, /Reading &amp; focus/);
+  assert.match(appearanceHtml, /Language/);
+
+  globalThis.__store = makeSettingsStore({ settingsSection: 'Context and memory' });
+  const contextHtml = m.renderToString(m.createElement(m.SettingsScreen));
+  assert.match(contextHtml, /Chat context/);
+  assert.match(contextHtml, /System RAM/);
+  assert.match(contextHtml, /Summarize older messages/);
+
+  globalThis.__store = makeSettingsStore({ settingsSection: 'About' });
+  const aboutHtml = m.renderToString(m.createElement(m.SettingsScreen));
+  assert.match(aboutHtml, /Privacy/);
+  assert.match(aboutHtml, /Installed engines/);
+});
+
+// ------------------------------------------------------------------------------------------------ Setup.tsx
+
+test('SetupScreen renders loading state before native/setup settle and GuidedSetup once ready', async () => {
+  const m = await loadSsr();
+
+  globalThis.__native = null;
+  globalThis.__store = { setup: null, hardware: null, busy: {} };
+  const loadingHtml = m.renderToString(m.createElement(m.SetupScreen));
+  assert.match(loadingHtml, /Getting your setup ready/);
+
+  globalThis.__native = {
+    available: true, repo: '', summary: '', error: null,
+    installed: { models: [], data_folder: '/tmp/strata', engine: { version: '0.1.75' } },
+    hardware: { cpu: 'Ryzen 9', ram_gb: 64, gpus: [{ name: 'RTX 4080', vram_gb: 16, backend: 'cuda' }] },
+    instances: [], jobs: [], defaultId: null, fields: [], capabilities: {},
+    catalog: { families: [], contexts: [32768, 65536] },
+  };
+  globalThis.__store = {
+    setup: { complete: false, dismissed: false, choices: {}, app: { modelsDir: '/tmp/models' } },
+    hardware: makeHardware(),
+    library: makeLibrary(),
+    busy: {},
+    connection: 'live',
+  };
+  const guidedHtml = m.renderToString(m.createElement(m.SetupScreen));
+  assert.doesNotMatch(guidedHtml, /Getting your setup ready/);
+  assert.ok(guidedHtml.length > 0);
+});
+
+// ------------------------------------------------------------------------------------------------ Skills.tsx
+
+test('SkillsScreen renders empty state and grouped bundled/added skills with workspace scopes', async () => {
+  const m = await loadSsr();
+  globalThis.__native = null;
+
+  globalThis.__store = { skills: [], workspaces: [], activeWorkspace: null };
+  const emptyHtml = m.renderToString(m.createElement(m.SkillsScreen));
+  assert.match(emptyHtml, /No skills yet/);
+  assert.match(emptyHtml, /New skill/);
+  assert.match(emptyHtml, /Add skill/);
+
+  globalThis.__store = {
+    activeWorkspace: 'w1',
+    workspaces: [
+      { id: 'w1', name: 'Strata Repo', path: '/tmp/strata' },
+      { id: 'w2', name: 'Docs Repo', path: '/tmp/docs' },
+    ],
+    skills: [
+      { id: 'sk-1', name: 'Code Review', description: 'Review pull requests carefully', body: 'Check tests.', triggers: ['review'], enabled: true, source: 'bundled', onlyIn: null },
+      { id: 'sk-2', name: 'Release Notes', description: 'Draft release changelogs', body: 'Summarize commits.', triggers: ['changelog'], enabled: false, source: 'created', onlyIn: 'w1' },
+      { id: 'sk-3', name: 'Docs Lint', description: 'Check markdown links', body: 'Verify links.', triggers: ['docs'], enabled: true, source: 'added', onlyIn: 'w2' },
+    ],
+  };
+  const populatedHtml = m.renderToString(m.createElement(m.SkillsScreen));
+  assert.match(populatedHtml, /Code Review/);
+  assert.match(populatedHtml, /Added skills/);
+  assert.match(populatedHtml, /Release Notes/);
+  assert.match(populatedHtml, /This workspace/);
+  assert.match(populatedHtml, /Only in Docs Repo/);
+  assert.match(populatedHtml, /data-disabled="true"/);
 });

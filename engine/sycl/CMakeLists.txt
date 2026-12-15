@@ -403,6 +403,8 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   enable_testing()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
+  add_executable(sycl_peer_prefill_teardown_test ${STRATA_ROOT}/tests/prefill/sycl_peer_prefill_teardown_test.cpp)
+  add_test(NAME sycl_peer_prefill_teardown_test COMMAND sycl_peer_prefill_teardown_test)
   add_test(NAME bmg_expert_defaults_test COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS --unset=STRATA_SYCL_BMG_EXPERT_WINDOW
     $<TARGET_FILE:bmg_expert_window_plan_test> experts auto)
@@ -473,6 +475,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
              STRATA_NO_NVFP4_512=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_nvfp4_ggml COMMAND ${CMAKE_COMMAND} -E env
              STRATA_NO_NVFP4_512=1 STRATA_NO_NVFP4_256=1 $<TARGET_FILE:native_arithmetic_parity>)
+    add_test(NAME native_arithmetic_parity_dot_x4_off COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_DOT_X4=0 $<TARGET_FILE:native_arithmetic_parity>)
+    add_test(NAME native_arithmetic_parity_dot_x4_on COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_DOT_X4=1 $<TARGET_FILE:native_arithmetic_parity>)
   endif()
   foreach(probe IN ITEMS bmg_gdn_tiles_parity bmg_gdn_residual_parity)
     add_executable(${probe} src/prefill/${probe}.cpp)

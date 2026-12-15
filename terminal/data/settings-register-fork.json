@@ -23,13 +23,15 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:895"
+    "docs/DETAILS.md:895",
+    "docs/QWEN4_8GB.md:66",
+    "README.md:42"
    ],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "fe1fbf601f",
+   "first_date": "2026-12-13",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "b9431ebc4a",
+   "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "core",
    "note": "opt-in: on Linux, turn on the expert arena's file-cache give-back (drop-behind during the read and the call after it) when available RAM cannot hold both the arena and the file cache (platform::file_cache_keeps) or is unknown, and let a GGUF expert load drop behind its reads; off by default on every device class, and STRATA_UNBUFFERED_LOAD does not turn it on (engine/include/strata/core/page_cache_drop.hpp, engine/src/core/expert_source.cpp)",
@@ -58,7 +60,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:60",
+    "docs/QWEN4_8GB.md:62",
     "README.md:41"
    ],
    "first_commit": "5eb6212f7b",
@@ -95,18 +97,105 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1345",
-    "docs/QWEN4_8GB.md:56",
-    "docs/QWEN4_8GB.md:168",
+    "docs/QWEN4_8GB.md:58",
+    "docs/QWEN4_8GB.md:175",
     "README.md:41"
    ],
    "first_commit": "abfd740697",
    "first_date": "2026-12-07",
    "since": null,
-   "last_commit": "27e443e3c5",
-   "last_date": "2026-12-12",
+   "last_commit": "72bbc3cc5b",
+   "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "",
    "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DIRECT_FILE_AIO",
+   "backends": [
+    "cuda-hip",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/platform/direct_file.cpp",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/platform/direct_file.cpp",
+     "line": 87,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1346",
+    "docs/QWEN4_8GB.md:71",
+    "README.md:43"
+   ],
+   "first_commit": "59499c1028",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "59499c1028",
+   "last_date": "2026-12-13",
+   "status": "opt-in",
+   "owner": "platform",
+   "note": "opt-in: on Linux, use native kernel AIO (io_setup/io_submit/io_getevents/io_destroy + eventfd) instead of the blocking pread thread pool in DirectFile, with automatic fallback to the POSIX thread pool if io_setup fails with EAGAIN or ENOSYS (engine/src/platform/direct_file.cpp, engine/sycl/src/platform/direct_file.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KQ256_MIN",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 718,
+     "backend": "cpu",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 865,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:49",
+    "docs/UNSLOTH_Q4.md:232",
+    "README.md:38"
+   ],
+   "first_commit": "15ce72186d",
+   "first_date": "2026-12-13",
+   "since": null,
+   "last_commit": "f8a0332c65",
+   "last_date": "2026-12-14",
+   "status": "default",
+   "owner": "kernels/cpu",
+   "note": "fewest tokens per expert for the register-tiled multi-token AVX2 Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 turns them off and goes back to the per-token dot_x4/dot path, same bits) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -132,7 +221,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:62",
+    "docs/QWEN4_8GB.md:64",
     "README.md:40"
    ],
    "first_commit": "c376c45c04",
@@ -202,7 +291,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1344",
-    "docs/QWEN4_8GB.md:58",
+    "docs/QWEN4_8GB.md:60",
     "README.md:39"
    ],
    "first_commit": "4d447e1e77",
