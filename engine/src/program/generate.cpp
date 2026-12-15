@@ -2704,7 +2704,7 @@ public:
     }
     void give(ConvCheckpoint&& c) {
         if (!on_ || c.gdn.empty()) return;
-        strata::core::conversation_checkpoint_join(c.gdn.data());
+        strata::core::conversation_checkpoint_join_all(c);
         clear_marks(c);
         std::lock_guard<std::mutex> lk(mu_);
         if (free_.size() < cap_) free_.push_back(std::move(c));
@@ -2729,6 +2729,7 @@ public:
 private:
     static void clear_marks(ConvCheckpoint& c) {
         c.ids.clear(); c.imgs.clear(); c.used = 0; c.pinned = false; c.dev_tag = 0;
+        c.pending.clear();
         for (ConvCheckpoint& part : c.stage_parts) clear_marks(part);
     }
     bool on_;

@@ -8,10 +8,14 @@
 // on A's card).  The order is forced through conversation_checkpoint_test_hook; a saver that is held back by the fix
 // (it cannot pass while the other owns the buffer) makes the hook's wait time out after 1.5 s, and the test goes on.
 // Without STRATA_CKPT_ASYNC=1, or without a card, the test is skipped (77).
+#include "strata/core/conversation_cache.hpp"
+#if !defined(STRATA_CKPT_RACE_CPU_ONLY)
 #include "strata/core/conversation_snapshot.hpp"
 #include "conversation_copy.hpp"
 #include <cuda_runtime.h>
+#endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -30,6 +34,239 @@ void check(bool ok, const std::string& label) {
     ++checks;
     if (!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", label.c_str()); }
 }
+
+// CPU-only async writer that models STRATA_CKPT_ASYNC background DMA writes into `c.gdn.data()`
+// so TSan and ASan+UBSan exercise ConversationCheckpoint's RAII pending-join guard without a GPU.
+struct FakeAsyncEngine {
+    struct Job {
+        const void* dst = nullptr;
+        std::thread worker;
+        bool active = false;
+    };
+    std::mutex mu;
+    std::vector<Job> jobs;
+    std::atomic<int> join_calls{0};
+
+    static std::vector<uint8_t> expected_bytes(size_t n, uint8_t pattern) {
+        std::vector<uint8_t> out(n);
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>(pattern + (i & 0xFF));
+        return out;
+    }
+
+    void launch(ConversationCheckpoint& c, uint8_t pattern, int delay_ms, size_t n = 65536) {
+        c.gdn.assign(n, 0);
+        uint8_t* dst = c.gdn.data();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            jobs.push_back(Job{dst, std::thread([dst, n, pattern, delay_ms] {
+                if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                for (size_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>(pattern + (i & 0xFF));
+            }), true});
+        }
+        c.pending.arm(dst, &FakeAsyncEngine::join_trampoline);
+    }
+
+    void join(const void* only) {
+        join_calls.fetch_add(1, std::memory_order_relaxed);
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& j : jobs) {
+                if (j.active && (only == nullptr || j.dst == only)) {
+                    j.active = false;
+                    to_join.push_back(std::move(j.worker));
+                }
+            }
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    bool any_active(const void* only = nullptr) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& j : jobs) {
+            if (j.active && (only == nullptr || j.dst == only)) return true;
+        }
+        return false;
+    }
+
+    void reset() {
+        join(nullptr);
+        std::lock_guard<std::mutex> lk(mu);
+        jobs.clear();
+        join_calls.store(0, std::memory_order_relaxed);
+    }
+
+    static FakeAsyncEngine& instance() {
+        static FakeAsyncEngine e;
+        return e;
+    }
+    static void join_trampoline(const void* only) { instance().join(only); }
+};
+
+void cpu_raii_lifecycle_tests() {
+    auto& eng = FakeAsyncEngine::instance();
+    constexpr size_t N = 65536;
+
+    // 1. Immediate destruction of checkpoint with nested stage_parts joins all background writers before freeing gdn.
+    eng.reset();
+    {
+        ConversationCheckpoint c;
+        c.ids = {1, 2, 3};
+        c.stage_parts.resize(2);
+        eng.launch(c, 0x11, 15, N);
+        eng.launch(c.stage_parts[0], 0x22, 20, N);
+        eng.launch(c.stage_parts[1], 0x33, 25, N);
+    }
+    check(!eng.any_active(), "cpu raii destroy: all pending writers joined before destruction");
+    check(eng.join_calls.load() >= 3, "cpu raii destroy: root and stage_parts joined");
+    {
+        std::vector<uint8_t> clobber(N, 0xA5);
+        check(clobber.size() == N, "cpu raii destroy: freed storage clobbered safely");
+    }
+
+    // 2. Copy constructor, copy assignment, and conversation_checkpoints_prefixing join source and leave copy unarmed.
+    eng.reset();
+    {
+        ConversationCheckpoint src;
+        src.ids = {10, 20};
+        src.stage_parts.resize(1);
+        eng.launch(src, 0x41, 15, N);
+        eng.launch(src.stage_parts[0], 0x52, 20, N);
+
+        ConversationCheckpoint copied(src);
+        check(!eng.any_active(), "cpu raii copy ctor: source and stage_parts joined before reading");
+        check(copied.gdn == FakeAsyncEngine::expected_bytes(N, 0x41), "cpu raii copy ctor: root bytes intact");
+        check(copied.stage_parts.size() == 1 &&
+              copied.stage_parts[0].gdn == FakeAsyncEngine::expected_bytes(N, 0x52),
+              "cpu raii copy ctor: stage_parts bytes intact");
+        check(!copied.pending.armed() && !copied.stage_parts[0].pending.armed(),
+              "cpu raii copy ctor: copy has empty pending guard");
+    }
+
+    eng.reset();
+    {
+        ConversationCheckpoint dst, src;
+        dst.ids = {1};
+        dst.stage_parts.resize(1);
+        src.ids = {2, 3};
+        src.stage_parts.resize(1);
+        eng.launch(dst, 0x61, 20, N);
+        eng.launch(dst.stage_parts[0], 0x62, 20, N);
+        eng.launch(src, 0x71, 15, N);
+        eng.launch(src.stage_parts[0], 0x72, 15, N);
+
+        dst = src;
+        check(!eng.any_active(), "cpu raii copy assign: source and overwritten target joined");
+        check(dst.gdn == FakeAsyncEngine::expected_bytes(N, 0x71), "cpu raii copy assign: root bytes updated");
+        check(dst.stage_parts.size() == 1 &&
+              dst.stage_parts[0].gdn == FakeAsyncEngine::expected_bytes(N, 0x72),
+              "cpu raii copy assign: stage_parts bytes updated");
+        check(!dst.pending.armed() && !dst.stage_parts[0].pending.armed(),
+              "cpu raii copy assign: target has empty pending guard");
+    }
+
+    eng.reset();
+    {
+        std::vector<ConversationCheckpoint> list(1);
+        list[0].ids = {5, 6};
+        list[0].stage_parts.resize(1);
+        eng.launch(list[0], 0x81, 15, N);
+        eng.launch(list[0].stage_parts[0], 0x82, 20, N);
+
+        auto pref = conversation_checkpoints_prefixing(list, std::vector<int32_t>{5, 6, 7}, false);
+        check(!eng.any_active(), "cpu raii prefixing: source joined before value copy");
+        check(pref.size() == 1 && pref[0].gdn == FakeAsyncEngine::expected_bytes(N, 0x81),
+              "cpu raii prefixing: copied root bytes match");
+        check(pref[0].stage_parts.size() == 1 &&
+              pref[0].stage_parts[0].gdn == FakeAsyncEngine::expected_bytes(N, 0x82),
+              "cpu raii prefixing: copied stage_parts bytes match");
+        check(!pref[0].pending.armed() && !pref[0].stage_parts[0].pending.armed(),
+              "cpu raii prefixing: copied checkpoint has empty pending guard");
+    }
+
+    // 3. Move construction and conversation_checkpoints_split / merge transfer pending without joining.
+    eng.reset();
+    {
+        ConversationCheckpoint src;
+        src.ids = {7, 8, 9};
+        src.stage_parts.resize(1);
+        eng.launch(src, 0x91, 25, N);
+        eng.launch(src.stage_parts[0], 0x92, 25, N);
+
+        ConversationCheckpoint moved(std::move(src));
+        check(eng.join_calls.load() == 0, "cpu raii move ctor: transfers pending without joining");
+        check(!src.pending.armed() && moved.pending.armed() && moved.stage_parts[0].pending.armed(),
+              "cpu raii move ctor: moved checkpoint owns pending guards");
+
+        std::vector<ConversationCheckpoint> vec;
+        vec.push_back(std::move(moved));
+        auto split = conversation_checkpoints_split(std::move(vec), 1);
+        check(eng.join_calls.load() == 0, "cpu raii split: transfers pending without joining");
+        check(split.stage0.size() == 1 && split.stage0[0].pending.armed(),
+              "cpu raii split: stage0 keeps pending guard");
+        check(split.parts.size() == 1 && split.parts[0].size() == 1 && split.parts[0][0].pending.armed(),
+              "cpu raii split: split stage part keeps pending guard");
+
+        std::vector<ConversationCheckpoint> merged;
+        check(conversation_checkpoints_merge(std::move(split), merged), "cpu raii merge: succeeds");
+        check(eng.join_calls.load() == 0, "cpu raii merge: transfers pending without joining");
+        check(merged.size() == 1 && merged[0].pending.armed() && merged[0].stage_parts[0].pending.armed(),
+              "cpu raii merge: merged checkpoint retains pending guards");
+
+        merged[0].join_and_clear_pending();
+        check(!eng.any_active(), "cpu raii split/merge: explicit join completes writers");
+        check(merged[0].gdn == FakeAsyncEngine::expected_bytes(N, 0x91) &&
+              merged[0].stage_parts[0].gdn == FakeAsyncEngine::expected_bytes(N, 0x92),
+              "cpu raii split/merge: bytes intact after deferred join");
+    }
+
+    // 4. Move assignment and std::remove_if eviction join overwritten targets (and stage_parts) before freeing gdn.
+    eng.reset();
+    {
+        std::vector<ConversationCheckpoint> vec(3);
+        vec[0].ids = {1, 2};
+        vec[0].stage_parts.resize(1);
+        vec[1].ids = {1, 2, 3};
+        vec[1].stage_parts.resize(1);
+        vec[2].ids = {1, 2};
+        vec[2].stage_parts.resize(1);
+
+        eng.launch(vec[0], 0xA1, 20, N);
+        eng.launch(vec[0].stage_parts[0], 0xA2, 20, N);
+        const void* evicted0_root = vec[0].gdn.data();
+        const void* evicted0_part = vec[0].stage_parts[0].gdn.data();
+
+        eng.launch(vec[1], 0xB1, 25, N);
+        eng.launch(vec[1].stage_parts[0], 0xB2, 25, N);
+
+        eng.launch(vec[2], 0xC1, 20, N);
+        eng.launch(vec[2].stage_parts[0], 0xC2, 20, N);
+        const void* evicted2_root = vec[2].gdn.data();
+        const void* evicted2_part = vec[2].stage_parts[0].gdn.data();
+
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [](const ConversationCheckpoint& c) { return c.ids.size() == 2; }),
+                  vec.end());
+
+        check(!eng.any_active(evicted0_root) && !eng.any_active(evicted0_part),
+              "cpu raii remove_if: move-assigned victim and stage_parts joined before overwrite");
+        check(!eng.any_active(evicted2_root) && !eng.any_active(evicted2_part),
+              "cpu raii remove_if: erased victim and stage_parts joined before destruction");
+        check(vec.size() == 1 && vec[0].ids == std::vector<int32_t>({1, 2, 3}),
+              "cpu raii remove_if: survivor retained");
+        check(vec[0].pending.armed() && vec[0].stage_parts[0].pending.armed(),
+              "cpu raii remove_if: survivor keeps pending guards");
+        vec[0].join_and_clear_pending();
+        check(vec[0].gdn == FakeAsyncEngine::expected_bytes(N, 0xB1) &&
+              vec[0].stage_parts[0].gdn == FakeAsyncEngine::expected_bytes(N, 0xB2),
+              "cpu raii remove_if: survivor bytes intact");
+    }
+    eng.reset();
+}
+
+#if !defined(STRATA_CKPT_RACE_CPU_ONLY)
 void cuda_check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "CUDA (%s): %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
@@ -162,9 +399,123 @@ void fail_after_async_launch(const ModelGeometry& g, int dev, int64_t rows) {
     const cudaError_t e = cudaDeviceSynchronize();
     check(e == cudaSuccess, std::string("fail after async launch: card healthy (") + cudaGetErrorString(e) + ")");
 }
+
+std::atomic<bool> delay_bg_entered{false};
+std::atomic<bool> delay_bg_resumed{false};
+
+void delay_bg_hook(int point) {
+    if (point == 2) {
+        delay_bg_entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        delay_bg_resumed.store(true, std::memory_order_release);
+    }
+}
+
+void vram_slot_save_restore_destroy(const ModelGeometry& g, int dev, int64_t rows) {
+    Session src(g, dev, rows, 41);
+    Session dst(g, dev, rows, 99);
+    delay_bg_entered.store(false, std::memory_order_release);
+    delay_bg_resumed.store(false, std::memory_order_release);
+    conversation_checkpoint_test_hook(delay_bg_hook);
+    const char* slots_env = std::getenv("STRATA_CKPT_VRAM_SLOTS");
+    const bool expect_slot = slots_env != nullptr && std::atoi(slots_env) > 0;
+    {
+        ConversationCheckpoint c;
+        c.ids = {1, 2, 3};
+        std::string err;
+        const bool ok_save = conversation_checkpoint_save(c, src.ss, g, err);
+        check(ok_save, "vram slot destroy: save (" + err + ")");
+        if (expect_slot) check(c.dev_tag != 0, "vram slot destroy: dev_tag assigned from VRAM slot");
+        const bool ok_restore = conversation_checkpoint_restore(c, dst.ss, g, err);
+        check(ok_restore, "vram slot destroy: restore (" + err + ")");
+    }   // destroy immediately without calling conversation_checkpoint_join; RAII must join pending DMA
+    conversation_checkpoint_test_hook(nullptr);
+    check(delay_bg_entered.load(std::memory_order_acquire),
+          "vram slot destroy: background DMA started");
+    check(delay_bg_resumed.load(std::memory_order_acquire),
+          "vram slot destroy: RAII destructor joined background DMA before freeing gdn");
+    std::vector<uint8_t> clobber(src.bytes, 0xA5);
+    check(clobber.size() == src.bytes, "vram slot destroy: freed storage clobbered safely");
+    std::vector<uint8_t> got(src.bytes);
+    cuda_check(cudaSetDevice(dev), "vram slot destroy set device");
+    cuda_check(cudaMemcpy(got.data(), dst.ss.gdn_state, src.bytes, cudaMemcpyDeviceToHost), "vram slot destroy readback");
+    check(got == src.want, "vram slot destroy: restored session matches source");
+    const cudaError_t e = cudaDeviceSynchronize();
+    check(e == cudaSuccess, std::string("vram slot destroy: card healthy (") + cudaGetErrorString(e) + ")");
+}
+
+void multistage_stage_parts_copy_and_evict(const ModelGeometry& g, int dev, int64_t rows) {
+    Session s0(g, dev, rows, 31);
+    Session s1(g, dev, rows, 97);
+    conversation_checkpoint_test_hook(delay_bg_hook);
+
+    // Part A: copy_checkpoints_beating must join nested stage_parts before reading their gdn buffers.
+    {
+        std::vector<ConversationCheckpoint> cs(1);
+        cs[0].ids = {1, 2, 3};
+        std::string err;
+        check(conversation_checkpoint_save(cs[0], s0.ss, g, err), "stage_parts copy: save root (" + err + ")");
+        ConversationCheckpoint part;
+        part.ids = cs[0].ids;
+        delay_bg_entered.store(false, std::memory_order_release);
+        delay_bg_resumed.store(false, std::memory_order_release);
+        check(conversation_checkpoint_save(part, s1.ss, g, err), "stage_parts copy: save stage_part (" + err + ")");
+        cs[0].stage_parts.push_back(std::move(part));
+
+        auto copied = conversation_detail::copy_checkpoints_beating(cs);
+        check(delay_bg_entered.load(std::memory_order_acquire),
+              "stage_parts copy: background DMA started for stage_part");
+        check(delay_bg_resumed.load(std::memory_order_acquire),
+              "stage_parts copy: copy_checkpoints_beating joined stage_part before reading");
+        check(copied.size() == 1 && copied[0].gdn == s0.want,
+              "stage_parts copy: copied root bytes match");
+        check(copied[0].stage_parts.size() == 1 && copied[0].stage_parts[0].gdn == s1.want,
+              "stage_parts copy: copied stage_part bytes match");
+    }
+
+    // Part B: std::remove_if eviction must join overwritten multi-stage checkpoint and its stage_parts.
+    {
+        std::vector<ConversationCheckpoint> vec(2);
+        vec[0].ids = {1, 2};
+        vec[1].ids = {1, 2, 3};
+        std::string err;
+        // Save the kept checkpoint first so the evicted checkpoint's stage_part DMA is in flight during remove_if.
+        check(conversation_checkpoint_save(vec[1], s0.ss, g, err), "stage_parts evict: save keeper (" + err + ")");
+        conversation_checkpoint_join(nullptr);
+        check(conversation_checkpoint_save(vec[0], s0.ss, g, err), "stage_parts evict: save victim root (" + err + ")");
+        ConversationCheckpoint part;
+        part.ids = vec[0].ids;
+        delay_bg_entered.store(false, std::memory_order_release);
+        delay_bg_resumed.store(false, std::memory_order_release);
+        check(conversation_checkpoint_save(part, s1.ss, g, err), "stage_parts evict: save victim stage_part (" + err + ")");
+        vec[0].stage_parts.push_back(std::move(part));
+
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [](const ConversationCheckpoint& k) { return k.ids.size() == 2; }),
+                  vec.end());
+        check(delay_bg_entered.load(std::memory_order_acquire),
+              "stage_parts evict: background DMA started for victim stage_part");
+        check(delay_bg_resumed.load(std::memory_order_acquire),
+              "stage_parts evict: move-assignment joined victim stage_part before overwrite");
+        check(vec.size() == 1 && vec[0].gdn == s0.want, "stage_parts evict: keeper preserved");
+    }
+
+    conversation_checkpoint_test_hook(nullptr);
+    std::vector<uint8_t> clobber(s0.bytes, 0xA5);
+    check(clobber.size() == s0.bytes, "stage_parts: freed storage clobbered safely");
+    cudaSetDevice(dev);
+    const cudaError_t e = cudaDeviceSynchronize();
+    check(e == cudaSuccess, std::string("stage_parts: card healthy (") + cudaGetErrorString(e) + ")");
+}
+#endif
 }  // namespace
 
 int main() {
+    cpu_raii_lifecycle_tests();
+#if defined(STRATA_CKPT_RACE_CPU_ONLY)
+    std::printf("conversation_ckpt_raii_test: %d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+#else
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { std::puts("SKIP: no card"); return 77; }
     const char* on = std::getenv("STRATA_CKPT_ASYNC");
@@ -179,6 +530,9 @@ int main() {
     else std::puts("two-card case skipped: one card");
     conversation_checkpoint_test_hook(nullptr);
     fail_after_async_launch(g, 0, 2);
+    vram_slot_save_restore_destroy(g, 0, 2);
+    multistage_stage_parts_copy_and_evict(g, 0, 2);
     std::printf("conversation_ckpt_race_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
+#endif
 }

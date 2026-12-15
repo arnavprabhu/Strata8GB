@@ -69,6 +69,124 @@ struct ConversationCheckpoint {
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
 
+    // STRATA_CKPT_ASYNC: lightweight RAII pending-join guard (zero heap overhead,
+    // null when STRATA_CKPT_ASYNC is off). Declared last so its destructor joins
+    // any in-flight background DMA into `gdn` before `gdn` is freed.
+    struct PendingJoin {
+        const void* dst = nullptr;
+        void (*join)(const void*) = nullptr;
+
+        PendingJoin() noexcept = default;
+        PendingJoin(const void* d, void (*fn)(const void*)) noexcept : dst(d), join(fn) {}
+        PendingJoin(const PendingJoin&) = delete;
+        PendingJoin& operator=(const PendingJoin&) = delete;
+        PendingJoin(PendingJoin&& o) noexcept
+            : dst(std::exchange(o.dst, nullptr)), join(std::exchange(o.join, nullptr)) {}
+        PendingJoin& operator=(PendingJoin&& o) noexcept {
+            if (this != &o) {
+                wait_and_clear();
+                dst = std::exchange(o.dst, nullptr);
+                join = std::exchange(o.join, nullptr);
+            }
+            return *this;
+        }
+        ~PendingJoin() { wait_and_clear(); }
+
+        void wait() const noexcept {
+            if (join) join(dst);
+        }
+        void wait_and_clear() noexcept {
+            if (join) {
+                auto fn = std::exchange(join, nullptr);
+                const void* d = std::exchange(dst, nullptr);
+                fn(d);
+            }
+        }
+        void clear() noexcept {
+            dst = nullptr;
+            join = nullptr;
+        }
+        void arm(const void* d, void (*fn)(const void*)) noexcept {
+            wait_and_clear();
+            dst = d;
+            join = fn;
+        }
+        bool armed() const noexcept { return join != nullptr; }
+    } pending;
+
+    ConversationCheckpoint() = default;
+    ~ConversationCheckpoint() { join_and_clear_pending(); }
+
+    ConversationCheckpoint(const ConversationCheckpoint& o) {
+        o.join_pending();
+        ids = o.ids;
+        imgs = o.imgs;
+        gdn = o.gdn;
+        ple = o.ple;
+        tails = o.tails;
+        dead = o.dead;
+        block_pos = o.block_pos;
+        used = o.used;
+        dev_tag = o.dev_tag;
+        pinned = o.pinned;
+        plan = o.plan;
+        stage_parts = o.stage_parts;
+        // `pending` stays empty: the copy owns freshly copied buffers with no in-flight DMA.
+    }
+
+    ConversationCheckpoint& operator=(const ConversationCheckpoint& o) {
+        if (this != &o) {
+            ConversationCheckpoint copy(o);
+            *this = std::move(copy);
+        }
+        return *this;
+    }
+
+    ConversationCheckpoint(ConversationCheckpoint&& o) noexcept
+        : ids(std::move(o.ids)),
+          imgs(std::move(o.imgs)),
+          gdn(std::move(o.gdn)),
+          ple(std::move(o.ple)),
+          tails(std::move(o.tails)),
+          dead(std::move(o.dead)),
+          block_pos(std::move(o.block_pos)),
+          used(o.used),
+          dev_tag(o.dev_tag),
+          pinned(o.pinned),
+          plan(o.plan),
+          stage_parts(std::move(o.stage_parts)),
+          pending(std::move(o.pending)) {}
+
+    ConversationCheckpoint& operator=(ConversationCheckpoint&& o) noexcept {
+        if (this != &o) {
+            join_and_clear_pending();
+            ids = std::move(o.ids);
+            imgs = std::move(o.imgs);
+            gdn = std::move(o.gdn);
+            ple = std::move(o.ple);
+            tails = std::move(o.tails);
+            dead = std::move(o.dead);
+            block_pos = std::move(o.block_pos);
+            used = o.used;
+            dev_tag = o.dev_tag;
+            pinned = o.pinned;
+            plan = o.plan;
+            stage_parts = std::move(o.stage_parts);
+            pending = std::move(o.pending);
+        }
+        return *this;
+    }
+
+    void join_pending() const noexcept {
+        pending.wait();
+        for (const auto& part : stage_parts) part.join_pending();
+    }
+
+    void join_and_clear_pending() noexcept {
+        pending.wait_and_clear();
+        for (auto& part : stage_parts) part.join_and_clear_pending();
+    }
+
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
@@ -164,6 +282,7 @@ inline ConversationCheckpointSplit conversation_checkpoints_split(std::vector<Co
             dst.gdn = std::move(src.gdn); dst.dev_tag = src.dev_tag; dst.ple = std::move(src.ple);
             dst.tails = std::move(src.tails); dst.dead = std::move(src.dead);
             dst.block_pos = std::move(src.block_pos);
+            dst.pending = std::move(src.pending);
         }
         c.stage_parts.clear();
         out.stage0.push_back(std::move(c));
