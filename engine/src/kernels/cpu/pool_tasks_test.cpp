@@ -964,9 +964,17 @@ int main(int argc, char** argv) {
             namespace fs = std::filesystem;
             const fs::path root = fs::temp_directory_path() / ("strata_pool_fake_sysfs_" + std::to_string((long long) std::time(nullptr)));
             // Snapshot real topology files before overriding STRATA_TEST_SYSFS_ROOT so detect_cpu_topology
-            // observes the exact same physical-core layout under the fake sysfs tree.
-            struct SavedTopo { int cpu; long pkg; long core; };
+            // observes the exact same physical-core layout under the fake sysfs tree.  The hybrid files go along
+            // (cpu_capacity and the cpu_core / cpu_atom / cpu_lowpower lists): without them a hybrid CPU looks
+            // uniform under the fake root, and the one-node comparison below then sees different worker cores.
+            struct SavedTopo { int cpu; long pkg; long core; long cap; };
             std::vector<SavedTopo> real_topo;
+            const char* const pmu_lists[] = {"devices/cpu_core/cpus", "devices/cpu_atom/cpus", "devices/cpu_lowpower/cpus"};
+            std::string real_pmu[3];
+            for (int i = 0; i < 3; ++i) {
+                std::ifstream in(std::string("/sys/") + pmu_lists[i]);
+                if (in) std::getline(in, real_pmu[i]);
+            }
             for (const auto& l : cpu::logical_cpu_layout()) {
                 auto read_sys = [](int c, const char* what) -> long {
                     char p[96];
@@ -978,7 +986,16 @@ int main(int argc, char** argv) {
                     }
                     return v;
                 };
-                real_topo.push_back({l.cpu, read_sys(l.cpu, "physical_package_id"), read_sys(l.cpu, "core_id")});
+                long cap = -1;
+                {
+                    char p[96];
+                    std::snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", l.cpu);
+                    if (std::FILE* fp = std::fopen(p, "r")) {
+                        if (std::fscanf(fp, "%ld", &cap) != 1) cap = -1;
+                        std::fclose(fp);
+                    }
+                }
+                real_topo.push_back({l.cpu, read_sys(l.cpu, "physical_package_id"), read_sys(l.cpu, "core_id"), cap});
             }
             // node k of worker core i: the workers alternate between the nodes, the host core is on node 0
             auto build = [&](int n_nodes) {
@@ -991,7 +1008,18 @@ int main(int argc, char** argv) {
                         std::ofstream(tdir / "physical_package_id") << st.pkg << "\n";
                         std::ofstream(tdir / "core_id") << st.core << "\n";
                     }
+                    if (st.cap >= 0) {
+                        const fs::path cdir = root / "devices/system/cpu" / ("cpu" + std::to_string(st.cpu));
+                        fs::create_directories(cdir);
+                        std::ofstream(cdir / "cpu_capacity") << st.cap << "\n";
+                    }
                 }
+                for (int i = 0; i < 3; ++i)
+                    if (!real_pmu[i].empty()) {
+                        const fs::path f = root / pmu_lists[i];
+                        fs::create_directories(f.parent_path());
+                        std::ofstream(f) << real_pmu[i] << "\n";
+                    }
                 std::vector<std::string> list((size_t) n_nodes);
                 auto put = [&](int cpu, int node) {
                     fs::create_directories(root / "devices/system/cpu" / ("cpu" + std::to_string(cpu)) / ("node" + std::to_string(node)));
