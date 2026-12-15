@@ -165,6 +165,33 @@ bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve) {
     return available >= step + reserve;
 }
 
+uint64_t truncate_cache_complement_plan(
+    int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
+    std::vector<uint64_t>& offsets, uint64_t bytes, uint64_t got) {
+    if (got >= bytes) return bytes;
+    if (n_expert <= 0) {
+        std::fill(offsets.begin(), offsets.end(), kNoCacheComplement);
+        return 0;
+    }
+    uint64_t w = 0;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const uint64_t off = offsets[i];
+        if (off == kNoCacheComplement) continue;
+        const size_t layer = i / (size_t) n_expert;
+        if (layer >= layer_blob_bytes.size()) {
+            offsets[i] = kNoCacheComplement;
+            continue;
+        }
+        const uint64_t b = layer_blob_bytes[layer];
+        if (off <= got && b <= got - off) {
+            w = std::max(w, off + b);
+        } else {
+            offsets[i] = kNoCacheComplement;
+        }
+    }
+    return w;
+}
+
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) {
     std::istringstream in(meminfo_text);
     std::string line;
@@ -633,12 +660,18 @@ struct NumaComplementPlacement {
         size_t batches[2] = {0, 0}, failed[2] = {0, 0};
         std::vector<void*> pages;
         std::vector<int> status;
+        const uint64_t limit = (bytes + 4095) / 4096 * 4096;
+        uint64_t kept_slice_bytes[2] = {0, 0};
         for (int k = 0; k < 2; ++k) {
             uint64_t n = 0;
             pages.clear();
-            for (const auto& r : ranges[k])
-                for (uint64_t at = r.first; at < r.second; at += 4096, ++n)
+            for (const auto& r : ranges[k]) {
+                if (r.first >= limit) continue;
+                const uint64_t end = std::min(r.second, limit);
+                kept_slice_bytes[k] += end - r.first;
+                for (uint64_t at = r.first; at < end; at += 4096, ++n)
                     if (n % 64 == 0) pages.push_back((void*) (arena + at));
+            }
             status.assign(pages.size(), -1);
             for (size_t b = 0; b < pages.size(); b += 4096) {
                 const size_t cnt = std::min<size_t>(4096, pages.size() - b);
@@ -663,7 +696,7 @@ struct NumaComplementPlacement {
         for (int k = 0; k < 2; ++k) {
             if (batches[k] > 0 && failed[k] == batches[k]) std::snprintf(what[k], sizeof what[k], "not verified");
             else std::snprintf(what[k], sizeof what[k], "%.2f GiB (%.1f %% of its slices)",
-                               share[k] / 100.0 * (double) slice_bytes[k] / 1073741824.0, share[k]);
+                               share[k] / 100.0 * (double) kept_slice_bytes[k] / 1073741824.0, share[k]);
         }
         std::fprintf(stderr, "FileExpertSource: NUMA placement: node %d %s, node %d %s; free before: %s; after the drop: %s; "
                              "pages taken and page-locked in %.1f s since the placement started\n",
@@ -3923,6 +3956,7 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    const int64_t orig_lend_from_slot = lend_from_slot;         // preserved across budget_bytes reset for lent recount
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
@@ -4195,6 +4229,7 @@ bool FileExpertSource::pin_cache_complement(
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     bool paced = false;         ///< #1250: the pages are taken in steps and page-locked afterwards
+    bool truncated = false;     ///< paced loop stopped early and truncated the complement to its faulted prefix
     uint64_t locked = 0;
     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
@@ -4398,12 +4433,37 @@ bool FileExpertSource::pin_cache_complement(
                         got += step;
                     }
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
-                    // cudaMemcpyAsync as not page-locked
-                    uint64_t w = got;
-                    for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
-                        if (offsets[i] == kNoComplement) continue;
-                        const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                        if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
+                    // cudaMemcpyAsync as not page-locked; on an early stop, drop the un-paced tail so lock_resident
+                    // and copy workers do not fault it into RAM below pace_reserve
+                    const uint64_t planned_bytes = bytes;
+                    uint64_t w = bytes;
+                    if (got < bytes) {
+                        w = detail::truncate_cache_complement_plan(n_expert_, layer_blob_bytes_, offsets, bytes, got);
+                        if (w == 0) {
+                            char msg[240];
+                            std::snprintf(msg, sizeof msg,
+                                          "FileExpertSource: paced complement stopped before the first expert fit (%s)",
+                                          stop != nullptr ? stop : "available RAM below reserve");
+                            err = msg;
+                            release();
+                            return false;
+                        }
+#if defined(__linux__)
+                        const long sys_page = sysconf(_SC_PAGESIZE);
+                        const uint64_t adv_page = sys_page > 0 ? (uint64_t) sys_page : kPage;
+                        const uint64_t alloc_bytes = (planned_bytes + kPage - 1) / kPage * kPage;
+                        const uintptr_t arena_addr = (uintptr_t) arena;
+                        const uintptr_t tail_addr =
+                            (arena_addr + (uintptr_t) w + (uintptr_t) adv_page - 1) / (uintptr_t) adv_page * (uintptr_t) adv_page;
+                        const uintptr_t alloc_end = arena_addr + (uintptr_t) alloc_bytes;
+                        if (tail_addr < alloc_end) {
+                            const size_t tail_len =
+                                (size_t) ((alloc_end - tail_addr) / (uintptr_t) adv_page * (uintptr_t) adv_page);
+                            if (tail_len > 0) (void) madvise((void*) tail_addr, tail_len, MADV_DONTNEED);
+                        }
+#endif
+                        bytes = w;
+                        truncated = true;
                     }
                     if (w > 0) {
                         const uint64_t reg_step = 2ull << 30;
@@ -4437,8 +4497,14 @@ bool FileExpertSource::pin_cache_complement(
                         if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                     }
                     lock_off = partial_pin;
-                    char msg[240];
-                    if (stop != nullptr)
+                    char msg[320];
+                    if (truncated)
+                        std::snprintf(msg, sizeof msg,
+                                      "WARNING: complement truncated to %.2f of %.2f GiB (%s); %.2f GiB page-locked, "
+                                      "remaining experts read from files (#1250)",
+                                      (double) w / 1073741824.0, (double) planned_bytes / 1073741824.0, stop,
+                                      (double) partial_pin / 1073741824.0);
+                    else if (stop != nullptr)
                         std::snprintf(msg, sizeof msg, "WARNING: only %.2f of %.2f GiB could be page-locked (%s); the rest is "
                                       "resident but pageable, so its copies to the GPU go through the CPU (#1250)",
                                       (double) partial_pin / 1073741824.0, (double) bytes / 1073741824.0, stop);
@@ -4449,7 +4515,7 @@ bool FileExpertSource::pin_cache_complement(
                     if (stop != nullptr) std::fprintf(stderr, "FileExpertSource: %s\n", msg);
 #if defined(__linux__)
                     // judged on the final state: registered pages no longer move; before the copy fills them
-                    if (numa.place) numa.report((const uint8_t*) arena, got, partial_pin, bytes, stop);
+                    if (numa.place) numa.report((const uint8_t*) arena, w, partial_pin, bytes, stop);
 #endif
                 } else if (budget_bytes > 0 && partial_on) {
                     const uint64_t step = 2ull << 30;
@@ -4658,8 +4724,44 @@ bool FileExpertSource::pin_cache_complement(
     complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
-    complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
-    complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
+    int64_t primary_lent = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
+    if (truncated) {
+        if (lend) {
+            int64_t surviving = 0;
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+                if (pair_slot[i] < keep_from || pair_slot[i] >= n_slots) continue;
+                const size_t idx = (size_t) primary_gpu_pairs[i].first * (size_t) n_expert_ + (size_t) primary_gpu_pairs[i].second;
+                if (offsets[idx] != kNoComplement) ++surviving;
+            }
+            primary_lent = surviving;
+        } else if (budget_lent > 0 && orig_lend_from_slot >= 0 && orig_lend_from_slot < n_slots) {
+            int64_t surviving = 0;
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+                if (pair_slot[i] < orig_lend_from_slot || pair_slot[i] >= n_slots) continue;
+                const size_t idx = (size_t) primary_gpu_pairs[i].first * (size_t) n_expert_ + (size_t) primary_gpu_pairs[i].second;
+                if (offsets[idx] != kNoComplement) ++surviving;
+            }
+            primary_lent = surviving;
+        }
+        if (!stage_lend_regions_.empty() && stage_lent > 0) {
+            int64_t surviving = 0;
+            uint64_t surviving_bytes = 0;
+            std::vector<uint8_t> seen(offsets.size(), 0);
+            for (const auto& region : stage_lend_regions_) {
+                for (const auto& pair : region) {
+                    if (pair.first < 0 || pair.first >= n_layers_ || pair.second < 0 || pair.second >= n_expert_) continue;
+                    const size_t idx = (size_t) pair.first * (size_t) n_expert_ + (size_t) pair.second;
+                    if (seen[idx] || offsets[idx] == kNoComplement) continue;
+                    seen[idx] = 1;
+                    ++surviving;
+                    surviving_bytes += layer_blob_bytes_[(size_t) pair.first];
+                }
+            }
+            stage_lent = surviving;
+            stage_lent_bytes = surviving_bytes;
+        }
+    }
+    complement_lent_slots_ = primary_lent + stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
@@ -4669,15 +4771,15 @@ bool FileExpertSource::pin_cache_complement(
     const int64_t lendable_all = lend ? n_slots - lend_from_slot : budget_lendable;   // 0: no lend region at all
     if (lendable_all > 0)
         std::fprintf(stderr, "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
-                             "too%s\n", (long long) (lend ? n_slots - keep_from : budget_lent), (long long) lendable_all,
-                     (lend ? n_slots - keep_from : budget_lent) < lendable_all
+                             "too%s\n", (long long) primary_lent, (long long) lendable_all,
+                     primary_lent < lendable_all
                          ? " (the others are read from the file when lent: not enough RAM for them)" : "");
-    if (lendable_all > 0 && (lend ? n_slots - keep_from : budget_lent) < lendable_all) {
+    if (lendable_all > 0 && primary_lent < lendable_all) {
         // #1389: below full coverage the uncovered experts are read from the pack during a long prompt (a 74K prompt
         // routes through nearly all experts, so the misses repeat). The reporter measured 18% uncovered = -26% prompt
         // speed on a gfx1100; short prompts barely touch them. A warning, not a refusal.
         const long long lendable = (long long) lendable_all;
-        const long long missing = lendable - (long long) (lend ? n_slots - keep_from : budget_lent);
+        const long long missing = lendable - (long long) primary_lent;
         std::fprintf(stderr, "FileExpertSource: WARNING: %lld of %lld lendable slots (%.0f%%) will read their experts from the pack "
                              "during a long prompt; expect a slower prompt read on 50K+ token prompts (one measurement: 18%% uncovered "
                              "cost 26%%). %s and restart; the line above should read N of N.\n", missing, lendable,

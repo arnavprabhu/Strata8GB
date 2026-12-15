@@ -432,6 +432,59 @@ void test_pin_pacing() {
             page_cache_hint(info).find("STRATA_DROP_CACHE_ON_EXIT") != std::string::npos &&
             page_cache_hint(info).find("52.0 GiB") != std::string::npos, "the cache hint is incomplete");
     require(page_cache_hint("MemFree: 100 kB\nCached: 1000 kB\n").empty(), "a small cache was reported");
+
+    // Truncate paced complement on early RAM reserve stop:
+    // 2 layers x 3 experts, variable blob sizes (layer 0: 1000, layer 1: 1500), non-monotone ranked offsets.
+    const std::vector<uint64_t> blob_bytes = {1000, 1500};
+    const uint64_t kNone = kNoCacheComplement;
+    // Active entries in arena order:
+    //   (1,1) -> [0, 1500)
+    //   (0,2) -> [1500, 2500)
+    //   (1,0) -> [2500, 4000)
+    //   (0,0) -> [4000, 5000)
+    //   (0,1), (1,2) -> kNone (already on GPU)
+    const std::vector<uint64_t> base_offsets = {4000, kNone, 1500, 2500, 0, kNone};
+    const uint64_t total_bytes = 5000;
+
+    // 1) Full-fit no-op (got == bytes and got > bytes): returns bytes and leaves offsets untouched.
+    {
+        auto offsets = base_offsets;
+        require(truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, total_bytes) == total_bytes &&
+                    offsets == base_offsets,
+                "full-fit truncate should be a no-op");
+        require(truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, total_bytes + 500) == total_bytes &&
+                    offsets == base_offsets,
+                "over-fit truncate should be a no-op");
+    }
+    // 2) Exact expert boundary (got == 2500): keeps [0, 1500) and [1500, 2500), clears [2500, 4000) and [4000, 5000).
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 2500);
+        require(w == 2500, "exact boundary truncate returned wrong w");
+        require(offsets == std::vector<uint64_t>({kNone, kNone, 1500, kNone, 0, kNone}),
+                "exact boundary truncate did not clear tail entries");
+    }
+    // 3) Mid-blob stop (got == 3100, straddling (1,0) at [2500, 4000)): rounds down to 2500 and clears straddling + tail.
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 3100);
+        require(w == 2500, "mid-blob truncate did not round down to expert boundary");
+        require(offsets == std::vector<uint64_t>({kNone, kNone, 1500, kNone, 0, kNone}),
+                "mid-blob truncate did not clear straddling and tail entries");
+    }
+    // 4) Zero-fit stop (got == 0 and 0 < got < first blob size): returns 0 and clears all entries.
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 0);
+        require(w == 0 && offsets == std::vector<uint64_t>(6, kNone),
+                "got == 0 truncate did not clear all entries");
+    }
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 1499);
+        require(w == 0 && offsets == std::vector<uint64_t>(6, kNone),
+                "sub-first-blob truncate did not return 0 and clear all entries");
+    }
 }
 
 // NUMA split: per-slice byte ranges of one complement slot (page rule: a page holding a slice-0 byte is slice 0's)
