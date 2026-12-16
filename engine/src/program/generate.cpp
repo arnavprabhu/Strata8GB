@@ -128,6 +128,7 @@
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
+#include "strata/prefill/lm_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -13512,11 +13513,7 @@ int main(int argc, char** argv) {
                     // (pf_fused_override.hpp), unless STRATA_PF_SMALL_FUSED=0 keeps MMQ's kernels there as before (a build without MMQ has none: always the fused kernels)
                     if (pp.fused_off) strata::prefill::pf_fused_override().store(strata::prefill::own_only_build() || strata::prefill::small_card_kernels_on(std::getenv("STRATA_PF_SMALL_FUSED")) ? strata::prefill::kPfFusedKernelsOnly : 0);
                     if (pp.layer_major) {
-#if defined(_WIN32)
-                        _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "1");
-#else
-                        setenv("STRATA_PREFILL_LAYER_MAJOR", "1", 0);
-#endif
+                        strata::prefill::lm_override().store(strata::prefill::kLmOverrideSmallCard, std::memory_order_relaxed);
                     }
                     chunk = scan(nullptr);
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
@@ -13525,11 +13522,7 @@ int main(int argc, char** argv) {
                     if (chunk <= 0) {   // the unfused layout's buffers do not fit anywhere: keep the default path as it was
                         strata::prefill::pf_fused_override().store(-1);
                         if (pp.layer_major) {
-#if defined(_WIN32)
-                            _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "");
-#else
-                            unsetenv("STRATA_PREFILL_LAYER_MAJOR");
-#endif
+                            strata::prefill::lm_override().store(strata::prefill::kLmOverrideUnset, std::memory_order_relaxed);
                         }
                         chunk = scan(nullptr);
                         std::fprintf(stderr, "strata serve: small expert cache: the unfused prompt path does not fit here; the default path stays (chunk %lld tokens)\n",
@@ -13967,6 +13960,7 @@ int main(int argc, char** argv) {
                 if (room_here) room_path = &st.sp;
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+                st.sp.set_lm_vram_policy(o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib, wddm_discrete);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
@@ -13982,6 +13976,7 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+            sp.set_lm_vram_policy(o.vram_reserve_mib, wddm_discrete);
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -25817,6 +25812,7 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+        prefill.set_lm_vram_policy(o.vram_reserve_mib, wddm_discrete);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
