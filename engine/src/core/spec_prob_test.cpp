@@ -460,6 +460,34 @@ int main() {
             ok &= (r_allbad.accepted == 1 && r_allbad.token == 10);
             check_case(ok, "NaN/Inf/non-positive P.p and Q.q in spec_verify_row handled without NaN residual sums");
         }
+
+        // 5. Shared scalar guards: spec_positive_finite and spec_residual_weight
+        {
+            bool ok = true;
+            ok &= (spec_positive_finite(dNaN) == 0.0);
+            ok &= (spec_positive_finite(dInf) == 0.0);
+            ok &= (spec_positive_finite(-dInf) == 0.0);
+            ok &= (spec_positive_finite(-0.5) == 0.0);
+            ok &= (spec_positive_finite(0.0) == 0.0);
+            ok &= (spec_positive_finite(0.25) == 0.25);
+
+            ok &= (spec_residual_weight(dNaN, 0.1) == 0.0);
+            ok &= (spec_residual_weight(dInf, 0.1) == 0.0);
+            ok &= (spec_residual_weight(-dInf, 0.1) == 0.0);
+            ok &= (spec_residual_weight(-0.5, 0.1) == 0.0);
+            ok &= (spec_residual_weight(0.0, 0.1) == 0.0);
+
+            ok &= (spec_residual_weight(0.75, dNaN) == 0.75);
+            ok &= (spec_residual_weight(0.75, dInf) == 0.75);
+            ok &= (spec_residual_weight(0.75, -dInf) == 0.75);
+            ok &= (spec_residual_weight(0.75, -0.5) == 0.75);
+            ok &= (spec_residual_weight(0.75, 0.0) == 0.75);
+
+            ok &= (spec_residual_weight(0.75, 0.25) == 0.5);
+            ok &= (spec_residual_weight(0.25, 0.75) == 0.0);
+            ok &= (spec_residual_weight(0.5, 0.5) == 0.0);
+            check_case(ok, "spec_positive_finite and spec_residual_weight sanitize NaN/Inf/negative/zero weights");
+        }
     }
 
     std::printf("spec_prob_test: %d cases, %d failed\n", g_cases, g_fail);
