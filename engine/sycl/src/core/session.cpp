@@ -4,6 +4,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/session.hpp"
+#include "session_lifecycle.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 
@@ -115,10 +116,14 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
     // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
-            return 0;
+    if (!init_session_qsa_states(
+            s,
+            [&](int64_t j, QsaState& st, const QsaState* share_rope) {
+                return qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
+                                      st, share_rope) != 0;
+            },
+            strata::kernels::rope_table_release))
+        return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
     s.moe_arena = take(moe_buffers_bytes(g, k));
@@ -133,11 +138,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (s.qsa_states[j].owns_rope) {
-            strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
-            s.qsa_states[j].owns_rope = false;
-        }
+    release_session_qsa_states(s, strata::kernels::rope_table_release);
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
@@ -235,71 +236,62 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             [&](bool post, dpct::experimental::command_graph_exec_ptr *out,
                 const char *what, int half = 0, int stage_prefix = 0) -> bool {
             try {
-                           dpct::queue_ptr cs = &dpct::get_in_order_queue();
-            if (DPCT_CHECK_ERROR(
-                    cs = dpct::get_current_device().create_queue(true)) != 0) {
-                err = std::string("session_capture: stream create failed");
-                return false;
+                struct Ops {
+                    using queue_ptr = dpct::queue_ptr;
+                    using graph_ptr = dpct::experimental::command_graph_ptr;
+
+                    const WeightTable& tables;
+                    const ModelGeometry& g;
+                    int64_t l;
+                    SessionState& s;
+                    QsaState& qst;
+                    const float* parts;
+                    bool post;
+                    int half;
+                    int stage_prefix;
+
+                    int create_queue(queue_ptr& cs) const {
+                        return DPCT_CHECK_ERROR(
+                            cs = dpct::get_current_device().create_queue(true));
+                    }
+                    void destroy_queue(queue_ptr cs) const {
+                        dpct::get_current_device().destroy_queue(cs);
+                    }
+                    int begin_recording(queue_ptr cs) const {
+                        return DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs));
+                    }
+                    int end_recording(queue_ptr cs, graph_ptr* graph) const {
+                        return DPCT_CHECK_ERROR(dpct::experimental::end_recording(cs, graph));
+                    }
+                    bool record_layer(queue_ptr cs, std::string& layer_err) const {
+                        // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
+                        // stages so the mixer and the FFN-front-plus-router can be timed separately.
+                        return post
+                                   ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, layer_err)
+                                   : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
+                                                     s.block, (void*) cs, layer_err, s.db,
+                                                     s.ple.ready() ? &s.ple : nullptr, half, stage_prefix);
+                    }
+                    int finalize_graph(graph_ptr graph, dpct::experimental::command_graph_exec_ptr* out_exec) const {
+                        return DPCT_CHECK_ERROR(
+                            *out_exec = new sycl::ext::oneapi::experimental::command_graph<
+                                sycl::ext::oneapi::experimental::graph_state::executable>(
+                                graph->finalize()));
+                    }
+                    void delete_graph(graph_ptr graph) const { delete (graph); }
+                    const char* error_string(int ce) const { return dpct::get_error_string_dummy(ce); }
+                };
+                return capture_session_graph(
+                    l, what, out, err,
+                    Ops{tables, g, l, s, qst, parts, post, half, stage_prefix});
             }
-            if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs)) !=
-                0) {
-                err = "session_capture: begin failed at layer " + std::to_string(l);
-                return false;
+            catch (sycl::exception const &exc) {
+                std::cerr
+                    << exc.what()
+                    << "Exception caught at file:" << __FILE__
+                    << ", line:" << __LINE__ << std::endl;
+                std::exit(1);
             }
-            err.clear();
-            // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
-            // stages so the mixer and the FFN-front-plus-router can be timed separately.
-            const bool ok = post
-                                ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
-                                : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                                                  s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
-                                                  half, stage_prefix);
-            if (!ok) {
-                err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
-                return false;
-            }
-            dpct::experimental::command_graph_ptr graph = nullptr;
-            const dpct::err0 ce =
-                DPCT_CHECK_ERROR(dpct::experimental::end_recording(cs, &graph));
-            dpct::get_current_device().destroy_queue(cs);
-            /*
-            DPCT1000: Error handling if-stmt was detected but could not be
-            rewritten.
-            */
-            if (ce != 0) {
-                /*
-                DPCT1001: The statement could not be removed.
-                */
-                err = "session_capture: " + std::string(what) + " layer " +
-                      std::to_string(l) + ": " +
-                      /*
-                      DPCT1009: SYCL reports errors using exceptions and
-                      does not use error codes. Please replace the
-                      "get_error_string_dummy(...)" with a real error-handling
-                      function.
-                      */
-                      dpct::get_error_string_dummy(ce) +
-                      " (a synchronous call in the layer?)";
-                return false;
-            }
-            if (DPCT_CHECK_ERROR(
-                        *out =
-                            new sycl::ext::oneapi::experimental::command_graph<
-                                sycl::ext::oneapi::experimental::graph_state::
-                                    executable>(graph->finalize())) != 0) {
-                err = "session_capture: instantiate failed at layer " + std::to_string(l);
-                return false;
-            }
-            delete (graph);
-            return true;
-        }
-                           catch (sycl::exception const &exc) {
-                             std::cerr
-                                 << exc.what()
-                                 << "Exception caught at file:" << __FILE__
-                                 << ", line:" << __LINE__ << std::endl;
-                             std::exit(1);
-                           }
         };
         if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
         if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
