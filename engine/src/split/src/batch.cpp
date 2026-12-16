@@ -275,7 +275,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
         const int pos = e_.lane_pos(L.lane), ctx_room = std::max(0, e_.max_ctx() - pos - 1);
         chain_room[g] = std::min({K_, e_.lane_pages(L.lane) * KVP_POS - pos, ctx_room});
-        if (df2) chain_room[g] = std::min({K_, df2::kDrafts, ctx_room});   // DFlash2 writes no cells of the draft layer: only the context bounds its drafts
+        if (df2) chain_room[g] = std::min({K_, e_.df2_effective_drafts(), ctx_room});   // DFlash2 writes no cells of the draft layer: only the context bounds its drafts
         RowOffer& of = offers[g];
         if (!look[g].empty() || !mtp) {
             of.avail = std::min({(int) look[g].size(), MAXT - 1, ctx_room});
@@ -525,7 +525,8 @@ void BatchDecoder::draft_df2(const std::vector<BatchLane*>& lanes, const std::ve
         }
         int k = std::min(d, chain_room[g]), cut = 0;
         double cum = 1.0;
-        for (; cut < df2::kDrafts; ++cut) {
+        const int eff_drafts = e_.df2_effective_drafts();
+        for (; cut < eff_drafts; ++cut) {
             cum *= (double) q.probs[cut];
             if (cum < conf) break;
         }

@@ -4,6 +4,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
@@ -430,13 +431,14 @@ bool Dflash2Drafter::record_block(std::string& err) {
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             df2_conv_rms_quant(mlp_, dyn_ + 320, 640, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs_);
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs_);   // rows 1..ndraft, the head's format
-        df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs_);   // and the selector projection's
-        gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, xqp_, xdp_);
-        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs_);
+        const int eff_draft = effective_drafts();
+        native_quantize_q8_1(fn_ + N_, xq_, N_, eff_draft, cs_);   // rows 1..eff_draft, the head's format
+        df2_quant_rows(fn_ + N_, N_, eff_draft, xqp_, xdp_, cs_);   // and the selector projection's
+        gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, eff_draft, xqp_, xdp_);
+        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, eff_draft, cs_);
+        df2_topk(logits_, (int) n_dvocab_, dvocab_, eff_draft, topscratch_, topval_, toptok_, cs_);
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, d_out_,
+                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, eff_draft, d_meta_ + 16, d_out_,
                    reinterpret_cast<float*>(d_out_) + 16, cs_);
     } catch (const std::exception& e) {
         err = e.what();
@@ -455,6 +457,10 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     owned_.exec[n].adopt(captured, device_);
     exec_[n] = owned_.exec[n].get();
     return true;
+}
+
+int Dflash2Drafter::effective_drafts() const {
+    return dflash2_effective_drafts(ndraft_, false, dflash2_env_max_drafts());
 }
 
 void Dflash2Drafter::set_max_drafts(int n) {
@@ -784,11 +790,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     log_fetch(n_new);
     cs_->wait();
     log_flush();
-    for (int i = 0; i < kDrafts; ++i) {
-        const bool made = i < ndraft_;
-        drafts[i] = made ? h_out_[i] : 0;
-        if (probs) probs[i] = made ? reinterpret_cast<const float*>(h_out_)[16 + i] : 0.0f;
-    }
+    dflash2_mask_outputs(kDrafts, effective_drafts(), h_out_, reinterpret_cast<const float*>(h_out_) + 16, drafts, probs);
     have_ctx_ = std::max<int64_t>(have_ctx_, s);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
     ms_draft += ms_since(t0);
