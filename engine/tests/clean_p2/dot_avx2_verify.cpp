@@ -12,16 +12,13 @@
 #include <string>
 #include <vector>
 
+#include "internal.hpp"
 #include "model_ref.hpp"
 #include "probe_blocks.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 
-#if defined(_MSC_VER)
-#define STRATA_RESTRICT __restrict   // MSVC mangles it into the symbol name
-#else
-#define STRATA_RESTRICT __restrict__
-#endif
+static constexpr int8_t kvalues_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 namespace strata::quant::generic {
 void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 }  // namespace strata::quant::generic
@@ -82,6 +79,16 @@ static const std::vector<std::vector<int>>& load_grid_table(const char* filename
 static const std::vector<std::vector<int>>& iq1s_grid_table() {
     static std::vector<std::vector<int>> g;
     return load_grid_table("iq1s_grid.txt", 2048, g);
+}
+
+static const std::vector<std::vector<int>>& iq2xxs_grid_table() {
+    static std::vector<std::vector<int>> g;
+    return load_grid_table("iq2xxs_grid.txt", 256, g);
+}
+
+static const std::vector<std::vector<int>>& iq2xs_grid_table() {
+    static std::vector<std::vector<int>> g;
+    return load_grid_table("iq2xs_grid.txt", 512, g);
 }
 
 static const std::vector<std::vector<int>>& iq3s_grid_table() {
@@ -350,6 +357,128 @@ int main(int argc, char** argv) {
                         S += std::fabs(d) * (std::fabs((double)lane1[l]) + 0.125 * std::fabs((double)lane2[l]));
                     }
                     V += d * ((double)tot1 + 0.125 * (double)tot2);
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::MXFP4) {
+                double V = 0, S = 0;
+                const int nb_even = nb & ~1;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 17];
+                    const uint8_t* yb = &a[(size_t)b * 34];
+                    const double d = (double)fp16_to_fp32(get_half(yb)) * (double)e8m0_to_fp32_half(xb[0]);
+                    const uint8_t* qs = xb + 1;
+                    const int8_t* qy = (const int8_t*)(yb + 2);
+                    if (b < nb_even) {
+                        int lane[8] = {};
+                        for (int j = 0; j < 16; ++j) {
+                            const int q4_lo = kvalues_fp4[qs[j] & 0x0f];
+                            const int q4_hi = kvalues_fp4[qs[j] >> 4];
+                            const int ax_lo = q4_lo < 0 ? -q4_lo : q4_lo;
+                            const int sy_lo = (int)(int8_t)(q4_lo < 0 ? -(int)qy[j] : (int)qy[j]);
+                            const int ax_hi = q4_hi < 0 ? -q4_hi : q4_hi;
+                            const int sy_hi = (int)(int8_t)(q4_hi < 0 ? -(int)qy[16 + j] : (int)qy[16 + j]);
+                            lane[j / 4] += ax_lo * sy_lo;
+                            lane[4 + j / 4] += ax_hi * sy_hi;
+                        }
+                        int tot = 0;
+                        for (int l = 0; l < 8; ++l) {
+                            tot += lane[l];
+                            S += std::fabs(d * (double)lane[l]);
+                        }
+                        V += d * (double)tot;
+                    } else {
+                        int sumi = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            sumi += (int)qy[j] * (int)kvalues_fp4[qs[j] & 0x0f];
+                            sumi += (int)qy[16 + j] * (int)kvalues_fp4[qs[j] >> 4];
+                        }
+                        const double term = d * (double)sumi;
+                        V += term;
+                        S += std::fabs(term);
+                    }
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::IQ2_XXS && real) {
+                const auto& G = iq2xxs_grid_table();
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 66];
+                    const uint8_t* yb = &a[(size_t)b * 292];
+                    float act_d = 0;
+                    std::memcpy(&act_d, yb, 4);
+                    const double d = 0.125 * (double)fp16_to_fp32(get_half(xb)) * (double)act_d;
+                    const int8_t* q8 = (const int8_t*)(yb + 4);
+                    int lane[8] = {};
+                    for (int ib32 = 0; ib32 < 8; ++ib32) {
+                        uint32_t aux32[2];
+                        std::memcpy(aux32, xb + 2 + ib32 * 8, sizeof aux32);
+                        const uint8_t* aux8 = (const uint8_t*)aux32;
+                        const int ls = 2 * (int)(aux32[1] >> 28) + 1;
+                        for (int l = 0; l < 4; ++l) {
+                            const auto& grid = G[aux8[l]];
+                            const int s7 = (int)((aux32[1] >> (7 * l)) & 127u);
+                            for (int j = 0; j < 8; ++j) {
+                                const int8_t qa = q8[ib32 * 32 + l * 8 + j];
+                                const int sy = (int)(int8_t)(ksign(s7, j) ? -(int)qa : (int)qa);
+                                lane[2 * l + j / 4] += ls * grid[(size_t)j] * sy;
+                            }
+                        }
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot;
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::IQ2_XS && real) {
+                const auto& G = iq2xs_grid_table();
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 74];
+                    const uint8_t* yb = &a[(size_t)b * 292];
+                    float act_d = 0;
+                    std::memcpy(&act_d, yb, 4);
+                    const double d = 0.125 * (double)fp16_to_fp32(get_half(xb)) * (double)act_d;
+                    const uint8_t* qs = xb + 2;
+                    const uint8_t* scales = xb + 66;
+                    const int8_t* q8 = (const int8_t*)(yb + 4);
+                    int lane[8] = {};
+                    for (int ib32 = 0; ib32 < 8; ++ib32) {
+                        const int ls1 = 2 * (scales[ib32] & 0xf) + 1;
+                        const int ls2 = 2 * (scales[ib32] >> 4) + 1;
+                        for (int l = 0; l < 4; ++l) {
+                            uint16_t q = 0;
+                            std::memcpy(&q, qs + (ib32 * 4 + l) * 2, 2);
+                            const auto& grid = G[(size_t)(q & 511u)];
+                            const int s7 = (int)(q >> 9);
+                            const int ls = (l < 2) ? ls1 : ls2;
+                            for (int j = 0; j < 8; ++j) {
+                                const int8_t qa = q8[ib32 * 32 + l * 8 + j];
+                                const int sy = (int)(int8_t)(ksign(s7, j) ? -(int)qa : (int)qa);
+                                lane[2 * l + j / 4] += ls * grid[(size_t)j] * sy;
+                            }
+                        }
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot;
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
                     const double rel = std::fabs((double)ro - V) / S;
