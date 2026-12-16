@@ -11,6 +11,7 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
 
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -298,9 +300,12 @@ void prefetched_keys_are_reused(const std::string& dir) {
     const std::string path = write_format_table(dir, *fmt, 4096);
     if (path.empty()) { CHECK(false, "cannot write the prefetch table"); return; }
     struct Case { const char* name; std::vector<int> pre, want; uint64_t extra_rows; };
-    std::vector<int> seventeen, thirtytwo;
+    std::vector<int> seventeen, thirtytwo, overflow_pre;
     for (int i = 0; i < 17; ++i) seventeen.push_back(i);
     for (int i = 0; i < 32; ++i) thirtytwo.push_back(i);
+    const size_t overflow_count = std::max<size_t>(16, (size_t) k::kWindowMaxT) + 1;
+    overflow_pre.reserve(overflow_count);
+    for (size_t i = 0; i < overflow_count; ++i) overflow_pre.push_back((int) i);
     const std::vector<Case> cases = {
         {"ordered", {0, 1}, {0, 1}, 0},
         {"permutation", {0, 1, 2, 3, 4, 5}, {3, 4, 5, 0, 1, 2}, 0},
@@ -318,7 +323,7 @@ void prefetched_keys_are_reused(const std::string& dir) {
         {"none", {0}, {}, 0},
         {"over the window", {0, 1}, seventeen, 15u * k::PLE_N_HEADS},
         {"wide partial 32", {0, 5, 17, 31}, thirtytwo, 28u * k::PLE_N_HEADS},
-        {"window overflow", seventeen, {16}, 0},
+        {"window overflow", overflow_pre, {(int) (overflow_count - 1)}, 0},
     };
     const auto keys = [](const std::vector<int>& ids) {
         std::vector<uint32_t> r;
@@ -1254,7 +1259,7 @@ void priority_and_cancel_tests(const std::string& dir) {
                 std::filesystem::remove(trunc_path, rm_ec);
             }
         }
-        // Mmap prefetch_rows / issue / gather with g_ple_prefetch enabled and disabled, including out-of-range rows.
+        // Mmap and Direct I/O prefetch_rows / issue / gather with g_ple_prefetch enabled and disabled, including out-of-range rows.
         if (g_fail == 0) {
             std::vector<uint32_t> r_mix = tok_rows(0);
             r_mix[3] = rows + 5;   // out of range
@@ -1270,6 +1275,26 @@ void priority_and_cancel_tests(const std::string& dir) {
                 CHECK(std::memcmp(g1.data(), ref_tok.data(), tok * sizeof(float)) == 0, "mmap gather mismatch (pf=%d)", (int) pf);
                 CHECK(std::memcmp(g2.data(), ref_tok.data(), tok * sizeof(float)) == 0, "mmap issue/collect mismatch (pf=%d)", (int) pf);
             }
+            // Direct I/O mode must suppress asynchronous prefetch_rows() when ple_prefetch_enable(false) is active.
+            const auto direct_rows = [](const k::PleTable& t) {
+                unsigned long long n = 0;
+                const std::string s = t.io_report();
+                return std::sscanf(s.c_str(), "ple io: %llu rows", &n) == 1 ? (uint64_t) n : ~0ull;
+            };
+            const auto r_dir = tok_rows(8);
+            const uint64_t rows_before = direct_rows(direct);
+            CHECK(rows_before != ~0ull, "direct io_report row counter parse failed: %s", direct.io_report().c_str());
+            k::ple_prefetch_enable(false);
+            direct.prefetch_rows(r_dir.data());
+            const uint64_t rows_after_pf = direct_rows(direct);
+            CHECK(rows_after_pf == rows_before,
+                  "direct prefetch_rows queued reads while disabled: before=%llu after=%llu (%s)",
+                  (unsigned long long) rows_before, (unsigned long long) rows_after_pf, direct.io_report().c_str());
+            std::vector<float> got_dir(tok, -1.0f), ref_dir(tok, -2.0f);
+            CHECK(direct.gather_batch(r_dir.data(), 1, got_dir.data(), err), "direct gather_batch with prefetch disabled: %s", err.c_str());
+            CHECK(mapped.gather_batch(r_dir.data(), 1, ref_dir.data(), err), "mapped ref gather_batch with prefetch disabled: %s", err.c_str());
+            CHECK(std::memcmp(got_dir.data(), ref_dir.data(), ref_dir.size() * sizeof(float)) == 0,
+                  "direct gather_batch bytes differ with prefetch disabled");
             k::ple_prefetch_enable(true);
         }
         direct.close();
