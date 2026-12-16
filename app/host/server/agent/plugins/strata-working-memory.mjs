@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { parseArguments } from '../events.mjs';
 
@@ -8,6 +9,7 @@ export const inject = ['jobs'];
 
 const HISTORY_EVENTS = 2048;
 const MAX_BRIEF_BYTES = 3000;
+const EXTERNAL_CHECK_CONCURRENCY = 8;
 const FILE_TOOLS = new Set(['read', 'edit', 'write']);
 const WORK_TOOLS = new Set([...FILE_TOOLS, 'bash', 'pwsh', 'job_output', 'job_kill']);
 
@@ -25,13 +27,26 @@ function pathKey(path) {
  * different observed paths does not identify evidence for either file. */
 function referencedPaths(paths, texts) {
   const matched = new Set();
+  if (!paths.length || !texts?.length) return matched;
+  const suffixIndex = new Map();
+  const indexSuffix = (suffix, path) => {
+    if (!suffix) return;
+    suffixIndex.set(suffix, suffixIndex.has(suffix) ? null : path);
+  };
+  for (const path of paths) {
+    if (!path) continue;
+    indexSuffix(path, path);
+    for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1)) {
+      indexSuffix(path.slice(slash + 1), path);
+    }
+  }
   for (const text of texts) {
     if (typeof text !== 'string') continue;
     for (const match of text.slice(0, 8000).matchAll(/(["'\x60])([^\r\n]+?)\1|[^\s"'\x60<>(){}[\],;!?]+/gu)) {
       const reference = pathKey(match[2] ?? match[0].replace(/[.:]+$/u, ''));
       if (!reference) continue;
-      const candidates = paths.filter(path => path === reference || path.endsWith('/' + reference));
-      if (candidates.length === 1) matched.add(candidates[0]);
+      const hit = suffixIndex.get(reference);
+      if (hit) matched.add(hit);
     }
   }
   return matched;
@@ -63,7 +78,8 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
   const items = checklist?.items ?? [];
   const inProgress = items.filter(item => item?.status === 'in_progress');
   const openTasks = [...inProgress, ...items.filter(item => item?.status === 'pending')].slice(0, 4);
-  for (const event of log.slice(-HISTORY_EVENTS)) {
+  for (let index = Math.max(0, log.length - HISTORY_EVENTS); index < log.length; index++) {
+    const event = log[index];
     const data = event.data ?? {};
     switch (event.type) {
       case 'tool/call': {
@@ -120,70 +136,158 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
   return rows.join('\n');
 }
 
-const XML_READ_BLOCK = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n([\s\S]*?)<\/content>/u;
+const XML_READ_HEADER = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n/u;
 
-function extractObservedFile(data) {
+function extractObservedRef(data) {
   if (typeof data?.meta?.path === 'string' && isAbsolute(data.meta.path)) {
-    const rawLines = Array.isArray(data.meta.lines)
-      ? data.meta.lines.map(l => (typeof l === 'string' ? l : typeof l?.text === 'string' ? l.text : ''))
-      : null;
-    return { path: data.meta.path, lines: rawLines };
+    return { path: data.meta.path, metaLines: Array.isArray(data.meta.lines) ? data.meta.lines : null };
   }
   const content = data?.message?.content;
   if (Array.isArray(content)) {
     for (const part of content) {
-      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
-      const m = XML_READ_BLOCK.exec(part.text);
-      if (m && isAbsolute(m[1])) {
-        const numbered = [];
-        for (const rawLine of m[2].split(/\r?\n/)) {
-          const lm = /^\d+:\s?(.*)$/.exec(rawLine);
-          if (lm) numbered.push(lm[1]);
-        }
-        return { path: m[1], lines: numbered.length ? numbered : null };
+      if (part?.type !== 'text' || typeof part.text !== 'string' || !part.text.includes('<path>')) continue;
+      const m = XML_READ_HEADER.exec(part.text);
+      if (!m || !isAbsolute(m[1])) continue;
+      const contentStart = m.index + m[0].length;
+      const contentEnd = part.text.indexOf('</content>', contentStart);
+      if (contentEnd !== -1) {
+        return { path: m[1], xmlText: part.text, contentStart, contentEnd };
       }
     }
   }
   return null;
 }
 
+function extractObservedLines(entry) {
+  if (entry.metaLines) {
+    return entry.metaLines.map(l => (typeof l === 'string' ? l : typeof l?.text === 'string' ? l.text : ''));
+  }
+  if (typeof entry.xmlText === 'string') {
+    const numbered = [];
+    for (const rawLine of entry.xmlText.slice(entry.contentStart, entry.contentEnd).split(/\r?\n/)) {
+      const lm = /^\d+:\s?(.*)$/.exec(rawLine);
+      if (lm) numbered.push(lm[1]);
+    }
+    return numbered.length ? numbered : null;
+  }
+  return null;
+}
+
+function collectObservedEntries(log) {
+  const seen = new Map();
+  const start = Math.max(0, log.length - HISTORY_EVENTS);
+  for (let index = log.length - 1; index >= start; index--) {
+    const event = log[index];
+    if (event?.type !== 'tool/result') continue;
+    const data = event.data ?? {};
+    if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
+    const observed = extractObservedRef(data);
+    if (!observed) continue;
+    const key = pathKey(observed.path);
+    const existing = seen.get(key);
+    if (existing) {
+      // Preserve first-seen order from the forward window while keeping the latest read.
+      seen.delete(key);
+      seen.set(key, existing);
+    } else {
+      seen.set(key, { ...observed, time: event.time });
+    }
+  }
+  return [...seen.values()].reverse();
+}
+
+function buildDiffSummary(lines, content) {
+  const nowLines = content.split(/\r?\n/);
+  const diffs = [];
+  const max = Math.max(lines.length, nowLines.length);
+  for (let i = 0; i < max && diffs.length < 6; i++) {
+    if (lines[i] !== nowLines[i]) {
+      diffs.push(`L${i + 1}: ${clip(nowLines[i] ?? '(removed)', 90)}`);
+    }
+  }
+  return diffs.join(' | ');
+}
+
+function modifiedChange(entry, st, diff) {
+  return {
+    path: clip(entry.path, 200),
+    status: 'modified',
+    mtime: at(st.mtimeMs),
+    ...(diff ? { summary: clip(diff, 360) } : {}),
+  };
+}
+
 /** Detect files read/written earlier in this session whose mtime moved externally between turns. */
 export function detectExternalChanges(log) {
   if (!Array.isArray(log)) return [];
-  const seen = new Map();
-  for (const event of log.slice(-HISTORY_EVENTS)) {
-    if (event.type !== 'tool/result') continue;
-    const data = event.data ?? {};
-    if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
-    const observed = extractObservedFile(data);
-    if (!observed) continue;
-    seen.set(pathKey(observed.path), { path: observed.path, time: event.time, lines: observed.lines });
-  }
+  const entries = collectObservedEntries(log);
   const changes = [];
-  for (const entry of seen.values()) {
+  for (const entry of entries) {
     try {
-      if (!existsSync(entry.path)) {
-        changes.push({ path: clip(entry.path, 200), status: 'deleted' });
+      let st;
+      try {
+        st = statSync(entry.path);
+      } catch (err) {
+        if (err?.code === 'ENOENT') changes.push({ path: clip(entry.path, 200), status: 'deleted' });
         continue;
       }
-      const st = statSync(entry.path);
       if (!st.isFile() || !(st.mtimeMs > entry.time + 50)) continue;
       let diff = '';
-      if (st.size <= 65536 && entry.lines?.length) {
-        const nowLines = readFileSync(entry.path, 'utf8').split(/\r?\n/);
-        const diffs = [];
-        const max = Math.max(entry.lines.length, nowLines.length);
-        for (let i = 0; i < max && diffs.length < 6; i++) {
-          if (entry.lines[i] !== nowLines[i]) {
-            diffs.push(`L${i + 1}: ${clip(nowLines[i] ?? '(removed)', 90)}`);
-          }
+      if (st.size <= 65536) {
+        const lines = extractObservedLines(entry);
+        if (lines?.length) {
+          diff = buildDiffSummary(lines, readFileSync(entry.path, 'utf8'));
         }
-        diff = diffs.join(' | ');
       }
-      changes.push({ path: clip(entry.path, 200), status: 'modified', mtime: at(st.mtimeMs), ...(diff ? { summary: clip(diff, 360) } : {}) });
+      changes.push(modifiedChange(entry, st, diff));
     } catch { /* ignore unreadable paths */ }
   }
   return changes;
+}
+
+/** Async version of detectExternalChanges using bounded-concurrency fs/promises I/O. */
+export async function detectExternalChangesAsync(log, options = {}) {
+  const signal = options?.signal;
+  if (signal?.aborted || !Array.isArray(log)) return [];
+  const entries = collectObservedEntries(log);
+  if (!entries.length) return [];
+
+  const results = new Array(entries.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(EXTERNAL_CHECK_CONCURRENCY, entries.length);
+
+  async function worker() {
+    while (!signal?.aborted) {
+      const index = nextIndex++;
+      if (index >= entries.length) return;
+      const entry = entries[index];
+      try {
+        let st;
+        try {
+          st = await stat(entry.path);
+        } catch (err) {
+          if (err?.code === 'ENOENT') results[index] = { path: clip(entry.path, 200), status: 'deleted' };
+          continue;
+        }
+        if (signal?.aborted) return;
+        if (!st.isFile() || !(st.mtimeMs > entry.time + 50)) continue;
+        let diff = '';
+        if (st.size <= 65536) {
+          const lines = extractObservedLines(entry);
+          if (lines?.length) {
+            const content = await readFile(entry.path, signal ? { encoding: 'utf8', signal } : 'utf8');
+            diff = buildDiffSummary(lines, content);
+          }
+        }
+        if (signal?.aborted) return;
+        results[index] = modifiedChange(entry, st, diff);
+      } catch { /* ignore unreadable paths or abort */ }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  if (signal?.aborted) return [];
+  return results.filter(Boolean);
 }
 
 export function apply(ctx) {
@@ -199,7 +303,8 @@ export function apply(ctx) {
     // would promote the parent's work to evidence for the child's task.
     if (session.header?.parentSession || session.header?.origin === 'subagent') return decision;
     const jobs = ctx.jobs.list(session.id).filter(job => job.owner === session.id && ['running', 'stopping'].includes(job.status));
-    const external = detectExternalChanges(session.log);
+    const external = await detectExternalChangesAsync(session.log, { signal });
+    if (signal.aborted) return decision;
     const text = workingBrief(session.log, jobs, directions.map(firstText), external);
     if (!text) return decision;
     const note = {
