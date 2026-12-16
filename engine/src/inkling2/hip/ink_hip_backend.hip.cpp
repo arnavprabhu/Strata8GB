@@ -268,6 +268,7 @@ struct VisitKvPool {
     GpuBuffer v_pool;
     GpuBuffer k_scales;
     GpuBuffer v_scales;
+    hipStream_t aux_dma_stream = nullptr;
 
     // Elastic K/V (STRATA_INK_KV_VMM, global pools of a discrete card): the whole address range is reserved once, 2 MiB chunks are mapped as pages are
     // needed. The base never moves (no copy, no new graph), the pool grows without the 3x peak of realloc + copy, and the chunks can come from the experts.
@@ -301,6 +302,7 @@ struct VisitKvPool {
         host_offload = false;
         src = nullptr;
         vmm_max_pages = 0;
+        aux_dma_stream = nullptr;
     }
 
     bool init(bool swa, bool fp8, bool uma, int n_slots, int max_pages, int kvd, std::string& err, KvChunkSource* chunk_src = nullptr) {
@@ -549,6 +551,11 @@ struct VisitKvPool {
                 }
             }
             if (!hip_ok(hipStreamSynchronize(st), "kv grow sync", err)) {
+                free_gpu_buffer(nk); free_gpu_buffer(nv); free_gpu_buffer(nks); free_gpu_buffer(nvs);
+                return false;
+            }
+            if (aux_dma_stream != nullptr &&
+                !hip_ok(hipStreamSynchronize(aux_dma_stream), "kv grow aux dma sync", err)) {
                 free_gpu_buffer(nk); free_gpu_buffer(nv); free_gpu_buffer(nks); free_gpu_buffer(nvs);
                 return false;
             }
@@ -2674,6 +2681,7 @@ public:
                 for (auto& pc : r9700_->pend_ckpt) {
                     (void)hipEventCreateWithFlags(&pc.ev_dma_done, hipEventDisableTiming);
                 }
+                for (auto& p : swa_pools_) p.aux_dma_stream = r9700_->dma_stream;
             }
 
             // 1. Pre-transpose RelPos projection [d_rel, rel_extent] -> [rel_extent, 16] FP16 (787 KB total!)
@@ -3114,6 +3122,24 @@ public:
         return true;
     }
 
+    void wait_async_ckpt_on_stream(int slot) noexcept {
+        if (!r9700_ || !r9700_->cfg.async_ckpt) return;
+        if (slot < 0 || slot >= static_cast<int>(r9700_->pend_ckpt.size())) return;
+        auto& pc = r9700_->pend_ckpt[slot];
+        if (pc.ev_dma_done && pc.dma_state.need_stream_wait()) {
+            (void)hipStreamWaitEvent(stream_, pc.ev_dma_done, 0);
+        }
+    }
+
+    void drain_async_ckpt_host(int slot) noexcept {
+        if (!r9700_ || !r9700_->cfg.async_ckpt) return;
+        if (slot < 0 || slot >= static_cast<int>(r9700_->pend_ckpt.size())) return;
+        auto& pc = r9700_->pend_ckpt[slot];
+        if (pc.ev_dma_done && pc.dma_state.need_host_sync()) {
+            (void)hipEventSynchronize(pc.ev_dma_done);
+        }
+    }
+
     bool alloc_slot(int slot, int max_ctx, KvDtype /*kv_dtype*/, std::string& err) override {
         if (slot < 0 || slot >= max_slots_) {
             err = "hip: slot index out of range";
@@ -3136,6 +3162,7 @@ public:
             const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
             const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
             const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
+            drain_async_ckpt_host(slot);
             if (!(!mem_info_.is_uma && !swa_pools_[0].host_offload && ck.alloc_dev(need_kvb, need_scb))) {
                 (void)ck.alloc_host(need_kvb, need_scb);
             }
@@ -3162,6 +3189,7 @@ public:
 
     void free_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_) return;
+        drain_async_ckpt_host(slot);
         for (auto& p : swa_pools_) p.free_slot_pages(slot);
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
@@ -3178,6 +3206,7 @@ public:
 
     void reset_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
+        drain_async_ckpt_host(slot);
         auto& sl = slots_[slot];
         if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; }
         sl.seq_len = 0;
@@ -3343,6 +3372,7 @@ public:
         }
         const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
         const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
+        drain_async_ckpt_host(slot);
         const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
         if (!(try_vram_ckpt && ck.alloc_dev(need_kvb, need_scb)) && !ck.alloc_host(need_kvb, need_scb)) return false;
         const int kv_dim = c_.n_kv * c_.head_dim;
@@ -3394,16 +3424,24 @@ public:
                 lp += n;
             }
         }
-        if (!ok) { (void)hipGetLastError(); return false; }
+        if (!ok) {
+            (void)hipGetLastError();
+            if (use_async_r9700) {
+                auto& pc = r9700_->pend_ckpt[slot];
+                if (pc.ev_dma_done) (void)hipEventRecord(pc.ev_dma_done, copy_st);
+                pc.dma_state.on_dma_submitted();
+            }
+            return false;
+        }
         if (use_async_r9700) {
             auto& pc = r9700_->pend_ckpt[slot];
             ok = ok && hipMemcpyAsync(ck.sc_k.dev_ptr, pc.sc_k.dev_ptr, static_cast<size_t>(c_.n_visits) * kv_one, hipMemcpyDeviceToDevice, copy_st) == hipSuccess;
             ok = ok && hipMemcpyAsync(ck.sc_v.dev_ptr, pc.sc_v.dev_ptr, static_cast<size_t>(c_.n_visits) * kv_one, hipMemcpyDeviceToDevice, copy_st) == hipSuccess;
             ok = ok && hipMemcpyAsync(ck.sc_attn.dev_ptr, pc.sc_attn.dev_ptr, static_cast<size_t>(c_.n_visits) * h_one, hipMemcpyDeviceToDevice, copy_st) == hipSuccess;
             ok = ok && hipMemcpyAsync(ck.sc_mlp.dev_ptr, pc.sc_mlp.dev_ptr, static_cast<size_t>(c_.n_visits) * h_one, hipMemcpyDeviceToDevice, copy_st) == hipSuccess;
+            if (pc.ev_dma_done) (void)hipEventRecord(pc.ev_dma_done, copy_st);
+            pc.dma_state.on_dma_submitted();
             if (!ok) { (void)hipGetLastError(); return false; }
-            (void)hipEventRecord(pc.ev_dma_done, copy_st);
-            pc.dma_inflight = true;
             pc.valid = false;
         } else {
             k_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
@@ -3430,10 +3468,7 @@ public:
         if (slot < 0 || slot >= max_slots_ || slot >= static_cast<int>(ckpts_.size()) || !slots_[slot].allocated) return false;
         PromptCkpt& ck = ckpts_[slot];
         if (!ck.valid || ck.seq_len != seq_len || swa_pools_.empty()) return false;
-        if (r9700_ && slot < static_cast<int>(r9700_->pend_ckpt.size()) && r9700_->pend_ckpt[slot].dma_inflight) {
-            (void)hipStreamWaitEvent(stream_, r9700_->pend_ckpt[slot].ev_dma_done, 0);
-            r9700_->pend_ckpt[slot].dma_inflight = false;
-        }
+        wait_async_ckpt_on_stream(slot);
         const int n_pools = static_cast<int>(swa_pools_.size());
         const int mpp = swa_pools_[0].max_pages_per_slot;
         if (ck.phys.size() != static_cast<size_t>(n_pools) * mpp) { ck.valid = false; return false; }
@@ -5198,6 +5233,7 @@ public:
         }
 
         const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
+        wait_async_ckpt_on_stream(slot);
         for (int d = 0; d <= max_dep; ++d) {
             const int p = anchor_pos + d;
             const int swa_lp = (p % swa_ring_) >> 6;
@@ -5807,6 +5843,7 @@ public:
         }
 
         // Pre-ensure KV pages for all possible committed positions anchor_pos .. anchor_pos + max_dep
+        wait_async_ckpt_on_stream(slot);
         for (int d = 0; d <= max_dep; ++d) {
             const int p = anchor_pos + d;
             const int swa_lp = (p % swa_ring_) >> 6;
@@ -6572,6 +6609,7 @@ public:
             h_tmeta.mask[m] = msk; h_sids[m] = slot; h_pos[m] = anchor_pos + t_dep[m]; h_img[m] = -1;
             max_dep = std::max(max_dep, t_dep[m]);
         }
+        wait_async_ckpt_on_stream(slot);
         for (int d = 0; d <= max_dep; ++d) {
             const int p = anchor_pos + d;
             for (auto& pool : swa_pools_) if (!pool.ensure_page(slot, (p % swa_ring_) >> 6, stream_, err)) return 0;
@@ -7924,6 +7962,7 @@ private:
         }
         for (int b = 0; b < B; ++b) {
             const int s = batch.slot_ids[b];
+            wait_async_ckpt_on_stream(s);
             const int p = batch.pos[b];
             const int swa_lp = (p % swa_ring_) >> 6;
             const int glb_lp = p >> 6;
@@ -8083,7 +8122,10 @@ private:
                     pc.release();
                 }
             }
-            if (pc.sc_k.dev_ptr) async_ckpt_slot = s0;
+            if (pc.sc_k.dev_ptr) {
+                wait_async_ckpt_on_stream(s0);
+                async_ckpt_slot = s0;
+            }
         }
 
         auto run_sconv = [&](const float* in_ptr, const std::string& sw_key, const float* dyn_ptr,
@@ -13671,6 +13713,7 @@ private:
             max_dep = std::max(max_dep, t_dep[m]);
         }
 
+        wait_async_ckpt_on_stream(slot);
         for (int d = 0; d <= max_dep; ++d) {
             const int p = anchor_pos + d;
             const int swa_lp = (p % swa_ring_) >> 6;
