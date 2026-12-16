@@ -2,6 +2,7 @@
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/dflash2_ple_prefetch.hpp"
 #include "strata/core/dflash2_draft_limit.hpp"
+#include "strata/core/mtp_bounds.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -18970,9 +18971,11 @@ int main(int argc, char** argv) {
             BSlot& sl = bs[(size_t) b];
             const int32_t* tok = slot_mtp[(size_t) b]->chain_tok();
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
+            const int max_d = std::min(pm_drafts, slot_mtp[(size_t) b]->chain_n());
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
-            while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
+            while (sl.n_drafts < max_d &&
+                   strata::core::mtp_min_p_accepts(prob[sl.n_drafts - 1], (float) o.spec_min_p)) {
                 sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
                 ++sl.n_drafts;
             }
@@ -19296,7 +19299,11 @@ int main(int argc, char** argv) {
                     nxt[blk.n - 1] = blk.nx;
                     toks = nxt;
                 }
-                const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+                const int req_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+                const int n_out = strata::core::clamp_mtp_chain_steps(
+                    req_out, slot_mtp[(size_t) blk.b]->max_t(), G.pos[blk.f], blk.keep - 1,
+                    slot_mtp[(size_t) blk.b]->kv_state().max_cells);
+                if (n_out < 1) continue;
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
@@ -23796,7 +23803,7 @@ int main(int argc, char** argv) {
                             bool decided = k >= S_mtp - 1;
                             if (!decided && req_spec_min_p > 0.0)
                                 for (int j = 0; j < k; ++j)
-                                    if (mtp.chain_prob()[j] < (float) req_spec_min_p) { decided = true; break; }
+                                    if (!strata::core::mtp_min_p_accepts(mtp.chain_prob()[j], (float) req_spec_min_p)) { decided = true; break; }
                             if (decided) {
                                 A.T = t_rule(mtp.chain_prob(), 0, std::min(k, S_mtp - 1));
                                 for (int i = 1; i < A.T; ++i) {
@@ -23845,20 +23852,20 @@ int main(int argc, char** argv) {
                                 }
                                 return pa;
                             };
-                            const int chain_cap = strata::kernels::kVerifyNarrowT - 1;   // the outputs a chain has graphs for
+                            const int chain_cap = std::min(strata::kernels::kVerifyNarrowT - 1, mtp.chain_max_steps());   // the outputs a chain has graphs and KV room for
                             bool decided = false;
                             if (!lazy) {
                                 decided = r == 1 || k >= base + S_mtp;
                                 if (!decided && k > base + 1 && req_spec_min_p > 0.0)
                                     for (int j = base + 1; j < k; ++j)
-                                        if (op[j] < (float) req_spec_min_p) { decided = true; break; }
+                                        if (!strata::core::mtp_min_p_accepts(op[j], (float) req_spec_min_p)) { decided = true; break; }
                             } else if (A.sfx) {
                                 decided = true;   // a lookup window's bonus is not the chain's: nothing more to ask of it
                             } else if (k > base) {
                                 bool cut = false;   // a draft below spec_min_p ends B (the serial loop's rule)
                                 if (req_spec_min_p > 0.0)
                                     for (int j = base + 1; j < k; ++j)
-                                        if (op[j] < (float) req_spec_min_p) { cut = true; break; }
+                                        if (!strata::core::mtp_min_p_accepts(op[j], (float) req_spec_min_p)) { cut = true; break; }
                                 decided = cut || k >= base + S_mtp || k >= chain_cap ||
                                           !gate_pass(std::max(0.0f, a_whole()) * op[base], false);
                             } else if (r == 1) {
@@ -24085,16 +24092,24 @@ int main(int argc, char** argv) {
                             tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
                         } else {
                             // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
-                            mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: the forced steps and B's row 0; the steps for its drafts follow if the gate would launch it)
-                            chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
-                            ++pl_chains;
-                            pl_steps += chain_n;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 1;
-                            tre("CL", A.seq, 1);
-                            b_done = false;
+                            const int req_chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
+                            chain_n = strata::core::clamp_mtp_chain_steps(
+                                req_chain_n, mtp.max_t(), A.p, a, mtp.kv_state().max_cells);
+                            if (chain_n < 1 || B.T - 1 > chain_n) {
+                                if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
+                                chain_kind = 0;
+                                b_done = true;
+                            } else {
+                                mtp.set_source_R(V1(A).final_R(0));
+                                ++pl_chains;
+                                pl_steps += chain_n;
+                                if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
+                                    return die(err);
+                                chain_kind = 1;
+                                tre("CL", A.seq, 1);
+                                b_done = false;
+                            }
                         }
                         early_used = false;
                         // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
@@ -24118,21 +24133,31 @@ int main(int argc, char** argv) {
                         // would finish it, and the other would wait for it forever)
                         B = PW{};
                         if (!last) {
-                            mtp.set_source_R(V1(A).final_R(0));
                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
-                            chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
-                            ++pl_chains;
-                            pl_steps += chain_n;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 2;
-                            tre("CL", A.seq, 2);
-                            early_used = false;
-                            b_done = false;
+                            const int req_chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
+                            chain_n = strata::core::clamp_mtp_chain_steps(
+                                req_chain_n, mtp.max_t(), A.p, a, mtp.kv_state().max_cells);
                             PW nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
                             nA.tok[0] = outp[(size_t) a];
+                            if (chain_n >= 1) {
+                                mtp.set_source_R(V1(A).final_R(0));
+                                ++pl_chains;
+                                pl_steps += chain_n;
+                                if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
+                                    return die(err);
+                                chain_kind = 2;
+                                tre("CL", A.seq, 2);
+                                early_used = false;
+                                b_done = false;
+                            } else {
+                                nA.T = 1;
+                                nA.ready = true;
+                                chain_kind = 0;
+                                early_used = true;
+                                b_done = true;
+                            }
                             A = nA;
                         }
                     }
