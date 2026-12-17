@@ -304,6 +304,42 @@
    "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_SLOT_VRAM_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/batch_vram_budget.hpp",
+     "line": 56,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:73",
+    "README.md:45"
+   ],
+   "first_commit": "a0aaf53706",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "a0aaf53706",
+   "last_date": "2026-12-15",
+   "status": "default",
+   "owner": "core",
+   "note": "override for the pre-carve --batch GPU VRAM admission planner: unset/empty enforces the automatic WDDM safety floor / --vram-reserve-mib + late-alloc + downstream drafter/head/prefill reserve; positive MiB sets a custom reserve floor; 0 disables the pre-carve VRAM check (engine/include/strata/core/batch_vram_budget.hpp, engine/src/program/generate.cpp)",
+   "retire_after": "",
+   "retired_in": ""
   }
  ]
 }

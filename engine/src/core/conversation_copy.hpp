@@ -22,6 +22,7 @@
 
 namespace strata::core {
 void conversation_checkpoint_join(const void* only);
+void conversation_checkpoint_join_all(const ConversationCheckpoint& checkpoint);
 /// Tests only (#6075): `hook(point)` runs at fixed points of an asynchronous checkpoint save (STRATA_CKPT_ASYNC), so a
 /// test can force two savers on two threads into one order: 1 = the save is about to take the staging buffer, 2 = a
 /// background copy is about to read it, 3 = the save has filled it and is about to start that copy.  nullptr (the
@@ -219,6 +220,7 @@ inline void assign_beating(V& out, const V& src) {
 
 /// copy_checkpoint_beating into `o`, a dropped checkpoint's storage (STRATA_CKPT_POOL): the same bytes
 inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCheckpoint& c) {
+    o.join_and_clear_pending();
     assign_beating(o.ids, c.ids);
     assign_beating(o.imgs, c.imgs);
     assign_beating(o.gdn, c.gdn);
@@ -237,7 +239,7 @@ inline void copy_checkpoint_into(ConversationCheckpoint& o, const ConversationCh
 /// `storage` (optional): dropped checkpoints whose vectors the copies go into, taken from its back while it lasts
 inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::vector<ConversationCheckpoint>& cs,
                                                                     std::vector<ConversationCheckpoint>* storage = nullptr) {
-    for (const auto& c : cs) core::conversation_checkpoint_join(c.gdn.data());
+    for (const auto& c : cs) core::conversation_checkpoint_join_all(c);
     std::vector<ConversationCheckpoint> out;
     out.reserve(cs.size());
     for (const auto& c : cs) {

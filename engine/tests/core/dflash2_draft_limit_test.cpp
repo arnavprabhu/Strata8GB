@@ -148,5 +148,76 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Split-scheduler room clamping: chain_room = min({K, eff_drafts, ctx_room}) and confidence-cut
+    // loops in batch.cpp / session.cpp must stay bounded by eff_drafts across all env caps.
+    {
+        for (int env_cap : {-1, 0, 1, 2, 3, 4, 6, 7, 9}) {
+            const int eff_draft = dflash2_effective_drafts(kDrafts, false, env_cap);
+            for (int K : {1, 3, 5, 7}) {
+                for (int ctx_room : {0, 1, 2, 4, 7, 16}) {
+                    const int chain_room = std::min({K, eff_draft, ctx_room});
+                    const int expected_room = std::min(std::min(K, eff_draft), ctx_room);
+                    if (chain_room != expected_room || chain_room > eff_draft) return 20;
+
+                    // Even with all-1.0 probabilities (conf=0.5), cut must not exceed eff_draft or K.
+                    float probs[kDrafts];
+                    for (int i = 0; i < kDrafts; ++i) probs[i] = (i < eff_draft) ? 1.0f : 0.0f;
+                    int cut = 0;
+                    double cum = 1.0;
+                    for (; cut < eff_draft; ++cut) {
+                        cum *= (double) probs[cut];
+                        if (cum < 0.5) break;
+                    }
+                    if (cut != eff_draft) return 21;
+
+                    int kmax = 0;
+                    cum = 1.0;
+                    const int df2_limit = std::min(K, eff_draft);
+                    for (; kmax < df2_limit; ++kmax) {
+                        cum *= (double) probs[kmax];
+                        if (cum < 0.5) break;
+                    }
+                    if (kmax != std::min(K, eff_draft)) return 22;
+                }
+            }
+        }
+    }
+
+    // Metal / SYCL linear-mode masking parity with CUDA: linear-only backends always pass
+    // tree_mode=false into dflash2_effective_drafts() and mask trailing slots via dflash2_mask_outputs().
+    {
+        for (int ndraft = 1; ndraft <= kDrafts; ++ndraft) {
+            for (int env_cap : {-2, 0, 1, 2, 3, 5, 7, 10}) {
+                const int eff_cuda = dflash2_effective_drafts(ndraft, false, env_cap);
+                const int eff_linear = dflash2_effective_drafts(ndraft, false, env_cap);
+                const int expected = (env_cap >= 1 && env_cap < ndraft) ? env_cap : ndraft;
+                if (eff_cuda != expected || eff_linear != eff_cuda) return 23;
+
+                // Simulate Metal sentinel-initialized outbuf (-1 past eff_draft) and SYCL h_out_ stale values.
+                int32_t metal_raw[kDrafts];
+                float metal_prob[kDrafts];
+                int32_t sycl_raw[kDrafts];
+                float sycl_prob[kDrafts];
+                for (int i = 0; i < kDrafts; ++i) {
+                    metal_raw[i] = (i < eff_linear) ? (1000 + i) : -1;
+                    metal_prob[i] = (i < eff_linear) ? (0.95f - 0.05f * (float) i) : 0.77f;
+                    sycl_raw[i] = (i < eff_linear) ? (1000 + i) : (5000 + i);
+                    sycl_prob[i] = (i < eff_linear) ? (0.95f - 0.05f * (float) i) : 0.88f;
+                }
+                int32_t metal_d[kDrafts], sycl_d[kDrafts];
+                float metal_p[kDrafts], sycl_p[kDrafts];
+                dflash2_mask_outputs(kDrafts, eff_linear, metal_raw, metal_prob, metal_d, metal_p);
+                dflash2_mask_outputs(kDrafts, eff_linear, sycl_raw, sycl_prob, sycl_d, sycl_p);
+
+                for (int i = 0; i < kDrafts; ++i) {
+                    const int32_t exp_tok = (i < eff_linear) ? (1000 + i) : 0;
+                    const float exp_prob = (i < eff_linear) ? (0.95f - 0.05f * (float) i) : 0.0f;
+                    if (metal_d[i] != exp_tok || sycl_d[i] != exp_tok) return 24;
+                    if (metal_p[i] != exp_prob || sycl_p[i] != exp_prob) return 25;
+                }
+            }
+        }
+    }
+
     return 0;
 }

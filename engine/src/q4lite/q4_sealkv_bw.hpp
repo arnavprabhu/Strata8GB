@@ -15,16 +15,13 @@
 //     rotated domain with ZERO per-token inverse FWHT — only 1 FWHT on q and 1 inverse FWHT on the final sealed value sum!
 #pragma once
 
+#include "q4_sealkv_math.hpp"
+
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 
 namespace strata::q4lite {
-
-inline constexpr int kSealBlockToks = 16;
-inline constexpr int kSealSinkToks  = 128;
-inline constexpr int kSealRingToks  = 256;
-inline constexpr int kSealLagToks   = 32;  // > kAttnVerifyMax (16) so speculative tokens are never sealed
 
 // Packed on-device 16-token x 128-dim block layouts (16-byte aligned, multiple of 16 bytes so per-cell byte rate is integer):
 //   Seal4: 2B mean_scale + 2B pad + 64B mean_q4 + 32B tok_std[16] + 1024B codes[16][64] + 12B pad = 1136 B (= 71 B/tok/half)

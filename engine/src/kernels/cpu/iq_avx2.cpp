@@ -45,6 +45,13 @@
 #define STRATA_AVXVNNI_FN
 #endif
 
+// Keeps a float product a separate rounded value, so the compiler cannot fuse it with the add that follows.
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+#define STRATA_NOFUSE(v) __asm__("" : "+x"(v))
+#else
+#define STRATA_NOFUSE(v) (void) (v)
+#endif
+
 namespace strata::kernels::cpu {
 namespace {
 
@@ -631,7 +638,9 @@ void rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, floa
                     b += kvalues_iq4nl[x[ib].qs[j] >> 4] * y[ib].qs[j + QK4_NL / 2];
                 }
                 const float d = h2f(y[ib].d) * h2f(x[ib].d);
-                s += d * (a + b);
+                float t = d * static_cast<float>(a + b);
+                STRATA_NOFUSE(t);
+                s += t;
             }
             out[t][r] = s;
         }
