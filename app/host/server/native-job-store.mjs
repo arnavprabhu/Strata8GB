@@ -35,6 +35,16 @@ export function createJobStore(path, {
       if (closed) return;
       await asyncIo.rename(temporary, path);
       renamed = true;
+      if (closed) {
+        const target = pending ?? saved;
+        saved = text;
+        if (pending === text) pending = null;
+        if (target !== null && target !== text) {
+          pending = target;
+          flushSync();
+        }
+        return;
+      }
       saved = text;
       if (pending === text) pending = null;
       retries = 0;
