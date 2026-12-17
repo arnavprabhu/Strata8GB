@@ -466,3 +466,182 @@ test('canonical symlink checks: searchWorkspace and syncWorkspace reject symlink
     cleanup(root);
   }
 });
+
+test('snapshot cache hit and invalidation across edits, additions, deletions, and LRU eviction', () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-snap-'));
+  const ws = join(root, 'repo');
+  const ws2 = join(root, 'repo2');
+  const secretDir = join(ws, 'private');
+  mkdirSync(join(ws, 'src'), { recursive: true });
+  mkdirSync(secretDir, { recursive: true });
+  mkdirSync(join(ws2, 'src'), { recursive: true });
+
+  const alphaPath = join(ws, 'src', 'alpha.mjs');
+  const betaPath = join(ws, 'src', 'beta.mjs');
+  writeFileSync(alphaPath, 'export function alphaOriginal() { return "ALPHA_ORIG_TOKEN"; }\n');
+  writeFileSync(join(secretDir, 'hidden.mjs'), 'export const HIDDEN_SNAP_SECRET = 1;\n');
+  writeFileSync(join(ws2, 'src', 'other.mjs'), 'export function otherWorkspaceFn() { return 1; }\n');
+
+  const core = createWorkspaceIndexCore({ dataDir: join(root, 'data'), maxOpenDbs: 1 });
+  const blockedFolders = [{ path: secretDir, forms: [secretDir] }];
+
+  try {
+    // First search builds the snapshot once
+    const r1 = core.searchWorkspace({ workspacePath: ws, query: 'alphaOriginal', blockedFolders });
+    assert.equal(r1.results[0]?.file, 'src/alpha.mjs');
+    assert.equal(core._snapshotBuilds(), 1, 'initial search should build snapshot once');
+
+    // Warm searches (unfiltered, filtered, blocked) reuse the cached snapshot without rebuilding
+    const r2 = core.searchWorkspace({ workspacePath: ws, query: 'ALPHA_ORIG_TOKEN' });
+    const r3 = core.searchWorkspace({ workspacePath: ws, query: 'alphaOriginal', pathFilter: 'alpha.mjs', blockedFolders });
+    const r4 = core.searchWorkspace({ workspacePath: ws, query: 'HIDDEN_SNAP_SECRET', pathFilter: 'private', blockedFolders });
+    assert.equal(r2.results[0]?.file, 'src/alpha.mjs');
+    assert.equal(r3.results[0]?.file, 'src/alpha.mjs');
+    assert.equal(r4.results.length, 0);
+    assert.equal(core._snapshotBuilds(), 1, 'warm searches must not rebuild snapshot');
+
+    // Zero-change forced sync keeps snapshot valid
+    const noopSync = core.syncWorkspace(ws, { blockedFolders, force: true });
+    assert.equal(noopSync.updatedFiles, 0);
+    core.searchWorkspace({ workspacePath: ws, query: 'alphaOriginal', blockedFolders });
+    assert.equal(core._snapshotBuilds(), 1, 'zero-change sync must not invalidate snapshot');
+
+    // Editing a file invalidates and rebuilds the snapshot
+    writeFileSync(alphaPath, 'export function alphaUpdated() { return "ALPHA_NEW_TOKEN_99"; }\n');
+    const editSync = core.syncWorkspace(ws, { blockedFolders, force: true });
+    assert.equal(editSync.updatedFiles, 1);
+    const rEdit = core.searchWorkspace({ workspacePath: ws, query: 'alphaUpdated', blockedFolders });
+    assert.equal(rEdit.results[0]?.file, 'src/alpha.mjs');
+    assert.ok(rEdit.results[0]?.snippet.includes('ALPHA_NEW_TOKEN_99'));
+    assert.equal(core._snapshotBuilds(), 2, 'file edit must invalidate and rebuild snapshot');
+
+    // Adding a file invalidates and rebuilds the snapshot
+    writeFileSync(betaPath, 'export function betaAdded() { return "BETA_ADDED_TOKEN"; }\n');
+    const addSync = core.syncWorkspace(ws, { blockedFolders, force: true });
+    assert.equal(addSync.updatedFiles, 1);
+    const rAdd = core.searchWorkspace({ workspacePath: ws, query: 'betaAdded', blockedFolders });
+    assert.equal(rAdd.results[0]?.file, 'src/beta.mjs');
+    assert.equal(core._snapshotBuilds(), 3, 'file addition must invalidate and rebuild snapshot');
+
+    // Deleting a file invalidates and rebuilds the snapshot
+    rmSync(betaPath);
+    const delSync = core.syncWorkspace(ws, { blockedFolders, force: true });
+    assert.equal(delSync.updatedFiles, 1);
+    const rDel = core.searchWorkspace({ workspacePath: ws, query: 'betaAdded BETA_ADDED_TOKEN', blockedFolders });
+    assert.ok(rDel.results.every(r => r.file !== 'src/beta.mjs'), 'deleted file must not appear in results');
+    assert.equal(core._snapshotBuilds(), 4, 'file deletion must invalidate and rebuild snapshot');
+
+    // LRU eviction (maxOpenDbs: 1) clears cached snapshot for evicted DB
+    core.searchWorkspace({ workspacePath: ws2, query: 'otherWorkspaceFn' });
+    assert.equal(core._snapshotBuilds(), 5, 'second workspace builds its own snapshot');
+    core.searchWorkspace({ workspacePath: ws, query: 'alphaUpdated', blockedFolders });
+    assert.equal(core._snapshotBuilds(), 6, 're-opening evicted workspace must rebuild snapshot');
+  } finally {
+    core.close();
+    cleanup(root);
+  }
+});
+
+test('post-index file symlink replacement pointing into a blocked folder is excluded before hydration', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-postlink-'));
+  const ws = join(root, 'repo');
+  const blockedDir = join(root, 'blocked-target');
+  mkdirSync(join(ws, 'src'), { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const targetFile = join(ws, 'src', 'primary.mjs');
+  const fallbackFile = join(ws, 'src', 'fallback.mjs');
+  const blockedSecret = join(blockedDir, 'secret.mjs');
+
+  writeFileSync(
+    targetFile,
+    'export function postIndexCanary() {\n  return "POST_INDEX_CANARY_PRIMARY";\n}\n',
+  );
+  writeFileSync(
+    fallbackFile,
+    '// Secondary reference to postIndexCanary\nexport const backupHandler = () => "POST_INDEX_CANARY_FALLBACK";\n',
+  );
+  writeFileSync(blockedSecret, 'export const BLOCKED_FILE_PAYLOAD = "NEVER_LEAK";\n');
+
+  const blockedFolders = [{ path: blockedDir, forms: [blockedDir] }];
+  const core = createWorkspaceIndexCore({ dataDir: join(root, 'data-core') });
+  const mgr = createWorkspaceIndexManager({ dataDir: join(root, 'data-worker') });
+
+  try {
+    // Index while primary.mjs is a regular file so it enters the DB and cached snapshot
+    const beforeCore = core.searchWorkspace({ workspacePath: ws, query: 'postIndexCanary', limit: 1, blockedFolders });
+    const beforeWorker = await mgr.searchWorkspace({ workspacePath: ws, query: 'postIndexCanary', limit: 1, blockedFolders });
+    assert.equal(beforeCore.results[0]?.file, 'src/primary.mjs');
+    assert.equal(beforeWorker.results[0]?.file, 'src/primary.mjs');
+
+    // Replace primary.mjs with a symlink pointing into blockedDir (within SYNC_TTL_MS, no re-sync)
+    rmSync(targetFile);
+    try {
+      symlinkSync(blockedSecret, targetFile);
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+        t.skip('symlink creation requires elevated privileges on this system');
+        return;
+      }
+      throw err;
+    }
+
+    // Cached search must detect the post-index symlink via canonical realpath check and pull the next candidate
+    const afterCore = core.searchWorkspace({ workspacePath: ws, query: 'postIndexCanary', limit: 1, blockedFolders });
+    const afterWorker = await mgr.searchWorkspace({ workspacePath: ws, query: 'postIndexCanary', limit: 1, blockedFolders });
+    assert.equal(afterCore.results.length, 1);
+    assert.equal(afterCore.results[0].file, 'src/fallback.mjs');
+    assert.deepEqual(afterWorker.results, afterCore.results);
+  } finally {
+    core.close();
+    await mgr.close();
+    cleanup(root);
+  }
+});
+
+test('cold uncached vs warm cached searchWorkspace return identical results and RRF scores', () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-parity-'));
+  const ws = join(root, 'repo');
+  const blockedDir = join(ws, 'restricted');
+  const dataDir = join(root, 'data');
+  mkdirSync(blockedDir, { recursive: true });
+  writeFileSync(join(blockedDir, 'vault.mjs'), 'export function computeMetric0() { return "BLOCKED"; }\n');
+  createSyntheticWorkspace(ws, 120);
+
+  const blockedFolders = [{ path: blockedDir, forms: [blockedDir] }];
+  const warmCore = createWorkspaceIndexCore({ dataDir });
+
+  try {
+    // Prime index and snapshot once
+    warmCore.syncWorkspace(ws, { blockedFolders, force: true });
+
+    const queries = [
+      { workspacePath: ws, query: 'computeMetric15 HandlerService15', limit: 6 },
+      { workspacePath: ws, query: 'computeMetric runPipeline', limit: 6, blockedFolders },
+      { workspacePath: ws, query: 'computeMetric15', pathFilter: 'handler_15.mjs', limit: 6, blockedFolders },
+      { workspacePath: ws, query: 'metric_42 payload retries', pathFilter: 'mod_00', limit: 6, blockedFolders },
+      { workspacePath: ws, query: 'BLOCKED vault', blockedFolders },
+    ];
+
+    // Warmup snapshot on warmCore
+    warmCore.searchWorkspace(queries[0]);
+    assert.equal(warmCore._snapshotBuilds(), 1);
+
+    for (const q of queries) {
+      const warmRes = warmCore.searchWorkspace(q);
+      // Fresh core instance per query guarantees a cold uncached snapshot load
+      const coldCore = createWorkspaceIndexCore({ dataDir });
+      try {
+        const coldRes = coldCore.searchWorkspace(q);
+        assert.equal(coldCore._snapshotBuilds(), 1);
+        assert.deepEqual(warmRes.results, coldRes.results, `result/score mismatch for query "${q.query}"`);
+      } finally {
+        coldCore.close();
+      }
+    }
+    assert.equal(warmCore._snapshotBuilds(), 1, 'warm core must reuse snapshot across all queries');
+  } finally {
+    warmCore.close();
+    cleanup(root);
+  }
+});

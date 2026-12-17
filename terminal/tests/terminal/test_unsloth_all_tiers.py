@@ -153,6 +153,28 @@ class AdaptiveDefaults4870(unittest.TestCase):
         self.assertIn("192", plan["flags"])
         self.assertIn("0.92", plan["flags"])
 
+    def test_hip_disables_mid_coverage_curve_by_default_and_respects_strata_adapt_mid(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_ADAPT_MID", None)
+            hip_plan = G.unsloth_tier_plan("UD-Q4_K_XL", vram_gb=24.0, ram_gb=64.0, ctx=32768, backend="hip")
+            self.assertEqual(hip_plan["adaptive"]["mode"], "mid_coverage_standard")
+            self.assertNotIn("--adapt-every", hip_plan["flags"])
+            self.assertNotIn("--adapt-swaps", hip_plan["flags"])
+            self.assertNotIn("--adapt-decay", hip_plan["flags"])
+            cuda_plan = G.unsloth_tier_plan("UD-Q4_K_XL", vram_gb=24.0, ram_gb=64.0, ctx=32768, backend="cuda")
+            self.assertEqual(cuda_plan["adaptive"]["mode"], "mid_coverage_fast")
+            self.assertIn("--adapt-every", cuda_plan["flags"])
+        with mock.patch.dict(os.environ, {"STRATA_ADAPT_MID": "1"}, clear=False):
+            hip_on = G.unsloth_tier_plan("UD-Q4_K_XL", vram_gb=24.0, ram_gb=64.0, ctx=32768, backend="hip")
+            self.assertEqual(hip_on["adaptive"]["mode"], "mid_coverage_fast")
+            self.assertIn("--adapt-every", hip_on["flags"])
+        with mock.patch.dict(os.environ, {"STRATA_ADAPT_MID": "0"}, clear=False):
+            cuda_off = G.unsloth_tier_plan("UD-Q4_K_XL", vram_gb=24.0, ram_gb=64.0, ctx=32768, backend="cuda")
+            self.assertEqual(cuda_off["adaptive"]["mode"], "mid_coverage_standard")
+            self.assertNotIn("--adapt-every", cuda_off["flags"])
+
 
 class UnifiedMemoryTiers(unittest.TestCase):
     def test_dgx_spark_128gb_all_primary_quants(self):

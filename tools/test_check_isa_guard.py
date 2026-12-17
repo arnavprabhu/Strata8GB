@@ -61,6 +61,31 @@ class Policy(unittest.TestCase):
     def test_msvc_vectorizer_guard_is_accepted(self):
         self.assertIsNone(G.judge("?bench@@YAHXZ", "iq_avx2_parity.cpp.obj", "", True, False, False))
 
+    def test_strata_quant_avx512_kernels_allowed_only_in_wide_objects(self):
+        dot_sym = "strata::quant::avx512::dot_q4_K_q8_K_zmm(int, float*, void const*, void const*)"
+        act_sym = "strata::quant::avx512::quantize_q8_K_avx512(float const*, void*, long)"
+        sk_sym = "strata::quant::sk::avx512::dot_sk_q8_1_row(unsigned char const*, strata::quant::SkCode, strata::quant::BlockQ8_1_G64 const*, unsigned long)"
+        self.assertIsNone(G.judge(dot_sym, "dot_avx512.cpp.o", "", False, False, True))
+        self.assertIsNone(G.judge(act_sym, "act_avx512.cpp.o", "", False, False, True))
+        self.assertIsNone(G.judge(sk_sym, "sk_codecs_avx512.cpp.o", "", False, False, True))
+        # Same kernel names in non-wide quant objects must fail.
+        self.assertIsNotNone(G.judge(dot_sym, "dot_avx2.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge(dot_sym, "dot_generic.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge(act_sym, "act_avx2.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge(sk_sym, "sk_codecs_base.cpp.o", "", False, False, True))
+
+    def test_strata_quant_registration_and_weak_symbols_rejected(self):
+        self.assertIsNotNone(G.judge("strata::quant::avx512_dot_table()", "dot_avx512.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge("strata::quant::avx512_dot_x4_table()", "dot_avx512.cpp.o", "", False, False, True))
+        self.assertIsNotNone(G.judge("strata::quant::avx512_act_table()", "act_avx512.cpp.o", "", False, False, True))
+        why = G.judge("strata::quant::Ue4m3Table::Ue4m3Table()", "dot_avx512.cpp.o", "", False, True, True)
+        self.assertIn("weak", why)
+
+    def test_strata_quant_x86_tiers_are_init_free(self):
+        for obj in ("dot_avx512.cpp", "act_avx512.cpp", "sk_codecs_avx512.cpp",
+                    "dot_avx2.cpp", "act_avx2.cpp", "dot_avx.cpp", "act_avx.cpp", "sk_codecs_avx2.cpp"):
+            self.assertIn(obj, G.INIT_FREE_OBJECTS)
+
 
 if __name__ == "__main__":
     unittest.main()
