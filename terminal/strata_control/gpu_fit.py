@@ -18,6 +18,7 @@ Pure functions, no I/O: setup.py, strata_cli/launch and tools/strata_mcp.py impo
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 DENSE_GB = 5.0                 # = native-fit.ts DENSE_GB
@@ -462,20 +463,34 @@ def unsloth_kv_resident_default(vram_gb: float, ram_gb: float, ctx: int, kv: str
 
 def adaptive_cache_defaults(live_slots: int, total_pairs: int = UNSLOTH_TOTAL_EXPERT_PAIRS,
                             adapt_every: int | None = None, adapt_swaps: int | None = None,
-                            adapt_decay: float | None = None) -> dict[str, Any]:
-    """Issue #4870 coverage-based adaptive expert cache defaults (mirrors engine/src/program/generate.cpp).
+                            adapt_decay: float | None = None,
+                            backend: str = "cuda",
+                            adapt_mid_env: str | None = None) -> dict[str, Any]:
+    """Issue #4870 coverage-based adaptive expert cache defaults (mirrors engine/include/strata/core/adapt_coverage_rules.hpp).
 
-    When the VRAM expert cache holds between 15% and 65% of total layer-experts (every 6-32 GB discrete tier running
-    UD-Q4_K_XL, Q8_0, UD-IQ4_XS, UD-IQ3_XXS, or NVFP4), default to the faster 2 / 192 / 0.92 curve (+8% cache hit
-    rate, +10% decode tok/s). Explicit user overrides are never overwritten.
+    When the VRAM expert cache holds between 15% and 65% of total layer-experts, default to the faster 2 / 192 / 0.92
+    curve on CUDA (off by default on HIP per #6791; STRATA_ADAPT_MID="1"/"0" overrides the backend default). Explicit
+    user overrides are never overwritten.
     """
     slots = max(0, int(live_slots))
     total = max(1, int(total_pairs))
     cov = min(1.0, float(slots) / float(total))
+    be = str(backend or "cuda").lower()
+    default_on = be != "hip"
+    env_val = os.environ.get("STRATA_ADAPT_MID") if adapt_mid_env is None else adapt_mid_env
+    if env_val == "1":
+        mid_on = True
+    elif env_val == "0":
+        mid_on = False
+    else:
+        mid_on = default_on
     if slots <= 0 or slots >= total:
         def_every, def_swaps, def_decay, mode = 0, 0, 0.7, ("all_resident" if slots >= total else "zero_slot")
     elif UNSLOTH_ADAPT_MIN_COV <= cov <= UNSLOTH_ADAPT_MAX_COV:
-        def_every, def_swaps, def_decay, mode = 2, 192, 0.92, "mid_coverage_fast"
+        if mid_on:
+            def_every, def_swaps, def_decay, mode = 2, 192, 0.92, "mid_coverage_fast"
+        else:
+            def_every, def_swaps, def_decay, mode = 4, 96, 0.7, "mid_coverage_standard"
     elif cov < UNSLOTH_ADAPT_MIN_COV:
         def_every, def_swaps, def_decay, mode = 4, (16 if cov < 0.125 else 32), 0.7, "low_vram_dampened"
     else:
@@ -529,7 +544,7 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
         fits_all = (arena_gb + dense_gb + 12.0) <= pool_gb
         slots = UNSLOTH_TOTAL_EXPERT_PAIRS if fits_all else int(max(0.0, (pool_gb - dense_gb - 16.0) * 1024.0 / avg_mib))
         slots = min(slots, UNSLOTH_TOTAL_EXPERT_PAIRS)
-        adapt = adaptive_cache_defaults(slots)
+        adapt = adaptive_cache_defaults(slots, backend="cuda")
         flags = ["--mmap-experts", "--prefill", "auto:32768", "--mtp-q4", "all", "--mtp-hnorm", "stream", "--kv", kv]
         if not fits_all:
             budget = max(16, int(pool_gb - 20.0))
@@ -556,7 +571,7 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
         mtp = resident or unified >= 96.0
         mode = "metal_resident" if resident else "metal_stream"
         slots = UNSLOTH_TOTAL_EXPERT_PAIRS if resident else min(1500, int(max(0.0, (usable_gb - dense_gb - kv_gb) * 1024.0 / avg_mib)))
-        adapt = adaptive_cache_defaults(slots)
+        adapt = adaptive_cache_defaults(slots, backend="metal")
         flags = ["--kv", kv]
         if not resident:
             flags.append("--mmap-experts")
@@ -580,7 +595,7 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
         fits_pool = (6.0 + arena_gb + 4.0) <= pool_gb
         slots = UNSLOTH_TOTAL_EXPERT_PAIRS if fits_pool else min(
             UNSLOTH_TOTAL_EXPERT_PAIRS, int(max(256.0, (pool_gb * 0.45 - dense_gb) * 1024.0 / avg_mib)))
-        adapt = adaptive_cache_defaults(slots)
+        adapt = adaptive_cache_defaults(slots, backend="hip")
         flags = ["--kv", kv, "--prefill", "auto:16384"]
         budget = 0
         if not fits_pool:
@@ -624,7 +639,7 @@ def unsloth_tier_plan(model: str, vram_gb: float, ram_gb: float, ctx: int = 3276
         uni_slots = min(UNSLOTH_TOTAL_EXPERT_PAIRS, int(slack_mib / max_mib))
         cache_mode = "heterogeneous_cache"
 
-    adapt = adaptive_cache_defaults(est_slots)
+    adapt = adaptive_cache_defaults(est_slots, backend=be)
     flags = ["--kv", kv]
     if kv_res is not None:
         flags += ["--kv-resident", str(kv_res)]

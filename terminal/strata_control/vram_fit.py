@@ -317,8 +317,11 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
             out[out.index("--kv-resident") + 1] = str(fr.kv_resident)
         else:
             out += ["--kv-resident", str(fr.kv_resident)]
-    if fr.prefill is not None and "--prefill" in out:
-        out[out.index("--prefill") + 1] = fr.prefill
+    if fr.prefill is not None:
+        if "--prefill" in out and out.index("--prefill") + 1 < len(out):
+            out[out.index("--prefill") + 1] = fr.prefill
+        else:
+            out += ["--prefill", fr.prefill]
     if fr.reserve_mib != reserve and vendor not in SINGLE_MEASURED_VENDORS:
         if "--vram-reserve-mib" in out:
             out[out.index("--vram-reserve-mib") + 1] = str(fr.reserve_mib)
@@ -344,7 +347,7 @@ ENGINE_STOP_PATTERNS = (
     re.compile(r"cannot start the prompt path", re.I),
     re.compile(r"device buffers .* do not fit", re.I),
     re.compile(r"weight arena (does not fit|failed)|cudaMalloc\(\d+\) for the weight arena failed", re.I),
-    re.compile(r"(session state|head|native dense projections|weights).*(out of memory|does not fit|failed)", re.I),
+    re.compile(r"\b(session state|head|native dense projections|weights)\b.*(out of memory|does not fit|failed)", re.I),
 )
 ENGINE_LINE = re.compile(r"^(?:\[strata\]\s*)?strata (?:generate|serve|mtp|dflash2|prefill): ", re.I)
 # a line that only reports what the walk did, never why a start stopped
