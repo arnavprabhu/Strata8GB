@@ -341,16 +341,28 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
+    std::string line, err;
+    Q4Dflash2* df2_active = cfg.dflash2;
+    std::unique_ptr<Q4Dflash2Runner> df2_run;
+    if (df2_active) {
+        df2_run.reset(new Q4Dflash2Runner());
+        if (!df2_run->init(E, *df2_active, err)) {
+            std::fprintf(stderr, "strata-q4-lite: note: DFlash2 runner init failed (%s); falling back to %s\n",
+                         err.c_str(), cfg.mtp ? "MTP" : "plain decode");
+            df2_run.reset();
+            df2_active = nullptr;
+            err.clear();
+        }
+    }
     proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks,
-          cfg.dflash2 ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
+          df2_active ? "dflash2" : (cfg.mtp ? "mtp" : "off"),
           cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
     LineInput in;
     in.start();
-    std::string line, err;
     bool mm_dirty = false;     // the device M-RoPE table holds a picture request's positions
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
@@ -359,14 +371,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
-    std::unique_ptr<Q4Dflash2Runner> df2_run;
-    if (cfg.dflash2) {
-        df2_run.reset(new Q4Dflash2Runner());
-        if (!df2_run->init(E, *cfg.dflash2, err)) {
-            proto("ERR dflash2 init: %s", err.c_str());
-            return 1;
-        }
-    }
     if (spec && cfg.lookup.enabled()) {
         spec->set_lookup(cfg.lookup, static_cast<size_t>(max_ctx) + 4096);
         std::string werr;
@@ -421,7 +425,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
             E.reset();
-            if (cfg.dflash2) cfg.dflash2->reset(E.stream());
+            if (df2_active) df2_active->reset(E.stream());
             if (df2_run) df2_run->reset_suffix(E.stream());
             fed = 0;
         }
@@ -450,8 +454,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
-            if (cfg.dflash2 && !mm_req) {
-                if (!cfg.dflash2->ingest_taps(E.taps_dev(), n, done, E.stream(), err)) {
+            if (df2_active && !mm_req) {
+                if (!df2_active->ingest_taps(E.taps_dev(), n, done, E.stream(), err)) {
                     proto("ERR dflash2: %s", err.c_str());
                     return 1;
                 }
@@ -500,11 +504,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
-            if (df2_run && !mm_req && made == 1 && q.temperature <= 0.0f &&
+            if (df2_active && df2_run && !mm_req && made == 1 && q.temperature <= 0.0f &&
                 q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f && E.window_ok(cfg.df2_tree_n)) {
                 std::vector<int> df2_out;
                 Q4Dflash2Runner::Stats df2_st;
-                if (!df2_run->decode_greedy(E, *cfg.dflash2, next, limit, cfg.eos, cfg.df2_tree_n, cfg.draft_conf, df2_out, df2_st, err)) {
+                if (!df2_run->decode_greedy(E, *df2_active, next, limit, cfg.eos, cfg.df2_tree_n, cfg.draft_conf, df2_out, df2_st, err)) {
                     proto("ERR dflash2: %s", err.c_str());
                     return 1;
                 }
