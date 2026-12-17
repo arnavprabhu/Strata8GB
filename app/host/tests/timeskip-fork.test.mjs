@@ -1,9 +1,11 @@
 // Time-skip v2: plan, lever, A all the way, B forked at the lever with an improvement plan, compare, keep.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, lstatSync, realpathSync, symlinkSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
@@ -457,4 +459,322 @@ test('active stop(id) after forking awaits branch B settlement before agent.forg
   const bSettledIdx = r.trace.indexOf('b:settled');
   const forgetBIdx = r.trace.indexOf(`forget:${bChat}`);
   assert.ok(bSettledIdx >= 0 && forgetBIdx > bSettledIdx, 'branch B must settle before agent.forget(bChat)');
+});
+
+function trySymlink(t, target, linkPath, type) {
+  try {
+    symlinkSync(target, linkPath, type);
+    return true;
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      t.skip('symlink creation requires elevated privileges on this system');
+      return false;
+    }
+    throw err;
+  }
+}
+
+function seedCompletedForkRun({ tsDir, runId, workspace, aFiles = {}, bFiles = null }) {
+  const runDir = join(tsDir, runId);
+  const aRoot = join(runDir, 'A');
+  mkdirSync(aRoot, { recursive: true });
+  for (const [rel, content] of Object.entries(aFiles)) {
+    const full = join(aRoot, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  let bMeta = null;
+  if (bFiles) {
+    const bRoot = join(runDir, 'B');
+    mkdirSync(bRoot, { recursive: true });
+    for (const [rel, content] of Object.entries(bFiles)) {
+      const full = join(bRoot, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content);
+    }
+    bMeta = { state: 'done', root: bRoot };
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify({
+    id: runId,
+    kind: 'fork',
+    phase: 'completed',
+    workspace,
+    prompt: 'test containment',
+    startedAt: nowSec - 10,
+    finishedAt: nowSec,
+    decision: null,
+    error: null,
+    plan: { id: 'p1', title: 'P', steps: [{ id: 's1', text: 'step 1' }, { id: 's2', text: 'step 2' }] },
+    lever: null,
+    a: { state: 'done', root: aRoot },
+    b: bMeta,
+    activity: null,
+  }));
+  return runDir;
+}
+
+test('copyProject skips symlinks resolving outside source and broken symlinks while keeping in-root symlinks contained', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-cp-symlink-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outside = join(dir, 'outside');
+  const from = join(dir, 'from');
+  const to = join(dir, 'to');
+  mkdirSync(outside, { recursive: true });
+  mkdirSync(join(from, 'src'), { recursive: true });
+  const outsideFile = join(outside, 'secret.txt');
+  const insideFile = join(from, 'src', 'a.txt');
+  writeFileSync(outsideFile, 'OUTSIDE_SECRET');
+  writeFileSync(insideFile, 'INSIDE_DATA');
+
+  if (!trySymlink(t, outsideFile, join(from, 'outside-link.txt'), 'file')) return;
+  if (!trySymlink(t, join(outside, 'missing.txt'), join(from, 'broken-link.txt'), 'file')) return;
+  if (!trySymlink(t, insideFile, join(from, 'inside-abs-link.txt'), 'file')) return;
+  if (!trySymlink(t, join('src', 'a.txt'), join(from, 'inside-rel-link.txt'), 'file')) return;
+
+  await copyProject(from, to);
+
+  assert.equal(readFileSync(join(to, 'src', 'a.txt'), 'utf8'), 'INSIDE_DATA');
+  assert.throws(() => lstatSync(join(to, 'outside-link.txt')), { code: 'ENOENT' }, 'outside symlink must be skipped');
+  assert.throws(() => lstatSync(join(to, 'broken-link.txt')), { code: 'ENOENT' }, 'broken symlink must be skipped');
+
+  const expectedRealInside = realpathSync(join(to, 'src', 'a.txt'));
+  assert.ok(lstatSync(join(to, 'inside-abs-link.txt')).isSymbolicLink());
+  assert.equal(realpathSync(join(to, 'inside-abs-link.txt')), expectedRealInside, 'in-root absolute symlink must be rewritten inside destination');
+  assert.ok(lstatSync(join(to, 'inside-rel-link.txt')).isSymbolicLink());
+  assert.equal(realpathSync(join(to, 'inside-rel-link.txt')), expectedRealInside);
+});
+
+test('apply rejects file symlinks, directory symlinks, newly created files under symlinked directories, and broken symlinks without partial writes', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-tsf-contain-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outside = join(dir, 'outside');
+  const outsideDir = join(outside, 'canary-dir');
+  mkdirSync(outsideDir, { recursive: true });
+  const canaryFile = join(outside, 'canary-file.txt');
+  const canaryNestedExisting = join(outsideDir, 'existing.txt');
+  writeFileSync(canaryFile, 'ORIGINAL_OUTSIDE_FILE_CANARY');
+  writeFileSync(canaryNestedExisting, 'ORIGINAL_OUTSIDE_DIR_CANARY');
+
+  // Case 1: file symlink pointing outside workspace
+  {
+    const workspace = join(dir, 'ws-file');
+    const tsDir = join(dir, 'ts-file');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'normal.txt'), 'original-normal');
+    if (!trySymlink(t, canaryFile, join(workspace, 'link.txt'), 'file')) return;
+    seedCompletedForkRun({
+      tsDir,
+      runId: 'run-file-link',
+      workspace,
+      aFiles: { 'normal.txt': 'modified-normal', 'link.txt': 'INERT_CANARY_OVERWRITE_FILE' },
+    });
+    const ts = createForkTimeskip({ agent: {}, dir: tsDir });
+    await assert.rejects(() => ts.apply({ id: 'run-file-link', which: 'a', restore: false }), /symlink/i);
+    assert.equal(readFileSync(canaryFile, 'utf8'), 'ORIGINAL_OUTSIDE_FILE_CANARY');
+    assert.equal(readFileSync(join(workspace, 'normal.txt'), 'utf8'), 'original-normal', 'no partial writes on rejected apply');
+    assert.equal(existsSync(join(tsDir, 'run-file-link', 'rollback')), false, 'no rollback directory left behind');
+  }
+
+  // Case 2: directory symlink pointing outside workspace (existing file + newly created nested file)
+  {
+    const workspace = join(dir, 'ws-dir');
+    const tsDir = join(dir, 'ts-dir');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'normal.txt'), 'original-normal');
+    if (!trySymlink(t, outsideDir, join(workspace, 'linked_dir'), 'dir')) return;
+    seedCompletedForkRun({
+      tsDir,
+      runId: 'run-dir-link',
+      workspace,
+      aFiles: {
+        'normal.txt': 'modified-normal',
+        'linked_dir/existing.txt': 'OVERWRITE_EXISTING',
+        'linked_dir/sub/nested.txt': 'INERT_CANARY_OVERWRITE_DIR',
+      },
+    });
+    const ts = createForkTimeskip({ agent: {}, dir: tsDir });
+    await assert.rejects(() => ts.apply({ id: 'run-dir-link', which: 'a', restore: false }), /symlink/i);
+    assert.equal(readFileSync(canaryNestedExisting, 'utf8'), 'ORIGINAL_OUTSIDE_DIR_CANARY');
+    assert.equal(existsSync(join(outsideDir, 'sub', 'nested.txt')), false, 'newly created file under symlinked dir must be blocked');
+    assert.equal(readFileSync(join(workspace, 'normal.txt'), 'utf8'), 'original-normal', 'no partial writes on rejected apply');
+  }
+
+  // Case 3: broken symlink pointing outside workspace
+  {
+    const workspace = join(dir, 'ws-broken');
+    const tsDir = join(dir, 'ts-broken');
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(workspace, 'normal.txt'), 'original-normal');
+    const missingOutside = join(outside, 'does-not-exist.txt');
+    if (!trySymlink(t, missingOutside, join(workspace, 'broken.txt'), 'file')) return;
+    seedCompletedForkRun({
+      tsDir,
+      runId: 'run-broken-link',
+      workspace,
+      aFiles: { 'normal.txt': 'modified-normal', 'broken.txt': 'CREATE_THROUGH_BROKEN_SYMLINK' },
+    });
+    const ts = createForkTimeskip({ agent: {}, dir: tsDir });
+    await assert.rejects(() => ts.apply({ id: 'run-broken-link', which: 'a', restore: false }), /symlink/i);
+    assert.equal(existsSync(missingOutside), false, 'broken symlink target must not be created');
+    assert.equal(readFileSync(join(workspace, 'normal.txt'), 'utf8'), 'original-normal');
+  }
+});
+
+test('apply and restore succeed for nested non-existent subdirectories under a valid workspace without false rejections', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-tsf-nested-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const workspace = join(dir, 'workspace');
+  const tsDir = join(dir, 'ts');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, 'keep.txt'), 'original');
+
+  seedCompletedForkRun({
+    tsDir,
+    runId: 'run-nested',
+    workspace,
+    aFiles: {
+      'keep.txt': 'updated',
+      'newdir/deep/created.txt': 'hello nested',
+    },
+  });
+
+  const ts = createForkTimeskip({ agent: {}, dir: tsDir });
+  const applied = await ts.apply({ id: 'run-nested', which: 'a', restore: false });
+  assert.equal(applied.applied, 'a');
+  assert.equal(applied.files, 2);
+  assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'updated');
+  assert.equal(readFileSync(join(workspace, 'newdir', 'deep', 'created.txt'), 'utf8'), 'hello nested');
+
+  const restored = await ts.apply({ id: 'run-nested', which: 'a', restore: true });
+  assert.deepEqual(restored, { restored: true });
+  assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'original');
+  assert.equal(existsSync(join(workspace, 'newdir', 'deep', 'created.txt')), false);
+});
+
+test('apply restore rejects symlink escapes during rollback copy and index.created cleanup without modifying external canaries', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-tsf-restore-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outside = join(dir, 'outside');
+  const outsideDir = join(outside, 'canary-dir');
+  const workspace = join(dir, 'workspace');
+  const tsDir = join(dir, 'ts');
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const canaryFile = join(outside, 'canary-file.txt');
+  const outsideCreated = join(outsideDir, 'created.txt');
+  writeFileSync(canaryFile, 'ORIGINAL_OUTSIDE_FILE_CANARY');
+  writeFileSync(outsideCreated, 'OUTSIDE_CREATED_CANARY');
+  writeFileSync(join(workspace, 'keep.txt'), 'original');
+
+  seedCompletedForkRun({
+    tsDir,
+    runId: 'run-restore',
+    workspace,
+    aFiles: {
+      'keep.txt': 'updated',
+      'sub/created.txt': 'created-in-ws',
+    },
+  });
+
+  const ts = createForkTimeskip({ agent: {}, dir: tsDir });
+  await ts.apply({ id: 'run-restore', which: 'a', restore: false });
+  assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'updated');
+  assert.equal(readFileSync(join(workspace, 'sub', 'created.txt'), 'utf8'), 'created-in-ws');
+
+  // Case 1: workspace/keep.txt replaced by symlink to external canary before restore
+  rmSync(join(workspace, 'keep.txt'));
+  if (!trySymlink(t, canaryFile, join(workspace, 'keep.txt'), 'file')) return;
+  await assert.rejects(() => ts.apply({ id: 'run-restore', which: 'a', restore: true }), /symlink/i);
+  assert.equal(readFileSync(canaryFile, 'utf8'), 'ORIGINAL_OUTSIDE_FILE_CANARY', 'external canary must not be overwritten during restore');
+  assert.equal(existsSync(join(workspace, 'sub', 'created.txt')), true, 'created file must not be deleted when restore aborts');
+
+  // Case 2: workspace/sub replaced by directory symlink to external dir before restore
+  rmSync(join(workspace, 'keep.txt'));
+  writeFileSync(join(workspace, 'keep.txt'), 'updated');
+  rmSync(join(workspace, 'sub'), { recursive: true, force: true });
+  if (!trySymlink(t, outsideDir, join(workspace, 'sub'), 'dir')) return;
+  await assert.rejects(() => ts.apply({ id: 'run-restore', which: 'a', restore: true }), /symlink/i);
+  assert.equal(readFileSync(outsideCreated, 'utf8'), 'OUTSIDE_CREATED_CANARY', 'external file must not be deleted via symlinked directory');
+  assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'updated', 'restore must abort before mutating keep.txt');
+
+  // Case 3: tampered rollback/.index.json containing path traversal
+  rmSync(join(workspace, 'sub'));
+  writeFileSync(join(tsDir, 'run-restore', 'rollback', '.index.json'), JSON.stringify({ created: ['../outside/canary-file.txt'] }));
+  await assert.rejects(() => ts.apply({ id: 'run-restore', which: 'a', restore: true }), /escapes/i);
+  assert.equal(readFileSync(canaryFile, 'utf8'), 'ORIGINAL_OUTSIDE_FILE_CANARY', 'external canary must not be deleted via path traversal');
+  assert.equal(readFileSync(join(workspace, 'keep.txt'), 'utf8'), 'updated');
+});
+
+test('POST /api/timeskip/apply returns HTTP 400 and leaves external canary files unchanged when workspace contains symlinks', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-tsf-http-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = join(dir, 'user');
+  const home = join(dir, 'home');
+  const workspace = join(dir, 'workspace');
+  const outside = join(dir, 'outside');
+  const outsideDir = join(outside, 'canary-dir');
+  const forkDir = join(home, 'data', 'timeskip-fork');
+  mkdirSync(user, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  mkdirSync(forkDir, { recursive: true });
+
+  const canaryFile = join(outside, 'canary-file.txt');
+  writeFileSync(canaryFile, 'ORIGINAL_OUTSIDE_FILE_CANARY');
+  if (!trySymlink(t, canaryFile, join(workspace, 'link.txt'), 'file')) return;
+  if (!trySymlink(t, outsideDir, join(workspace, 'linked_dir'), 'dir')) return;
+
+  const runId = 'deadbeef99887766';
+  seedCompletedForkRun({
+    tsDir: forkDir,
+    runId,
+    workspace,
+    aFiles: {
+      'link.txt': 'INERT_CANARY_OVERWRITE_FILE',
+      'linked_dir/nested.txt': 'INERT_CANARY_OVERWRITE_DIR',
+    },
+  });
+
+  const hostDir = resolve(import.meta.dirname, '..');
+  const port = await new Promise(r => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const env = {
+    ...process.env,
+    STRATA_HOME: home,
+    STRATA_PORT: String(port),
+    STRATA_WORKSPACE: workspace,
+    USERPROFILE: user,
+    HOME: user,
+    STRATA_REAL_ENGINE: '0',
+    STRATA_COMPONENTS_DIR: join(home, 'components'),
+  };
+  const child = spawn(process.execPath, [join(hostDir, 'server', 'index.mjs')], { cwd: hostDir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let log = '';
+  child.stdout.on('data', d => { log += d; });
+  child.stderr.on('data', d => { log += d; });
+  t.after(async () => {
+    if (child.exitCode !== null) return;
+    if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+    else child.kill('SIGTERM');
+    await new Promise(r => child.once('exit', r));
+  });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch(`${base}/api/workspaces`)).ok) break; } catch { /* not up yet */ }
+    if (child.exitCode !== null) throw new Error(`the host exited: ${log.slice(-400)}`);
+    await new Promise(r => setTimeout(r, 200));
+  }
+
+  const res = await fetch(`${base}/api/timeskip/apply`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: runId, which: 'a', restore: false }),
+  });
+  assert.equal(res.status, 400);
+  const body = await res.text();
+  assert.match(body, /symlink/i);
+  assert.equal(readFileSync(canaryFile, 'utf8'), 'ORIGINAL_OUTSIDE_FILE_CANARY');
+  assert.equal(existsSync(join(outsideDir, 'nested.txt')), false);
 });
