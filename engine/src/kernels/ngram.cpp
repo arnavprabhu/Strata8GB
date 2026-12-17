@@ -599,6 +599,7 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
+    if (!g_ple_prefetch) return;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         for (size_t i = 0; i < impl_->n_prefetch; ++i)

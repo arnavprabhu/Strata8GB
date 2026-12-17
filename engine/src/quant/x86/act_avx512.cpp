@@ -104,13 +104,13 @@ void quantize_q8_K_avx512(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT 
         __m512 vmax = _mm512_setzero_ps();
         for (int j = 0; j < 16; ++j) {
             v[j] = _mm512_loadu_ps(xb + 16 * j);
-            vmax = _mm512_max_ps(vmax, abs512(v[j]));
+            vmax = _mm512_max_ps(abs512(v[j]), vmax);
         }
         const float amax = _mm512_reduce_max_ps(vmax);
         if (amax == 0.0f) {
             const float zero = 0.0f;
             std::memcpy(yb, &zero, 4);
-            std::memset(yb + 4, 0, 256 + 32);
+            std::memset(yb + 4, 0, 256);
             continue;
         }
         // the first element of largest magnitude, with its sign

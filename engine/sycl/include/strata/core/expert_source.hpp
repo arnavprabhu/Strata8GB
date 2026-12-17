@@ -542,6 +542,12 @@ public:
     double file_ms() const { return (double) file_us_.load(std::memory_order_relaxed) / 1000.0; }
     /// Threads `prefetch` reads the GGUF with (STRATA_FETCH_THREADS, default 8).
     void set_fetch_threads(int n) { fetch_threads_ = n < 1 ? 1 : n; }
+    /// Live persistent fetch workers and total workers spawned since open (diagnostics / tests).
+    size_t fetch_worker_count() const {
+        std::lock_guard<std::mutex> lk(fetch_mu_);
+        return fetch_workers_.size();
+    }
+    uint64_t fetch_worker_spawns() const { return fetch_worker_spawns_.load(std::memory_order_relaxed); }
     /// #286: read the experts straight from the drive (Windows: FILE_FLAG_NO_BUFFERING, overlapped; Linux: O_DIRECT and
     /// the kernel's asynchronous reads) instead of
     /// through the mapped files - the GGUF in place, or a pack's experts.bin - when the file cache could not keep them
@@ -609,6 +615,24 @@ private:
     struct Fill { size_t v; int64_t layer, e; uint8_t* dst; };
     /// The claimed buffers' blobs: one overlapped batch when unbuffered, else the fetch threads' mapped copies.
     void fill_many(const std::vector<Fill>& todo);
+    void fetch_worker();
+    void fetch_run_batch(const Fill* todo, size_t n, bool direct);
+    void fetch_start(size_t workers, const Fill* todo, size_t n, bool direct);
+    void fetch_wait();
+    void fetch_stop();
+    std::vector<std::thread> fetch_workers_;
+    mutable std::mutex fetch_mu_;
+    std::condition_variable fetch_cv_;
+    std::condition_variable fetch_done_cv_;
+    uint64_t fetch_gen_ = 0;
+    size_t fetch_claim_ = 0;
+    size_t fetch_active_ = 0;
+    bool fetch_quit_ = false;
+    const Fill* fetch_todo_ = nullptr;
+    size_t fetch_todo_n_ = 0;
+    bool fetch_direct_ = false;
+    std::atomic<size_t> fetch_next_{0};
+    std::atomic<uint64_t> fetch_worker_spawns_{0};
     /// #286: the blobs from the drive, unbuffered: every role's 4 KiB-aligned window is read at once (overlapped on
     /// Windows, io_submit on Linux) into this thread's aligned buffer, then copied into place.  False when a read fails.
     bool read_direct(const Fill* fills, size_t n) const;

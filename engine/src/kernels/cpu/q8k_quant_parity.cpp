@@ -9,6 +9,9 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#if defined(STRATA_OWN_CPU_QUANT)
+#include "strata/quant/act.hpp"
+#endif
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -66,6 +69,15 @@ std::vector<std::vector<float>> cases(int n) {
     add([&](int j) { return ((float) ((j * 37) % 509) - 254.f) / 508.f; });
     add([&](int j) { return j % kQK == 5 ? std::numeric_limits<float>::quiet_NaN() : nd(rng); });
     add([&](int j) { return j % kQK == 5 ? std::numeric_limits<float>::infinity() : nd(rng); });
+    add([&](int) { return std::numeric_limits<float>::quiet_NaN(); });     // all-NaN block
+    add([&](int j) {                                                       // finite max at x[5], NaN at final lane x[255]
+        const int k = j % kQK;
+        return k == 5 ? 10.f : k == 255 ? std::numeric_limits<float>::quiet_NaN() : nd(rng);
+    });
+    add([&](int j) {                                                       // finite max at x[5], NaN in same lane x[37]
+        const int k = j % kQK;
+        return k == 5 ? 10.f : k == 37 ? std::numeric_limits<float>::quiet_NaN() : nd(rng);
+    });
     return c;
 }
 
@@ -95,6 +107,14 @@ int main(int argc, char** argv) {
     const ggml_from_float_t gcpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
     const bool avx2 = cpu::cpu_avx2_ok();
     const bool avx1 = !avx2 && cpu::cpu_avx1_ok();   // the older CPUs' copy (checked wherever AVX exists)
+#if defined(STRATA_OWN_CPU_QUANT)
+    namespace sq = strata::quant;
+    const sq::ActKernel* quant_avx2 = avx2 ? sq::act_kernel(sq::Type::Q8_K, sq::Arith::Avx2) : nullptr;
+    const sq::ActKernel* quant_avx2_only = (quant_avx2 != nullptr && quant_avx2->isa != sq::Isa::Avx2)
+                                               ? sq::act_kernel(sq::Type::Q8_K, sq::Arith::Avx2, sq::Isa::Avx2)
+                                               : nullptr;
+    const sq::ActKernel* quant_avx1 = (avx2 || avx1) ? sq::act_kernel(sq::Type::Q8_K, sq::Arith::Avx) : nullptr;
+#endif
     int failures = 0, checked = 0;
     for (const int n : {256, 512, 2560, 6144}) {
         const size_t bytes = ggml_row_size(GGML_TYPE_Q8_K, n);
@@ -103,6 +123,11 @@ int main(int argc, char** argv) {
             failures += !same("ggml-cpu vs reference", n, ci, ref, gcpu, cs[(size_t) ci], bytes);
             if (avx2) failures += !same("AVX-2 vs reference", n, ci, ref, cpu::q8k_quant_avx2, cs[(size_t) ci], bytes);
             if (avx1) failures += !same("AVX1 vs reference", n, ci, ref, cpu::q8k_quant_avx1, cs[(size_t) ci], bytes);
+#if defined(STRATA_OWN_CPU_QUANT)
+            if (quant_avx2 != nullptr) failures += !same(quant_avx2->name, n, ci, ref, quant_avx2->fn, cs[(size_t) ci], bytes);
+            if (quant_avx2_only != nullptr) failures += !same(quant_avx2_only->name, n, ci, ref, quant_avx2_only->fn, cs[(size_t) ci], bytes);
+            if (quant_avx1 != nullptr) failures += !same(quant_avx1->name, n, ci, ref, quant_avx1->fn, cs[(size_t) ci], bytes);
+#endif
             ++checked;
         }
     }

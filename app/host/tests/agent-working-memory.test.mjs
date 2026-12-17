@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
-import { apply, workingBrief } from '../server/agent/plugins/strata-working-memory.mjs';
+import { apply, detectExternalChanges, detectExternalChangesAsync, workingBrief } from '../server/agent/plugins/strata-working-memory.mjs';
+import { blockedForms } from '../server/agent/blocked-folders.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 
 const event = (type, seq, data) => ({ type, seq, time: Date.UTC(2026, 10, 19) + seq, data });
@@ -109,6 +110,300 @@ test('the unchanged default profile mounts the plugin only when explicitly enabl
   assert.doesNotMatch(baseline.patch, /strata-edit-recovery/);
   assert.match(buildProfile({ workingMemory: true }).patch, /strata-working-memory/);
   assert.match(buildProfile({ workingMemory: true }).patch, /strata-edit-recovery/);
+});
+
+const xmlReadResult = (seq, time, filePath, lines) => [
+  {
+    type: 'tool/call',
+    seq: seq * 2 - 1,
+    time: time - 1,
+    data: { callId: `xml-${seq}`, name: 'read', arguments: JSON.stringify({ file_path: filePath }) },
+  },
+  {
+    type: 'tool/result',
+    seq: seq * 2,
+    time,
+    data: {
+      message: {
+        toolCallId: `xml-${seq}`,
+        isError: false,
+        content: [{
+          type: 'text',
+          text: `<path>${filePath}</path>\n<type>file</type>\n<content>\n${lines.map((line, idx) => `${idx + 1}: ${line}`).join('\n')}\n</content>`,
+        }],
+      },
+    },
+  },
+];
+
+const metaReadResult = (seq, time, filePath, lines) => [
+  {
+    type: 'tool/call',
+    seq: seq * 2 - 1,
+    time: time - 1,
+    data: { callId: `meta-${seq}`, name: 'read', arguments: JSON.stringify({ file_path: filePath }) },
+  },
+  {
+    type: 'tool/result',
+    seq: seq * 2,
+    time,
+    data: {
+      message: { toolCallId: `meta-${seq}`, isError: false, content: [{ type: 'text', text: 'ok' }] },
+      meta: { path: filePath, lines },
+    },
+  },
+];
+
+test('detectExternalChangesAsync matches detectExternalChanges across file states, ordering, and repeated reads', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-wm-parity-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const t0 = Date.now() - 10_000;
+  const oldSec = Math.floor((t0 - 1000) / 1000);
+  const futureSec = Math.floor((Date.now() + 2000) / 1000);
+
+  const repeatedFile = join(dir, 'repeated.mjs');
+  const xmlModified = join(dir, 'xml-mod.mjs');
+  const unmodified = join(dir, 'unmodified.mjs');
+  const deleted = join(dir, 'deleted.mjs');
+  const largeFile = join(dir, 'large.txt');
+  const subDir = join(dir, 'subdir');
+  const unreadablePath = join(unmodified, 'not-a-dir.txt'); // ENOTDIR
+
+  writeFileSync(repeatedFile, 'const v = 2;\nconst keep = true;\n');
+  utimesSync(repeatedFile, futureSec, futureSec);
+
+  writeFileSync(xmlModified, 'export const a = 10;\nexport const b = 20;\n');
+  utimesSync(xmlModified, futureSec, futureSec);
+
+  writeFileSync(unmodified, 'unchanged\n');
+  utimesSync(unmodified, oldSec, oldSec);
+
+  writeFileSync(largeFile, 'x'.repeat(70_000));
+  utimesSync(largeFile, futureSec, futureSec);
+
+  mkdirSync(subDir);
+
+  const log = [
+    // First read of repeatedFile (superseded later, but establishes first-seen order)
+    ...xmlReadResult(1, t0, repeatedFile, ['const v = 0;', 'const keep = true;']),
+    // XML read that will be modified
+    ...xmlReadResult(2, t0 + 10, xmlModified, ['export const a = 1;', 'export const b = 20;']),
+    // Unmodified file
+    ...xmlReadResult(3, t0 + 20, unmodified, ['unchanged']),
+    // Deleted file (never created on disk -> ENOENT)
+    ...metaReadResult(4, t0 + 30, deleted, ['gone']),
+    // Large modified file (> 65536 bytes -> no diff summary)
+    ...metaReadResult(5, t0 + 40, largeFile, ['small']),
+    // Directory (not a file -> skipped)
+    ...metaReadResult(6, t0 + 50, subDir, ['dir']),
+    // Unreadable non-ENOENT path (ENOTDIR -> ignored, not reported as deleted)
+    ...metaReadResult(7, t0 + 60, unreadablePath, ['nope']),
+    // Newer read of repeatedFile: should keep first-seen position [0] with newer baseline
+    ...xmlReadResult(8, t0 + 70, repeatedFile, ['const v = 1;', 'const keep = true;']),
+  ];
+
+  const syncChanges = detectExternalChanges(log);
+  const asyncChanges = await detectExternalChangesAsync(log);
+
+  assert.deepEqual(asyncChanges, syncChanges);
+  assert.deepEqual(
+    asyncChanges.map(change => [change.path, change.status]),
+    [
+      [repeatedFile, 'modified'],
+      [xmlModified, 'modified'],
+      [deleted, 'deleted'],
+      [largeFile, 'modified'],
+    ],
+  );
+  assert.match(asyncChanges[0].summary, /L1: const v = 2;/);
+  assert.match(asyncChanges[1].summary, /L1: export const a = 10;/);
+  assert.equal(asyncChanges[2].summary, undefined);
+  assert.equal(asyncChanges[3].summary, undefined);
+});
+
+test('line extraction is deferred until stat confirms a modified file within the 65536-byte cap', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-wm-lazy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const t0 = Date.now() - 10_000;
+  const oldSec = Math.floor((t0 - 1000) / 1000);
+  const futureSec = Math.floor((Date.now() + 2000) / 1000);
+
+  const unchanged = join(dir, 'unchanged.txt');
+  const large = join(dir, 'large.txt');
+  const modified = join(dir, 'modified.txt');
+  writeFileSync(unchanged, 'same\n');
+  utimesSync(unchanged, oldSec, oldSec);
+  writeFileSync(large, 'a'.repeat(70_000));
+  utimesSync(large, futureSec, futureSec);
+  writeFileSync(modified, 'after\n');
+  utimesSync(modified, futureSec, futureSec);
+
+  let unchangedReads = 0;
+  let supersededReads = 0;
+  let largeReads = 0;
+  let modifiedReads = 0;
+  const trackedLine = (value, onRead) => ({
+    get text() {
+      onRead();
+      return value;
+    },
+  });
+
+  const log = [
+    ...metaReadResult(1, t0, unchanged, [trackedLine('same', () => unchangedReads++)]),
+    ...metaReadResult(2, t0 + 10, modified, [trackedLine('superseded', () => supersededReads++)]),
+    ...metaReadResult(3, t0 + 20, large, [trackedLine('small', () => largeReads++)]),
+    ...metaReadResult(4, t0 + 30, modified, [trackedLine('before', () => modifiedReads++)]),
+  ];
+
+  const changes = await detectExternalChangesAsync(log);
+  assert.equal(unchangedReads, 0, 'unmodified file lines should not be extracted');
+  assert.equal(supersededReads, 0, 'superseded read lines should not be extracted');
+  assert.equal(largeReads, 0, 'large file (>65536 B) lines should not be extracted');
+  assert.ok(modifiedReads > 0, 'modified file <=65536 B should extract lines');
+  assert.equal(changes.length, 2);
+  assert.match(changes[0].summary, /L1: after/);
+  assert.equal(changes[1].summary, undefined);
+
+  const syncChanges = detectExternalChanges(log);
+  assert.equal(unchangedReads, 0, 'sync path should not extract unmodified file lines');
+  assert.equal(supersededReads, 0, 'sync path should not extract superseded read lines');
+  assert.equal(largeReads, 0, 'sync path should not extract large file lines');
+  assert.deepEqual(syncChanges, changes);
+});
+
+test('workingBrief suffix index handles unique paths, ambiguity, quoted spaces, and leading slashes', () => {
+  const files = fileHistory(
+    '/workspace/src/alpha.mjs',
+    '/workspace/app/dup.mjs',
+    'workspace/app/dup.mjs',
+    'docs/release notes.md',
+    ...Array.from({ length: 8 }, (_, i) => `noise/file-${i}.txt`),
+  );
+
+  // Leading-slash path matches by full path, relative suffix, and unique basename
+  assert.match(workingBrief(files, [], ['Inspect /workspace/src/alpha.mjs']), /Earlier tool outcome .*\/workspace\/src\/alpha\.mjs/);
+  assert.match(workingBrief(files, [], ['Inspect src/alpha.mjs']), /Earlier tool outcome .*\/workspace\/src\/alpha\.mjs/);
+  assert.match(workingBrief(files, [], ['Inspect alpha.mjs.']), /Earlier tool outcome .*\/workspace\/src\/alpha\.mjs/);
+
+  // Leading-slash vs relative collision: full leading-slash path is unique, shared suffix is ambiguous
+  const exactSlash = workingBrief(files, [], ['Open /workspace/app/dup.mjs']);
+  assert.match(exactSlash, /Earlier tool outcome .*\/workspace\/app\/dup\.mjs/);
+  assert.doesNotMatch(exactSlash, /noise\/file-/);
+
+  const ambiguousSuffix = workingBrief(files, [], ['Open workspace/app/dup.mjs and dup.mjs']);
+  assert.match(ambiguousSuffix, /noise\/file-7\.txt/, 'ambiguous suffixes fall back to recent outcomes');
+
+  // Quoted path with spaces matches by full path and by basename
+  const quotedFull = workingBrief(files, [], ['Review "docs/release notes.md"']);
+  assert.match(quotedFull, /Earlier tool outcome .*docs\/release notes\.md/);
+  assert.doesNotMatch(quotedFull, /noise\/file-/);
+
+  const quotedBase = workingBrief(files, [], ["Review 'release notes.md'"]);
+  assert.match(quotedBase, /Earlier tool outcome .*docs\/release notes\.md/);
+  assert.doesNotMatch(quotedBase, /noise\/file-/);
+});
+
+test('detectExternalChangesAsync respects AbortSignal and does not block the event loop', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-wm-async-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const t0 = Date.now() - 10_000;
+  const futureSec = Math.floor((Date.now() + 2000) / 1000);
+  const log = [];
+  for (let i = 0; i < 40; i++) {
+    const file = join(dir, `file-${i}.txt`);
+    writeFileSync(file, `updated-${i}\n`);
+    utimesSync(file, futureSec, futureSec);
+    log.push(...xmlReadResult(i + 1, t0 + i, file, [`initial-${i}`]));
+  }
+
+  // Pre-aborted signal returns [] immediately
+  const preAborted = new AbortController();
+  preAborted.abort();
+  assert.deepEqual(await detectExternalChangesAsync(log, { signal: preAborted.signal }), []);
+
+  // Event-loop responsiveness: a timer callback can run while async disk checks are in flight
+  let timerRanBeforeDone = false;
+  let done = false;
+  const pending = detectExternalChangesAsync(log).then(res => {
+    done = true;
+    return res;
+  });
+  await new Promise(resolve => {
+    setTimeout(() => {
+      if (!done) timerRanBeforeDone = true;
+      resolve();
+    }, 0);
+  });
+  const results = await pending;
+  assert.equal(results.length, 40);
+  assert.equal(timerRanBeforeDone, true, 'timer callback should run while detectExternalChangesAsync awaits disk I/O');
+
+  // Mid-flight abort in apply() returns decision without injecting a working-memory note
+  let hook;
+  apply({ jobs: { list: () => [] }, on: (_name, fn) => { hook = fn; } });
+  const controller = new AbortController();
+  const request = user('Continue.');
+  const hookPromise = hook(
+    { agent: { session: { id: 'chat-abort', header: {}, log } }, messages: [request], step: 1, signal: controller.signal },
+    async () => ({ kind: 'enter', messages: [request] }),
+  );
+  controller.abort();
+  const decision = await hookPromise;
+  assert.deepEqual(decision, { kind: 'enter', messages: [request] });
+});
+
+test('detectExternalChangesAsync enforces blockedFolders, symlinks, and verified read calls identically to sync', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-wm-async-sec-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const ws = join(dir, 'workspace');
+  const blockedDir = join(dir, 'private');
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+
+  const secretFile = join(blockedDir, 'secret.txt');
+  const allowedFile = join(ws, 'ok.txt');
+  const linkFile = join(ws, 'link-secret.txt');
+  const linkDir = join(ws, 'link-dir');
+  writeFileSync(secretFile, 'SECRET_DATA\n');
+  writeFileSync(allowedFile, 'updated\n');
+  symlinkSync(secretFile, linkFile);
+  symlinkSync(blockedDir, linkDir);
+
+  const t0 = Date.now() - 10_000;
+  const futureSec = Math.floor((Date.now() + 2000) / 1000);
+  utimesSync(secretFile, futureSec, futureSec);
+  utimesSync(allowedFile, futureSec, futureSec);
+
+  const blocked = blockedForms([blockedDir]);
+  const log = [
+    ...metaReadResult(1, t0, secretFile, ['old']),
+    ...metaReadResult(2, t0 + 10, linkFile, ['old']),
+    ...metaReadResult(3, t0 + 20, join(linkDir, 'deleted.txt'), ['old']),
+    ...xmlReadResult(4, t0 + 30, allowedFile, ['initial']),
+    // Orphan tool/result without a read call must be ignored
+    {
+      type: 'tool/result',
+      seq: 99,
+      time: t0 + 40,
+      data: {
+        message: { toolCallId: 'orphan', isError: false, content: [{ type: 'text', text: 'ok' }] },
+        meta: { path: allowedFile, lines: ['forged'] },
+      },
+    },
+  ];
+
+  const syncChanges = detectExternalChanges(log, blocked, ws);
+  const asyncChanges = await detectExternalChangesAsync(log, { blocked, cwd: ws });
+  assert.deepEqual(asyncChanges, syncChanges);
+  assert.equal(asyncChanges.length, 1);
+  assert.equal(asyncChanges[0].path, allowedFile);
+  assert.equal(asyncChanges[0].status, 'modified');
+  assert.match(asyncChanges[0].summary, /L1: updated/);
 });
 
 

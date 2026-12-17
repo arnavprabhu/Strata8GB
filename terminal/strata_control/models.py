@@ -316,7 +316,8 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
     return None
 
 
-def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
+def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str], *,
+                      tensor_types_by_shard: dict[Path, dict[str, int]] | None = None) -> dict | None:
     """A qwen35moe file set (#5869): every tensor's type checked against what the Qwen3.6 engine's loader takes (strata_control/q36_types.py);
     any tensor it would refuse makes the set unsupported (the existing words), otherwise family qwen36 at the size setup installs it as.
     An Ornith-1.5-35B file runs on the same engine path, so it is read as family ornith with its own sizes (strata_control/ornith_types.py)."""
@@ -324,7 +325,8 @@ def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -
     types: dict[str, int] = {}
     try:
         for item in shards:
-            types.update(gguf_preflight.tensor_types(item))
+            cached = tensor_types_by_shard.get(item) if tensor_types_by_shard is not None else None
+            types.update(cached if cached is not None else gguf_preflight.tensor_types(item))
     except ProfileError as exc:
         issues.append(f"{shards[0].name}: {exc}")
         return None
@@ -1061,10 +1063,27 @@ def plan_import(raw_path: str) -> dict:
     observed_experts: set[str] = set()
     observed_tensor_count = 0
     observed_payload = 0
+    shard_tensor_types: dict[Path, dict[str, int]] = {}
+    first_general_name: str | None = None
+    have_first_general_name = False
+    use_bundle = (
+        inspect_metadata is gguf_preflight.inspect_metadata
+        and inspect_metadata is gguf_preflight._DEFAULT_INSPECT_METADATA
+    )
     if files and not issues:
         for item in shards:
             try:
-                inspected = inspect_metadata(item)
+                if use_bundle:
+                    bundle = gguf_preflight.inspect_shard_bundle(item)
+                    inspected = bundle["metadata"]
+                    if not bundle.get("from_native"):
+                        if bundle.get("tensor_types") is not None:
+                            shard_tensor_types[item] = bundle["tensor_types"]
+                        if item == shards[0]:
+                            first_general_name = bundle.get("general_name")
+                            have_first_general_name = True
+                else:
+                    inspected = inspect_metadata(item)
             except ProfileError as exc:
                 issues.append(f"{item.name}: {exc}")
                 continue
@@ -1082,7 +1101,7 @@ def plan_import(raw_path: str) -> dict:
     if metadata is not None:
         arch = metadata["architecture"]
         if arch == "qwen35moe" and not issues:
-            q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
+            q36_candidate = _qwen36_candidate(shards, issues, notes, tensor_types_by_shard=shard_tensor_types)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
         elif arch not in ("qwen4exp", "hy_v4_flash"):
@@ -1163,8 +1182,9 @@ def plan_import(raw_path: str) -> dict:
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
             (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
+        maker_name = first_general_name if have_first_general_name else gguf_preflight.general_name(shards[0])
         _custom_candidate_info(candidate, official=official, kind="gguf",
-                               suggestion=gguf_preflight.general_name(shards[0]) or re.sub(r"(?i)\.gguf\Z", "", stem))
+                               suggestion=maker_name or re.sub(r"(?i)\.gguf\Z", "", stem))
     return {"source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate", "files": files,
             "file_count": len(files), "total_bytes": total_bytes, "file_kind": "gguf",
             "custom": bool(candidate and candidate.get("custom")),

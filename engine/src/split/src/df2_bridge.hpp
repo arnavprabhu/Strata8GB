@@ -51,6 +51,7 @@ public:
     void reset(int lane);                      // the lane's ring is empty (a new sequence)
     int64_t ring_hi(int lane) const;           // one past the highest position its ring holds in this epoch
     void set_max_drafts(int n);
+    int effective_drafts() const;
     bool prepare(std::string& err);            // every lane's round graphs captured now
     double ms_gpu(int lane) const;
     long rounds(int lane) const;

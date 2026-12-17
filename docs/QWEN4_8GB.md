@@ -69,6 +69,8 @@ All changes are either bit-exact or opt-in behind environment variables, so upst
 
 11. **Linux kernel AIO for unbuffered reads (`engine/src/platform/direct_file.cpp`)**
    - Opt-in `STRATA_DIRECT_FILE_AIO=1` sends `DirectFile` reads (PLE table, SSD expert tiers) through Linux kernel AIO instead of the `pread` thread pool, and falls back to the pool when `io_setup` fails. A read benchmark only (random 4 KiB reads at queue depth 32 on this laptop's Samsung 990 EVO Plus): 1.8-2.0x the reads per second at about a quarter of the CPU time. Closing a file takes about 24 ms with it on. Not measured in a model run and off by default (see [docs/DETAILS.md](DETAILS.md)).
+12. **Pre-carve `--batch` VRAM admission planner (`engine/include/strata/core/batch_vram_budget.hpp`, `engine/src/program/generate.cpp`)**
+   - Clamps `--batch` slot counts before `cudaMalloc` using per-stage free VRAM, the Windows WDDM safety floor, late allocations, and downstream drafter/output-head/prefill estimates (leaving `o.batch == 0` unchanged). `STRATA_SLOT_VRAM_RESERVE_MIB=<MiB>` sets a custom reserve floor in MiB, and `STRATA_SLOT_VRAM_RESERVE_MIB=0` disables the pre-carve check.
 
 ---
 
