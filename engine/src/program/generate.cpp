@@ -63,6 +63,7 @@
 #include "strata/core/session_save_reclaim.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/batch_ram_budget.hpp"
+#include "strata/core/batch_vram_budget.hpp"
 #include "strata/core/conversation_spill.hpp"
 #include "strata/core/park_pool_policy.hpp"
 #include "strata/core/auto_cache.hpp"
@@ -129,6 +130,7 @@
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
+#include "strata/prefill/lm_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -6867,9 +6869,23 @@ int main(int argc, char** argv) {
             constexpr bool rdna23_ram_guard = false;
             const bool halo_ple_unlocked_mmap = false;
 #endif
+            uint64_t df2_host_ram = 0;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+            if (o.draft == "dflash2" && !o.draft_model.empty()) {
+                const char* solo_e = std::getenv("STRATA_SOLO_DF2_DEFER");
+                const bool solo_defer_est = solo_e != nullptr ? solo_e[0] != '0' : g_nv8211_main;
+                df2_host_ram = strata::core::Dflash2Drafter::estimate_host_ram_bytes(o.draft_model, (int) g.n_embd, solo_defer_est);
+                const char* batch_df2_e = std::getenv("STRATA_BATCH_DF2");
+                if (!(batch_df2_e != nullptr && batch_df2_e[0] == '0') && !o.draft_auto && o.batch >= 2 && o.serve) {
+                    const char* batch_defer_e = std::getenv("STRATA_BATCH_DF2_DEFER");
+                    const bool batch_defer_est = !(batch_defer_e != nullptr && batch_defer_e[0] == '0');
+                    df2_host_ram += (uint64_t) o.batch * strata::core::Dflash2Drafter::estimate_host_ram_bytes(o.draft_model, (int) g.n_embd, batch_defer_est);
+                }
+            }
+#endif
             if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
-                need + experts_ram + (20ull << 30) > *available) {
-                if (need + experts_ram + (14ull << 30) > *available) {
+                need + experts_ram + df2_host_ram + (20ull << 30) > *available) {
+                if (need + experts_ram + df2_host_ram + (14ull << 30) > *available) {
                     std::fprintf(stderr, "strata generate: --ple-io direct kept under STRATA_RDNA23=1 "
                                          "(table %.1f GiB + experts %.1f GiB + 14.0 GiB headroom > %.1f GiB available; "
                                          "preserves >= 14 GiB MemAvailable)\n",
@@ -6898,7 +6914,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30, df2_host_ram)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = !halo_ple_unlocked_mmap;
@@ -8760,6 +8776,150 @@ int main(int argc, char** argv) {
                 if (bslot_bufs[k].size() > target) bslot_bufs[k].resize(target);
             }
         };
+        // Pre-carve GPU VRAM admission: reserve the WDDM safety floor / --vram-reserve-mib, late allocations, and
+        // downstream drafter / output head / prefill estimates on every stage before calling cudaMalloc for batch slots.
+        {
+            const strata::core::SlotVramReserveSetting vram_setting = strata::core::read_slot_vram_reserve_env();
+            if (vram_setting.check && fit > 0) {
+                const bool want_mtp = !o.mtp.empty() && o.spec >= 2;
+#if defined(STRATA_HAVE_DFLASH2)
+                const bool want_df2 = o.draft == "dflash2" && !o.draft_model.empty() && (df2_solo || want_mtp);
+#else
+                constexpr bool want_df2 = false;
+#endif
+                uint64_t mtp_layer_b = 0;
+                if (want_mtp) {
+                    std::error_code ec1, ec2;
+                    const uint64_t d_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "dense.bin", ec1);
+                    const uint64_t e_b = (uint64_t) std::filesystem::file_size(std::filesystem::path(o.mtp) / "experts.bin", ec2);
+                    if (!ec1 && !ec2) mtp_layer_b = strata::core::saturating_add_u64(d_b, e_b);
+                }
+                uint64_t df2_pack_b = 0;
+                if (want_df2) {
+                    std::error_code ec3;
+                    const uint64_t p_b = (uint64_t) std::filesystem::file_size(o.draft_model, ec3);
+                    if (!ec3) df2_pack_b = p_b;
+                }
+                const strata::core::WeightRef* wo_b = wt.find("output.weight");
+                const uint64_t single_head_b =
+                    (!o.native_head_gguf.empty() && !multi_gpu && wo_b != nullptr)
+                        ? (uint64_t) wo_b->ne1 * (uint64_t) (g.n_embd / 256) * 176ull : 0;
+                uint64_t slot_drafter_b = 0;
+                if (batch_mtp) {
+                    if (batch_df2_wanted) {
+                        slot_drafter_b = strata::core::kSlotDf2PrivateBytes;
+                    } else if (want_mtp) {
+                        const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < o.max_context)
+                                                     ? o.mtp_window + 4 * (int64_t) pm_drafter_rows() + 64 : 0;
+                        const bool kv_hybrid_was = strata::core::qsa_kv_hybrid();
+                        const bool kv_int8_was = strata::core::qsa_kv_int8();
+                        strata::core::qsa_set_kv_hybrid(false);
+                        if (kv_hybrid_was) strata::core::qsa_set_kv_int8(true);
+                        const uint64_t mtp_kv_b =
+                            strata::core::qsa_state_bytes(strata::core::kCompiledGeometry, o.max_context, false, mtp_ring);
+                        strata::core::qsa_set_kv_int8(kv_int8_was);
+                        strata::core::qsa_set_kv_hybrid(kv_hybrid_was);
+                        slot_drafter_b = strata::core::saturating_add_u64(mtp_kv_b, strata::core::kSlotMtpScratchBytes);
+                    }
+                }
+                const char* wddm_floor_env = std::getenv("STRATA_WDDM_VRAM_FLOOR");
+                const int64_t single_pf_mib =
+                    (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+                std::vector<strata::core::BatchSlotVramStageInput> vram_stages;
+                vram_stages.reserve(bslot_ss.size());
+                bool all_stages_ok = true;
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+                    const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+                    const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+                    const strata::core::OnDevice on_k(dev);
+                    size_t fb = 0, tb = 0;
+                    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess || fb == 0) {
+                        (void) cudaGetLastError();
+                        all_stages_ok = false;
+                        break;
+                    }
+                    bool stage_wddm = false;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+                    {
+                        cudaDeviceProp dp{};
+                        if (cudaGetDeviceProperties(&dp, dev) == cudaSuccess) {
+#if !defined(STRATA_USE_HIP)
+                            const bool tcc = dp.tccDriver != 0;
+#else
+                            const bool tcc = false;
+#endif
+                            stage_wddm = strata::core::is_wddm_discrete(true, dp.integrated != 0, tcc);
+                        } else {
+                            (void) cudaGetLastError();
+                        }
+                    }
+#endif
+                    const bool mtp_here =
+                        want_mtp && (stages.empty() ? (k == 0) : (mtp_first ? k == 0 : k + 1 == bslot_ss.size()));
+                    const bool df2_here =
+                        want_df2 && (stages.empty() ? (k == 0) : (df2_first ? k == 0 : k + 1 == bslot_ss.size()));
+                    strata::core::BatchSlotVramStageInput sin;
+                    sin.device = dev;
+                    sin.free_bytes = (uint64_t) fb;
+                    sin.total_bytes = (uint64_t) tb;
+                    sin.slot_session_bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+                    sin.slot_drafter_bytes =
+                        (batch_mtp && ((batch_df2_wanted && df2_here) || (!batch_df2_wanted && mtp_here)))
+                            ? slot_drafter_b : 0;
+                    sin.base_reserve_mib =
+                        (k > 0 && o.vram_reserve_later_mib >= 0) ? o.vram_reserve_later_mib : o.vram_reserve_mib;
+                    sin.reserve_given = o.vram_reserve_given;
+                    sin.vision = o.vision;
+                    sin.wddm_discrete = stage_wddm;
+                    sin.defaults026 = strata::qwen_defaults_026();
+                    sin.wddm_floor_env = wddm_floor_env;
+                    sin.later = k > 0;
+                    sin.carries_drafter = mtp_here || df2_here;
+                    sin.has_mtp = mtp_here;
+                    sin.has_dflash2 = df2_here;
+                    sin.mtp_layer_bytes = mtp_here ? mtp_layer_b : 0;
+                    sin.dflash2_pack_bytes = df2_here ? df2_pack_b : 0;
+                    sin.pending_head_bytes = (k == 0 && stages.empty()) ? single_head_b : 0;
+                    sin.drafter_mib = mtp_drafter_mib;
+                    sin.df2_bind_mib = df2_here ? strata::program::stage_reserve::df2_search_mib(o.serve) : 0;
+                    sin.prompt_buffers_mib = stages.empty() ? single_pf_mib : split_pf_mib;
+                    sin.pipe_window_mib = kPipeWindowMib;
+                    sin.pipe_snap_mib = k == 0 ? kPipeSnapMib : 0;
+                    vram_stages.push_back(sin);
+                }
+                if (all_stages_ok && !vram_stages.empty()) {
+                    const strata::core::BatchSlotVramPlan vplan =
+                        strata::core::plan_batch_slot_vram(vram_stages, fit, vram_setting);
+                    int admitted = vplan.final_fit;
+                    if (admitted >= 2) admitted = slots_in_windows(admitted);
+                    if (admitted < fit) {
+                        const auto& lim = vplan.stages[(size_t) std::max(vplan.limiting_stage, 0)];
+                        std::fprintf(stderr,
+                                     "strata generate: WARNING: --batch %d: clamping to %d slot%s before GPU carving "
+                                     "(CUDA%d: %.2f GiB/slot, %.2f GiB free, %.2f GiB reserved for VRAM floor + "
+                                     "downstream drafter/head/prefill; STRATA_SLOT_VRAM_RESERVE_MIB sets or disables "
+                                     "this floor)\n",
+                                     o.batch, admitted, admitted == 1 ? "" : "s", lim.device,
+                                     (double) lim.per_slot_bytes / 1073741824.0, (double) lim.free_bytes / 1073741824.0,
+                                     (double) lim.total_reserve_bytes / 1073741824.0);
+                        for (const auto& sp : vplan.stages) {
+                            std::fprintf(stderr,
+                                         "strata generate: --batch VRAM admission: CUDA%d: %.2f GiB free, %.2f GiB "
+                                         "reserved (floor %lld MiB + late %lld MiB + downstream), %.2f GiB/slot -> "
+                                         "%d slot%s\n",
+                                         sp.device, (double) sp.free_bytes / 1073741824.0,
+                                         (double) sp.total_reserve_bytes / 1073741824.0,
+                                         (long long) sp.effective_reserve_mib, (long long) sp.late_alloc_mib,
+                                         (double) sp.per_slot_bytes / 1073741824.0, sp.admitted_slots,
+                                         sp.admitted_slots == 1 ? "" : "s");
+                        }
+                        fit = admitted;
+                    }
+                    if (fit < 2) fit = 0;   // skip carving a lone slot that the <2 guard below would immediately free
+                }
+            }
+        }
         uint64_t bytes0 = 0;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -13513,11 +13673,7 @@ int main(int argc, char** argv) {
                     // (pf_fused_override.hpp), unless STRATA_PF_SMALL_FUSED=0 keeps MMQ's kernels there as before (a build without MMQ has none: always the fused kernels)
                     if (pp.fused_off) strata::prefill::pf_fused_override().store(strata::prefill::own_only_build() || strata::prefill::small_card_kernels_on(std::getenv("STRATA_PF_SMALL_FUSED")) ? strata::prefill::kPfFusedKernelsOnly : 0);
                     if (pp.layer_major) {
-#if defined(_WIN32)
-                        _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "1");
-#else
-                        setenv("STRATA_PREFILL_LAYER_MAJOR", "1", 0);
-#endif
+                        strata::prefill::lm_override().store(strata::prefill::kLmOverrideSmallCard, std::memory_order_relaxed);
                     }
                     chunk = scan(nullptr);
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
@@ -13526,11 +13682,7 @@ int main(int argc, char** argv) {
                     if (chunk <= 0) {   // the unfused layout's buffers do not fit anywhere: keep the default path as it was
                         strata::prefill::pf_fused_override().store(-1);
                         if (pp.layer_major) {
-#if defined(_WIN32)
-                            _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "");
-#else
-                            unsetenv("STRATA_PREFILL_LAYER_MAJOR");
-#endif
+                            strata::prefill::lm_override().store(strata::prefill::kLmOverrideUnset, std::memory_order_relaxed);
                         }
                         chunk = scan(nullptr);
                         std::fprintf(stderr, "strata serve: small expert cache: the unfused prompt path does not fit here; the default path stays (chunk %lld tokens)\n",
@@ -13968,6 +14120,7 @@ int main(int argc, char** argv) {
                 if (room_here) room_path = &st.sp;
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+                st.sp.set_lm_vram_policy(o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib, wddm_discrete);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
@@ -13983,6 +14136,7 @@ int main(int argc, char** argv) {
             if (room_here) room_path = &sp;
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
+            sp.set_lm_vram_policy(o.vram_reserve_mib, wddm_discrete);
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -14813,9 +14967,15 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = stage_ver_p(st, par);
                         if (!v.in_flight()) continue;
                         any = true;
-                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) return;
+                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) {
+                            strata::core::release_gpu_waits(stderr);
+                            return;
+                        }
                         if (v.done(e2)) v.pl_finish(nullptr, e2);
-                        else if (!e2.empty()) return;
+                        else if (!e2.empty()) {
+                            strata::core::release_gpu_waits(stderr);
+                            return;
+                        }
                     }
                 if (!any) break;
             }
@@ -16923,8 +17083,8 @@ int main(int argc, char** argv) {
                             if (a_ram_due[hi] && a_gap_seq[hi] <= a_ram_mark[hi]) return true;
                     std::fill(a_ram_due.begin(), a_ram_due.end(), (uint8_t) 0);
                     astate = AState::Commit;
-                    if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
                     pool.drain_prefetch();
+                    if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
                     src.unpublish_staged_evictions();
                     ajob->post([&] { src.commit_copies(); });
                     if (!drain) return true;
@@ -17879,6 +18039,7 @@ int main(int argc, char** argv) {
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        std::vector<uint8_t> slot_df2_defer(bs.size(), batch_df2_defer ? 1 : 0);
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
@@ -18637,14 +18798,15 @@ int main(int argc, char** argv) {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
+                    const bool defer_on = batch_df2_defer && slot_df2_defer[(size_t) b] != 0;
                     bool skip_df2_for_sfx = false;
-                    if (batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer) {
+                    if (batch_sfx_on && batch_df2_skip_min > 0 && defer_on) {
                         auto& sx = sync_batch_sfx(b);
                         int32_t probe_tok[strata::kernels::kVerifyMaxT];
                         const int pk = sx.propose(std::min<int>(batch_df2_skip_min, (int) strata::kernels::kVerifyMaxT - 1), probe_tok);
                         if (sx.last_match() >= 3 && pk >= batch_df2_skip_min) skip_df2_for_sfx = true;
                     }
-                    if (!skip_df2_for_sfx && (nrow[t] > 1 || !batch_df2_defer)) {
+                    if (!skip_df2_for_sfx && (nrow[t] > 1 || !defer_on)) {
                         // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -18661,6 +18823,23 @@ int main(int argc, char** argv) {
                     } else {
                         // Flush before exceeding DFlash2's 2048-row host ring so consecutive suffix commits never overwrite unlogged rows.
                         const int64_t p0 = pos[first[t]];
+                        auto replay_immediate = [&](int start_off) -> bool {
+                            slot_df2_defer[(size_t) b] = 0;
+                            if (d.has_deferred() && !d.catch_up(p0 + start_off, err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            d.clear_deferred();
+                            for (int off = start_off; off < kp; off += strata::core::Dflash2Drafter::kRows) {
+                                const int m = std::min(strata::core::Dflash2Drafter::kRows, kp - off);
+                                if (!ver.gather_taps(d.landing(), d.device(), first[t] + off, m, 0, d.stream(), err) ||
+                                    !d.context(d.landing(), m, p0 + off, err)) {
+                                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
                         if (d.has_deferred() && d.deferred_count() + kp > 2000) {
                             if (!d.catch_up(p0, err)) {
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -18672,15 +18851,25 @@ int main(int argc, char** argv) {
                         const int off0 = (int) (p0 % 2048);
                         const int n1 = std::min(kp, 2048 - off0);
                         float* dst1 = d.defer_rows(p0, n1, err);
-                        if (dst1 == nullptr || !ver.gather_taps_host(dst1, first[t], n1, err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
-                        }
-                        if (n1 < kp) {
-                            float* dst2 = d.defer_rows(p0 + n1, kp - n1, err);
-                            if (dst2 == nullptr || !ver.gather_taps_host(dst2, first[t] + n1, kp - n1, err)) {
+                        if (dst1 == nullptr) {
+                            std::fprintf(stderr, "strata batch DFlash2 slot %d: %s; falling back to immediate context replay\n", b, err.c_str());
+                            err.clear();
+                            if (!replay_immediate(0)) return false;
+                        } else {
+                            if (!ver.gather_taps_host(dst1, first[t], n1, err)) {
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                                 return false;
+                            }
+                            if (n1 < kp) {
+                                float* dst2 = d.defer_rows(p0 + n1, kp - n1, err);
+                                if (dst2 == nullptr) {
+                                    std::fprintf(stderr, "strata batch DFlash2 slot %d: %s; falling back to immediate context replay\n", b, err.c_str());
+                                    err.clear();
+                                    if (!replay_immediate(n1)) return false;
+                                } else if (!ver.gather_taps_host(dst2, first[t] + n1, kp - n1, err)) {
+                                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
                             }
                         }
                         sl.draft_ready = false;
@@ -24247,7 +24436,7 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
-            static const bool solo_df2_defer = [] {
+            static bool solo_df2_defer = [] {
 #if defined(STRATA_GPU_METAL)
                 return false;
 #else
@@ -24318,18 +24507,40 @@ int main(int argc, char** argv) {
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                        bool deferred_ok = false;
                         if (solo_df2_defer && n_stages == 1) {
                             if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
                             const int n1 = std::min(dfr_n, 2048 - off0);
                             float* dst1 = df2.defer_rows(dfr_pos, n1, err);
-                            if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (n1 < dfr_n) {
-                                float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
-                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (dst1 == nullptr) {
+                                std::fprintf(stderr, "strata solo DFlash2: %s; falling back to immediate context replay\n", err.c_str());
+                                err.clear();
+                                solo_df2_defer = false;
+                            } else {
+                                if (!ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (n1 < dfr_n) {
+                                    float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                    if (dst2 == nullptr) {
+                                        std::fprintf(stderr, "strata solo DFlash2: %s; falling back to immediate context replay\n", err.c_str());
+                                        err.clear();
+                                        solo_df2_defer = false;
+                                        if (!flush_solo_df2(dfr_pos + n1)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                        const size_t tap_stride = (size_t) df2.n_taps() * (size_t) df2.n_embd();
+                                        if (!df2.context(ver.tap_dev() + (size_t) n1 * tap_stride, dfr_n - n1, dfr_pos + n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                        deferred_ok = true;
+                                    } else {
+                                        if (!ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                        solo_dfr_cnt += dfr_n;
+                                        deferred_ok = true;
+                                    }
+                                } else {
+                                    solo_dfr_cnt += dfr_n;
+                                    deferred_ok = true;
+                                }
                             }
-                            solo_dfr_cnt += dfr_n;
-                        } else {
+                        }
+                        if (!deferred_ok) {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
@@ -25842,6 +26053,7 @@ int main(int argc, char** argv) {
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
+        prefill.set_lm_vram_policy(o.vram_reserve_mib, wddm_discrete);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
