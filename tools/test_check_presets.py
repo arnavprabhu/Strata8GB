@@ -69,7 +69,7 @@ class TestCMakePresets(unittest.TestCase):
     def test_offload_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
-        expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
+        expected_targets = ["pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test"]
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
             cv = self.configure[name]["cacheVariables"]
@@ -110,6 +110,7 @@ class TestCMakePresets(unittest.TestCase):
         with open(os.path.join(ROOT, "engine", "cmake", "backends", "cpu.cmake"), encoding="utf-8") as f:
             text = f.read()
         for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test",
+                          "exchange_prefetch_drain_test",
                           "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest"):
             self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "offload-sanitizer"\)')
 
@@ -542,7 +543,7 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
             build_cmds = [c for c in seen if "--build" in c]
             self.assertEqual(len(build_cmds), 1)
             t_idx = build_cmds[0].index("--target")
-            self.assertEqual(build_cmds[0][t_idx + 1:], ["pool_tasks_test", "pool_range_test", "ple_reader_test"])
+            self.assertEqual(build_cmds[0][t_idx + 1:], ["pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test"])
             ctest = [c for c in seen if "--output-junit" in c]
             self.assertEqual(len(ctest), 1)
             self.assertEqual(ctest[0][-2:], ["-L", "^offload-sanitizer$"])
