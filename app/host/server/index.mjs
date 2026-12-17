@@ -1672,7 +1672,7 @@ async function api(req, res, path, method, url) {
     }
     return json(res, 200, { apply: result.apply });
   }
-  if (path === '/api/tasks' && method === 'GET') return json(res, 200, { tasks: tasks.list() });
+  if (path === '/api/tasks' && method === 'GET') return json(res, 200, { tasks: url.searchParams.get('view') === 'summary' ? tasks.listSummary() : tasks.list() });
   if (path === '/api/tasks/draft' && method === 'POST') {
     const body = await readBody(req);
     const description = String(body.description ?? '').trim().slice(0, 12000);
@@ -1694,11 +1694,13 @@ async function api(req, res, path, method, url) {
   const taskRoute = path.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop))?$/);
   if (taskRoute) {
     const [, id, action] = taskRoute;
-    if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
+    const task = tasks.list().find(t => t.id === id);
+    if (!task) return error(res, 404, 'Task not found.');
     try {
+      if (method === 'GET' && !action) return json(res, 200, task);
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
       if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
-      if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
+      if (method === 'POST' && action === 'run') { if (task.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
   }
