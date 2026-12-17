@@ -1574,6 +1574,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 
 void FileExpertSource::close() {
     prefetch_end();
+    fetch_stop();
     ram_stop();
     io_stop();
     inputs_.clear();
@@ -1662,6 +1663,7 @@ void FileExpertSource::close() {
     file_read_bytes_.store(0);
     file_blob_bytes_.store(0);
     file_us_.store(0);
+    fetch_worker_spawns_.store(0, std::memory_order_relaxed);
     io_cached_.store(0); io_uncached_.store(0); io_pread_bytes_.store(0); io_pread_us_.store(0); io_pread_n_.store(0);
     io_pf_jobs_.store(0); io_pf_blobs_.store(0); io_pf_skips_.store(0); io_pf_dropped_.store(0);
     io_pf_used_.store(0); io_pf_unused_.store(0); io_crit_us_.store(0); io_crit_n_.store(0);
@@ -2482,39 +2484,12 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     for (int64_t i = 0; i < n; ++i) np += pending[i] ? 1 : 0;
     if (async_todo_.empty()) return np;
     async_t0_ = std::chrono::steady_clock::now();
-    async_next_.store(0, std::memory_order_relaxed);
     async_end_ns_.store(0, std::memory_order_relaxed);
     const bool direct = !direct_.empty();
-    const bool dec = tl_decode;
-    auto work = [this, direct, dec] {
-        tl_decode = dec;
-        const std::vector<Fill>& todo = async_todo_;
-        if (direct) {
-            for (size_t at; (at = async_next_.fetch_add(16)) < todo.size();) {
-                const size_t k = std::min<size_t>(16, todo.size() - at);
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                if (ok)
-                    for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                for (size_t i = at; i < at + k; ++i) {
-                    const Fill& f = todo[i];
-                    if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
-                    else (void) fill_stage(f.v, f.layer, f.e, f.dst);
-                }
-            }
-        } else {
-            for (size_t i; (i = async_next_.fetch_add(1)) < todo.size();)
-                (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
-        }
-        const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - async_t0_).count();
-        int64_t cur = async_end_ns_.load(std::memory_order_relaxed);
-        while (ns > cur && !async_end_ns_.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
-    };
     const size_t nt = direct ? std::min<size_t>(4, (async_todo_.size() + 15) / 16)
                              : std::min<size_t>(async_todo_.size(), (size_t) std::max(1, fetch_threads_));
-    for (size_t t = 0; t < nt; ++t) async_th_.emplace_back(work);
+    fetch_async_ = true;
+    fetch_start(nt, async_todo_.data(), async_todo_.size(), direct, tl_decode, true);
     return np;
 }
 
@@ -2551,15 +2526,124 @@ bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p
 }
 
 void FileExpertSource::prefetch_end() {
-    if (async_th_.empty()) return;
-    for (std::thread& t : async_th_) t.join();
-    async_th_.clear();
+    if (!fetch_async_) return;
+    fetch_wait();
+    fetch_async_ = false;
     async_fill_us_ = (double) async_end_ns_.load(std::memory_order_relaxed) / 1e3;
     if (io_pf_ && !async_todo_.empty()) {   // the reads' wall time, as the synchronous fill counts it
         io_crit_us_.fetch_add((uint64_t) async_fill_us_, std::memory_order_relaxed);
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     }
     async_todo_.clear();
+}
+
+void FileExpertSource::fetch_run_batch(const Fill* todo, size_t n, bool direct, bool track_end) {
+    if (direct) {
+        for (size_t at; (at = fetch_next_.fetch_add(16, std::memory_order_relaxed)) < n;) {
+            const size_t k = std::min<size_t>(16, n - at);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = read_direct(todo + at, k);
+            if (ok)
+                for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            for (size_t i = at; i < at + k; ++i) {
+                const Fill& f = todo[i];
+                // a failed batch: each blob again on its own (copy_from_files falls back to the mapping)
+                if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
+                else (void) fill_stage(f.v, f.layer, f.e, f.dst);
+            }
+        }
+    } else {
+        for (size_t i; (i = fetch_next_.fetch_add(1, std::memory_order_relaxed)) < n;)
+            (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
+    }
+    if (track_end) {
+        const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - async_t0_).count();
+        int64_t cur = async_end_ns_.load(std::memory_order_relaxed);
+        while (ns > cur && !async_end_ns_.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
+    }
+}
+
+void FileExpertSource::fetch_worker() {
+    strata::platform::name_this_thread("strata-fetch");
+    uint64_t seen = 0;
+    for (;;) {
+        const Fill* todo = nullptr;
+        size_t n = 0;
+        bool direct = false;
+        bool dec = false;
+        bool track_end = false;
+        {
+            std::unique_lock<std::mutex> lk(fetch_mu_);
+            fetch_cv_.wait(lk, [&] {
+                return fetch_quit_ || (fetch_gen_ != seen && fetch_claim_ > 0);
+            });
+            if (fetch_quit_) return;
+            seen = fetch_gen_;
+            --fetch_claim_;
+            todo = fetch_todo_;
+            n = fetch_todo_n_;
+            direct = fetch_direct_;
+            dec = fetch_decode_;
+            track_end = fetch_track_end_;
+        }
+        tl_decode = dec;
+        fetch_run_batch(todo, n, direct, track_end);
+        {
+            std::lock_guard<std::mutex> lk(fetch_mu_);
+            if (--fetch_active_ == 0) fetch_done_cv_.notify_all();
+        }
+    }
+}
+
+void FileExpertSource::fetch_start(size_t workers, const Fill* todo, size_t n, bool direct, bool dec, bool track_end) {
+    {
+        std::unique_lock<std::mutex> lk(fetch_mu_);
+        fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+        while (fetch_workers_.size() < workers) {
+            fetch_workers_.emplace_back([this] { fetch_worker(); });
+            fetch_worker_spawns_.fetch_add(1, std::memory_order_relaxed);
+        }
+        fetch_next_.store(0, std::memory_order_relaxed);
+        fetch_todo_ = todo;
+        fetch_todo_n_ = n;
+        fetch_direct_ = direct;
+        fetch_decode_ = dec;
+        fetch_track_end_ = track_end;
+        fetch_claim_ = workers;
+        fetch_active_ = workers;
+        ++fetch_gen_;
+    }
+    if (workers == 1) fetch_cv_.notify_one();
+    else fetch_cv_.notify_all();
+}
+
+void FileExpertSource::fetch_wait() {
+    std::unique_lock<std::mutex> lk(fetch_mu_);
+    fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+    fetch_todo_ = nullptr;
+    fetch_todo_n_ = 0;
+}
+
+void FileExpertSource::fetch_stop() {
+    {
+        std::unique_lock<std::mutex> lk(fetch_mu_);
+        fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+        fetch_quit_ = true;
+        fetch_claim_ = 0;
+    }
+    fetch_cv_.notify_all();
+    for (std::thread& t : fetch_workers_)
+        if (t.joinable()) t.join();
+    fetch_workers_.clear();
+    {
+        std::lock_guard<std::mutex> lk(fetch_mu_);
+        fetch_quit_ = false;
+        fetch_todo_ = nullptr;
+        fetch_todo_n_ = 0;
+        fetch_async_ = false;
+    }
 }
 
 void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) {
@@ -2597,31 +2681,19 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
 
 void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (todo.empty()) return;
+    if (fetch_async_) prefetch_end();
     if (!direct_.empty()) {
         // #286: overlapped batches - every role window of 16 blobs in flight at once; a big batch (the profile
         // fill) on up to 4 threads, a decode layer's few misses on this one
-        std::atomic<size_t> next{0};
-        auto work = [&] {
-            for (size_t at; (at = next.fetch_add(16)) < todo.size();) {
-                const size_t k = std::min<size_t>(16, todo.size() - at);
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                if (ok)
-                    for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                for (size_t i = at; i < at + k; ++i) {
-                    const Fill& f = todo[i];
-                    // a failed batch: each blob again on its own (copy_from_files falls back to the mapping)
-                    if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
-                    else (void) fill_stage(f.v, f.layer, f.e, f.dst);
-                }
-            }
-        };
         const size_t nt = std::min<size_t>(4, (todo.size() + 15) / 16);
-        std::vector<std::thread> th;
-        for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
-        work();
-        for (auto& t : th) t.join();
+        if (nt <= 1) {
+            fetch_next_.store(0, std::memory_order_relaxed);
+            fetch_run_batch(todo.data(), todo.size(), true, false);
+            return;
+        }
+        fetch_start(nt - 1, todo.data(), todo.size(), true, tl_decode, false);
+        fetch_run_batch(todo.data(), todo.size(), true, false);
+        fetch_wait();
         return;
     }
 #if defined(_WIN32)
@@ -2649,18 +2721,15 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     }
 #endif
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
-    std::atomic<size_t> next{0};
-    const bool dec = tl_decode;
-    auto work = [&] {
-        tl_decode = dec;
-        for (size_t i; (i = next.fetch_add(1)) < todo.size();)
-            (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
-    };
-    const size_t nt = std::min<size_t>(todo.size(), (size_t) fetch_threads_);
-    std::vector<std::thread> th;
-    for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
-    work();
-    for (auto& t : th) t.join();
+    const size_t nt = std::min<size_t>(todo.size(), (size_t) std::max(1, fetch_threads_));
+    if (nt <= 1) {
+        fetch_next_.store(0, std::memory_order_relaxed);
+        fetch_run_batch(todo.data(), todo.size(), false, false);
+        return;
+    }
+    fetch_start(nt - 1, todo.data(), todo.size(), false, tl_decode, false);
+    fetch_run_batch(todo.data(), todo.size(), false, false);
+    fetch_wait();
 }
 
 uint64_t FileExpertSource::expert_bytes() const {

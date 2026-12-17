@@ -267,6 +267,15 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
       set_tests_properties(pinned_session_policy_${scenario} PROPERTIES TIMEOUT 60)
     endforeach()
   endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/session_capture_cleanup_test.cpp")
+    add_executable(session_capture_cleanup_test tests/core/session_capture_cleanup_test.cpp src/core/session.cpp)
+    target_include_directories(session_capture_cleanup_test PRIVATE tests/core/mock_cuda include)
+    target_link_libraries(session_capture_cleanup_test PRIVATE Threads::Threads)
+    target_compile_options(session_capture_cleanup_test PRIVATE -fno-pie)
+    target_link_options(session_capture_cleanup_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
+    add_test(NAME session_capture_cleanup_test COMMAND session_capture_cleanup_test)
+    set_tests_properties(session_capture_cleanup_test PROPERTIES TIMEOUT 60)
+  endif()
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
@@ -539,6 +548,7 @@ if(STRATA_BUILD_TESTS)
   # #6744: the Hy4-Flash work arena's context-sized score buffer, as the memory plan counts it (header-only, no GPU)
   add_executable(hy4_plan_math_test tests/hy4flash/hy4_plan_math_test.cpp)
   target_include_directories(hy4_plan_math_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash/run")
+  target_compile_definitions(hy4_plan_math_test PRIVATE STRATA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME hy4_plan_math_test COMMAND hy4_plan_math_test)
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
@@ -1102,6 +1112,21 @@ if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_
 endif()
 
 strata_cpu_tests()
+
+# GPU-free FileExpertSource test (including persistent fetch worker pool and unbuffered/staged I/O) using mock_cuda.
+if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET file_expert_source_test AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
+  add_executable(file_expert_source_test
+    tests/core/file_expert_source_test.cpp
+    src/core/expert_source.cpp
+    src/core/conversation_memory.cpp
+    src/platform/memory.cpp)
+  target_include_directories(file_expert_source_test PRIVATE tests/core/mock_cuda include)
+  target_link_libraries(file_expert_source_test PRIVATE strata_kernels_cpu Threads::Threads)
+  target_link_options(file_expert_source_test PRIVATE "LINKER:--unresolved-symbols=ignore-all")
+  add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
+  set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 120)
+endif()
 
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()

@@ -210,6 +210,74 @@ def _validate_relative_file_spec(file_spec: str, check_id: str = "") -> None:
         raise TimeSkipError(f"{prefix}file path must not escape the workspace: {file_spec!r}")
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """True if ``path`` is a symbolic link or (on Windows/Python 3.12+) a directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            return bool(is_junction())
+        except OSError:
+            return False
+    return False
+
+
+def _ensure_confined_destination_path(dest: Path, rel: Path | str, *, allow_root: bool = False) -> Path:
+    """Validate that ``dest / rel`` traverses no symlinks and resolves inside ``dest``."""
+    if _is_symlink_or_junction(dest):
+        raise TimeSkipError(f"refusing to apply into symlinked destination: {dest}")
+    rel_path = Path(rel)
+    if rel_path == Path(".") or not rel_path.parts:
+        if not allow_root:
+            raise TimeSkipError("destination path must refer to a path inside the workspace")
+        try:
+            return dest.resolve()
+        except (OSError, RuntimeError) as e:
+            raise TimeSkipError(f"could not resolve destination workspace {dest}: {e}") from e
+
+    rel_str = rel_path.as_posix()
+    _validate_relative_file_spec(rel_str)
+
+    current = dest
+    for part in rel_path.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if _is_symlink_or_junction(current):
+            raise TimeSkipError(
+                f"refusing to apply across symlink in workspace: {current.relative_to(dest).as_posix()!r}"
+            )
+
+    try:
+        base = dest.resolve()
+        target = current.resolve()
+    except (OSError, RuntimeError) as e:
+        raise TimeSkipError(f"could not resolve destination path {rel_str!r}: {e}") from e
+    if not target.is_relative_to(base):
+        raise TimeSkipError(f"destination path resolves outside the workspace: {rel_str!r}")
+    if not allow_root and target == base:
+        raise TimeSkipError(f"destination path must stay inside the workspace: {rel_str!r}")
+    return target
+
+
+def _copy_file_confined(src: Path, dest: Path, rel: Path) -> None:
+    """Copy regular file ``src`` to ``dest / rel`` without following symlinks at the destination."""
+    if _is_symlink_or_junction(src) or not src.is_file():
+        raise TimeSkipError(f"refusing to apply non-regular file from candidate: {rel.as_posix()!r}")
+    target = _ensure_confined_destination_path(dest, rel)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(target, flags, 0o666)
+    with os.fdopen(fd, "wb") as dst_fh, src.open("rb") as src_fh:
+        shutil.copyfileobj(src_fh, dst_fh)
+    if not _is_symlink_or_junction(target):
+        shutil.copystat(src, target, follow_symlinks=False)
+
+
 def _resolve_confined_file(workdir: Path, file_spec: str, check_id: str = "") -> Path:
     """Resolve ``workdir / file_spec`` and ensure it stays strictly inside ``workdir``."""
     _validate_relative_file_spec(file_spec, check_id)
@@ -779,6 +847,8 @@ class TimeSkipRun:
         content is restored from the rollback copy.
         """
         dest = Path(destination or self.workspace)
+        if _is_symlink_or_junction(dest):
+            raise TimeSkipError(f"refusing to apply into symlinked destination: {dest}")
         if attempt is None:
             kept = self._source_of(self.selected_checkpoint)
         else:
@@ -786,6 +856,8 @@ class TimeSkipRun:
             if chosen is None or not Path(chosen.path).is_dir():
                 raise TimeSkipError(f"this run has no revision attempt {attempt} to apply")
             kept = Path(chosen.path)
+        if _is_symlink_or_junction(kept):
+            raise TimeSkipError(f"refusing to apply from symlinked source: {kept}")
         baseline = next((c for c in self.checkpoints if c.label == "baseline"), None)
         if baseline is None:
             raise TimeSkipError("this run has no baseline to compare the destination against")
@@ -798,8 +870,44 @@ class TimeSkipRun:
                     "reason": "the destination changed since the run started; refusing to overwrite it",
                     "changed_path": changed}
 
-        applied = [it["path"] for it in inventory(kept) if not _same_in(baseline.inventory, it)]
-        removed = [it["path"] for it in baseline.inventory if not _exists_in(inventory(kept), it["path"])]
+        kept_inv = inventory(kept)
+        applied = [it["path"] for it in kept_inv if not _same_in(baseline.inventory, it)]
+        removed = [it["path"] for it in baseline.inventory if not _exists_in(kept_inv, it["path"])]
+
+        # Validate all candidate entries and touched destination paths before mutating anything.
+        try:
+            kept_root = kept.resolve()
+        except (OSError, RuntimeError) as e:
+            raise TimeSkipError(f"could not resolve candidate source {kept}: {e}") from e
+        dirs_to_create: list[Path] = []
+        files_to_copy: list[tuple[Path, Path]] = []
+        for rel in removed:
+            _ensure_confined_destination_path(dest, rel)
+        for dirpath, dirnames, filenames in os.walk(kept):
+            cur_dir = Path(dirpath)
+            rel_dir = cur_dir.relative_to(kept)
+            if rel_dir != Path("."):
+                _ensure_confined_destination_path(dest, rel_dir)
+                dirs_to_create.append(rel_dir)
+            for dname in sorted(dirnames):
+                src_dir = cur_dir / dname
+                if _is_symlink_or_junction(src_dir):
+                    rel_bad = src_dir.relative_to(kept).as_posix()
+                    raise TimeSkipError(f"refusing to apply symlinked directory from candidate: {rel_bad!r}")
+            for name in sorted(filenames):
+                src_file = cur_dir / name
+                rel_file = rel_dir / name if rel_dir != Path(".") else Path(name)
+                if _is_symlink_or_junction(src_file):
+                    raise TimeSkipError(f"refusing to apply symlink from candidate: {rel_file.as_posix()!r}")
+                try:
+                    resolved_src = src_file.resolve()
+                except (OSError, RuntimeError) as e:
+                    raise TimeSkipError(f"could not resolve candidate file {rel_file.as_posix()!r}: {e}") from e
+                if not resolved_src.is_relative_to(kept_root):
+                    raise TimeSkipError(f"candidate file resolves outside source tree: {rel_file.as_posix()!r}")
+                _ensure_confined_destination_path(dest, rel_file)
+                files_to_copy.append((src_file, rel_file))
+
         if dry_run:
             return {"applied": False, "dry_run": True, "would_write": applied, "would_remove": removed}
 
@@ -807,14 +915,14 @@ class TimeSkipRun:
         copy_tree(dest, rollback)
         try:
             for rel in removed:
-                target = dest / rel
-                if target.exists():
+                target = _ensure_confined_destination_path(dest, rel)
+                if target.exists() and not _is_symlink_or_junction(target):
                     target.unlink()
-            for dirpath, _dirnames, filenames in os.walk(kept):
-                rel = Path(dirpath).relative_to(kept)
-                (dest / rel).mkdir(parents=True, exist_ok=True)
-                for name in filenames:
-                    shutil.copy2(Path(dirpath) / name, dest / rel / name, follow_symlinks=False)
+            for rel_dir in dirs_to_create:
+                target_dir = _ensure_confined_destination_path(dest, rel_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+            for src_file, rel_file in files_to_copy:
+                _copy_file_confined(src_file, dest, rel_file)
         except Exception as e:  # noqa: BLE001 - restore and report, never leave a half-applied tree
             copy_tree(rollback, dest)
             return {"applied": False, "rolled_back": True,

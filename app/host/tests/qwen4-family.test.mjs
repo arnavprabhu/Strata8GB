@@ -11,7 +11,7 @@ import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4GgufBuildOf, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
   isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4EffortPatch, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
   QWEN4_PARALLEL_CHOICES, QWEN4_PARALLEL_MAX, QWEN4_PARALLEL_DEFAULT_CAP, QWEN4_PARALLEL_EXPERT_GIB, QWEN4_PARALLEL_FREE_BY_CARD, QWEN4_PARALLEL_ENGINE_FLOOR_GIB, QWEN4_PARALLEL_SLOT_BASE_GIB, QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K, qwen4ParallelOffered, qwen4ParallelDefault, qwen4ParallelFor,
-  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
+  withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild, qwen4VramReserveArgs,
 } from '../server/qwen4.mjs';
 import { isLing32, ling32EffortWord } from '../server/ling32.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from '../server/native-strata.mjs';
@@ -635,10 +635,22 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
       assert.deepEqual(lib.kvc(b, 'cuda'), ['int8', 'fp16', 'k8v4', 'fp8', 'q4_0'], b);
     }
     assert.equal(qwen4LoopReadyFor(cfg), true, b);
+    for (const [label, c] of [
+      ['name-only', { model_name: `qwen4-35b-a3b-${b.toLowerCase()}`, backend: 'cuda', args: ['--ctx', '131072'] }],
+      ['non-trunk GGUF shard', { ...q4Cfg, model_name: `qwen4-35b-a3b-${b.toLowerCase()}`, backend: 'cuda', args: ['--native', `/m/Qwen4-35B-A3B-${b}-00001-of-00002.gguf`, '--ple-gguf', '/m/shard2.gguf'] }],
+    ]) {
+      assert.equal(qwen4BuildOfConfig(c), b, `${b} (${label})`);
+      assert.deepEqual(qwen4VramReserveArgs(c, 'work').slice(-2), ['--vram-reserve-mib', '2048'], `${b} (${label}): VRAM reserve`);
+      assert.equal(qwen4LoopReadyFor(c), true, `${b} (${label}): Loop ready`);
+      assert.equal(qwen4MtpReadyFor(c), true, `${b} (${label}): MTP ready`);
+      assert.equal(qwen4VisionReadyFor(c), true, `${b} (${label}): Vision ready`);
+    }
     const on = qwen4WithLoop(cfg, 'on', '/m/Qwen4-35B-A3B-Loop.safetensors', true);
     assert.deepEqual(on.args.slice(-6), ['--loop-adapter', '/m/Qwen4-35B-A3B-Loop.safetensors', '--loop-passes', '2', '--loop-coda', 'universal'], `${b}: Loop (2 steps) writes the engine's flags`);
     assert.deepEqual(qwen4WithLoop(on, 'off', null).args, cfg.args, `${b}: off takes them away`);
   }
+  assert.equal(qwen4BuildOfConfig({ model_name: 'qwen4-35b-a3b-gsq-rco-iq3_s-extra' }), null, 'suffixed invalid name without model path');
+  assert.equal(qwen4BuildOfConfig({ args: ['--native', '/m/trunk40-custom.gguf'] }), QWEN4_GGUF_BUILD, 'unknown trunk40-<custom>.gguf falls back to default GGUF build');
   // the app's list: the three, then the quants in Python order, then a person's own
   const { nativeCatalogModels, catalogVersionLabel } = await bundle('./src/lib/native-catalog');
   const make = (model, extra = {}) => ({ id: `qwen4-35b-a3b-${model.toLowerCase()}`, model, about: '', download_gb: 25, ram_needed_gb: 16, experts_gb: 10, on_this_pc: null, installed: false, images: true, ...extra });
