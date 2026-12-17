@@ -38,10 +38,10 @@ void quantize_q8_K_avx2(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy
         __m256 m2 = _mm256_setzero_ps();
         __m256 m3 = _mm256_setzero_ps();
         for (int j = 0; j < QK_K; j += 32) {
-            m0 = _mm256_max_ps(m0, _mm256_and_ps(_mm256_loadu_ps(x + j +  0), absm));
-            m1 = _mm256_max_ps(m1, _mm256_and_ps(_mm256_loadu_ps(x + j +  8), absm));
-            m2 = _mm256_max_ps(m2, _mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm));
-            m3 = _mm256_max_ps(m3, _mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm));
+            m0 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j +  0), absm), m0);
+            m1 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j +  8), absm), m1);
+            m2 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 16), absm), m2);
+            m3 = _mm256_max_ps(_mm256_and_ps(_mm256_loadu_ps(x + j + 24), absm), m3);
         }
         const __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
         __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));

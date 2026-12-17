@@ -87,7 +87,11 @@ int main() {
     CHECK(blk[2] == 0x48, "q4_0 first byte of the ramp is 0x48 (x=0 -> 8, x=16 -> 4), got %02x", blk[2]);
 
     if (c.avx2) {
-        CHECK(sq::dot_x4_kernel(sq::Type::IQ1_M, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "iq1_m missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q4_K, sq::Arith::Avx2, sq::Isa::Avx2) == nullptr, "q4_K should not dispatch AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::IQ4_XS, sq::Arith::Avx2, sq::Isa::Avx2) == nullptr, "iq4_xs should not dispatch AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::IQ1_M, sq::Arith::Avx2, sq::Isa::Avx2) == nullptr, "iq1_m should not dispatch AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q8_0, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q8_0 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q2_0, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q2_0 missing AVX2 x4 kernel");
     }
 
     std::printf("quant_selftest: %d dot kernels, %d x4 dot kernels, %d activation kernels checked, %d failures -> %s\n", dots, dots_x4, acts, g_fail, g_fail ? "FAIL" : "PASS");

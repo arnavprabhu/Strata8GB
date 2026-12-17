@@ -17,6 +17,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/prefill/lm_override.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -371,6 +372,13 @@ public:
     /// when the layer-major walk does not apply (then nothing was read; the caller reads the prompts one by one).
     bool run_multi(const std::vector<Seg>& segs, std::string& err);
 
+    /// Effective VRAM reserve (`--vram-reserve-mib`) and Windows WDDM discrete state for layer-major VRAM margin
+    /// enforcement (survives `reset`).  Set before `run`.
+    void set_lm_vram_policy(int vram_reserve_mib, bool wddm_discrete) {
+        lm_vram_reserve_mib_ = vram_reserve_mib > 0 ? vram_reserve_mib : 0;
+        lm_wddm_discrete_ = wddm_discrete;
+    }
+
     bool layer_major_mid() const {
         const Prefill* p = this;
         while (p->next_ != nullptr) p = p->next_;
@@ -392,8 +400,10 @@ private:
     bool lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err);
     void lm_release();
     bool lm_mid_ = false;
-    bool lm_force_ = false;        ///< run_multi: the walk even for a short total
-    bool lm_by_default_ = false;   ///< the walk is on because nothing was set (a wider VRAM margin, the measured super-chunk size)
+    bool lm_force_ = false;                          ///< run_multi: the walk even for a short total
+    LmActivation lm_activation_ = LmActivation::kOff; ///< what activated the walk (user env, small-card auto, or default rule)
+    int lm_vram_reserve_mib_ = 0;                    ///< set_lm_vram_policy: effective --vram-reserve-mib
+    bool lm_wddm_discrete_ = false;                  ///< set_lm_vram_policy: Windows WDDM discrete GPU
     int ring_room_ = 0;                              ///< set_ring_room (this instance's, and it survives `reset`)
     void* ring_room_base_ = nullptr;                 ///< set_ring_room_base: the bytes the room's slots are
     uint64_t ring_room_bytes_ = 0;

@@ -41,6 +41,18 @@ int main() {
     check(!ple_resident_admit(std::numeric_limits<uint64_t>::max(), table, std::numeric_limits<uint64_t>::max(), 8 * GiB),
           "sizes cannot overflow");
     check(!ple_resident_admit(0, table, arena, 0), "zero available");
+    // DFlash2 host RAM reservation across batch + 1 drafters (e.g. 5 drafters x ~356 MiB = ~1.74 GiB)
+    {
+        const uint64_t df2_host_ram = 5ull * (256ull * (1ull << 20) + 100ull * (1ull << 20));
+        check(ple_resident_admit(table + arena + df2_host_ram + 8 * GiB, table, arena, 8 * GiB, df2_host_ram),
+              "exactly table + arena + df2_host_ram + headroom is admitted");
+        check(!ple_resident_admit(table + arena + df2_host_ram + 8 * GiB - 1, table, arena, 8 * GiB, df2_host_ram),
+              "table + arena + df2_host_ram + headroom exceeding available rejects locked PLE");
+        check(!ple_resident_admit(table + arena + 8 * GiB, table, arena, 8 * GiB, df2_host_ram),
+              "fits without df2_host_ram but rejected once df2_host_ram is reserved");
+        check(!ple_resident_admit(std::numeric_limits<uint64_t>::max(), table, arena, 8 * GiB, std::numeric_limits<uint64_t>::max()),
+              "extra_ram_bytes cannot overflow");
+    }
     // #4518: after the load, does the table's lock leave the automatic conversation cache no room?  (min free 2560 MiB, cache 40% of the
     // rest, 8192 MiB at most, 1024 MiB at least)
     {
