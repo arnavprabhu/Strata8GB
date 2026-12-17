@@ -1618,6 +1618,62 @@ void saturated_batch_and_unlocked_issue_tests(const std::string& dir, bool fast 
         }
     }
 
+    // 5. Large issue() while the reader is stopping/closing must return a ticket whose collect() fails with an error,
+    //    never a false success with unwritten row bytes. Both early-return branches of the unlocked large-issue path:
+    //    phase 1 (stop already set) and phase 2 (close() starts during the unlocked preparation).
+    for (int branch = 1; branch <= 2; ++branch) {
+        auto go = std::async(std::launch::async, [&] {
+            ng::PleReader rd;
+            std::string err;
+            if (!rd.open(path, HEADER, N, 16, 0, err, true, rb)) return false;
+            rd.set_injected_delay_us(800e3);
+            // Hold the worker in a delayed read so close() sets `stop` and then waits in join(), leaving the
+            // reader observably stopped for ~800 ms without freeing its state.
+            std::vector<uint32_t> probe(16);
+            for (size_t i = 0; i < probe.size(); ++i) probe[i] = (uint32_t) i;
+            std::vector<uint8_t> probe_out(probe.size() * rb);
+            (void) rd.issue(probe.data(), probe.size(), probe_out.data(), ng::PleReader::Priority::Prefetch);
+            const double t0 = now_us();
+            while (rd.snapshot().reads == 0 && now_us() - t0 < 2e6) std::this_thread::yield();
+            if (rd.snapshot().reads == 0) { rd.close(); return false; }
+
+            bool ok = true;
+            std::string collect_err;
+            if (branch == 1) {
+                auto closer = std::async(std::launch::async, [&] { rd.close(); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));   // let close() set `stop` before join()
+                std::vector<uint32_t> rows(128, N);                          // out-of-range: no I/O needed
+                std::vector<uint8_t> out(rows.size() * rb, 0xCC);
+                const auto t = rd.issue(rows.data(), rows.size(), out.data());
+                ok = rd.collect(t, collect_err);
+                closer.wait();
+            } else {
+                // A large batch whose unlocked preparation takes long enough for close() to set `stop` before phase 2.
+                const size_t batch_n = 1000000;
+                std::vector<uint32_t> rows(batch_n, N);                      // out-of-range: no jobs queued, no hang
+                std::vector<uint8_t> out(batch_n * rb, 0xCC);
+                std::atomic<bool> started{false};
+                ng::PleReader::Ticket t;
+                auto issuer = std::async(std::launch::async, [&] {
+                    started.store(true);
+                    t = rd.issue(rows.data(), rows.size(), out.data());
+                });
+                while (!started.load()) std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                auto closer = std::async(std::launch::async, [&] { rd.close(); });
+                issuer.wait();
+                ok = rd.collect(t, collect_err);
+                closer.wait();
+            }
+            return !ok && !collect_err.empty();
+        });
+        if (go.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: large-issue closing test (branch %d) hung\n", branch);
+            std::_Exit(3);
+        }
+        CHECK(go.get(), "large issue while closing (branch %d) returned a false success or empty error", branch);
+    }
+
     std::error_code ec;
     std::filesystem::remove(path, ec);
     if (g_fail == 0) std::printf("ple saturated batch pump and unlocked large issue: OK\n");

@@ -497,6 +497,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 m.last_issue_us = now_us();
                 if (n > UINT32_MAX && m.error.empty()) {
                     m.error = "PleReader: more than 2^32 rows in one issue";
+                } else if (m.stop && m.error.empty()) {
+                    m.error = "PleReader: closed";
                 }
                 m.tickets[id].pending = 0;
                 return Ticket{id};
@@ -573,6 +575,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             m.last_issue_us = now;
             TicketState& ts = m.tickets[id];
             if (!m.error.empty() || m.stop) {
+                if (m.stop && m.error.empty()) m.error = "PleReader: closed";
                 ts.pending = 0;
                 return Ticket{id};
             }
