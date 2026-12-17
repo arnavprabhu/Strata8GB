@@ -602,6 +602,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 }
 
 void FileExpertSource::close() {
+    fetch_stop();
     inputs_.clear();
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_partial_)(void) DPCT_CHECK_ERROR(
@@ -686,6 +687,7 @@ void FileExpertSource::close() {
     file_read_bytes_.store(0);
     file_blob_bytes_.store(0);
     file_us_.store(0);
+    fetch_worker_spawns_.store(0, std::memory_order_relaxed);
 #if defined(_WIN32)
     if (base_ != nullptr) UnmapViewOfFile((LPCVOID) base_);
     if (mapping_ != nullptr) CloseHandle((HANDLE) mapping_);
@@ -977,31 +979,112 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
     return true;
 }
 
+void FileExpertSource::fetch_run_batch(const Fill* todo, size_t n, bool direct) {
+    if (direct) {
+        for (size_t at; (at = fetch_next_.fetch_add(16, std::memory_order_relaxed)) < n;) {
+            const size_t k = std::min<size_t>(16, n - at);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = read_direct(todo + at, k);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            for (size_t i = at; i < at + k; ++i) {
+                const Fill& f = todo[i];
+                // a failed batch: each blob again on its own (copy_from_files falls back to the mapping)
+                if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
+                else (void) fill_stage(f.v, f.layer, f.e, f.dst);
+            }
+        }
+    } else {
+        for (size_t i; (i = fetch_next_.fetch_add(1, std::memory_order_relaxed)) < n;)
+            (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
+    }
+}
+
+void FileExpertSource::fetch_worker() {
+    uint64_t seen = 0;
+    for (;;) {
+        const Fill* todo = nullptr;
+        size_t n = 0;
+        bool direct = false;
+        {
+            std::unique_lock<std::mutex> lk(fetch_mu_);
+            fetch_cv_.wait(lk, [&] {
+                return fetch_quit_ || (fetch_gen_ != seen && fetch_claim_ > 0);
+            });
+            if (fetch_quit_) return;
+            seen = fetch_gen_;
+            --fetch_claim_;
+            todo = fetch_todo_;
+            n = fetch_todo_n_;
+            direct = fetch_direct_;
+        }
+        fetch_run_batch(todo, n, direct);
+        {
+            std::lock_guard<std::mutex> lk(fetch_mu_);
+            if (--fetch_active_ == 0) fetch_done_cv_.notify_all();
+        }
+    }
+}
+
+void FileExpertSource::fetch_start(size_t workers, const Fill* todo, size_t n, bool direct) {
+    {
+        std::unique_lock<std::mutex> lk(fetch_mu_);
+        fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+        while (fetch_workers_.size() < workers) {
+            fetch_workers_.emplace_back([this] { fetch_worker(); });
+            fetch_worker_spawns_.fetch_add(1, std::memory_order_relaxed);
+        }
+        fetch_next_.store(0, std::memory_order_relaxed);
+        fetch_todo_ = todo;
+        fetch_todo_n_ = n;
+        fetch_direct_ = direct;
+        fetch_claim_ = workers;
+        fetch_active_ = workers;
+        ++fetch_gen_;
+    }
+    if (workers == 1) fetch_cv_.notify_one();
+    else fetch_cv_.notify_all();
+}
+
+void FileExpertSource::fetch_wait() {
+    std::unique_lock<std::mutex> lk(fetch_mu_);
+    fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+    fetch_todo_ = nullptr;
+    fetch_todo_n_ = 0;
+}
+
+void FileExpertSource::fetch_stop() {
+    {
+        std::unique_lock<std::mutex> lk(fetch_mu_);
+        fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+        fetch_quit_ = true;
+        fetch_claim_ = 0;
+    }
+    fetch_cv_.notify_all();
+    for (std::thread& t : fetch_workers_)
+        if (t.joinable()) t.join();
+    fetch_workers_.clear();
+    {
+        std::lock_guard<std::mutex> lk(fetch_mu_);
+        fetch_quit_ = false;
+        fetch_todo_ = nullptr;
+        fetch_todo_n_ = 0;
+    }
+}
+
 void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (todo.empty()) return;
     if (!direct_.empty()) {
         // #286: overlapped batches - every role window of 16 blobs in flight at once; a big batch (the profile
         // fill) on up to 4 threads, a decode layer's few misses on this one
-        std::atomic<size_t> next{0};
-        auto work = [&] {
-            for (size_t at; (at = next.fetch_add(16)) < todo.size();) {
-                const size_t k = std::min<size_t>(16, todo.size() - at);
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                for (size_t i = at; i < at + k; ++i) {
-                    const Fill& f = todo[i];
-                    // a failed batch: each blob again on its own (copy_from_files falls back to the mapping)
-                    if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
-                    else (void) fill_stage(f.v, f.layer, f.e, f.dst);
-                }
-            }
-        };
         const size_t nt = std::min<size_t>(4, (todo.size() + 15) / 16);
-        std::vector<std::thread> th;
-        for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
-        work();
-        for (auto& t : th) t.join();
+        if (nt <= 1) {
+            fetch_next_.store(0, std::memory_order_relaxed);
+            fetch_run_batch(todo.data(), todo.size(), true);
+            return;
+        }
+        fetch_start(nt - 1, todo.data(), todo.size(), true);
+        fetch_run_batch(todo.data(), todo.size(), true);
+        fetch_wait();
         return;
     }
 #if defined(_WIN32)
@@ -1029,16 +1112,15 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     }
 #endif
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
-    std::atomic<size_t> next{0};
-    auto work = [&] {
-        for (size_t i; (i = next.fetch_add(1)) < todo.size();)
-            (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
-    };
-    const size_t nt = std::min<size_t>(todo.size(), (size_t) fetch_threads_);
-    std::vector<std::thread> th;
-    for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
-    work();
-    for (auto& t : th) t.join();
+    const size_t nt = std::min<size_t>(todo.size(), (size_t) std::max(1, fetch_threads_));
+    if (nt <= 1) {
+        fetch_next_.store(0, std::memory_order_relaxed);
+        fetch_run_batch(todo.data(), todo.size(), false);
+        return;
+    }
+    fetch_start(nt - 1, todo.data(), todo.size(), false);
+    fetch_run_batch(todo.data(), todo.size(), false);
+    fetch_wait();
 }
 
 uint64_t FileExpertSource::expert_bytes() const {

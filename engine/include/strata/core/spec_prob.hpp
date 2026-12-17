@@ -100,6 +100,36 @@ struct SpecResult {
     int accepted;   // 1: the draft was kept
 };
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRATA_SPEC_PROB_HD __host__ __device__
+#else
+#define STRATA_SPEC_PROB_HD
+#endif
+
+STRATA_SPEC_PROB_HD inline bool spec_is_finite(double x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+
+/// Sanitize a probability weight: returns x if finite and strictly positive, else 0.0.
+STRATA_SPEC_PROB_HD inline double spec_positive_finite(double x) {
+    return (spec_is_finite(x) && x > 0.0) ? x : 0.0;
+}
+
+/// Sanitized residual weight max(0, p - q), treating non-finite or non-positive inputs as 0.0.
+STRATA_SPEC_PROB_HD inline double spec_residual_weight(double p, double q) {
+    const double pf = spec_positive_finite(p);
+    if (!(pf > 0.0)) return 0.0;
+    const double qf = spec_positive_finite(q);
+    const double w = pf - qf;
+    return (spec_is_finite(w) && w > 0.0) ? w : 0.0;
+}
+
+#undef STRATA_SPEC_PROB_HD
+
 /// The inverse-CDF pick of the sampler's tail, over weights w[i] / sum.
 inline int32_t spec_pick(const SpecP& P, const double* w, double sum, float u) {
     if (P.n <= 0 || P.id == nullptr || w == nullptr) return 0;
@@ -136,15 +166,15 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
     double pd = 0.0;
     for (int i = 0; i < n; ++i) {
         if (P.id[i] == d) {
-            if (std::isfinite(P.p[i]) && P.p[i] > 0.0) pd = P.p[i];
+            pd = spec_positive_finite(P.p[i]);
             break;
         }
     }
     double qd = -1.0;   // < 0: point mass
     for (int i = 0; i < qn; ++i) {
         if (Q.id[i] == d) {
-            const double v = (double) Q.q[i];
-            if (std::isfinite(v) && v > 0.0) qd = v;
+            const double v = spec_positive_finite((double) Q.q[i]);
+            if (v > 0.0) qd = v;
             break;
         }
     }
@@ -155,7 +185,7 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
     double w[kSpecQEntries];
     double sum = 0.0;
     for (int i = 0; i < n; ++i) {
-        const double pi = (std::isfinite(P.p[i]) && P.p[i] > 0.0) ? P.p[i] : 0.0;
+        const double pi = spec_positive_finite(P.p[i]);
         double wi = 0.0;
         if (pi > 0.0) {
             if (point) {
@@ -164,13 +194,11 @@ inline SpecResult spec_verify_row(const SpecP& P, int32_t d, const SpecQ& Q, flo
                 double qi = 0.0;
                 for (int j = 0; j < qn; ++j) {
                     if (Q.id[j] == P.id[i]) {
-                        const double v = (double) Q.q[j];
-                        if (std::isfinite(v) && v > 0.0) qi = v;
+                        qi = spec_positive_finite((double) Q.q[j]);
                         break;
                     }
                 }
-                wi = pi - qi;
-                if (!(wi > 0.0)) wi = 0.0;
+                wi = spec_residual_weight(pi, qi);
             }
         }
         w[i] = wi;

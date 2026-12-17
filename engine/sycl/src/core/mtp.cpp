@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_bounds.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
 
@@ -1803,7 +1804,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!mtp_catchup_all()) T = a + 1;
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
     if (!capture_round(T, cp, err)) return false;
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    const int max_steps = clamp_mtp_draft_steps(max_t_, max_drafts_, p, a, st_.max_cells);
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
     const Clock::time_point t0 = Clock::now();
@@ -1819,7 +1820,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_tok_[t] = tokens[t];
         put(t, p + t);
     }
-    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
+    if (max_steps > 0) put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
     for (int j = 1; j < max_steps; ++j)
         put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
@@ -1950,7 +1951,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
         n = 1;
-        for (int j = 1; j < max_steps && pj >= min_p; ++j) {
+        for (int j = 1; j < max_steps && mtp_min_p_accepts(pj, min_p); ++j) {
             if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                     *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
                 /*
@@ -2057,7 +2058,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t *tokens, int64_t p, int a,
     const OnDevice on_device(device_);
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
     if (!force_on_ || ev_chain_ == nullptr) { err = "mtp: chains need prepare_chain"; return false; }
-    if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_t_ - 1 || n_force < 0 || n_force > n_out ||
+    const int max_steps = clamp_mtp_chain_steps(max_t_ - 1, max_t_, p, a, st_.max_cells);
+    if (T < 1 || T > max_t_ || a < 0 || a >= T || n_out < 1 || n_out > max_steps || n_force < 0 || n_force > n_out ||
         n_force > 16) {
         err = "mtp: chain arguments out of range";
         return false;
@@ -2137,6 +2139,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t *tokens, int64_t p, int a,
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
+    chain_max_steps_ = max_steps;
     ms_draft += ms_since(t0);
     ++rounds;
     return true;

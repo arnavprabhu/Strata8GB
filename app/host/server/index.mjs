@@ -30,7 +30,7 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager, stageResponseHeaders } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
-import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createCognitiveMemoryManager } from './cognitive-memory.mjs';
 import { createCognitiveMemoryToolExecutor, resolveKnownWorkspacePath } from './cognitive-memory-tools.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
@@ -247,7 +247,7 @@ const visualBrowser = createVisualBrowserManager({
 const activeVisualTurns = new Map();
 let latestVisualChatId = null;
 const cognitiveMemoryToken = randomBytes(32).toString('hex');
-const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
+const cognitiveMemoryStore = createCognitiveMemoryManager({ dataDir: store.DATA_DIR });
 const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
 
 function resolveKnownWorkspace(wsId, wsPath, extraRoots = []) {
@@ -755,9 +755,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
     if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
       setImmediate(() => {
-        try {
-          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd });
-        } catch { /* consolidation is best-effort */ }
+        void cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd }).catch(() => { /* consolidation is best-effort */ });
       });
     }
   };
@@ -768,7 +766,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
     if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !agent.sessionOf(chatId)) {
       try {
-        const recalled = cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
+        const recalled = await cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
         if (recalled.block) {
           message = `${message}\n\n${recalled.block}`;
           write({ type: 'memories-used', memories: recalled.memories });
@@ -1327,8 +1325,8 @@ async function api(req, res, path, method, url) {
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     const query = url.searchParams.get('query') ?? '';
     const items = query.trim()
-      ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
-      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+      ? await cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
+      : await cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
     return json(res, 200, { memories: items });
   }
   if (path === '/api/memory' && method === 'POST') {
@@ -1336,7 +1334,7 @@ async function api(req, res, path, method, url) {
     const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     try {
-      const out = cognitiveMemoryStore.remember({
+      const out = await cognitiveMemoryStore.remember({
         title: body.title,
         content: body.content,
         kind: body.kind ?? 'convention',
@@ -1353,7 +1351,7 @@ async function api(req, res, path, method, url) {
   }
   if (path.startsWith('/api/memory/') && method === 'DELETE') {
     const memId = decodeURIComponent(path.slice('/api/memory/'.length));
-    const out = cognitiveMemoryStore.forget({ id: memId });
+    const out = await cognitiveMemoryStore.forget({ id: memId });
     return json(res, 200, out);
   }
   if (path === '/api/workspace-search' && method === 'POST') {
@@ -1674,7 +1672,7 @@ async function api(req, res, path, method, url) {
     }
     return json(res, 200, { apply: result.apply });
   }
-  if (path === '/api/tasks' && method === 'GET') return json(res, 200, { tasks: tasks.list() });
+  if (path === '/api/tasks' && method === 'GET') return json(res, 200, { tasks: url.searchParams.get('view') === 'summary' ? tasks.listSummary() : tasks.list() });
   if (path === '/api/tasks/draft' && method === 'POST') {
     const body = await readBody(req);
     const description = String(body.description ?? '').trim().slice(0, 12000);
@@ -1696,11 +1694,13 @@ async function api(req, res, path, method, url) {
   const taskRoute = path.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop))?$/);
   if (taskRoute) {
     const [, id, action] = taskRoute;
-    if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
+    const task = tasks.list().find(t => t.id === id);
+    if (!task) return error(res, 404, 'Task not found.');
     try {
+      if (method === 'GET' && !action) return json(res, 200, task);
       if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
       if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
-      if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
+      if (method === 'POST' && action === 'run') { if (task.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
   }
@@ -2313,7 +2313,7 @@ async function api(req, res, path, method, url) {
     saveWorkspaces();
     if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
       try { await workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
-      try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
+      try { await cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
     }
     return json(res, 200, { ok: true });
   }
@@ -3189,7 +3189,9 @@ const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
     await step('services', () => Promise.allSettled([
       () => localShare.stop(), () => cloudflare.stop(), () => native.close(), () => agent.close(), () => visualBrowser.close(),
     ].map(stop => Promise.resolve().then(stop))));
-    await step('cognitiveMemoryStore.close', () => cognitiveMemoryStore.close());
+    await step('cognitiveMemoryStore.close', async () => {
+      try { await cognitiveMemoryStore.close(); } catch (err) { console.error('[strata] cognitive memory close failed during shutdown:', err?.message ?? err); }
+    });
     // A workspace index that cannot close is logged and, as before, does not change the exit status.
     await step('workspaceIndexManager.close', async () => {
       try { await workspaceIndexManager.close(); } catch (err) { console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err); }

@@ -130,6 +130,7 @@ bool Bridge::finish(int lane, int32_t* drafts, float* probs, std::string& err) {
 void Bridge::reset(int lane) { p_->d[(size_t) lane]->reset(); }
 int64_t Bridge::ring_hi(int lane) const { return p_->d[(size_t) lane]->ring_hi(); }
 void Bridge::set_max_drafts(int n) { for (auto& d : p_->d) d->set_max_drafts(n); }
+int Bridge::effective_drafts() const { return p_->d.empty() ? kDrafts : p_->d[0]->effective_drafts(); }
 double Bridge::ms_gpu(int lane) const { return p_->d[(size_t) lane]->ms_gpu; }
 long Bridge::rounds(int lane) const { return (long) p_->d[(size_t) lane]->rounds; }
 

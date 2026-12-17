@@ -1,4 +1,5 @@
 #include "strata/platform/direct_file.hpp"
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -165,6 +166,64 @@ int main() {
                     big_seen[cs[i].tag] = true;
                     ++big_done;
                 }
+            }
+
+            // Multiple threads blocked in wait(..., -1) must all return 0 promptly when close() runs.
+            {
+                constexpr int kWaiters = 3;
+                std::atomic<int> started{0};
+                std::atomic<int> returned[kWaiters];
+                for (int i = 0; i < kWaiters; ++i) returned[i].store(-1, std::memory_order_relaxed);
+                std::vector<std::thread> waiters;
+                waiters.reserve(kWaiters);
+                for (int i = 0; i < kWaiters; ++i) {
+                    waiters.emplace_back([&, i] {
+                        started.fetch_add(1, std::memory_order_release);
+                        Completion wc;
+                        returned[i].store(f.wait(&wc, 1, -1), std::memory_order_release);
+                    });
+                }
+                while (started.load(std::memory_order_acquire) < kWaiters) {
+                    std::this_thread::yield();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                const auto t0 = std::chrono::steady_clock::now();
+                f.close();
+                for (auto& t : waiters) t.join();
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                check(elapsed_ms < 2000, "AIO close() did not promptly wake blocked wait() threads");
+                for (int i = 0; i < kWaiters; ++i) {
+                    check(returned[i].load(std::memory_order_acquire) == 0, "AIO waiter did not return 0 on close()");
+                }
+            }
+
+            // Concurrent submit() and close() stress loop: every submit either succeeds before teardown
+            // or fails cleanly with "DirectFile: not open" (and must be TSan-clean).
+            for (int iter = 0; iter < 32; ++iter) {
+                check(f.open(name, error), error.c_str());
+                check(strata::platform::testing::last_open_used_linux_aio_for_test(), "AIO reopen did not use Linux AIO");
+                std::atomic<bool> go{false};
+                std::atomic<bool> bad_error{false};
+                std::thread submitter([&] {
+                    go.store(true, std::memory_order_release);
+                    for (uint64_t tag = 0; tag < 256; ++tag) {
+                        std::string sub_err;
+                        if (!f.submit(0, memory, 4096, tag, sub_err)) {
+                            if (sub_err != "DirectFile: not open") {
+                                bad_error.store(true, std::memory_order_release);
+                            }
+                            break;
+                        }
+                    }
+                });
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                if ((iter & 1) == 0) std::this_thread::yield();
+                f.close();
+                submitter.join();
+                check(!bad_error.load(std::memory_order_acquire), "concurrent submit() failed with unexpected error");
             }
             f.close();
         } else {
