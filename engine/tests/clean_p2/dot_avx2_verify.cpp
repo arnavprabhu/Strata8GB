@@ -12,16 +12,13 @@
 #include <string>
 #include <vector>
 
+#include "internal.hpp"
 #include "model_ref.hpp"
 #include "probe_blocks.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 
-#if defined(_MSC_VER)
-#define STRATA_RESTRICT __restrict   // MSVC mangles it into the symbol name
-#else
-#define STRATA_RESTRICT __restrict__
-#endif
+static constexpr int8_t kvalues_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 namespace strata::quant::generic {
 void dot_q2_0_q8_0_generic(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 }  // namespace strata::quant::generic
@@ -29,10 +26,15 @@ namespace strata::quant::avx2 {
 #define DECL(N)                                                                                                         \
     void dot_##N(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);                                                        \
     void dot_##N##_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
-DECL(q8_0_q8_0) DECL(mxfp4_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq1_m_q8_K) DECL(iq2_xxs_q8_K) DECL(iq2_xs_q8_K) DECL(iq3_xxs_q8_K) DECL(iq3_s_q8_K) DECL(iq4_xs_q8_K)
+DECL(q4_0_q8_0) DECL(q4_1_q8_1) DECL(q5_0_q8_0) DECL(q5_1_q8_1) DECL(q8_0_q8_0) DECL(iq4_nl_q8_0) DECL(mxfp4_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq1_m_q8_K) DECL(iq2_xxs_q8_K) DECL(iq2_xs_q8_K) DECL(iq3_xxs_q8_K) DECL(iq3_s_q8_K) DECL(iq4_xs_q8_K)
 void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 void dot_q2_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q4_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q4_1_q8_1_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q5_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q5_1_q8_1_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_iq4_nl_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_mxfp4_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_iq1_m_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
@@ -50,6 +52,7 @@ struct T {
     int wb, ab, elems;
     Fn plain, opt;
     Fn4 x4;
+    bool x4_dispatched;
 };
 
 static uint16_t special_half(std::mt19937_64& rng) {
@@ -84,6 +87,16 @@ static const std::vector<std::vector<int>>& iq1s_grid_table() {
     return load_grid_table("iq1s_grid.txt", 2048, g);
 }
 
+static const std::vector<std::vector<int>>& iq2xxs_grid_table() {
+    static std::vector<std::vector<int>> g;
+    return load_grid_table("iq2xxs_grid.txt", 256, g);
+}
+
+static const std::vector<std::vector<int>>& iq2xs_grid_table() {
+    static std::vector<std::vector<int>> g;
+    return load_grid_table("iq2xs_grid.txt", 512, g);
+}
+
 static const std::vector<std::vector<int>>& iq3s_grid_table() {
     static std::vector<std::vector<int>> g;
     return load_grid_table("iq3s_grid.txt", 512, g);
@@ -93,24 +106,29 @@ int main(int argc, char** argv) {
     const long rows = argc > 1 ? atol(argv[1]) : 100000;
     using namespace strata::quant::avx2;
     const T types[] = {
-        {"q2_0", Type::Q2_0, PQ8_0, 18, 68, 64, strata::quant::generic::dot_q2_0_q8_0_generic, dot_q2_0_q8_0, dot_q2_0_q8_0_x4_avx2},
-        {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2},
-        {"mxfp4", Type::MXFP4, PQ8_0, 17, 34, 32, dot_mxfp4_q8_0, dot_mxfp4_q8_0_opt, dot_mxfp4_q8_0_x4_avx2},
-        {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2},
-        {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr},
-        {"q6_K", Type::Q6_K, PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr},
-        {"iq1_m", Type::IQ1_M, PQ8_0, 56, 292, 256, dot_iq1_m_q8_K, dot_iq1_m_q8_K_opt, dot_iq1_m_q8_K_x4_avx2},
-        {"iq2_xxs", Type::IQ2_XXS, PQ8_0, 66, 292, 256, dot_iq2_xxs_q8_K, dot_iq2_xxs_q8_K_opt, nullptr},
-        {"iq2_xs", Type::IQ2_XS, PQ8_0, 74, 292, 256, dot_iq2_xs_q8_K, dot_iq2_xs_q8_K_opt, nullptr},
-        {"iq3_xxs", Type::IQ3_XXS, PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr},
-        {"iq3_s", Type::IQ3_S, PIQ3_XXS, 110, 292, 256, dot_iq3_s_q8_K, dot_iq3_s_q8_K_opt, nullptr},
-        {"iq4_xs", Type::IQ4_XS, PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2},
+        {"q2_0", Type::Q2_0, PQ8_0, 18, 68, 64, strata::quant::generic::dot_q2_0_q8_0_generic, dot_q2_0_q8_0, dot_q2_0_q8_0_x4_avx2, true},
+        {"q4_0", Type::Q4_0, PQ8_0, 18, 34, 32, dot_q4_0_q8_0, dot_q4_0_q8_0_opt, dot_q4_0_q8_0_x4_avx2, true},
+        {"q4_1", Type::Q4_1, PQ5_1, 20, 36, 32, dot_q4_1_q8_1, dot_q4_1_q8_1_opt, dot_q4_1_q8_1_x4_avx2, true},
+        {"q5_0", Type::Q5_0, PQ8_0, 22, 34, 32, dot_q5_0_q8_0, dot_q5_0_q8_0_opt, dot_q5_0_q8_0_x4_avx2, true},
+        {"q5_1", Type::Q5_1, PQ5_1, 24, 36, 32, dot_q5_1_q8_1, dot_q5_1_q8_1_opt, dot_q5_1_q8_1_x4_avx2, true},
+        {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2, true},
+        {"iq4_nl", Type::IQ4_NL, PQ8_0, 18, 34, 32, dot_iq4_nl_q8_0, dot_iq4_nl_q8_0_opt, dot_iq4_nl_q8_0_x4_avx2, true},
+        {"mxfp4", Type::MXFP4, PQ8_0, 17, 34, 32, dot_mxfp4_q8_0, dot_mxfp4_q8_0_opt, dot_mxfp4_q8_0_x4_avx2, true},
+        {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2, false},
+        {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr, false},
+        {"q6_K", Type::Q6_K, PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr, false},
+        {"iq1_m", Type::IQ1_M, PQ8_0, 56, 292, 256, dot_iq1_m_q8_K, dot_iq1_m_q8_K_opt, dot_iq1_m_q8_K_x4_avx2, false},
+        {"iq2_xxs", Type::IQ2_XXS, PQ8_0, 66, 292, 256, dot_iq2_xxs_q8_K, dot_iq2_xxs_q8_K_opt, nullptr, false},
+        {"iq2_xs", Type::IQ2_XS, PQ8_0, 74, 292, 256, dot_iq2_xs_q8_K, dot_iq2_xs_q8_K_opt, nullptr, false},
+        {"iq3_xxs", Type::IQ3_XXS, PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr, false},
+        {"iq3_s", Type::IQ3_S, PIQ3_XXS, 110, 292, 256, dot_iq3_s_q8_K, dot_iq3_s_q8_K_opt, nullptr, false},
+        {"iq4_xs", Type::IQ4_XS, PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2, false},
     };
     std::mt19937_64 rng(424242);
     int fail = 0;
     for (const T& t : types) {
         const DotX4Kernel* dk4 = dot_x4_kernel(t.st, Arith::Avx2, Isa::Avx2);
-        if (t.x4) {
+        if (t.x4_dispatched) {
             if (dk4 == nullptr || dk4->fn != t.x4 || dk4->isa != Isa::Avx2 || dk4->arith != Arith::Avx2) {
                 printf("FAIL %-8s dispatch: dot_x4_kernel(Avx2, Avx2) did not return expected kX4Table kernel\n", t.name);
                 ++fail;
@@ -149,11 +167,12 @@ int main(int argc, char** argv) {
                         p[0] = (rng() % 3 == 0) ? sp_e[rng() % (sizeof sp_e / sizeof sp_e[0])] : (uint8_t)rng();
                     } else {
                         put_half(p + (t.pt == PQ6_K ? 208 : 0), special_half(rng));
-                        if (t.pt == PQ4_K || t.pt == PQ5_K) put_half(p + 2, special_half(rng));
+                        if (t.pt == PQ4_K || t.pt == PQ5_K || t.st == Type::Q4_1 || t.st == Type::Q5_1) put_half(p + 2, special_half(rng));
                     }
                 }
             // activation
-            const bool real = (it & 1) == 0 && t.st != Type::Q8_0 && t.st != Type::Q2_0 && t.st != Type::MXFP4;
+            const bool real = (it & 1) == 0 && t.st != Type::Q8_0 && t.st != Type::Q2_0 && t.st != Type::MXFP4 && t.st != Type::Q4_0 && t.st != Type::Q4_1 &&
+                              t.st != Type::Q5_0 && t.st != Type::Q5_1 && t.st != Type::IQ4_NL;
             if (real) {
                 std::vector<float> x(n);
                 std::normal_distribution<float> nd(0.f, (rng() % 4 == 0) ? 1e-3f : 1.f);
@@ -168,9 +187,13 @@ int main(int argc, char** argv) {
                             put_half(pk, special_half(rng));
                             for (int i = 0; i < 32; ++i) pk[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
                         }
-                    } else if (t.st == Type::Q8_0 || t.st == Type::MXFP4) {
+                    } else if (t.st == Type::Q8_0 || t.st == Type::MXFP4 || t.st == Type::Q4_0 || t.st == Type::Q5_0 || t.st == Type::IQ4_NL) {
                         put_half(p, special_half(rng));
                         for (int i = 0; i < 32; ++i) p[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
+                    } else if (t.st == Type::Q4_1 || t.st == Type::Q5_1) {
+                        put_half(p, special_half(rng));
+                        put_half(p + 2, special_half(rng));
+                        for (int i = 0; i < 32; ++i) p[4 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
                     } else {
                         static const float extreme_d[] = {
                             0.0f, -0.0f,
@@ -350,6 +373,128 @@ int main(int argc, char** argv) {
                         S += std::fabs(d) * (std::fabs((double)lane1[l]) + 0.125 * std::fabs((double)lane2[l]));
                     }
                     V += d * ((double)tot1 + 0.125 * (double)tot2);
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::MXFP4) {
+                double V = 0, S = 0;
+                const int nb_even = nb & ~1;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 17];
+                    const uint8_t* yb = &a[(size_t)b * 34];
+                    const double d = (double)fp16_to_fp32(get_half(yb)) * (double)e8m0_to_fp32_half(xb[0]);
+                    const uint8_t* qs = xb + 1;
+                    const int8_t* qy = (const int8_t*)(yb + 2);
+                    if (b < nb_even) {
+                        int lane[8] = {};
+                        for (int j = 0; j < 16; ++j) {
+                            const int q4_lo = kvalues_fp4[qs[j] & 0x0f];
+                            const int q4_hi = kvalues_fp4[qs[j] >> 4];
+                            const int ax_lo = q4_lo < 0 ? -q4_lo : q4_lo;
+                            const int sy_lo = (int)(int8_t)(q4_lo < 0 ? -(int)qy[j] : (int)qy[j]);
+                            const int ax_hi = q4_hi < 0 ? -q4_hi : q4_hi;
+                            const int sy_hi = (int)(int8_t)(q4_hi < 0 ? -(int)qy[16 + j] : (int)qy[16 + j]);
+                            lane[j / 4] += ax_lo * sy_lo;
+                            lane[4 + j / 4] += ax_hi * sy_hi;
+                        }
+                        int tot = 0;
+                        for (int l = 0; l < 8; ++l) {
+                            tot += lane[l];
+                            S += std::fabs(d * (double)lane[l]);
+                        }
+                        V += d * (double)tot;
+                    } else {
+                        int sumi = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            sumi += (int)qy[j] * (int)kvalues_fp4[qs[j] & 0x0f];
+                            sumi += (int)qy[16 + j] * (int)kvalues_fp4[qs[j] >> 4];
+                        }
+                        const double term = d * (double)sumi;
+                        V += term;
+                        S += std::fabs(term);
+                    }
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::IQ2_XXS && real) {
+                const auto& G = iq2xxs_grid_table();
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 66];
+                    const uint8_t* yb = &a[(size_t)b * 292];
+                    float act_d = 0;
+                    std::memcpy(&act_d, yb, 4);
+                    const double d = 0.125 * (double)fp16_to_fp32(get_half(xb)) * (double)act_d;
+                    const int8_t* q8 = (const int8_t*)(yb + 4);
+                    int lane[8] = {};
+                    for (int ib32 = 0; ib32 < 8; ++ib32) {
+                        uint32_t aux32[2];
+                        std::memcpy(aux32, xb + 2 + ib32 * 8, sizeof aux32);
+                        const uint8_t* aux8 = (const uint8_t*)aux32;
+                        const int ls = 2 * (int)(aux32[1] >> 28) + 1;
+                        for (int l = 0; l < 4; ++l) {
+                            const auto& grid = G[aux8[l]];
+                            const int s7 = (int)((aux32[1] >> (7 * l)) & 127u);
+                            for (int j = 0; j < 8; ++j) {
+                                const int8_t qa = q8[ib32 * 32 + l * 8 + j];
+                                const int sy = (int)(int8_t)(ksign(s7, j) ? -(int)qa : (int)qa);
+                                lane[2 * l + j / 4] += ls * grid[(size_t)j] * sy;
+                            }
+                        }
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot;
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::IQ2_XS && real) {
+                const auto& G = iq2xs_grid_table();
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 74];
+                    const uint8_t* yb = &a[(size_t)b * 292];
+                    float act_d = 0;
+                    std::memcpy(&act_d, yb, 4);
+                    const double d = 0.125 * (double)fp16_to_fp32(get_half(xb)) * (double)act_d;
+                    const uint8_t* qs = xb + 2;
+                    const uint8_t* scales = xb + 66;
+                    const int8_t* q8 = (const int8_t*)(yb + 4);
+                    int lane[8] = {};
+                    for (int ib32 = 0; ib32 < 8; ++ib32) {
+                        const int ls1 = 2 * (scales[ib32] & 0xf) + 1;
+                        const int ls2 = 2 * (scales[ib32] >> 4) + 1;
+                        for (int l = 0; l < 4; ++l) {
+                            uint16_t q = 0;
+                            std::memcpy(&q, qs + (ib32 * 4 + l) * 2, 2);
+                            const auto& grid = G[(size_t)(q & 511u)];
+                            const int s7 = (int)(q >> 9);
+                            const int ls = (l < 2) ? ls1 : ls2;
+                            for (int j = 0; j < 8; ++j) {
+                                const int8_t qa = q8[ib32 * 32 + l * 8 + j];
+                                const int sy = (int)(int8_t)(ksign(s7, j) ? -(int)qa : (int)qa);
+                                lane[2 * l + j / 4] += ls * grid[(size_t)j] * sy;
+                            }
+                        }
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot;
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
                     const double rel = std::fabs((double)ro - V) / S;

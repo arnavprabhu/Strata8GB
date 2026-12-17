@@ -2204,10 +2204,19 @@ export function createPreviewExamples() {
 }
 
 /** "Continue in a new chat" on a task: a new chat whose first message is the task's findings, what it did and its files (src/lib/task-handover.ts). */
-export function continueTaskInNewChat(task: Task) {
+export async function continueTaskInNewChat(task: Task) {
+  let full = task;
+  if (task.id && task.output === undefined) {
+    try {
+      const loaded = await api.get<Task>(`/api/tasks/${encodeURIComponent(task.id)}`);
+      if (loaded && typeof loaded === 'object') full = { ...task, ...loaded };
+    } catch {
+      full = task;
+    }
+  }
   const session = newSession();
   go('chat', session.id);
-  void sendMessage(taskHandoverMessage(task), { title: taskHandoverTitle(task), markdown: true });
+  void sendMessage(taskHandoverMessage(full), { title: taskHandoverTitle(full), markdown: true });
 }
 
 export function selectSession(id: string) {

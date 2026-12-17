@@ -28,7 +28,7 @@ export function TaskDetail({ task }: { task: Task }) {
   const state = taskState(task);
   const result = task.status === 'running' ? { label: 'Running…', tone: '' }
     : task.error ? { label: 'Last run failed', tone: 'is-bad' }
-      : task.lastRunAt || task.output ? { label: 'Done', tone: 'is-good' } : { label: 'Not run yet', tone: '' };
+      : task.lastRunAt || task.hasOutput || task.output ? { label: 'Done', tone: 'is-good' } : { label: 'Not run yet', tone: '' };
   return <div className="task-detail">
     <h2 className="task-name">{task.title}</h2>
     <section className="st-card task-facts" aria-label={tr("Task summary")}>
@@ -40,6 +40,6 @@ export function TaskDetail({ task }: { task: Task }) {
     </section>
     <section className="st-card"><h2 className="label">{tr("What it does")}</h2><p className="task-instructions">{task.prompt}</p></section>
     <section className="st-card"><h2 className="label">{tr("Last answer")}{task.demo ? tr(' · Example') : ''}</h2>
-      {task.error ? <ErrorNotice message={task.error} next={tr("Try running this task again.")}/> : task.output ? <div className="task-answer"><Markdown text={task.output}/></div> : <p className="small muted">{tr("Run this task to see its first result here.")}</p>}</section>
+      {task.error ? <ErrorNotice message={task.error} next={tr("Try running this task again.")}/> : task.output ? <div className="task-answer"><Markdown text={task.output}/></div> : task.hasOutput ? <p className="small muted">{tr("Loading…")}</p> : <p className="small muted">{tr("Run this task to see its first result here.")}</p>}</section>
   </div>;
 }

@@ -4,7 +4,7 @@
 // and is also each optimised kernel's bit oracle) and Strata's optimised kernels
 //
 //     dot_{q4_0_q8_0, q4_1_q8_1, q5_0_q8_0, q5_1_q8_1, q8_0_q8_0, iq4_nl_q8_0, mxfp4_q8_0, q4_K_q8_K, q5_K_q8_K, q6_K_q8_K, iq1_m_q8_K, iq2_xxs_q8_K, iq2_xs_q8_K, iq3_xxs_q8_K, iq3_s_q8_K, iq4_xs_q8_K}_opt  one weight row x one activation row
-//     dot_{q2_0_q8_0, q4_0_q8_0, q4_1_q8_1, q5_0_q8_0, q5_1_q8_1, q8_0_q8_0, iq4_nl_q8_0, mxfp4_q8_0, q4_K_q8_K, iq1_m_q8_K, iq4_xs_q8_K}_x4_avx2                                    four weight rows x one activation row
+//     dot_{q2_0_q8_0, q4_0_q8_0, q4_1_q8_1, q5_0_q8_0, q5_1_q8_1, q8_0_q8_0, iq4_nl_q8_0, mxfp4_q8_0}_x4_avx2                                    four weight rows x one activation row
 //
 // All of them compute the same bits as the plain kernel of the same name.  What was measured on the plain kernels (probe_*.cpp / model_*.cpp in
 // tests/clean_p2) and is reproduced here:
@@ -1766,9 +1766,6 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
     ENTRY_X4(IQ4_NL, Q8_0, iq4_nl_q8_0),
     ENTRY_X4(MXFP4, Q8_0, mxfp4_q8_0),
-    ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
-    ENTRY_X4(IQ1_M, Q8_K, iq1_m_q8_K),
-    ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
 };
 
 #undef ENTRY

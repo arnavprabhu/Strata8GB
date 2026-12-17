@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { transform } from 'esbuild';
 
 const { code } = await transform(await readFile(new URL('../src/lib/native-fit.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
-const { fitOn, cacheGb, memoryNeeded, RECOMMENDED, VERSION_GROUPS, groupOpen, recommendedVersions, PICK_NOTE, OTHER_NOTE, MTP_VRAM_GB } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const { fitOn, cacheGb, memoryNeeded, ssdStreamingMode, MIN_CARD_GB, RECOMMENDED, VERSION_GROUPS, groupOpen, recommendedVersions, PICK_NOTE, OTHER_NOTE, MTP_VRAM_GB } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 
 const swift = { ram_needed_gb: 48, experts_gb: 35.5 };
 const gyroS = { ram_needed_gb: 27.6, experts_gb: 25.8, mem_total: true };
@@ -94,4 +94,18 @@ test('the conversation context and cache format move the estimate (#3832)', () =
   assert.ok(Math.abs(cacheGb(524288, 'int8') * 1024 - 7361) < 25, 'the 512K Int8 cache is the 7361 MiB the engine reports');
   const tight = fitOn(q4, pc, true, { context: 524288, kv: 'int8' });
   assert.ok(tight.spillGb > fitOn(q4, pc).spillGb, 'what no longer fits is read from the SSD and the card says so');
+});
+
+test('ssdStreamingMode uses MIN_CARD_GB = 3.5 and matches gpu_fit.ssd_streaming_plan parity fixture', async () => {
+  assert.equal(MIN_CARD_GB, 3.5);
+  const parity = JSON.parse(await readFile(new URL('../../../terminal/tests/data/memory_fit_parity_cases.json', import.meta.url), 'utf8'));
+  for (const c of parity.ssd_streaming_cases) {
+    const hw = { ram_gb: c.ram_gb, vram_gb: c.vram_gb };
+    const fit = fitOn({ memory_gb: c.memory_gb, ram_needed_gb: c.memory_gb }, hw);
+    const plan = ssdStreamingMode(fit, hw);
+    assert.equal(plan.mode, c.ts_mode, c.name);
+    if (c.in_memory_label !== null) {
+      assert.equal(plan.label, c.in_memory_label, c.name);
+    }
+  }
 });

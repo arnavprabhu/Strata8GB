@@ -107,6 +107,11 @@ void verify_x4_type(Type wt, Type at, int n) {
                 make_half(bp);
                 int8_t* qs = reinterpret_cast<int8_t*>(bp + 2);
                 for (int k = 0; k < 32; ++k) qs[k] = make_act_q();
+            } else if (at == Type::Q8_1) {
+                make_half(bp);
+                make_half(bp + 2);
+                int8_t* qs = reinterpret_cast<int8_t*>(bp + 4);
+                for (int k = 0; k < 32; ++k) qs[k] = make_act_q();
             } else if (at == Type::Q8_K) {
                 float d = static_cast<float>(static_cast<int>(rng() % 200) - 100) * 0.01f;
                 std::memcpy(bp, &d, 4);
@@ -126,15 +131,29 @@ void verify_x4_type(Type wt, Type at, int n) {
             uint8_t* rowp = w.data() + r * w_row;
             for (int i = 0; i < nb_w; ++i) {
                 uint8_t* bp = rowp + i * bs_w;
-                if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::Q8_0 || wt == Type::IQ4_XS || wt == Type::IQ3_XXS) {
+                if (wt == Type::Q2_0 || wt == Type::Q4_0 || wt == Type::Q5_0 || wt == Type::Q8_0 || wt == Type::IQ4_NL || wt == Type::IQ4_XS || wt == Type::IQ3_XXS) {
                     make_half(bp);
+                } else if (wt == Type::Q4_1 || wt == Type::Q5_1) {
+                    make_half(bp);
+                    make_half(bp + 2);
                 } else if (wt == Type::Q4_K || wt == Type::Q5_K) {
                     make_half(bp);
                     make_half(bp + 2);
                 } else if (wt == Type::Q6_K) {
                     make_half(bp + 208);
                 } else if (wt == Type::MXFP4) {
-                    bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
+                    if (!edge_trial) {
+                        bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
+                    } else if (trial == 24) {
+                        static const uint8_t kExtremeE[] = {254, 255};
+                        bp[0] = kExtremeE[rng() % 2u];
+                    } else if (trial == 25) {
+                        static const uint8_t kTinyE[] = {0, 1, 2};
+                        bp[0] = kTinyE[rng() % 3u];
+                    } else {
+                        static const uint8_t kEdgeE[] = {0, 1, 2, 127, 128, 254, 255};
+                        bp[0] = kEdgeE[rng() % (sizeof(kEdgeE) / sizeof(kEdgeE[0]))];
+                    }
                 } else if (wt == Type::IQ1_M) {
                     uint16_t h = 0;
                     make_half(reinterpret_cast<uint8_t*>(&h));
@@ -218,6 +237,10 @@ int main() {
     } suites[] = {
         {Type::Q2_0,    Type::Q8_0},
         {Type::Q4_0,    Type::Q8_0},
+        {Type::Q4_1,    Type::Q8_1},
+        {Type::Q5_0,    Type::Q8_0},
+        {Type::Q5_1,    Type::Q8_1},
+        {Type::IQ4_NL,  Type::Q8_0},
         {Type::Q8_0,    Type::Q8_0},
         {Type::MXFP4,   Type::Q8_0},
         {Type::Q4_K,    Type::Q8_K},
