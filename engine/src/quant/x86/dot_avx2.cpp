@@ -1199,9 +1199,6 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q2_0, Q8_0, q2_0_q8_0),
     ENTRY_X4(Q8_0, Q8_0, q8_0_q8_0),
     ENTRY_X4(MXFP4, Q8_0, mxfp4_q8_0),
-    ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
-    ENTRY_X4(IQ1_M, Q8_K, iq1_m_q8_K),
-    ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
 };
 
 #undef ENTRY

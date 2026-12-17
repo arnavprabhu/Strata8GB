@@ -176,6 +176,8 @@ export function cardRoomGb(cards: readonly Pick<RunCard, 'vram_gb' | 'uma' | 'de
  * A card the engine has no code for, a card of the other make (an engine drives one make; the report numbers each make from 0, so
  * two cards could share a number) and a chip that shares the system memory while the computer has a card of its own are left out.
  */
+export const MIN_CARD_GB = 3.5;
+
 export function runCards<T extends RunCard>(gpus: T[] | null | undefined, engineVendor?: string | null): T[] {
   const sharesMemory = (g: RunCard) => !!(g.integrated || g.uma || g.unified_gb);
   const isBigUmaCard = (g: RunCard) => {
@@ -185,7 +187,7 @@ export function runCards<T extends RunCard>(gpus: T[] | null | undefined, engine
     return /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(`${g.name ?? ''} ${g.arch ?? ''}`) && (mem === 0 || mem >= 32);
   };
   const mine = (gpus ?? []).filter(g => g.usable !== false && (!engineVendor || !g.vendor || g.vendor === engineVendor));
-  const hasReal = mine.some(g => !sharesMemory(g) && g.vram_gb >= 3.5);
+  const hasReal = mine.some(g => !sharesMemory(g) && g.vram_gb >= MIN_CARD_GB);
   return mine.filter(g => !(hasReal && sharesMemory(g) && !isBigUmaCard(g)));
 }
 
@@ -212,12 +214,12 @@ export function ssdStreamingMode(fit: Fit, hw: FitHardware | null | undefined): 
   if (fit.spillGb <= 0.05) {
     return {
       mode: 'in_memory', runnable: true,
-      label: vram >= 4 ? 'GPU + RAM' : 'CPU + RAM',
+      label: vram >= MIN_CARD_GB ? 'GPU + RAM' : 'CPU + RAM',
       bounceRingGb: 0, ramBudgetGb: fit.ramUseGb, ssdGb: 0,
     };
   }
   const ramRoom = Math.max(0, ram - SYSTEM_ROOM_GB);
-  if (vram >= 4) {
+  if (vram >= MIN_CARD_GB) {
     if (ramRoom < 4) {
       const bounce = round1(Math.min(2.0, Math.max(1.0, ram * 0.2)));
       return {

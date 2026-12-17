@@ -107,8 +107,8 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         int8_t* qs = (int8_t*) (yb + 4);
         int16_t bs[16];
         float32x4_t m = vdupq_n_f32(0.0f);
-        for (int i = 0; i < 64; ++i) m = vmaxq_f32(m, vabsq_f32(vld1q_f32(xb + 4 * i)));
-        const float amax = vmaxvq_f32(m);
+        for (int i = 0; i < 64; ++i) m = vmaxnmq_f32(m, vabsq_f32(vld1q_f32(xb + 4 * i)));
+        const float amax = vmaxnmvq_f32(m);
         if (amax == 0.0f) {   // an all-zero block: d = 0 and zero codes; bsums is left as it is (the reference does not write it; callers hand in zeroed blocks)
             const float zero = 0.0f;
             std::memcpy(yb, &zero, 4);
@@ -128,16 +128,15 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         }
         const float iscale = -127.0f / mx;
         for (int t = 0; t < 16; ++t) {
-            int32x4_t acc = vdupq_n_s32(0);
             int16x8_t h[2];
             for (int j = 0; j < 2; ++j) {
                 const int32x4_t a = an_q8k_code(vld1q_f32(xb + 16 * t + 8 * j), iscale);
                 const int32x4_t c = an_q8k_code(vld1q_f32(xb + 16 * t + 8 * j + 4), iscale);
-                acc = vaddq_s32(acc, vaddq_s32(a, c));
                 h[j] = vcombine_s16(vmovn_s32(a), vmovn_s32(c));
             }
-            vst1q_s8(qs + 16 * t, vcombine_s8(vmovn_s16(h[0]), vmovn_s16(h[1])));
-            bs[t] = (int16_t) vaddvq_s32(acc);
+            const int8x16_t q8 = vcombine_s8(vmovn_s16(h[0]), vmovn_s16(h[1]));
+            vst1q_s8(qs + 16 * t, q8);
+            bs[t] = vaddlvq_s8(q8);
         }
         const float d = 1.0f / iscale;
         std::memcpy(yb, &d, 4);
@@ -204,8 +203,9 @@ void quantize_q8_K(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
             volatile float p = iscale * xb[i];   // rounded to float32 before the integer rounding
             int q = an_rne(p);
             if (q > 127) q = 127;
-            yb[4 + i] = (uint8_t) (int8_t) q;
-            bs[i / 16] = (int16_t) (bs[i / 16] + q);
+            const int8_t q8 = (int8_t) q;
+            yb[4 + i] = (uint8_t) q8;
+            bs[i / 16] = (int16_t) (bs[i / 16] + q8);
         }
         const float d = 1.0f / iscale;
         std::memcpy(yb, &d, 4);

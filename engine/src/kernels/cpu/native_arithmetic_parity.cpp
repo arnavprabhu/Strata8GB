@@ -2,7 +2,10 @@
 // Compare the invariant entry points with the production singleton dispatch, including SwiGLU.
 // Synthetic packed blocks only: no GPU, model download or private fixtures.
 #include "ggml.h"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/pool_quant.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include <cmath>
 #include <cstdio>
@@ -122,6 +125,65 @@ bool check_format(int gu, int down, int ff, bool folded = false, int gu_rows = 0
     }
     return true;
 }
+
+bool check_iq4nl_reference() {
+#if defined(STRATA_OWN_CPU_QUANT)
+    if (!cpu::cpu_avx2_ok() || !cpu::pq::flavour_avx2())
+        return true;
+    const auto tr = cpu::pq::traits(cpu::pq::kTIq4nl);
+    const auto t8 = cpu::pq::traits(cpu::pq::kTQ8_0);
+    if (!tr.has_dot() || !t8.has_from_float()) {
+        std::fprintf(stderr, "iq4nl_reference_rows: missing IQ4_NL dot or Q8_0 quantizer\n");
+        return false;
+    }
+    constexpr int rows = 16;
+    constexpr int max_nt = 4;
+    std::mt19937 rng(20261017);
+    for (int n : {64, 96, 160}) {
+        const size_t rb = cpu::pq::row_size_of(cpu::pq::kTIq4nl, n);
+        const size_t nb = static_cast<size_t>(n) / 32;
+        const size_t bb = rb / nb;
+        std::vector<uint8_t> w(static_cast<size_t>(rows) * rb);
+        for (auto &byte : w)
+            byte = static_cast<uint8_t>(rng());
+        for (int r = 0; r < rows; ++r) {
+            for (size_t k = 0; k < nb; ++k) {
+                uint8_t *d = &w[static_cast<size_t>(r) * rb + k * bb];
+                d[0] = 0x66;
+                d[1] = 0x2e;
+            }
+        }
+        const size_t act_bytes = cpu::pq::row_size_of(cpu::pq::kTQ8_0, n);
+        std::vector<std::vector<uint8_t>> hq(max_nt, std::vector<uint8_t>(act_bytes));
+        std::vector<std::vector<float>> want(max_nt, std::vector<float>(rows));
+        std::vector<std::vector<float>> got(max_nt, std::vector<float>(rows));
+        const void *hp[max_nt];
+        float *op[max_nt];
+        std::vector<float> x(static_cast<size_t>(n));
+        for (int t = 0; t < max_nt; ++t) {
+            for (auto &v : x)
+                v = (static_cast<int>(rng() % 2001) - 1000) * 0.001f;
+            t8.from_float(x.data(), hq[t].data(), n);
+            hp[t] = hq[t].data();
+            op[t] = got[t].data();
+            for (int r = 0; r < rows; ++r)
+                tr.dot(n, &want[t][static_cast<size_t>(r)], w.data() + static_cast<size_t>(r) * rb, hq[t].data());
+        }
+        for (int nt = 1; nt <= max_nt; ++nt) {
+            for (int t = 0; t < nt; ++t)
+                std::fill(got[t].begin(), got[t].end(), std::nanf(""));
+            cpu::iq4nl_reference_rows(w.data(), rb, n, hp, nt, op, 0, rows);
+            for (int t = 0; t < nt; ++t) {
+                if (!equal(got[t], want[t], rows)) {
+                    std::fprintf(stderr, "iq4nl_reference_rows mismatch: n=%d nt=%d token=%d\n", n, nt, t);
+                    return false;
+                }
+            }
+        }
+    }
+#endif
+    return true;
+}
 } // namespace
 
 int main() {
@@ -163,5 +225,6 @@ int main() {
             for (bool folded : {false, true})
                 if (!check_format(gu, down, 256, folded)) return 1;
     if (!check_format(22, 20, 256, true)) return 1;
+    if (!check_iq4nl_reference()) return 1;
     std::printf("native_arithmetic_parity: %zu finite bitwise comparisons passed\n", checked);
 }
