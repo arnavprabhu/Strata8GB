@@ -89,6 +89,8 @@ public:
     bool has_mapped_deferred() const { return dpend_dev_ != nullptr; }
     /// Tests only: forget the ring's device alias (as if cudaHostGetDevicePointer had failed), so catch_up() takes the default replay.
     void debug_unmap_deferred() { dpend_dev_ = nullptr; }
+    /// Tests only: force defer_rows() to fail as if pinned host allocation failed, so callers can exercise immediate context() fallback.
+    void debug_fail_defer(bool fail) { debug_fail_defer_ = fail; }
     bool has_ctx_batch() const { return ctx_batch_ != nullptr; }
     int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
@@ -131,6 +133,11 @@ public:
     void copy_log_state_from(const Dflash2Drafter& src);
     uint64_t ring_log_bytes() const;     ///< host bytes of the live lineage's log
     uint64_t ring_stash_bytes() const;   ///< host bytes of the parked lineages
+    uint64_t stash_budget_bytes() const { return stash_budget_; }
+    /// Maximum host RAM footprint of this drafter: ring-log budget plus the deferred-rows pinned ring when deferral is enabled.
+    uint64_t max_host_ram_bytes(bool defer_enabled) const;
+    /// Estimate a drafter's maximum host RAM footprint from its DF2P pack header before load() (for startup admission checks).
+    static uint64_t estimate_host_ram_bytes(const std::string& pack_path, int fallback_n_embd, bool defer_enabled);
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
     /// Serve: rows [pos0, pos0 + n) were committed with these tokens (a prompt chunk, a prompt window, a decode window's accepted rows).
     void note_rows(const int32_t* toks, int64_t n, int64_t pos0);
@@ -227,6 +234,7 @@ private:
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048
     float* dpend_dev_ = nullptr;    ///< device alias of dpend_ (mapped pinned host memory), null if mapping unavailable
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
+    bool debug_fail_defer_ = false;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
@@ -288,6 +296,7 @@ private:
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
+        bool has_chunks() const;
         uint64_t bytes() const;
         void truncate(int64_t keep, int width);           ///< forget the rows of positions >= keep
         LogChunk& writable(size_t chunk, int width);      ///< the chunk, allocated or un-shared first
@@ -308,6 +317,7 @@ private:
     void log_stage(int64_t pos0, int n);       ///< an update of rows [pos0, pos0 + n) is queued: remember where its h_log* rows go, mark the slots
     void log_flush();                          ///< after the stream sync: move the staged rows into the lineage's log
     void log_rows(int64_t pos0, int n, const int8_t* q, const float* d);
+    void trim_log_to_budget(int64_t active_hi_pos);
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them

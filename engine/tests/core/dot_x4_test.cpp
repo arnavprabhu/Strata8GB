@@ -134,7 +134,18 @@ void verify_x4_type(Type wt, Type at, int n) {
                 } else if (wt == Type::Q6_K) {
                     make_half(bp + 208);
                 } else if (wt == Type::MXFP4) {
-                    bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
+                    if (!edge_trial) {
+                        bp[0] = static_cast<uint8_t>(120 + (bp[0] % 16));
+                    } else if (trial == 24) {
+                        static const uint8_t kExtremeE[] = {254, 255};
+                        bp[0] = kExtremeE[rng() % 2u];
+                    } else if (trial == 25) {
+                        static const uint8_t kTinyE[] = {0, 1, 2};
+                        bp[0] = kTinyE[rng() % 3u];
+                    } else {
+                        static const uint8_t kEdgeE[] = {0, 1, 2, 127, 128, 254, 255};
+                        bp[0] = kEdgeE[rng() % (sizeof(kEdgeE) / sizeof(kEdgeE[0]))];
+                    }
                 } else if (wt == Type::IQ1_M) {
                     uint16_t h = 0;
                     make_half(reinterpret_cast<uint8_t*>(&h));
