@@ -50,6 +50,10 @@ public:
     }
     cudaError_t finish() {
         if (worker_.joinable()) worker_.join();
+        // A launch error leaves the graph unstarted, but a peer/autonomous
+        // graph can still have spin kernels waiting on this stage. Release
+        // them before marking finished_ so teardown does not skip the fallback.
+        if (error_ != cudaSuccess && release_waits_) release_waits_();
         finished_ = true;
         return error_;
     }

@@ -135,7 +135,15 @@ void test_threaded_normal_finish_and_error_propagation() {
                                               [&] { releases.fetch_add(1, std::memory_order_acq_rel); });
         check(bad_dev.finish() == cudaErrorUnknown, "threaded cudaSetDevice error propagates via finish()");
     }
-    check(releases.load() == 0, "threaded finished error path does not invoke release_waits");
+    check(releases.load() == 1, "threaded cudaSetDevice error releases waits on finish()");
+
+    c.on_graph_launch = [](cudaGraphExec_t, cudaStream_t) { return cudaErrorMemoryAllocation; };
+    {
+        strata::core::HostGraphLaunch bad_launch(nullptr, nullptr, 0, /*threaded=*/true,
+                                                 [&] { releases.fetch_add(1, std::memory_order_acq_rel); });
+        check(bad_launch.finish() == cudaErrorMemoryAllocation, "threaded cudaGraphLaunch error propagates via finish()");
+    }
+    check(releases.load() == 2, "threaded cudaGraphLaunch error releases waits on finish()");
     reset_hooks();
 }
 

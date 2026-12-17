@@ -5307,7 +5307,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
 #if defined(STRATA_VERIFY_HGL)
-        if (launch_result != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(launch_result); return false; }
+        if (launch_result != cudaSuccess) {
+            err = std::string("verify: launch: ") + cudaGetErrorString(launch_result) + released_note(release_gpu_waits(5000));
+            return false;
+        }
 #endif
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
@@ -5330,7 +5333,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if defined(STRATA_VERIFY_HGL)
     const cudaError_t launch_result = launch_o ? launch_o->finish() : cudaSuccess;
     if (launch_result != cudaSuccess) {
-        err = std::string("verify: launch: ") + cudaGetErrorString(launch_result);
+        err = std::string("verify: launch: ") + cudaGetErrorString(launch_result) + released_note(release_gpu_waits(5000));
         return false;
     }
 #endif
@@ -7700,7 +7703,8 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
                 if (q != cudaErrorNotReady && *(volatile uint32_t*) h_seq_ < want) {
                     trace_ev("NEVER-RANG", fl_k_, l, (int64_t) q);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
+                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
+                          released_note(release_gpu_waits(5000));
                     return -1;
                 }
                 (void) cudaStreamQuery(cs_);
