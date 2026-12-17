@@ -109,6 +109,137 @@ int main() {
         CHECK(ink_kv_reach_ctx(8192, vfree, kFloor, per_pos, 8192) == 8192);                  // never above max_ctx
     }
 
+    // Host KV budget helpers: startup fit, runtime spill gate, and atomic rollback
+    {
+        constexpr uint64_t GiB = 1ull << 30;
+        constexpr uint64_t kHostOsRes = 2 * GiB;
+        constexpr size_t kFp8PerVisit = 2112;
+        constexpr size_t kFp16PerVisit = 4096;
+        constexpr size_t kFp8AllGlob = 8 * kFp8PerVisit;    // 16,896 B/pos (1 slot)
+        constexpr size_t kFp16AllGlob = 8 * kFp16PerVisit;  // 32,768 B/pos (1 slot)
+        constexpr int k262k = 262144;
+
+        // Low host RAM (<= 2 GiB OS reserve) or degenerate geometry disables host KV offload (returns 0, never max_ctx)
+        for (uint64_t low_ram : {uint64_t{0}, 1 * GiB, 2 * GiB}) {
+            CHECK(ink_kv_host_fit_ctx(low_ram, kHostOsRes, kFp8AllGlob, k262k, false, nullptr) == 0);
+            CHECK(ink_kv_host_fit_ctx(low_ram, kHostOsRes, kFp16AllGlob, k262k, false, nullptr) == 0);
+            CHECK(ink_kv_host_fit_ctx(low_ram, kHostOsRes, kFp8AllGlob, k262k, true, nullptr) == 0);
+            CHECK(ink_kv_host_fit_ctx(low_ram, kHostOsRes, kFp16AllGlob, k262k, true, nullptr) == 0);
+            CHECK(!ink_kv_host_tail_allowed(8192, 1, kFp8PerVisit, low_ram, kHostOsRes, false, nullptr));
+            CHECK(!ink_kv_host_tail_allowed(8192, 1, kFp16PerVisit, low_ram, kHostOsRes, true, nullptr));
+        }
+        CHECK(ink_kv_host_fit_ctx(30 * GiB, kHostOsRes, 0, k262k, false, nullptr) == 0);
+        CHECK(ink_kv_host_fit_ctx(30 * GiB, kHostOsRes, kFp8AllGlob, 0, false, nullptr) == 0);
+        CHECK(!ink_kv_host_tail_allowed(0, 1, kFp8PerVisit, 30 * GiB, kHostOsRes, false, nullptr));
+        CHECK(!ink_kv_host_tail_allowed(8192, 0, kFp8PerVisit, 30 * GiB, kHostOsRes, false, nullptr));
+        CHECK(!ink_kv_host_tail_allowed(8192, 1, 0, 30 * GiB, kHostOsRes, false, nullptr));
+
+        // High-RAM Linux host (30 GiB): 45% = 13.5 GiB; both FP8 (4.125 GiB) and FP16 (8.00 GiB) fit full 262K
+        CHECK(ink_kv_host_fit_ctx(30 * GiB, kHostOsRes, kFp8AllGlob, k262k, false, nullptr) == k262k);
+        CHECK(ink_kv_host_fit_ctx(30 * GiB, kHostOsRes, kFp16AllGlob, k262k, false, nullptr) == k262k);
+        CHECK(ink_kv_host_tail_allowed(k262k, 1, kFp8PerVisit, 30 * GiB, kHostOsRes, false, nullptr));
+        CHECK(ink_kv_host_tail_allowed(k262k, 1, kFp16PerVisit, 30 * GiB, kHostOsRes, false, nullptr));
+
+        // Tighter Linux host (16 GiB): 45% = 7.2 GiB; FP8 full 262K (4.125 GiB) fits, FP16 full 262K (8.00 GiB) is capped
+        CHECK(ink_kv_host_fit_ctx(16 * GiB, kHostOsRes, kFp8AllGlob, k262k, false, nullptr) == k262k);
+        const int lin16_fp16 = ink_kv_host_fit_ctx(16 * GiB, kHostOsRes, kFp16AllGlob, k262k, false, nullptr);
+        CHECK(lin16_fp16 > 0 && lin16_fp16 < k262k && (lin16_fp16 % 64) == 0);
+        CHECK(strata::ink_pin_rule(false, (uint64_t)lin16_fp16 * kFp16AllGlob, 16 * GiB, nullptr).pin);
+        CHECK(!strata::ink_pin_rule(false, (uint64_t)(lin16_fp16 + 64) * kFp16AllGlob, 16 * GiB, nullptr).pin);
+        const char* why = nullptr;
+        CHECK(!ink_kv_host_tail_allowed(k262k, 1, kFp16PerVisit, 16 * GiB, kHostOsRes, false, nullptr, &why));
+        CHECK(why != nullptr && why[0] != '\0');
+        CHECK(ink_kv_host_tail_allowed(lin16_fp16, 1, kFp16PerVisit, 16 * GiB, kHostOsRes, false, nullptr));
+        // Linux 8 GiB: 45% = 3.6 GiB caps FP8 (4.125 GiB) below 262K
+        const int lin8_fp8 = ink_kv_host_fit_ctx(8 * GiB, kHostOsRes, kFp8AllGlob, k262k, false, nullptr);
+        CHECK(lin8_fp8 > 0 && lin8_fp8 < k262k && (lin8_fp8 % 64) == 0);
+        CHECK(strata::ink_pin_rule(false, (uint64_t)lin8_fp8 * kFp8AllGlob, 8 * GiB, nullptr).pin);
+        CHECK(!strata::ink_pin_rule(false, (uint64_t)(lin8_fp8 + 64) * kFp8AllGlob, 8 * GiB, nullptr).pin);
+        CHECK(!ink_kv_host_tail_allowed(k262k, 1, kFp8PerVisit, 8 * GiB, kHostOsRes, false, nullptr));
+
+        // Windows 8 GiB floor: <= 8 GiB available leaves 0 room for pinning
+        CHECK(ink_kv_host_fit_ctx(8 * GiB, kHostOsRes, kFp8AllGlob, k262k, true, nullptr) == 0);
+        CHECK(ink_kv_host_fit_ctx(8 * GiB, kHostOsRes, kFp16AllGlob, k262k, true, nullptr) == 0);
+        CHECK(!ink_kv_host_tail_allowed(8192, 1, kFp8PerVisit, 8 * GiB, kHostOsRes, true, nullptr));
+        // Windows 10 GiB: 35% = 3.5 GiB, but 8 GiB floor leaves only 2 GiB (65,536 FP16 tokens)
+        CHECK(ink_kv_host_fit_ctx(10 * GiB, kHostOsRes, kFp16AllGlob, k262k, true, nullptr) == 65536);
+        CHECK(ink_kv_host_tail_allowed(65536, 1, kFp16PerVisit, 10 * GiB, kHostOsRes, true, nullptr));
+        CHECK(!ink_kv_host_tail_allowed(65536 + 64, 1, kFp16PerVisit, 10 * GiB, kHostOsRes, true, nullptr));
+        // Windows 16 GiB: 35% = 5.6 GiB (tighter than 8 GiB floor); FP8 full 262K (4.125 GiB) fits, FP16 is capped
+        CHECK(ink_kv_host_fit_ctx(16 * GiB, kHostOsRes, kFp8AllGlob, k262k, true, nullptr) == k262k);
+        const int win16_fp16 = ink_kv_host_fit_ctx(16 * GiB, kHostOsRes, kFp16AllGlob, k262k, true, nullptr);
+        CHECK(win16_fp16 > 0 && win16_fp16 < k262k && (win16_fp16 % 64) == 0);
+        CHECK(strata::ink_pin_rule(true, (uint64_t)win16_fp16 * kFp16AllGlob, 16 * GiB, nullptr).pin);
+        CHECK(!strata::ink_pin_rule(true, (uint64_t)(win16_fp16 + 64) * kFp16AllGlob, 16 * GiB, nullptr).pin);
+        // Windows 64 GiB with 4 slots FP16: min(16 GiB, 35% of 64 = 22.4 GiB) = 16 GiB cap -> 131,072 tokens
+        CHECK(ink_kv_host_fit_ctx(64 * GiB, kHostOsRes, 4 * kFp16AllGlob, k262k, true, nullptr) == 131072);
+        CHECK(ink_kv_host_tail_allowed(131072, 4, kFp16PerVisit, 64 * GiB, kHostOsRes, true, nullptr));
+        CHECK(!ink_kv_host_tail_allowed(131072 + 64, 4, kFp16PerVisit, 64 * GiB, kHostOsRes, true, nullptr));
+
+        // STRATA_INK_PIN_GB=0 disables pinning on both Linux and Windows
+        CHECK(ink_kv_host_fit_ctx(64 * GiB, kHostOsRes, kFp8AllGlob, k262k, false, "0") == 0);
+        CHECK(ink_kv_host_fit_ctx(64 * GiB, kHostOsRes, kFp16AllGlob, k262k, true, "0") == 0);
+        CHECK(!ink_kv_host_tail_allowed(8192, 1, kFp8PerVisit, 64 * GiB, kHostOsRes, false, "0"));
+        CHECK(!ink_kv_host_tail_allowed(8192, 1, kFp16PerVisit, 64 * GiB, kHostOsRes, true, "0"));
+
+        // Numeric STRATA_INK_PIN_GB overrides
+        // 2 GiB cap: 65,536 FP16 tokens (2.00 GiB) fit, +64 exceeds 2 GiB
+        CHECK(ink_kv_host_fit_ctx(30 * GiB, kHostOsRes, kFp16AllGlob, k262k, false, "2") == 65536);
+        CHECK(ink_kv_host_tail_allowed(65536, 1, kFp16PerVisit, 30 * GiB, kHostOsRes, false, "2"));
+        CHECK(!ink_kv_host_tail_allowed(65536 + 64, 1, kFp16PerVisit, 30 * GiB, kHostOsRes, false, "2"));
+        // 4 GiB cap on FP8 (16,896 B/pos): 4 GiB / 16896 = 254,200 -> 64-aligned 254,144 < 262,144
+        const int cap4_fp8 = ink_kv_host_fit_ctx(30 * GiB, kHostOsRes, kFp8AllGlob, k262k, false, "4");
+        CHECK(cap4_fp8 == 254144);
+        CHECK((uint64_t)cap4_fp8 * kFp8AllGlob <= 4 * GiB);
+        CHECK((uint64_t)(cap4_fp8 + 64) * kFp8AllGlob > 4 * GiB);
+        CHECK(ink_kv_host_tail_allowed(cap4_fp8, 1, kFp8PerVisit, 30 * GiB, kHostOsRes, false, "4"));
+        CHECK(!ink_kv_host_tail_allowed(k262k, 1, kFp8PerVisit, 30 * GiB, kHostOsRes, false, "4"));
+        // Windows override still respects the 8 GiB available RAM floor (10 GiB avail + "16" -> 2 GiB max)
+        CHECK(ink_kv_host_fit_ctx(10 * GiB, kHostOsRes, kFp16AllGlob, k262k, true, "16") == 65536);
+
+        // Atomic rollback model: partial failure at visit v frees global visits 0..v, leaves SWA visits untouched
+        struct MockKvDesc {
+            int cap_pos = 0;
+            int dev_cap = 0;
+            int host_cap = 0;
+            bool is_swa = false;
+        };
+        constexpr int kVisits = 10;
+        MockKvDesc desc[kVisits]{};
+        bool host_live[kVisits]{};
+        int free_calls[kVisits]{};
+        for (int i = 0; i < kVisits; ++i) {
+            const bool swa = (i % 3 == 1);  // visits 1, 4, 7 are SWA (e.g. swa_in_host)
+            desc[i].is_swa = swa;
+            desc[i].dev_cap = swa ? 4096 : 8192;
+            desc[i].host_cap = swa ? 0 : 16384;
+            desc[i].cap_pos = desc[i].dev_cap + desc[i].host_cap;
+            host_live[i] = true;  // SWA may hold swa_in_host; global holds mapped host KV
+        }
+        const int failed_v = 6;
+        ink_kv_rollback_host_visits(failed_v, desc, [&](int u) noexcept {
+            host_live[u] = false;
+            ++free_calls[u];
+        });
+        for (int i = 0; i < kVisits; ++i) {
+            if (i <= failed_v && !desc[i].is_swa) {
+                CHECK(!host_live[i]);
+                CHECK(free_calls[i] == 1);
+                CHECK(desc[i].host_cap == 0);
+                CHECK(desc[i].cap_pos == desc[i].dev_cap);
+            } else if (desc[i].is_swa) {
+                CHECK(host_live[i]);
+                CHECK(free_calls[i] == 0);
+                CHECK(desc[i].cap_pos == 4096);
+            } else {
+                // visits > failed_v untouched by rollback
+                CHECK(host_live[i]);
+                CHECK(free_calls[i] == 0);
+                CHECK(desc[i].host_cap == 16384);
+            }
+        }
+    }
+
     if (failed) {
         std::fprintf(stderr, "ink_kv_grow_test: %d failed\n", failed);
         return 1;
