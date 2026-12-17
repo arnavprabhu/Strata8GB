@@ -13,8 +13,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { access, copyFile, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { diffRun, runImagePath, isNoisePath, sameBytes, mapWithConcurrency } from './timeskip.mjs';
 import { isViewStep } from './agent/plan.mjs';
 
@@ -27,6 +27,82 @@ const IO_CONCURRENCY = 12;
 
 async function pathExists(p) {
   try { await access(p); return true; } catch { return false; }
+}
+
+function isInsideRoot(root, candidate, { allowRoot = false } = {}) {
+  const rel = relative(root, candidate);
+  if (rel === '') return allowRoot;
+  return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
+function normalizeRelativeSegments(rel, label = 'workspace') {
+  if (typeof rel !== 'string' || !rel || rel.includes('\0')) {
+    throw new Error(`Invalid relative path for ${label}.`);
+  }
+  if (isAbsolute(rel) || rel.startsWith('/') || rel.startsWith('\\') || /^[a-zA-Z]:/.test(rel)) {
+    throw new Error(`Path escapes ${label}: ${rel}`);
+  }
+  const segments = rel.split(/[/\\]/);
+  if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+    throw new Error(`Path escapes ${label}: ${rel}`);
+  }
+  return segments;
+}
+
+async function resolveCanonicalRoot(rootPath, label = 'workspace') {
+  let realRoot;
+  try {
+    realRoot = await realpath(resolve(rootPath));
+  } catch (err) {
+    throw new Error(`Cannot access ${label} folder: ${err.message}`);
+  }
+  const st = await lstat(realRoot);
+  if (!st.isDirectory()) {
+    throw new Error(`The ${label} path is not a directory.`);
+  }
+  return realRoot;
+}
+
+/**
+ * Validate that `rel` stays strictly inside `canonicalRoot` without traversing or targeting any symlink.
+ * Inspects every ancestor segment and the final path via `lstat` (catching live and broken symlinks)
+ * and verifies canonical `realpath` containment for existing segments.
+ */
+async function assertContainedPath(canonicalRoot, rel, { label = 'workspace', allowNonDirAncestorMissing = false } = {}) {
+  const segments = normalizeRelativeSegments(rel, label);
+  const target = resolve(canonicalRoot, ...segments);
+  if (!isInsideRoot(canonicalRoot, target)) {
+    throw new Error(`Path escapes ${label}: ${rel}`);
+  }
+  let current = canonicalRoot;
+  let lastStat = null;
+  for (let i = 0; i < segments.length; i++) {
+    current = join(current, segments[i]);
+    let st;
+    try {
+      st = await lstat(current);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { path: target, exists: false, lstat: null };
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to access symlink in ${label}: ${rel}`);
+    }
+    const realCurrent = await realpath(current);
+    if (!isInsideRoot(canonicalRoot, realCurrent)) {
+      throw new Error(`Path resolves outside ${label}: ${rel}`);
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      if (allowNonDirAncestorMissing) {
+        return { path: target, exists: false, lstat: null };
+      }
+      throw new Error(`Cannot write under non-directory path in ${label}: ${rel}`);
+    }
+    lastStat = st;
+  }
+  return { path: target, exists: true, lstat: lastStat };
 }
 
 async function removeTree(target, { maxRetries = 3 } = {}) {
@@ -69,9 +145,12 @@ async function removeTree(target, { maxRetries = 3 } = {}) {
 }
 
 /** `skip`: names left out at any depth; `skipTop`: names left out only directly under `from` (the rollback's own index). */
-async function copyTree(from, to, { skip = null, skipTop = null } = {}) {
+async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSymlinks = false, label = 'workspace' } = {}) {
+  const canonicalFrom = await resolveCanonicalRoot(from, 'source');
   await mkdir(to, { recursive: true });
-  const dirQueue = [{ src: from, dst: to }];
+  const canonicalTo = await resolveCanonicalRoot(to, label);
+  const dirQueue = [{ src: canonicalFrom, rel: '' }];
+  const dirRels = [];
   const fileOps = [];
   let dirIdx = 0;
   let active = 0;
@@ -88,27 +167,36 @@ async function copyTree(from, to, { skip = null, skipTop = null } = {}) {
         return;
       }
       while (!failed && active < IO_CONCURRENCY && dirIdx < dirQueue.length) {
-        const { src, dst } = dirQueue[dirIdx++];
+        const { src, rel } = dirQueue[dirIdx++];
         active += 1;
         (async () => {
           const entries = await readdir(src, { withFileTypes: true });
-          const subdirs = [];
           for (const entry of entries) {
             if (skip && skip.has(entry.name)) continue;
-            if (skipTop && src === from && skipTop.has(entry.name)) continue;
+            if (skipTop && src === canonicalFrom && skipTop.has(entry.name)) continue;
             const srcPath = join(src, entry.name);
-            const dstPath = join(dst, entry.name);
+            const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
             if (entry.isDirectory()) {
-              subdirs.push({ src: srcPath, dst: dstPath });
+              dirRels.push(entryRel);
+              dirQueue.push({ src: srcPath, rel: entryRel });
             } else if (entry.isSymbolicLink()) {
-              fileOps.push({ kind: 'symlink', src: srcPath, dst: dstPath });
+              let realTarget = null;
+              try {
+                realTarget = await realpath(srcPath);
+              } catch {
+                realTarget = null;
+              }
+              if (!realTarget || !isInsideRoot(canonicalFrom, realTarget, { allowRoot: true })) {
+                if (skipOutsideSymlinks) continue;
+                throw new Error(`Refusing to copy symlink resolving outside source: ${entryRel}`);
+              }
+              const targetRel = relative(canonicalFrom, realTarget);
+              let isDirTarget = false;
+              try { isDirTarget = (await stat(realTarget)).isDirectory(); } catch { isDirTarget = false; }
+              fileOps.push({ kind: 'symlink', src: srcPath, rel: entryRel, targetRel, isDirTarget });
             } else if (entry.isFile()) {
-              fileOps.push({ kind: 'file', src: srcPath, dst: dstPath });
+              fileOps.push({ kind: 'file', src: srcPath, rel: entryRel });
             }
-          }
-          for (const sub of subdirs) {
-            await mkdir(sub.dst, { recursive: true });
-            dirQueue.push(sub);
           }
         })().catch((err) => {
           if (!failed) failed = err;
@@ -121,20 +209,41 @@ async function copyTree(from, to, { skip = null, skipTop = null } = {}) {
     pump();
   });
 
-  await mapWithConcurrency(fileOps, IO_CONCURRENCY, async (op) => {
+  // Pre-validate every destination directory and file/symlink before mutating `to`.
+  const validatedDirs = await mapWithConcurrency(dirRels, IO_CONCURRENCY, async (entryRel) => {
+    const check = await assertContainedPath(canonicalTo, entryRel, { label });
+    return { rel: entryRel, dst: check.path };
+  });
+  const validatedOps = await mapWithConcurrency(fileOps, IO_CONCURRENCY, async (op) => {
+    const check = await assertContainedPath(canonicalTo, op.rel, { label });
+    return { ...op, dst: check.path };
+  });
+
+  for (const d of validatedDirs) {
+    await assertContainedPath(canonicalTo, d.rel, { label });
+    await mkdir(d.dst, { recursive: true });
+  }
+
+  await mapWithConcurrency(validatedOps, IO_CONCURRENCY, async (op) => {
+    const check = await assertContainedPath(canonicalTo, op.rel, { label });
+    await mkdir(dirname(check.path), { recursive: true });
     if (op.kind === 'symlink') {
-      const target = await readlink(op.src);
-      await rm(op.dst, { force: true });
-      await symlink(target, op.dst);
+      const dstTarget = resolve(canonicalTo, op.targetRel);
+      if (!isInsideRoot(canonicalTo, dstTarget, { allowRoot: true })) {
+        throw new Error(`Refusing to create symlink outside ${label}: ${op.rel}`);
+      }
+      const linkTarget = relative(dirname(check.path), dstTarget) || '.';
+      await rm(check.path, { force: true });
+      await symlink(linkTarget, check.path, process.platform === 'win32' ? (op.isDirTarget ? 'dir' : 'file') : undefined);
     } else {
-      await copyFile(op.src, op.dst);
+      await copyFile(op.src, check.path);
     }
   });
 }
 
 /** Copy a project folder for a trial, without dependency/VCS folders. */
 export async function copyProject(from, to) {
-  await copyTree(from, to, { skip: SKIP });
+  await copyTree(from, to, { skip: SKIP, skipOutsideSymlinks: true, label: 'trial copy' });
 }
 
 /** The question that picks the lever. */
@@ -568,12 +677,20 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         const r = runs.get(String(id));
         if (!r) throw new Error('No such Time-skip run.');
         const back = join(dir, r.id, 'rollback');
+        const canonicalWorkspace = await resolveCanonicalRoot(r.workspace, 'workspace');
         if (restore) {
           if (!(await pathExists(back))) throw new Error('There is nothing to put back.');
           const index = await readIndex(back);
-          await copyTree(back, r.workspace, { skipTop: new Set(['.index.json']) });
-          await mapWithConcurrency(index.created, IO_CONCURRENCY, async (rel) => {
-            try { await rm(join(r.workspace, rel), { force: true }); } catch { /* gone */ }
+          const createdList = Array.isArray(index?.created) ? index.created : [];
+          // Validate every created path before mutating the workspace.
+          await mapWithConcurrency(createdList, IO_CONCURRENCY, async (rel) => {
+            await assertContainedPath(canonicalWorkspace, rel, { label: 'workspace', allowNonDirAncestorMissing: true });
+          });
+          await copyTree(back, canonicalWorkspace, { skipTop: new Set(['.index.json']), label: 'workspace' });
+          await mapWithConcurrency(createdList, IO_CONCURRENCY, async (rel) => {
+            const check = await assertContainedPath(canonicalWorkspace, rel, { label: 'workspace', allowNonDirAncestorMissing: true });
+            if (!check.exists) return;
+            try { await rm(check.path, { force: true }); } catch { /* gone */ }
           });
           await removeTree(back);
           r.decision = null;
@@ -588,16 +705,26 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
         const from = which === 'a' ? r.a.root : (r.b?.root && r.b.state === 'done' ? r.b.root : null);
         if (!from) throw new Error('B is not available: only A can be kept.');
         if (!(await pathExists(from))) throw new Error('The trial copies for this run are no longer on disk.');
+        const canonicalFrom = await resolveCanonicalRoot(from, 'trial copy');
+        const rels = (await walk(canonicalFrom)).filter(rel => !isNoisePath(rel));
+        // Validate every source and destination path before creating rollback or mutating the workspace.
+        const planned = await mapWithConcurrency(rels, IO_CONCURRENCY, async (rel) => {
+          const srcCheck = await assertContainedPath(canonicalFrom, rel, { label: 'trial copy' });
+          const dstCheck = await assertContainedPath(canonicalWorkspace, rel, { label: 'workspace' });
+          return { rel, src: srcCheck.path, dst: dstCheck.path };
+        });
         await mkdir(back, { recursive: true });
+        const canonicalBack = await resolveCanonicalRoot(back, 'rollback');
         const created = []; let copied = 0;
-        const rels = (await walk(from)).filter(rel => !isNoisePath(rel));
-        await mapWithConcurrency(rels, IO_CONCURRENCY, async (rel) => {
-          const src = join(from, rel), dst = join(r.workspace, rel);
-          const dstExists = await pathExists(dst);
+        await mapWithConcurrency(planned, IO_CONCURRENCY, async ({ rel, src }) => {
+          const dstCheck = await assertContainedPath(canonicalWorkspace, rel, { label: 'workspace' });
+          const dst = dstCheck.path;
+          const dstExists = dstCheck.exists;
           if (dstExists && await sameBytes(src, dst, { maxBytes: null })) return;
           if (dstExists) {
-            await mkdir(dirname(join(back, rel)), { recursive: true });
-            await copyFile(dst, join(back, rel));
+            const backDst = (await assertContainedPath(canonicalBack, rel, { label: 'rollback' })).path;
+            await mkdir(dirname(backDst), { recursive: true });
+            await copyFile(dst, backDst);
           } else {
             created.push(rel);
           }
