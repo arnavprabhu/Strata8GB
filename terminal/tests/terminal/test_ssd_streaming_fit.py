@@ -61,6 +61,28 @@ class SsdStreamingFitTests(unittest.TestCase):
         self.assertEqual(ok["tier"], "in_memory")
         self.assertEqual(ok["flags"], [])
 
+    def test_shared_parity_fixture_ssd_streaming_and_hip_adaptive(self):
+        import json
+        from pathlib import Path
+        parity = json.loads((Path(__file__).resolve().parents[1] / "data" / "memory_fit_parity_cases.json").read_text(encoding="utf-8"))
+        for case in parity["ssd_streaming_cases"]:
+            p = gpu_fit.ssd_streaming_plan(case["memory_gb"], ram_gb=case["ram_gb"], vram_gb=case["vram_gb"])
+            self.assertEqual(p["mode"], case["py_mode"], case)
+            if case["in_memory_label"] is not None:
+                self.assertEqual(p["label"], case["in_memory_label"], case)
+        for case in parity["adaptive_hip_cases"]:
+            plan = gpu_fit.unsloth_tier_plan(
+                case["model"], vram_gb=case["vram_gb"], ram_gb=case["ram_gb"],
+                ctx=case["ctx"], backend=case["backend"],
+            )
+            self.assertEqual(plan["adaptive"]["mode"], case["expect_mode"], case)
+            if case["expect_mid_flags"]:
+                self.assertIn("--adapt-every", plan["flags"], case)
+            else:
+                self.assertNotIn("--adapt-every", plan["flags"], case)
+                self.assertNotIn("--adapt-swaps", plan["flags"], case)
+                self.assertNotIn("--adapt-decay", plan["flags"], case)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { extname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
-import { cosineInt8, embedTextInt8, normalizeWorkspaceKey } from './cognitive-memory.mjs';
+import { embedTextInt8, normalizeWorkspaceKey } from './cognitive-memory.mjs';
 
 const VECTOR_DIM = 256;
 const RRF_K = 60;
@@ -100,7 +100,8 @@ function compileBlockedFolderMatcher(blockedFolders = []) {
     }
     return false;
   };
-  return absPath => {
+  const isBlockedLexical = absPath => matchesAny(normalizePathCheck(absPath));
+  const isBlockedCanonical = absPath => {
     const lexicalNorm = normalizePathCheck(absPath);
     if (matchesAny(lexicalNorm)) return true;
     const realTarget = tryRealpath(resolve(String(absPath ?? '')));
@@ -110,11 +111,9 @@ function compileBlockedFolderMatcher(blockedFolders = []) {
     }
     return false;
   };
-}
-
-function isBlockedPath(absPath, blockedFolders = []) {
-  const matcher = compileBlockedFolderMatcher(blockedFolders);
-  return matcher ? matcher(absPath) : false;
+  isBlockedCanonical.lexical = isBlockedLexical;
+  isBlockedCanonical.matchesNorm = matchesAny;
+  return isBlockedCanonical;
 }
 
 export function extractSymbolsAndScopes(relPath, lines) {
@@ -191,6 +190,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
   const openDbs = new Map();
   const dbLimit = Math.max(1, Number(maxOpenDbs) || 4);
   let lastSymbolBoostChecks = 0;
+  let snapshotBuilds = 0;
 
   function dbPathForKey(wsKey) {
     const hash = createHash('sha256').update(wsKey).digest('hex').slice(0, 16);
@@ -212,6 +212,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       const oldestKey = openDbs.keys().next().value;
       const oldest = openDbs.get(oldestKey);
       openDbs.delete(oldestKey);
+      if (oldest) oldest.snapshot = null;
       try { oldest?.db?.close(); } catch { /* ignore */ }
     }
 
@@ -258,7 +259,16 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       countChunks: db.prepare('SELECT COUNT(*) AS c FROM chunks'),
       countFiles: db.prepare('SELECT COUNT(*) AS c FROM files'),
       selectAllChunks: db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks'),
-      selectFilteredChunks: db.prepare('SELECT id, rel_path, scope, start_line, end_line, embedding FROM chunks WHERE lower(rel_path) LIKE ?'),
+      selectAllFiles: db.prepare('SELECT rel_path, mtime_ms, size, sha256 FROM files'),
+      delFile: db.prepare('DELETE FROM files WHERE rel_path = ?'),
+      delSyms: db.prepare('DELETE FROM symbols WHERE rel_path = ?'),
+      getChunkIds: db.prepare('SELECT id FROM chunks WHERE rel_path = ?'),
+      delChunkFts: db.prepare('DELETE FROM chunks_fts WHERE chunk_id = ?'),
+      delChunks: db.prepare('DELETE FROM chunks WHERE rel_path = ?'),
+      upsertFile: db.prepare('INSERT OR REPLACE INTO files (rel_path, mtime_ms, size, sha256) VALUES (?, ?, ?, ?)'),
+      insSym: db.prepare('INSERT INTO symbols (rel_path, name, name_lower, kind, line) VALUES (?, ?, ?, ?, ?)'),
+      insChunk: db.prepare('INSERT INTO chunks (rel_path, scope, start_line, end_line, header, body, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+      insFts: db.prepare('INSERT INTO chunks_fts (chunk_id, rel_path, scope, body) VALUES (?, ?, ?, ?)'),
       findSymbols: db.prepare('SELECT rel_path, name, kind, line FROM symbols WHERE name_lower = ? OR name_lower LIKE ? LIMIT 25'),
       searchFts: db.prepare(`
         SELECT chunk_id, bm25(chunks_fts, 0.0, 2.5, 2.0, 1.0) AS score
@@ -268,9 +278,82 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
         LIMIT 60
       `),
     };
-    const handle = { db, dbPath, lastSyncMs: 0, stmts };
+    const handle = { db, dbPath, lastSyncMs: 0, stmts, indexVersion: 0, snapshotVersion: -1, snapshot: null };
     openDbs.set(wsKey, handle);
     return handle;
+  }
+
+  function getOrBuildSnapshot(handle) {
+    if (handle.snapshot && handle.snapshotVersion === handle.indexVersion) {
+      return handle.snapshot;
+    }
+    const rows = handle.stmts.selectAllChunks.all();
+    snapshotBuilds++;
+    const n = rows.length;
+    const chunks = new Array(n);
+    const chunkById = new Map();
+    const chunksByPath = new Map();
+    const pathEntries = [];
+    const uniqueDirs = [];
+    const dirIdxMap = new Map();
+    const vectors = new Int8Array(n * VECTOR_DIM);
+    const normSq = new Int32Array(n);
+
+    for (let i = 0; i < n; i++) {
+      const r = rows[i];
+      const relPath = r.rel_path;
+      const slash = relPath.lastIndexOf('/');
+      const dirRel = slash === -1 ? '' : relPath.slice(0, slash);
+      let dirIdx = dirIdxMap.get(dirRel);
+      if (dirIdx === undefined) {
+        dirIdx = uniqueDirs.length;
+        uniqueDirs.push(dirRel);
+        dirIdxMap.set(dirRel, dirIdx);
+      }
+
+      let pathChunks = chunksByPath.get(relPath);
+      let relPathLower;
+      if (!pathChunks) {
+        pathChunks = [];
+        relPathLower = relPath.toLowerCase();
+        chunksByPath.set(relPath, pathChunks);
+        pathEntries.push({ relPath, relPathLower, dirIdx, chunks: pathChunks });
+      } else {
+        relPathLower = pathChunks[0].relPathLower;
+      }
+
+      const rec = {
+        idx: i,
+        id: r.id,
+        relPath,
+        relPathLower,
+        scope: r.scope,
+        startLine: r.start_line,
+        endLine: r.end_line,
+        dirIdx,
+      };
+      chunks[i] = rec;
+      chunkById.set(r.id, rec);
+      pathChunks.push(rec);
+
+      const emb = r.embedding;
+      if (emb && emb.byteLength >= VECTOR_DIM) {
+        const src = new Int8Array(emb.buffer, emb.byteOffset, VECTOR_DIM);
+        const base = i * VECTOR_DIM;
+        let ns = 0;
+        for (let d = 0; d < VECTOR_DIM; d++) {
+          const v = src[d];
+          vectors[base + d] = v;
+          ns += v * v;
+        }
+        normSq[i] = ns;
+      }
+    }
+
+    const snapshot = { chunks, chunkById, chunksByPath, pathEntries, uniqueDirs, vectors, normSq };
+    handle.snapshot = snapshot;
+    handle.snapshotVersion = handle.indexVersion;
+    return snapshot;
   }
 
   function walkWorkspace(rootPath, blockedFolders = []) {
@@ -278,23 +361,24 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     const found = [];
     const walk = (dir, depth) => {
       if (depth > 8 || found.length >= MAX_FILES) return;
-      if (isBlocked && isBlocked(dir)) return;
+      if (depth === 0 && isBlocked && isBlocked(dir)) return;
       let entries;
       try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const entry of entries) {
         if (found.length >= MAX_FILES) break;
+        if (entry.isSymbolicLink()) continue;
         const name = entry.name;
-        if (name.startsWith('.') && name !== '.env.example') {
-          if (entry.isDirectory()) continue;
-        }
-        const full = join(dir, name);
-        if (isBlocked && isBlocked(full)) continue;
         if (entry.isDirectory()) {
+          if (name.startsWith('.') && name !== '.env.example') continue;
           if (SKIP_DIRS.has(name)) continue;
+          const full = join(dir, name);
+          if (isBlocked && isBlocked.lexical(full)) continue;
           walk(full, depth + 1);
         } else if (entry.isFile()) {
           const ext = extname(name).toLowerCase();
           if (!INDEXABLE_EXTS.has(ext)) continue;
+          const full = join(dir, name);
+          if (isBlocked && isBlocked.lexical(full)) continue;
           try {
             const st = statSync(full);
             if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
@@ -309,15 +393,18 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     return found;
   }
 
-  function syncWorkspace(workspacePath, { blockedFolders = [], force = false } = {}) {
+  function syncWorkspace(workspacePath, { blockedFolders = [], force = false, _canonicalRoot = null, _isBlocked = undefined } = {}) {
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) throw new Error('A valid workspace folder is required for workspace_search.');
-    const lexicalRoot = resolve(workspacePath);
-    const rootPath = resolveCanonicalOrLexical(lexicalRoot);
-    if (isBlockedPath(lexicalRoot, blockedFolders) || isBlockedPath(rootPath, blockedFolders)) {
-      throw new Error('This folder is blocked in Settings → Tools.');
+    const rootPath = _canonicalRoot ?? resolveCanonicalOrLexical(resolve(workspacePath));
+    if (_isBlocked === undefined) {
+      const lexicalRoot = resolve(workspacePath);
+      const isBlocked = compileBlockedFolderMatcher(blockedFolders);
+      if (isBlocked && (isBlocked(lexicalRoot) || isBlocked(rootPath))) {
+        throw new Error('This folder is blocked in Settings → Tools.');
+      }
     }
-    if (!existsSync(rootPath)) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
+    if (!_canonicalRoot && !existsSync(rootPath)) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
     const handle = openWorkspaceDb(rootPath);
     const now = Date.now();
     if (!force && now - handle.lastSyncMs < SYNC_TTL_MS) {
@@ -326,26 +413,16 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       return { indexedFiles: Number(fileRow?.c ?? 0), updatedFiles: 0, totalChunks: Number(countRow?.c ?? 0) };
     }
 
-    const { db } = handle;
+    const { db, stmts } = handle;
     const diskFiles = walkWorkspace(rootPath, blockedFolders);
-    const existingRows = db.prepare('SELECT rel_path, mtime_ms, size, sha256 FROM files').all();
+    const existingRows = stmts.selectAllFiles.all();
     const existingMap = new Map(existingRows.map(r => [r.rel_path, r]));
     const seenPaths = new Set();
 
-    const stmtDelFile = db.prepare('DELETE FROM files WHERE rel_path = ?');
-    const stmtDelSyms = db.prepare('DELETE FROM symbols WHERE rel_path = ?');
-    const stmtGetChunkIds = db.prepare('SELECT id FROM chunks WHERE rel_path = ?');
-    const stmtDelChunkFts = db.prepare('DELETE FROM chunks_fts WHERE chunk_id = ?');
-    const stmtDelChunks = db.prepare('DELETE FROM chunks WHERE rel_path = ?');
-    const stmtUpsertFile = db.prepare('INSERT OR REPLACE INTO files (rel_path, mtime_ms, size, sha256) VALUES (?, ?, ?, ?)');
-    const stmtInsSym = db.prepare('INSERT INTO symbols (rel_path, name, name_lower, kind, line) VALUES (?, ?, ?, ?, ?)');
-    const stmtInsChunk = db.prepare('INSERT INTO chunks (rel_path, scope, start_line, end_line, header, body, embedding) VALUES (?, ?, ?, ?, ?, ?, ?)');
-    const stmtInsFts = db.prepare('INSERT INTO chunks_fts (chunk_id, rel_path, scope, body) VALUES (?, ?, ?, ?)');
-
     const dropFileChunks = rel => {
-      for (const r of stmtGetChunkIds.all(rel)) stmtDelChunkFts.run(r.id);
-      stmtDelChunks.run(rel);
-      stmtDelSyms.run(rel);
+      for (const r of stmts.getChunkIds.all(rel)) stmts.delChunkFts.run(r.id);
+      stmts.delChunks.run(rel);
+      stmts.delSyms.run(rel);
     };
 
     let updatedFiles = 0;
@@ -361,22 +438,22 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
         if (buf.includes(0)) continue; // skip binary files disguised with text extensions
         const sha = createHash('sha256').update(buf).digest('hex').slice(0, 24);
         if (prev && prev.sha256 === sha) {
-          stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
+          stmts.upsertFile.run(file.rel, file.mtimeMs, file.size, sha);
           continue;
         }
 
         dropFileChunks(file.rel);
         const content = buf.toString('utf8');
         const { symbols, chunks } = chunkSourceFile(file.rel, content);
-        stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
+        stmts.upsertFile.run(file.rel, file.mtimeMs, file.size, sha);
         for (const sym of symbols) {
-          stmtInsSym.run(file.rel, sym.name, sym.name.toLowerCase(), sym.kind, sym.line);
+          stmts.insSym.run(file.rel, sym.name, sym.name.toLowerCase(), sym.kind, sym.line);
         }
         for (const ch of chunks) {
           const vec = embedTextInt8(`${ch.header}\n${ch.body}`);
           const vecBuf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
-          const info = stmtInsChunk.run(ch.relPath, ch.scope, ch.startLine, ch.endLine, ch.header, ch.body, vecBuf);
-          stmtInsFts.run(Number(info.lastInsertRowid), ch.relPath, ch.scope, ch.body);
+          const info = stmts.insChunk.run(ch.relPath, ch.scope, ch.startLine, ch.endLine, ch.header, ch.body, vecBuf);
+          stmts.insFts.run(Number(info.lastInsertRowid), ch.relPath, ch.scope, ch.body);
         }
         updatedFiles++;
       }
@@ -384,7 +461,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       for (const prev of existingRows) {
         if (!seenPaths.has(prev.rel_path)) {
           dropFileChunks(prev.rel_path);
-          stmtDelFile.run(prev.rel_path);
+          stmts.delFile.run(prev.rel_path);
           updatedFiles++;
         }
       }
@@ -394,8 +471,12 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       throw err;
     }
 
+    if (updatedFiles > 0) {
+      handle.indexVersion++;
+      handle.snapshot = null;
+    }
     handle.lastSyncMs = Date.now();
-    const totalChunks = Number(handle.stmts.countChunks.get()?.c ?? 0);
+    const totalChunks = Number(stmts.countChunks.get()?.c ?? 0);
     return { indexedFiles: diskFiles.length, updatedFiles, totalChunks };
   }
 
@@ -414,43 +495,64 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     if (!existsSync(rootPath)) {
       return { stats: { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 }, results: [] };
     }
-    const stats = syncWorkspace(rootPath, { blockedFolders });
-    const { db, stmts } = openWorkspaceDb(rootPath);
+    const stats = syncWorkspace(rootPath, { blockedFolders, _canonicalRoot: rootPath, _isBlocked: isBlocked });
+    const handle = openWorkspaceDb(rootPath);
+    const { db, stmts } = handle;
     const maxOut = Math.max(1, Math.min(20, Number(limit) || 6));
     const filterNorm = pathFilter ? String(pathFilter).replace(/\\/g, '/').toLowerCase() : null;
 
-    // Phase 1: lightweight metadata + Int8 embeddings only (no header/body strings loaded into V8)
-    const allChunks = filterNorm
-      ? stmts.selectFilteredChunks.all(`%${filterNorm}%`)
-      : stmts.selectAllChunks.all();
-    const validChunks = [];
-    const chunkById = new Map();
-    const chunksByPath = new Map();
-    const blockedByRelPath = isBlocked ? new Map() : null;
-    for (let i = 0; i < allChunks.length; i++) {
-      const c = allChunks[i];
-      if (blockedByRelPath) {
-        let blocked = blockedByRelPath.get(c.rel_path);
-        if (blocked === undefined) {
-          blocked = isBlocked(join(rootPath, c.rel_path));
-          blockedByRelPath.set(c.rel_path, blocked);
-        }
-        if (blocked) continue;
-      }
-      validChunks.push(c);
-      chunkById.set(c.id, c);
-      let pathChunks = chunksByPath.get(c.rel_path);
-      if (!pathChunks) {
-        pathChunks = [];
-        chunksByPath.set(c.rel_path, pathChunks);
-      }
-      pathChunks.push(c);
-    }
-    if (!validChunks.length) return { stats, results: [] };
+    // Phase 1: reuse cached in-memory chunk metadata & contiguous Int8 vectors
+    const snapshot = getOrBuildSnapshot(handle);
+    const totalSnapChunks = snapshot.chunks.length;
+    if (!totalSnapChunks) return { stats, results: [] };
 
+    let eligibleMask = null;
+    let eligiblePathEntries = snapshot.pathEntries;
+    if (isBlocked || filterNorm) {
+      let blockedDirs = null;
+      let rootPathPrefix = '';
+      if (isBlocked) {
+        const dirs = snapshot.uniqueDirs;
+        blockedDirs = new Uint8Array(dirs.length);
+        for (let i = 0; i < dirs.length; i++) {
+          const d = dirs[i];
+          if (d && isBlocked(join(rootPath, d))) blockedDirs[i] = 1;
+        }
+        rootPathPrefix = `${normalizePathCheck(rootPath)}/`;
+      }
+      const allPaths = snapshot.pathEntries;
+      const filteredPaths = [];
+      let excludedAny = false;
+      for (let i = 0; i < allPaths.length; i++) {
+        const pe = allPaths[i];
+        if (filterNorm && !pe.relPathLower.includes(filterNorm)) {
+          excludedAny = true;
+          continue;
+        }
+        if (blockedDirs && (blockedDirs[pe.dirIdx] || isBlocked.matchesNorm(rootPathPrefix + pe.relPathLower))) {
+          excludedAny = true;
+          continue;
+        }
+        filteredPaths.push(pe);
+      }
+      if (!filteredPaths.length) return { stats, results: [] };
+      if (excludedAny) {
+        eligiblePathEntries = filteredPaths;
+        eligibleMask = new Uint8Array(totalSnapChunks);
+        for (let i = 0; i < filteredPaths.length; i++) {
+          const pChunks = filteredPaths[i].chunks;
+          for (let j = 0; j < pChunks.length; j++) {
+            eligibleMask[pChunks[j].idx] = 1;
+          }
+        }
+      }
+    }
+
+    const { chunkById, chunksByPath } = snapshot;
     const rrf = new Map();
     const addRank = (id, rank, weight = 1.0) => {
-      if (!chunkById.has(id)) return;
+      const ch = chunkById.get(id);
+      if (!ch || (eligibleMask && !eligibleMask[ch.idx])) return;
       rrf.set(id, (rrf.get(id) ?? 0) + weight / (RRF_K + rank));
     };
 
@@ -463,12 +565,12 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
         for (let sIdx = 0; sIdx < symHits.length; sIdx++) {
           const sym = symHits[sIdx];
           const pathChunks = chunksByPath.get(sym.rel_path);
-          if (!pathChunks) continue;
+          if (!pathChunks || (eligibleMask && !eligibleMask[pathChunks[0].idx])) continue;
           const weight = sym.name.toLowerCase() === tok ? 1.8 : 1.1;
           for (let j = 0; j < pathChunks.length; j++) {
             symbolBoostChecks++;
             const ch = pathChunks[j];
-            if (sym.line >= ch.start_line && sym.line <= ch.end_line) {
+            if (sym.line >= ch.startLine && sym.line <= ch.endLine) {
               addRank(ch.id, sIdx + 1, weight);
             }
           }
@@ -486,24 +588,77 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       } catch { /* fallback to vector */ }
     }
 
-    // 3. Dense 256-dim Int8 Semantic Vector Ranking
+    // 3. Dense 256-dim Int8 Semantic Vector Ranking (flat scan + bounded top-60)
     const qVec = embedTextInt8(trimmed);
-    const vecRanked = validChunks
-      .map(ch => {
-        const cVec = new Int8Array(ch.embedding.buffer, ch.embedding.byteOffset, Math.min(VECTOR_DIM, ch.embedding.byteLength));
-        const sim = cVec.length === VECTOR_DIM ? cosineInt8(qVec, cVec) : 0;
-        return { id: ch.id, sim };
-      })
-      .filter(x => x.sim > 0.08)
-      .sort((a, b) => b.sim - a.sim)
-      .slice(0, 60);
-    vecRanked.forEach((x, idx) => addRank(x.id, idx + 1, 1.0 + x.sim * 0.5));
+    let na = 0;
+    for (let d = 0; d < VECTOR_DIM; d++) {
+      const v = qVec[d];
+      na += v * v;
+    }
+    if (na > 0) {
+      const { chunks, vectors, normSq } = snapshot;
+      const TOP_K = 60;
+      const topVec = [];
+      let minSim = 0.08;
+      let minSimSqNaGuard = minSim * minSim * na * 0.999999;
+      for (let i = 0; i < totalSnapChunks; i++) {
+        if (eligibleMask && !eligibleMask[i]) continue;
+        const nb = normSq[i];
+        if (nb === 0) continue;
+        const base = i * VECTOR_DIM;
+        let dot = 0;
+        for (let d = 0; d < VECTOR_DIM; d += 8) {
+          dot += qVec[d] * vectors[base + d]
+            + qVec[d + 1] * vectors[base + d + 1]
+            + qVec[d + 2] * vectors[base + d + 2]
+            + qVec[d + 3] * vectors[base + d + 3]
+            + qVec[d + 4] * vectors[base + d + 4]
+            + qVec[d + 5] * vectors[base + d + 5]
+            + qVec[d + 6] * vectors[base + d + 6]
+            + qVec[d + 7] * vectors[base + d + 7];
+        }
+        if (dot <= 0 || dot * dot <= minSimSqNaGuard * nb) continue;
+        const sim = dot / Math.sqrt(na * nb);
+        if (topVec.length < TOP_K) {
+          if (sim <= 0.08) continue;
+          let pos = topVec.length;
+          topVec.push(null);
+          while (pos > 0 && topVec[pos - 1].sim < sim) {
+            topVec[pos] = topVec[pos - 1];
+            pos--;
+          }
+          topVec[pos] = { id: chunks[i].id, sim };
+          if (topVec.length === TOP_K) {
+            minSim = topVec[TOP_K - 1].sim;
+            minSimSqNaGuard = minSim * minSim * na * 0.999999;
+          }
+        } else {
+          if (sim <= minSim) continue;
+          const slot = topVec[TOP_K - 1];
+          let pos = TOP_K - 1;
+          while (pos > 0 && topVec[pos - 1].sim < sim) {
+            topVec[pos] = topVec[pos - 1];
+            pos--;
+          }
+          slot.id = chunks[i].id;
+          slot.sim = sim;
+          topVec[pos] = slot;
+          minSim = topVec[TOP_K - 1].sim;
+          minSimSqNaGuard = minSim * minSim * na * 0.999999;
+        }
+      }
+      for (let idx = 0; idx < topVec.length; idx++) {
+        const x = topVec[idx];
+        addRank(x.id, idx + 1, 1.0 + x.sim * 0.5);
+      }
+    }
 
     // 4. Filename match boost
     const qLower = trimmed.toLowerCase();
     const filenameTokens = queryTokens.filter(t => t.length >= 4);
-    for (const [relPath, pathChunks] of chunksByPath) {
-      const relLower = relPath.toLowerCase();
+    for (let p = 0; p < eligiblePathEntries.length; p++) {
+      const pe = eligiblePathEntries[p];
+      const relLower = pe.relPathLower;
       let matched = relLower.includes(qLower);
       if (!matched) {
         for (let i = 0; i < filenameTokens.length; i++) {
@@ -514,20 +669,31 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
         }
       }
       if (matched) {
-        for (let i = 0; i < pathChunks.length; i++) {
-          addRank(pathChunks[i].id, 3, 0.75);
+        const pChunks = pe.chunks;
+        for (let i = 0; i < pChunks.length; i++) {
+          addRank(pChunks[i].id, 3, 0.75);
         }
       }
     }
 
     // Deduplicate excessive chunks from the same file (at most 2 per file unless filtered)
+    // and verify winning paths with canonical realpath checks before hydration
     const perFile = new Map();
     const winners = [];
+    const canonicalBlockedCache = isBlocked ? new Map() : null;
     for (const [id, score] of [...rrf.entries()].sort((a, b) => b[1] - a[1])) {
       const ch = chunkById.get(id);
-      const count = perFile.get(ch.rel_path) ?? 0;
+      if (canonicalBlockedCache) {
+        let blocked = canonicalBlockedCache.get(ch.relPath);
+        if (blocked === undefined) {
+          blocked = isBlocked(join(rootPath, ch.relPath));
+          canonicalBlockedCache.set(ch.relPath, blocked);
+        }
+        if (blocked) continue;
+      }
+      const count = perFile.get(ch.relPath) ?? 0;
       if (!filterNorm && count >= 2) continue;
-      perFile.set(ch.rel_path, count + 1);
+      perFile.set(ch.relPath, count + 1);
       winners.push({ id, score, ch });
       if (winners.length >= maxOut) break;
     }
@@ -544,9 +710,9 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       const full = hydratedById.get(id);
       if (!full) continue;
       results.push({
-        file: ch.rel_path,
+        file: ch.relPath,
         scope: ch.scope || null,
-        startLine: ch.start_line,
+        startLine: ch.startLine,
         endLine: full.end_line,
         header: full.header,
         score: Number(score.toFixed(4)),
@@ -570,6 +736,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
       const cached = openDbs.get(wsKey);
       if (cached) {
         openDbs.delete(wsKey);
+        cached.snapshot = null;
         try { cached.db.close(); } catch { /* ignore */ }
       }
       const dbPath = cached?.dbPath ?? dbPathForKey(wsKey);
@@ -584,8 +751,9 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
   }
 
   function close() {
-    for (const { db } of openDbs.values()) {
-      try { db.close(); } catch { /* ignore */ }
+    for (const handle of openDbs.values()) {
+      handle.snapshot = null;
+      try { handle.db.close(); } catch { /* ignore */ }
     }
     openDbs.clear();
   }
@@ -597,6 +765,7 @@ export function createWorkspaceIndexCore({ dataDir, maxOpenDbs = 4 }) {
     close,
     _openCount: () => openDbs.size,
     _lastSymbolBoostChecks: () => lastSymbolBoostChecks,
+    _snapshotBuilds: () => snapshotBuilds,
   };
 }
 

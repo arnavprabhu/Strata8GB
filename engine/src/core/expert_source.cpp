@@ -165,6 +165,33 @@ bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve) {
     return available >= step + reserve;
 }
 
+uint64_t truncate_cache_complement_plan(
+    int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
+    std::vector<uint64_t>& offsets, uint64_t bytes, uint64_t got) {
+    if (got >= bytes) return bytes;
+    if (n_expert <= 0) {
+        std::fill(offsets.begin(), offsets.end(), kNoCacheComplement);
+        return 0;
+    }
+    uint64_t w = 0;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const uint64_t off = offsets[i];
+        if (off == kNoCacheComplement) continue;
+        const size_t layer = i / (size_t) n_expert;
+        if (layer >= layer_blob_bytes.size()) {
+            offsets[i] = kNoCacheComplement;
+            continue;
+        }
+        const uint64_t b = layer_blob_bytes[layer];
+        if (off <= got && b <= got - off) {
+            w = std::max(w, off + b);
+        } else {
+            offsets[i] = kNoCacheComplement;
+        }
+    }
+    return w;
+}
+
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key) {
     std::istringstream in(meminfo_text);
     std::string line;
@@ -633,12 +660,18 @@ struct NumaComplementPlacement {
         size_t batches[2] = {0, 0}, failed[2] = {0, 0};
         std::vector<void*> pages;
         std::vector<int> status;
+        const uint64_t limit = (bytes + 4095) / 4096 * 4096;
+        uint64_t kept_slice_bytes[2] = {0, 0};
         for (int k = 0; k < 2; ++k) {
             uint64_t n = 0;
             pages.clear();
-            for (const auto& r : ranges[k])
-                for (uint64_t at = r.first; at < r.second; at += 4096, ++n)
+            for (const auto& r : ranges[k]) {
+                if (r.first >= limit) continue;
+                const uint64_t end = std::min(r.second, limit);
+                kept_slice_bytes[k] += end - r.first;
+                for (uint64_t at = r.first; at < end; at += 4096, ++n)
                     if (n % 64 == 0) pages.push_back((void*) (arena + at));
+            }
             status.assign(pages.size(), -1);
             for (size_t b = 0; b < pages.size(); b += 4096) {
                 const size_t cnt = std::min<size_t>(4096, pages.size() - b);
@@ -663,7 +696,7 @@ struct NumaComplementPlacement {
         for (int k = 0; k < 2; ++k) {
             if (batches[k] > 0 && failed[k] == batches[k]) std::snprintf(what[k], sizeof what[k], "not verified");
             else std::snprintf(what[k], sizeof what[k], "%.2f GiB (%.1f %% of its slices)",
-                               share[k] / 100.0 * (double) slice_bytes[k] / 1073741824.0, share[k]);
+                               share[k] / 100.0 * (double) kept_slice_bytes[k] / 1073741824.0, share[k]);
         }
         std::fprintf(stderr, "FileExpertSource: NUMA placement: node %d %s, node %d %s; free before: %s; after the drop: %s; "
                              "pages taken and page-locked in %.1f s since the placement started\n",
@@ -1541,6 +1574,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 
 void FileExpertSource::close() {
     prefetch_end();
+    fetch_stop();
     ram_stop();
     io_stop();
     inputs_.clear();
@@ -1558,12 +1592,14 @@ void FileExpertSource::close() {
         else std::free(xstage_);
     }
     xstage_ = nullptr;
+    xstage_dev_ = nullptr;
     xstage_pinned_ = false;
     xstage_cap_ = 0;
     xstage_blob_ = 0;
     override_.reset();
     override_count_ = 0;
     staged_.clear();
+    soft_in_.clear();
     exchange_storage_.clear();
     exchanges_ = 0;
     file_reads_.store(0);
@@ -1629,6 +1665,7 @@ void FileExpertSource::close() {
     file_read_bytes_.store(0);
     file_blob_bytes_.store(0);
     file_us_.store(0);
+    fetch_worker_spawns_.store(0, std::memory_order_relaxed);
     io_cached_.store(0); io_uncached_.store(0); io_pread_bytes_.store(0); io_pread_us_.store(0); io_pread_n_.store(0);
     io_pf_jobs_.store(0); io_pf_blobs_.store(0); io_pf_skips_.store(0); io_pf_dropped_.store(0);
     io_pf_used_.store(0); io_pf_unused_.store(0); io_crit_us_.store(0); io_crit_n_.store(0);
@@ -2449,39 +2486,12 @@ int64_t FileExpertSource::prefetch_begin(int64_t layer, const int64_t* experts, 
     for (int64_t i = 0; i < n; ++i) np += pending[i] ? 1 : 0;
     if (async_todo_.empty()) return np;
     async_t0_ = std::chrono::steady_clock::now();
-    async_next_.store(0, std::memory_order_relaxed);
     async_end_ns_.store(0, std::memory_order_relaxed);
     const bool direct = !direct_.empty();
-    const bool dec = tl_decode;
-    auto work = [this, direct, dec] {
-        tl_decode = dec;
-        const std::vector<Fill>& todo = async_todo_;
-        if (direct) {
-            for (size_t at; (at = async_next_.fetch_add(16)) < todo.size();) {
-                const size_t k = std::min<size_t>(16, todo.size() - at);
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                if (ok)
-                    for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                for (size_t i = at; i < at + k; ++i) {
-                    const Fill& f = todo[i];
-                    if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
-                    else (void) fill_stage(f.v, f.layer, f.e, f.dst);
-                }
-            }
-        } else {
-            for (size_t i; (i = async_next_.fetch_add(1)) < todo.size();)
-                (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
-        }
-        const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now() - async_t0_).count();
-        int64_t cur = async_end_ns_.load(std::memory_order_relaxed);
-        while (ns > cur && !async_end_ns_.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
-    };
     const size_t nt = direct ? std::min<size_t>(4, (async_todo_.size() + 15) / 16)
                              : std::min<size_t>(async_todo_.size(), (size_t) std::max(1, fetch_threads_));
-    for (size_t t = 0; t < nt; ++t) async_th_.emplace_back(work);
+    fetch_async_ = true;
+    fetch_start(nt, async_todo_.data(), async_todo_.size(), direct, tl_decode, true);
     return np;
 }
 
@@ -2518,15 +2528,124 @@ bool FileExpertSource::zc_roles(int64_t layer, int64_t expert, const uint8_t** p
 }
 
 void FileExpertSource::prefetch_end() {
-    if (async_th_.empty()) return;
-    for (std::thread& t : async_th_) t.join();
-    async_th_.clear();
+    if (!fetch_async_) return;
+    fetch_wait();
+    fetch_async_ = false;
     async_fill_us_ = (double) async_end_ns_.load(std::memory_order_relaxed) / 1e3;
     if (io_pf_ && !async_todo_.empty()) {   // the reads' wall time, as the synchronous fill counts it
         io_crit_us_.fetch_add((uint64_t) async_fill_us_, std::memory_order_relaxed);
         io_crit_n_.fetch_add(1, std::memory_order_relaxed);
     }
     async_todo_.clear();
+}
+
+void FileExpertSource::fetch_run_batch(const Fill* todo, size_t n, bool direct, bool track_end) {
+    if (direct) {
+        for (size_t at; (at = fetch_next_.fetch_add(16, std::memory_order_relaxed)) < n;) {
+            const size_t k = std::min<size_t>(16, n - at);
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = read_direct(todo + at, k);
+            if (ok)
+                for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            for (size_t i = at; i < at + k; ++i) {
+                const Fill& f = todo[i];
+                // a failed batch: each blob again on its own (copy_from_files falls back to the mapping)
+                if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
+                else (void) fill_stage(f.v, f.layer, f.e, f.dst);
+            }
+        }
+    } else {
+        for (size_t i; (i = fetch_next_.fetch_add(1, std::memory_order_relaxed)) < n;)
+            (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
+    }
+    if (track_end) {
+        const int64_t ns = (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - async_t0_).count();
+        int64_t cur = async_end_ns_.load(std::memory_order_relaxed);
+        while (ns > cur && !async_end_ns_.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {}
+    }
+}
+
+void FileExpertSource::fetch_worker() {
+    strata::platform::name_this_thread("strata-fetch");
+    uint64_t seen = 0;
+    for (;;) {
+        const Fill* todo = nullptr;
+        size_t n = 0;
+        bool direct = false;
+        bool dec = false;
+        bool track_end = false;
+        {
+            std::unique_lock<std::mutex> lk(fetch_mu_);
+            fetch_cv_.wait(lk, [&] {
+                return fetch_quit_ || (fetch_gen_ != seen && fetch_claim_ > 0);
+            });
+            if (fetch_quit_) return;
+            seen = fetch_gen_;
+            --fetch_claim_;
+            todo = fetch_todo_;
+            n = fetch_todo_n_;
+            direct = fetch_direct_;
+            dec = fetch_decode_;
+            track_end = fetch_track_end_;
+        }
+        tl_decode = dec;
+        fetch_run_batch(todo, n, direct, track_end);
+        {
+            std::lock_guard<std::mutex> lk(fetch_mu_);
+            if (--fetch_active_ == 0) fetch_done_cv_.notify_all();
+        }
+    }
+}
+
+void FileExpertSource::fetch_start(size_t workers, const Fill* todo, size_t n, bool direct, bool dec, bool track_end) {
+    {
+        std::unique_lock<std::mutex> lk(fetch_mu_);
+        fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+        while (fetch_workers_.size() < workers) {
+            fetch_workers_.emplace_back([this] { fetch_worker(); });
+            fetch_worker_spawns_.fetch_add(1, std::memory_order_relaxed);
+        }
+        fetch_next_.store(0, std::memory_order_relaxed);
+        fetch_todo_ = todo;
+        fetch_todo_n_ = n;
+        fetch_direct_ = direct;
+        fetch_decode_ = dec;
+        fetch_track_end_ = track_end;
+        fetch_claim_ = workers;
+        fetch_active_ = workers;
+        ++fetch_gen_;
+    }
+    if (workers == 1) fetch_cv_.notify_one();
+    else fetch_cv_.notify_all();
+}
+
+void FileExpertSource::fetch_wait() {
+    std::unique_lock<std::mutex> lk(fetch_mu_);
+    fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+    fetch_todo_ = nullptr;
+    fetch_todo_n_ = 0;
+}
+
+void FileExpertSource::fetch_stop() {
+    {
+        std::unique_lock<std::mutex> lk(fetch_mu_);
+        fetch_done_cv_.wait(lk, [&] { return fetch_active_ == 0; });
+        fetch_quit_ = true;
+        fetch_claim_ = 0;
+    }
+    fetch_cv_.notify_all();
+    for (std::thread& t : fetch_workers_)
+        if (t.joinable()) t.join();
+    fetch_workers_.clear();
+    {
+        std::lock_guard<std::mutex> lk(fetch_mu_);
+        fetch_quit_ = false;
+        fetch_todo_ = nullptr;
+        fetch_todo_n_ = 0;
+        fetch_async_ = false;
+    }
 }
 
 void FileExpertSource::prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) {
@@ -2564,31 +2683,19 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
 
 void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     if (todo.empty()) return;
+    if (fetch_async_) prefetch_end();
     if (!direct_.empty()) {
         // #286: overlapped batches - every role window of 16 blobs in flight at once; a big batch (the profile
         // fill) on up to 4 threads, a decode layer's few misses on this one
-        std::atomic<size_t> next{0};
-        auto work = [&] {
-            for (size_t at; (at = next.fetch_add(16)) < todo.size();) {
-                const size_t k = std::min<size_t>(16, todo.size() - at);
-                const auto t0 = std::chrono::steady_clock::now();
-                const bool ok = read_direct(todo.data() + at, k);
-                if (ok)
-                    for (size_t j = at; j < at + k; ++j) verify_blob(todo[j].layer, todo[j].e, todo[j].dst);
-                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                for (size_t i = at; i < at + k; ++i) {
-                    const Fill& f = todo[i];
-                    // a failed batch: each blob again on its own (copy_from_files falls back to the mapping)
-                    if (ok) publish_stage(f.v, f.layer, true, us / (double) k);
-                    else (void) fill_stage(f.v, f.layer, f.e, f.dst);
-                }
-            }
-        };
         const size_t nt = std::min<size_t>(4, (todo.size() + 15) / 16);
-        std::vector<std::thread> th;
-        for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
-        work();
-        for (auto& t : th) t.join();
+        if (nt <= 1) {
+            fetch_next_.store(0, std::memory_order_relaxed);
+            fetch_run_batch(todo.data(), todo.size(), true, false);
+            return;
+        }
+        fetch_start(nt - 1, todo.data(), todo.size(), true, tl_decode, false);
+        fetch_run_batch(todo.data(), todo.size(), true, false);
+        fetch_wait();
         return;
     }
 #if defined(_WIN32)
@@ -2616,18 +2723,15 @@ void FileExpertSource::fill_many(const std::vector<Fill>& todo) {
     }
 #endif
     // the page faults of a mapped read are one outstanding request each: several threads keep the SSD's queue full
-    std::atomic<size_t> next{0};
-    const bool dec = tl_decode;
-    auto work = [&] {
-        tl_decode = dec;
-        for (size_t i; (i = next.fetch_add(1)) < todo.size();)
-            (void) fill_stage(todo[i].v, todo[i].layer, todo[i].e, todo[i].dst);
-    };
-    const size_t nt = std::min<size_t>(todo.size(), (size_t) fetch_threads_);
-    std::vector<std::thread> th;
-    for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
-    work();
-    for (auto& t : th) t.join();
+    const size_t nt = std::min<size_t>(todo.size(), (size_t) std::max(1, fetch_threads_));
+    if (nt <= 1) {
+        fetch_next_.store(0, std::memory_order_relaxed);
+        fetch_run_batch(todo.data(), todo.size(), false, false);
+        return;
+    }
+    fetch_start(nt - 1, todo.data(), todo.size(), false, tl_decode, false);
+    fetch_run_batch(todo.data(), todo.size(), false, false);
+    fetch_wait();
 }
 
 uint64_t FileExpertSource::expert_bytes() const {
@@ -3923,6 +4027,7 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    const int64_t orig_lend_from_slot = lend_from_slot;         // preserved across budget_bytes reset for lent recount
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
@@ -4195,6 +4300,7 @@ bool FileExpertSource::pin_cache_complement(
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     bool paced = false;         ///< #1250: the pages are taken in steps and page-locked afterwards
+    bool truncated = false;     ///< paced loop stopped early and truncated the complement to its faulted prefix
     uint64_t locked = 0;
     uint64_t partial_pin = 0;   ///< CS-T: a registered prefix of a locked arena
     uint64_t lock_off = 0;      ///< where the working-set lock starts (after the registered prefix)
@@ -4398,12 +4504,37 @@ bool FileExpertSource::pin_cache_complement(
                         got += step;
                     }
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
-                    // cudaMemcpyAsync as not page-locked
-                    uint64_t w = got;
-                    for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
-                        if (offsets[i] == kNoComplement) continue;
-                        const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                        if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
+                    // cudaMemcpyAsync as not page-locked; on an early stop, drop the un-paced tail so lock_resident
+                    // and copy workers do not fault it into RAM below pace_reserve
+                    const uint64_t planned_bytes = bytes;
+                    uint64_t w = bytes;
+                    if (got < bytes) {
+                        w = detail::truncate_cache_complement_plan(n_expert_, layer_blob_bytes_, offsets, bytes, got);
+                        if (w == 0) {
+                            char msg[240];
+                            std::snprintf(msg, sizeof msg,
+                                          "FileExpertSource: paced complement stopped before the first expert fit (%s)",
+                                          stop != nullptr ? stop : "available RAM below reserve");
+                            err = msg;
+                            release();
+                            return false;
+                        }
+#if defined(__linux__)
+                        const long sys_page = sysconf(_SC_PAGESIZE);
+                        const uint64_t adv_page = sys_page > 0 ? (uint64_t) sys_page : kPage;
+                        const uint64_t alloc_bytes = (planned_bytes + kPage - 1) / kPage * kPage;
+                        const uintptr_t arena_addr = (uintptr_t) arena;
+                        const uintptr_t tail_addr =
+                            (arena_addr + (uintptr_t) w + (uintptr_t) adv_page - 1) / (uintptr_t) adv_page * (uintptr_t) adv_page;
+                        const uintptr_t alloc_end = arena_addr + (uintptr_t) alloc_bytes;
+                        if (tail_addr < alloc_end) {
+                            const size_t tail_len =
+                                (size_t) ((alloc_end - tail_addr) / (uintptr_t) adv_page * (uintptr_t) adv_page);
+                            if (tail_len > 0) (void) madvise((void*) tail_addr, tail_len, MADV_DONTNEED);
+                        }
+#endif
+                        bytes = w;
+                        truncated = true;
                     }
                     if (w > 0) {
                         const uint64_t reg_step = 2ull << 30;
@@ -4437,8 +4568,14 @@ bool FileExpertSource::pin_cache_complement(
                         if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                     }
                     lock_off = partial_pin;
-                    char msg[240];
-                    if (stop != nullptr)
+                    char msg[320];
+                    if (truncated)
+                        std::snprintf(msg, sizeof msg,
+                                      "WARNING: complement truncated to %.2f of %.2f GiB (%s); %.2f GiB page-locked, "
+                                      "remaining experts read from files (#1250)",
+                                      (double) w / 1073741824.0, (double) planned_bytes / 1073741824.0, stop,
+                                      (double) partial_pin / 1073741824.0);
+                    else if (stop != nullptr)
                         std::snprintf(msg, sizeof msg, "WARNING: only %.2f of %.2f GiB could be page-locked (%s); the rest is "
                                       "resident but pageable, so its copies to the GPU go through the CPU (#1250)",
                                       (double) partial_pin / 1073741824.0, (double) bytes / 1073741824.0, stop);
@@ -4449,7 +4586,7 @@ bool FileExpertSource::pin_cache_complement(
                     if (stop != nullptr) std::fprintf(stderr, "FileExpertSource: %s\n", msg);
 #if defined(__linux__)
                     // judged on the final state: registered pages no longer move; before the copy fills them
-                    if (numa.place) numa.report((const uint8_t*) arena, got, partial_pin, bytes, stop);
+                    if (numa.place) numa.report((const uint8_t*) arena, w, partial_pin, bytes, stop);
 #endif
                 } else if (budget_bytes > 0 && partial_on) {
                     const uint64_t step = 2ull << 30;
@@ -4658,8 +4795,44 @@ bool FileExpertSource::pin_cache_complement(
     complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
-    complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
-    complement_lent_slots_ += stage_lent;   // and the split stages' regions: pairs the copy kept of them
+    int64_t primary_lent = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region
+    if (truncated) {
+        if (lend) {
+            int64_t surviving = 0;
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+                if (pair_slot[i] < keep_from || pair_slot[i] >= n_slots) continue;
+                const size_t idx = (size_t) primary_gpu_pairs[i].first * (size_t) n_expert_ + (size_t) primary_gpu_pairs[i].second;
+                if (offsets[idx] != kNoComplement) ++surviving;
+            }
+            primary_lent = surviving;
+        } else if (budget_lent > 0 && orig_lend_from_slot >= 0 && orig_lend_from_slot < n_slots) {
+            int64_t surviving = 0;
+            for (size_t i = 0; i < primary_gpu_pairs.size(); ++i) {
+                if (pair_slot[i] < orig_lend_from_slot || pair_slot[i] >= n_slots) continue;
+                const size_t idx = (size_t) primary_gpu_pairs[i].first * (size_t) n_expert_ + (size_t) primary_gpu_pairs[i].second;
+                if (offsets[idx] != kNoComplement) ++surviving;
+            }
+            primary_lent = surviving;
+        }
+        if (!stage_lend_regions_.empty() && stage_lent > 0) {
+            int64_t surviving = 0;
+            uint64_t surviving_bytes = 0;
+            std::vector<uint8_t> seen(offsets.size(), 0);
+            for (const auto& region : stage_lend_regions_) {
+                for (const auto& pair : region) {
+                    if (pair.first < 0 || pair.first >= n_layers_ || pair.second < 0 || pair.second >= n_expert_) continue;
+                    const size_t idx = (size_t) pair.first * (size_t) n_expert_ + (size_t) pair.second;
+                    if (seen[idx] || offsets[idx] == kNoComplement) continue;
+                    seen[idx] = 1;
+                    ++surviving;
+                    surviving_bytes += layer_blob_bytes_[(size_t) pair.first];
+                }
+            }
+            stage_lent = surviving;
+            stage_lent_bytes = surviving_bytes;
+        }
+    }
+    complement_lent_slots_ = primary_lent + stage_lent;   // and the split stages' regions: pairs the copy kept of them
     complement_ready_ = true;
     std::fprintf(stderr, "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s\n",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
@@ -4669,15 +4842,15 @@ bool FileExpertSource::pin_cache_complement(
     const int64_t lendable_all = lend ? n_slots - lend_from_slot : budget_lendable;   // 0: no lend region at all
     if (lendable_all > 0)
         std::fprintf(stderr, "FileExpertSource: %lld of the prompt path's %lld lendable slots keep their experts in RAM "
-                             "too%s\n", (long long) (lend ? n_slots - keep_from : budget_lent), (long long) lendable_all,
-                     (lend ? n_slots - keep_from : budget_lent) < lendable_all
+                             "too%s\n", (long long) primary_lent, (long long) lendable_all,
+                     primary_lent < lendable_all
                          ? " (the others are read from the file when lent: not enough RAM for them)" : "");
-    if (lendable_all > 0 && (lend ? n_slots - keep_from : budget_lent) < lendable_all) {
+    if (lendable_all > 0 && primary_lent < lendable_all) {
         // #1389: below full coverage the uncovered experts are read from the pack during a long prompt (a 74K prompt
         // routes through nearly all experts, so the misses repeat). The reporter measured 18% uncovered = -26% prompt
         // speed on a gfx1100; short prompts barely touch them. A warning, not a refusal.
         const long long lendable = (long long) lendable_all;
-        const long long missing = lendable - (long long) (lend ? n_slots - keep_from : budget_lent);
+        const long long missing = lendable - (long long) primary_lent;
         std::fprintf(stderr, "FileExpertSource: WARNING: %lld of %lld lendable slots (%.0f%%) will read their experts from the pack "
                              "during a long prompt; expect a slower prompt read on 50K+ token prompts (one measurement: 18%% uncovered "
                              "cost 26%%). %s and restart; the line above should read N of N.\n", missing, lendable,
@@ -4729,7 +4902,10 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
         xstage_ = nullptr;
+        xstage_dev_ = nullptr;
+        xstage_pinned_ = false;
         xstage_cap_ = 0;
+        xstage_blob_ = 0;
     }
     if ((uint64_t)n > std::numeric_limits<size_t>::max() / blob) {
         err = "FileExpertSource: exchange allocation size overflow"; return false;
@@ -4819,8 +4995,10 @@ bool FileExpertSource::soft_commit_exchanges() {
         if (cudaHostGetDevicePointer(&d, xstage_, 0) != cudaSuccess || d == nullptr) { (void) cudaGetLastError(); return false; }
         xstage_dev_ = (const uint8_t*) d;
     }
-    if (soft_in_.empty()) soft_in_.assign((size_t) blobs_, SIZE_MAX);
-    for (const Exchange& x : staged_) soft_in_[x.out] = x.in;
+    if (blobs_ <= 0) return false;
+    if (soft_in_.size() != (size_t) blobs_) soft_in_.assign((size_t) blobs_, SIZE_MAX);
+    for (const Exchange& x : staged_)
+        if (x.out < soft_in_.size()) soft_in_[x.out] = x.in;
     return true;
 }
 
@@ -4840,7 +5018,7 @@ int64_t FileExpertSource::commit_exchanges() {
     int64_t n = 0;
     fs_hold_staged(true);   // #2134: both experts' bytes move (in's place takes out's bytes, out leaves its buffer)
     for (const Exchange& x : staged_)
-        if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
+        if (x.out < soft_in_.size()) soft_in_[x.out] = SIZE_MAX;
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_blob(x.out);
         if (exchange_storage_.active()) {
@@ -5088,6 +5266,8 @@ void FileExpertSource::commit_copies() {
 int64_t FileExpertSource::commit_flip() {
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
+    for (const Exchange& x : staged_)
+        if (x.out < soft_in_.size()) soft_in_[x.out] = SIZE_MAX;
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_blob(x.out);
         if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
@@ -5205,7 +5385,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
-    const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
+    const size_t at_index = index < soft_in_.size() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_count_) return false;
     const uint64_t at = complement_offsets_[at_index].load(std::memory_order_acquire);
     if (at == kNoComplement) return false;
@@ -5218,9 +5398,9 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
-    if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX) {   // soft_commit_exchanges: out is read from its exchange buffer
+    if (index < soft_in_.size() && soft_in_[index] != SIZE_MAX) {   // soft_commit_exchanges: out is read from its exchange buffer
         const uint8_t* ov = override_blob(index);
-        return ov == nullptr || xstage_dev_ == nullptr
+        return ov == nullptr || xstage_ == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (ov - xstage_);
     }
     const uint64_t at = complement_offsets_[index].load(std::memory_order_acquire);

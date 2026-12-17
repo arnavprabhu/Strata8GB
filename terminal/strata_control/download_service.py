@@ -45,6 +45,14 @@ def _queue_file() -> Path:
     return folder() / "queue.json"
 
 
+def _queue_stat() -> tuple[int, int] | None:
+    try:
+        st = _queue_file().stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _worker_file() -> Path:
     return folder() / "worker.json"
 
@@ -227,17 +235,20 @@ def _summarize(item: dict) -> None:
 
 def list_items() -> dict:
     """Every download, newest last. An item the worker died on (running, no live worker) is shown as paused with a note: resume continues it."""
-    with _locked():
-        data = _load()
-        worker = _worker_alive()
-        changed = False
-        for item in data["items"]:
-            if item["state"] in ("running", "verifying") and not worker:
-                item["state"], item["phase"], item["speed_bps"], item["eta_s"] = "paused", None, 0, None
-                item["error"] = item.get("error") or "Interrupted. Resume to continue where it stopped."
-                changed = True
-        if changed:
-            _save(data)
+    data = _load()
+    worker = _worker_alive()
+    if not worker and any(item["state"] in ("running", "verifying") for item in data["items"]):
+        with _locked():
+            data = _load()
+            worker = _worker_alive()
+            changed = False
+            for item in data["items"]:
+                if item["state"] in ("running", "verifying") and not worker:
+                    item["state"], item["phase"], item["speed_bps"], item["eta_s"] = "paused", None, 0, None
+                    item["error"] = item.get("error") or "Interrupted. Resume to continue where it stopped."
+                    changed = True
+            if changed:
+                _save(data)
     active = [i for i in data["items"] if i["state"] in ("running", "queued", "paused")]
     return {"schema_version": SCHEMA, "items": data["items"], "active": len(active), "worker": worker}
 
@@ -443,32 +454,64 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
     with _locked():
         data = _load()
         mine = _find(data, item_id)
+        if mine is None:
+            kill_tree(proc.pid, _token(proc.pid))
+            log.close()
+            with contextlib.suppress(OSError):
+                spec_file.unlink()
+            return "gone"
+        want = mine.get("want")
         mine["child"] = {"pid": proc.pid, "token": _token(proc.pid)}
         _save(data)
+        last_stat = _queue_stat()
+    state_lock = threading.Lock()
     speed = _Speed()
-    dirty = {"at": 0.0}
+    dirty = {"flag": False, "urgent": False, "at": time.monotonic()}
     recorded: set[str] = set()
     state = {"item": item}
 
-    def flush(force: bool = False) -> str | None:
-        now = time.monotonic()
-        if not force and now - dirty["at"] < tick:
+    def check_want() -> str | None:
+        nonlocal last_stat
+        st = _queue_stat()
+        if st is None or st == last_stat:
             return None
-        dirty["at"] = now
+        cur = _find(_load(), item_id)
+        if cur is None:
+            return None
+        last_stat = st
+        return cur.get("want")
+
+    def flush() -> str | None:
+        nonlocal last_stat
+        with state_lock:
+            if not dirty["flag"]:
+                return None
+            now = time.monotonic()
+            if not dirty["urgent"] and now - dirty["at"] < tick:
+                return None
+            live = state["item"]
+            snap_files = [dict(f) for f in live["files"]]
+            snap_current = live.get("current")
+            snap_error = live.get("error")
+            dirty["flag"] = False
+            dirty["urgent"] = False
+            dirty["at"] = now
         with _locked():
             data = _load()
             cur = _find(data, item_id)
             if cur is None:
                 return "gone"
-            want = cur.get("want")
-            live = state["item"]
-            cur["files"], cur["current"], cur["error"] = live["files"], live.get("current"), live.get("error")
+            cur_want = cur.get("want")
+            cur["files"], cur["current"], cur["error"] = snap_files, snap_current, snap_error
             _summarize(cur)
-            cur["speed_bps"] = int(speed.add(cur["done_bytes"]))
+            with state_lock:
+                cur["speed_bps"] = int(speed.add(cur["done_bytes"]))
+                span = speed.span()
             left = max(0, cur["total_bytes"] - cur["done_bytes"])
-            cur["eta_s"] = int(left / cur["speed_bps"]) if cur["speed_bps"] > 50_000 and speed.span() >= ETA_AFTER_S else None
+            cur["eta_s"] = int(left / cur["speed_bps"]) if cur["speed_bps"] > 50_000 and span >= ETA_AFTER_S else None
             _save(data)
-            return want
+            last_stat = _queue_stat()
+            return cur_want
 
     def pump() -> None:
         for raw in proc.stdout:
@@ -479,19 +522,35 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
                 ev = json.loads(line)
             except ValueError:
                 continue
-            _apply_event(state["item"], ev)
-            if ev.get("event") == "file" and ev.get("state") == "done":
-                f = next((x for x in state["item"]["files"] if x["name"] == ev.get("name")), None)
-                if f and f["name"] not in recorded:
-                    recorded.add(f["name"])
-                    provenance.record_download(f["to"], what=f"{state['item']['title']}")
-            flush()
+            record_path = None
+            record_title = None
+            with state_lock:
+                prev_states = [f["state"] for f in state["item"]["files"]]
+                changed = _apply_event(state["item"], ev)
+                if changed:
+                    dirty["flag"] = True
+                    if ((ev.get("event") == "file" and ev.get("state") in ("done", "error"))
+                            or ev.get("event") == "error"
+                            or any(prev != "verifying" and f["state"] == "verifying"
+                                   for prev, f in zip(prev_states, state["item"]["files"]))):
+                        dirty["urgent"] = True
+                if ev.get("event") == "file" and ev.get("state") == "done":
+                    f = next((x for x in state["item"]["files"] if x["name"] == ev.get("name")), None)
+                    if f and f["name"] not in recorded:
+                        recorded.add(f["name"])
+                        record_path = f["to"]
+                        record_title = f"{state['item']['title']}"
+            if record_path is not None:
+                provenance.record_download(record_path, what=record_title)
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
-    want = None
     while proc.poll() is None:
-        want = flush(force=True) or want
+        want = check_want() or want
+        if want in ("pause", "cancel"):
+            kill_tree(proc.pid, _token(proc.pid))
+            break
+        want = flush() or want
         if want in ("pause", "cancel"):
             kill_tree(proc.pid, _token(proc.pid))
             break
@@ -499,14 +558,17 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
     reader.join(timeout=5)
     code = proc.poll()
     log.close()
-    want = flush(force=True) or want
     with _locked():
         data = _load()
         cur = _find(data, item_id)
         if cur is None:
             return "gone"
-        live = state["item"]
-        cur["files"] = live["files"]
+        want = cur.get("want") or want
+        with state_lock:
+            live = state["item"]
+            cur["files"] = [dict(f) for f in live["files"]]
+            cur["current"] = live.get("current")
+            live_error = live.get("error")
         cur.pop("child", None)
         cur["speed_bps"], cur["eta_s"], cur["want"] = 0, None, None
         if want == "cancel":
@@ -518,7 +580,7 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
             cur["ended"] = time.time()
         else:
             cur["state"] = "failed"
-            cur["error"] = cur.get("error") or live.get("error") or f"The download stopped (exit code {code}). Resume to continue where it stopped."
+            cur["error"] = cur.get("error") or live_error or f"The download stopped (exit code {code}). Resume to continue where it stopped."
             cur["ended"] = time.time()
         _summarize(cur)
         final = cur["state"]
