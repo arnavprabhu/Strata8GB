@@ -31,17 +31,17 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 
 Measured on the same machine (`RTX 4070 Laptop 8 GB`, NVIDIA driver `595.112.07`, `i9-13900H`, `30 GiB RAM`) with the `q4lite-sm89-check` binary built from `main` `82d5a57bb` using CUDA `13.1.115` and GCC `13.4.0` (`q4_8gb_budget_parity_test` and `cuda_spill_guard` both passed), running `tools/exp_runner.py --mode screen` and `--mode gate-256k` against `UD-IQ4_XS` + DFlash2 (`q4sel`, `iq4-256k` profile, 262,144 `int8` KV):
 
-| Metric | `main` `82d5a57bb` (`screen`) | `main` `82d5a57bb` (`gate-256k`) |
-| --- | ---: | ---: |
-| **Short decode median (64-tok probes)** | **114.4 tok/s** *(max 122.0)* | **116.9 tok/s** *(max 120.4)* |
-| **Cold 4K prefill (4,100 tok)** | **2,096.1 tok/s** *(2.13 s)* | **2,094.0 tok/s** *(2.16 s)* |
-| **Cold 24K prefill (24,732 tok)** | **2,624.3 tok/s** *(9.63 s)* | **2,623.8 tok/s** *(9.69 s)* |
-| **Cold 207K prefill (206,905 tok, 50% / 94%)** | — | **2,332.6 / 2,322.7 tok/s** *(88.9 / 89.3 s)* |
-| **Deep-context decode (206,905 tok, 50% / 94%)** | — | **86.2 / 76.8 tok/s** |
-| **Long-context needle retrieval (207K)** | — | **PASS / PASS** *(2 / 2 at 50% & 94%)* |
-| **Resident experts in VRAM** | **2,035 slots** *(19.9%)* | **2,035 slots** *(19.9%)* |
-| **Peak engine RSS (`VmHWM`)** | **21.84 GiB** | **22.17 GiB** |
-| **Peak VRAM (`nvidia-smi` on driver `595.112.07`)** | 8,021.5 MiB | 8,021.5 MiB |
+| Metric | `IQ4_NL` PLE (`screen`) | `IQ4_NL` PLE (`gate-256k`) | `Q8_0` PLE (`screen`) | `Q8_0` PLE (`gate-256k`) |
+| --- | ---: | ---: | ---: | ---: |
+| **Short decode median (64-tok probes)** | **114.4 tok/s** *(max 122.0)* | **116.9 tok/s** *(max 120.4)* | **112.8 tok/s** *(max 127.8)* | **99.6 tok/s** *(max 115.0)* |
+| **Cold 4K prefill (4,100 tok)** | **2,096.1 tok/s** *(2.13 s)* | **2,094.0 tok/s** *(2.16 s)* | **2,005.2 tok/s** *(2.22 s)* | **1,924.7 tok/s** *(2.32 s)* |
+| **Cold 24K prefill (24,732 tok)** | **2,624.3 tok/s** *(9.63 s)* | **2,623.8 tok/s** *(9.69 s)* | **2,623.1 tok/s** *(9.65 s)* | **2,612.0 tok/s** *(9.70 s)* |
+| **Cold 207K prefill (206,905 tok, 50% / 94%)** | — | **2,332.6 / 2,322.7 tok/s** *(88.9 / 89.3 s)* | — | **2,339.5 / 2,327.2 tok/s** *(88.7 / 89.2 s)* |
+| **Deep-context decode (206,905 tok, 50% / 94%)** | — | **86.2 / 76.8 tok/s** | — | **86.1 / 73.5 tok/s** |
+| **Long-context needle retrieval (207K)** | — | **PASS / PASS** *(2 / 2 at 50% & 94%)* | — | **PASS / PASS** *(2 / 2 at 50% & 94%)* |
+| **Resident experts in VRAM** | **2,035 slots** *(19.9%)* | **2,035 slots** *(19.9%)* | **2,035 slots** *(19.9%)* | **2,035 slots** *(19.9%)* |
+| **Peak engine RSS (`VmHWM`)** | **21.84 GiB** | **22.17 GiB** | **22.06 GiB** | **22.06 GiB** |
+| **Peak VRAM (`nvidia-smi` on driver `595.112.07`)** | 8,021.5 MiB | 8,021.5 MiB | 8,021.5 MiB | 8,021.5 MiB |
 
 *Note on `nvidia-smi` peak VRAM:* On driver `595.112.07`, `nvidia-smi` reports `8,021.5 MiB` peak memory across `screen` and `gate-256k` (above the `<= 7,743 MiB` `exp_runner` ceiling calibrated on driver `595.99.02`), while the engine allocates 2,035 expert slots and completes all probes and 207K needles cleanly without OOM.
 
@@ -167,6 +167,23 @@ python terminal/tools/iq_pack.py \
   --out packs/qwen4-35b-a3b-ud-iq4_xs \
   --compat-bf16
 ```
+
+#### Optional: Higher-Precision `Q8_0` PLE Table (Drop-in Swap)
+
+Unsloth's `UD-IQ4_XS` shard 2 ships the 160M-row per-layer embedding (PLE) table in `IQ4_NL` (`10.73 GiB`, 72 B/row). If you want higher PLE precision (`Q8_0` reduces mean per-row error vs. BF16 from `7.60%` to `0.53%`; see [docs/DETAILS.md](DETAILS.md)), you can swap `--ple-gguf` to the public `Q8_0` PLE table (`20.27 GiB`, 136 B/row) without re-packing `trunk40-UD-IQ4_XS.gguf`:
+
+```bash
+# Download the Q8_0 PLE table (20.27 GiB) from Hugging Face
+hf download strata-engine/Qwen4-35B-A3B-Strata Qwen4-35B-A3B-PLE-Q8_0.gguf \
+  --local-dir prepared/
+# (or with curl: curl -fSL -C - -o prepared/Qwen4-35B-A3B-PLE-Q8_0.gguf \
+#   https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main/Qwen4-35B-A3B-PLE-Q8_0.gguf)
+```
+
+Then replace the `--ple-gguf` path in your launch command or generated config (`~/.local/share/strata/install/strata-qwen4-35b-a3b-ud-iq4_xs.json`) with `prepared/Qwen4-35B-A3B-PLE-Q8_0.gguf`. `PleTable` auto-detects `Q8_0` on startup.
+
+- **Measured trade-offs (`82d5a57bb`, `iq4-256k`, see table above):** **0 MiB extra VRAM** (`2,035` expert slots unchanged), **+9.5 GiB disk**, **~+256 MiB row-cache RAM** at `--ple-row-cache 4194304` (peak RSS `22.06 GiB`; set `--ple-row-cache 2097152` to stay RAM-neutral), **nearly flat 24K/207K prefill and decode** (`112.8 tok/s` `screen` median, `2,623 tok/s` 24K, `2,339 / 2,327 tok/s` 207K, 2/2 needles PASS), and a **~4–8% slower 4K prefill** (`1,925–2,005` vs. `2,095 tok/s`) because `STRATA_PLE_COMPACT`'s raw-bytes H2D path is `IQ4_NL`-only.
+- **Note:** `FP16` PLE tables are not supported (`PleTable` supports `IQ4_NL`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `F8_E4M3`, `BF16`, and `NVFP4`).
 
 ### 3. Production Launch Settings (`iq4-256k`, 8 GB VRAM + 30 GB RAM)
 

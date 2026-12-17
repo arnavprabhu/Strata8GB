@@ -47,7 +47,7 @@ START-HERE.bat --family qwen36 --model UD-Q4_K_XL
 
 On an 8 GB class discrete NVIDIA CUDA GPU (6.0–9.5 GiB VRAM), source setup compiles the local fork engine automatically when `cmake`, a C++ compiler, and a compatible `nvcc` CUDA toolkit are already installed:
 
-- **Qwen4 `UD-IQ4_XS`** compiles into `terminal/engine-q4_lite/` and applies the 8 GB tuning profile ([docs/QWEN4_8GB.md](QWEN4_8GB.md)).
+- **Qwen4 `UD-IQ4_XS`** compiles into `terminal/engine-q4_lite/` and applies the 8 GB tuning profile ([docs/QWEN4_8GB.md](QWEN4_8GB.md)). Optional: you can swap `--ple-gguf` to the public `Qwen4-35B-A3B-PLE-Q8_0.gguf` table (`20.27 GiB`) without re-packing for higher PLE precision at 0 extra VRAM — see [Optional: Higher-Precision `Q8_0` PLE Table](QWEN4_8GB.md#optional-higher-precision-q8_0-ple-table-drop-in-swap).
 - **Qwen3.6 `UD-Q4_K_XL`** compiles into `terminal/engine/` (or `terminal/engine-cuda12/` for CUDA 12 builds).
 - **`.strata` builds** (`Compact`, `Balanced`, `Ultra`) always use the signed upstream `strata-q4-lite` component because this source tree does not build `strata-q4-lite`.
 

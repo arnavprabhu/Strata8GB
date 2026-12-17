@@ -52,7 +52,7 @@
 - **Install (Windows):** `git clone https://github.com/arnavprabhu/Strata8GB.git && cd Strata8GB && START-HERE.bat`
 - **Update:** `./setup.sh --update` (Linux) or `UPDATE.bat` (Windows) — pulls from `arnavprabhu/Strata8GB` and rebuilds stale local fork engines.
 - **Fork guide & `strata launch`:** See **[docs/FORK_INSTALL.md](docs/FORK_INSTALL.md)** for Qwen4 `UD-IQ4_XS` & Qwen3.6 `UD-Q4_K_XL` auto-builds, `--build`, `--use-upstream-prebuilt`, and `strata components add-build`.
-- **Benchmarks & 8 GB tuning:** See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
+- **Benchmarks, `Q8_0` PLE option & 8 GB tuning:** See **[docs/QWEN4_8GB.md](docs/QWEN4_8GB.md)** for full build flags, run config, optional drop-in `Q8_0` PLE table (`0 MiB` extra VRAM, ~flat 24K/207K speed, measured side-by-side), Dec 7 MTP vs. DFlash2 A/B numbers, and ceilings.
 - **Report Strata8GB issues:** [arnavprabhu/Strata8GB/issues](https://github.com/arnavprabhu/Strata8GB/issues).
 
 ---
