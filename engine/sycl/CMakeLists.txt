@@ -442,6 +442,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(runtime_files_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/runtime_files_test.cpp)   # #5914: the loaded runtime files (host only)
   target_include_directories(runtime_files_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME runtime_files_test COMMAND runtime_files_test)
+  # Host-only: SYCL session_release offset/cleanup and session_capture error cleanup (no SYCL runtime or GPU).
+  add_executable(session_lifecycle_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/session_lifecycle_test.cpp)
+  add_test(NAME session_lifecycle_test COMMAND session_lifecycle_test)
   # Host-only: move-only RAII GPU/USM handle wrappers (no SYCL runtime or GPU).
   add_executable(gpu_handles_test ${STRATA_ROOT}/tests/core/gpu_handles_test.cpp)
   target_include_directories(gpu_handles_test PRIVATE ${STRATA_ROOT}/include)
