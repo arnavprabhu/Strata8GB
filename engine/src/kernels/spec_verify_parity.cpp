@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -235,6 +236,95 @@ int main(int argc, char** argv) {
                             std::printf("MISMATCH nv %d T %d row %d: kernel %d host %d (draft %d, n_q %d, top_k %d top_p %.2f min_p %.2f temp %.1f%s)\n",
                                         nv, T, t, out[t], want, t < T - 1 ? dtok[(size_t) t] : -1, n_q, p.top_k, p.top_p, p.min_p,
                                         p.temperature, pen ? " penalties" : "");
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic non-finite and negative qbuf fixtures checked against spec_verify_row.
+    {
+        const float fNaN = std::numeric_limits<float>::quiet_NaN();
+        const float fInf = std::numeric_limits<float>::infinity();
+        const int nv = 1000;
+        const int T = 5;
+        const int n_q = 4;
+        const int32_t ids[3] = {7, 42, 123};
+        const float bad_vals[4] = {fNaN, fInf, -fInf, -0.5f};
+        const uint64_t edge_seeds[] = {0, 1, 2, 3, 7, 11, 17, 29, 41, 67};
+
+        std::vector<float> flat((size_t) T * nv, -20.0f);
+        std::vector<std::vector<float>> logits((size_t) T, std::vector<float>((size_t) nv, -20.0f));
+        for (int t = 0; t < T; ++t) {
+            for (int id : ids) {
+                logits[(size_t) t][(size_t) id] = 10.0f;
+                flat[(size_t) t * nv + (size_t) id] = 10.0f;
+            }
+        }
+        check(cudaMemcpy(d_logits, flat.data(), flat.size() * sizeof(float), cudaMemcpyHostToDevice), "up edge logits");
+
+        const std::vector<int32_t> dtok((size_t) (T - 1), ids[0]);
+        check(cudaMemcpy(d_dtok, dtok.data(), dtok.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up edge dtok");
+
+        for (int mode = 0; mode < 2; ++mode) {
+            // mode 0: bad qd on offered draft token (point-mass fallback);
+            // mode 1: valid qd=0.75 on offered draft, bad qi on residual token ids[1].
+            std::vector<int32_t> qbuf((size_t) T * strata::core::kSpecQStride, -1);
+            std::vector<std::vector<float>> qhost((size_t) n_q, std::vector<float>(3, 0.0f));
+            for (int t = 0; t < n_q; ++t) {
+                if (mode == 0) {
+                    qhost[(size_t) t] = {bad_vals[t], 0.25f, 0.25f};
+                } else {
+                    qhost[(size_t) t] = {0.75f, bad_vals[t], 0.125f};
+                }
+                int32_t* row = qbuf.data() + (size_t) t * strata::core::kSpecQStride;
+                int32_t* prow_bits = row + strata::core::kSpecQEntries;
+                for (int i = 0; i < 3; ++i) {
+                    row[i] = ids[i];
+                    std::memcpy(&prow_bits[i], &qhost[(size_t) t][(size_t) i], sizeof(float));
+                }
+            }
+            check(cudaMemcpy(d_q, qbuf.data(), qbuf.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up edge q");
+
+            for (uint64_t seed : edge_seeds) {
+                SamplerParams p;
+                p.top_k = 3;
+                p.top_p = 1.0f;
+                p.min_p = 0.0f;
+                p.temperature = 1.0f;
+                p.seed = seed;
+                p.counter = 5000 + (uint64_t) mode * 100;
+
+                std::vector<PList> P((size_t) T);
+                for (int t = 0; t < T; ++t) P[(size_t) t] = chain_list(logits[(size_t) t], {}, p);
+
+                const bool ran = strata::kernels::sample_tokens_spec(d_logits, T, nv, nullptr, 0, p, d_dtok, d_q, n_q,
+                                                                     d_out, nullptr);
+                if (!ran) { std::printf("sample_tokens_spec did not run on edge fixture (mode %d)\n", mode); return 1; }
+                check(cudaDeviceSynchronize(), "edge sync");
+                int out[kMaxT];
+                check(cudaMemcpy(out, d_out, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost), "down edge");
+                for (int t = 0; t < T; ++t) {
+                    const uint64_t pos = p.counter + (uint64_t) t;
+                    const SpecP sp{P[(size_t) t].id.data(), P[(size_t) t].p.data(), (int) P[(size_t) t].id.size()};
+                    int32_t want;
+                    if (t == T - 1) {
+                        want = strata::core::spec_sample(sp, host_philox_uniform(p.seed, pos));
+                        ++plain;
+                    } else {
+                        const SpecQ sq{ids, qhost[(size_t) t].data(), 3};
+                        const auto r = strata::core::spec_verify_row(sp, dtok[(size_t) t], sq,
+                                                                     host_philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept),
+                                                                     host_philox_uniform(p.seed, pos | strata::core::kSpecCtrResid));
+                        want = r.token;
+                        (r.accepted ? accepted : rejected) += 1;
+                        ++qrows_total;
+                    }
+                    ++rows;
+                    if (out[t] != want) {
+                        if (++bad <= 10)
+                            std::printf("EDGE MISMATCH mode %d seed %llu row %d: kernel %d host %d\n",
+                                        mode, (unsigned long long) seed, t, out[t], want);
                     }
                 }
             }
