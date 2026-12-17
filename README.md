@@ -42,6 +42,7 @@
 - **Low-RAM arena & GGUF file-cache drop-behind** (Linux opt-in `STRATA_ARENA_CACHE_DROP_HEADROOM=1` in `page_cache_drop.hpp`/`expert_source.cpp`) — drops model file-cache pages behind expert arena and GGUF expert reads when available RAM is short or unknown (off by default; see [docs/DETAILS.md](docs/DETAILS.md)).
 - **Linux kernel AIO for unbuffered reads** (opt-in `STRATA_DIRECT_FILE_AIO=1` in `direct_file.cpp`) — reads the PLE table and the SSD expert tiers through `io_submit` instead of the 16-thread `pread` pool, falling back to the pool when `io_setup` fails. In a read benchmark only (random 4 KiB, queue depth 32, i9-13900H + Samsung 990 EVO Plus) it read 1.8-2.0x as fast at about a quarter of the CPU time; not measured in a model run (see [docs/DETAILS.md](docs/DETAILS.md)).
 - **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
+- **Pre-carve `--batch` VRAM admission planner** (`batch_vram_budget.hpp`/`generate.cpp`, override `STRATA_SLOT_VRAM_RESERVE_MIB`) — reserves the WDDM safety floor, late allocations, and downstream drafter/head/prefill budgets before carving `--batch` slots so multi-session startups clamp cleanly instead of OOMing or paging (`0` disables; single-session runs unchanged).
 
 ### Install & Update Strata8GB (Required for 8 GB Optimizations)
 

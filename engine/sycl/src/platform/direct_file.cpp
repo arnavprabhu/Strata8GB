@@ -326,11 +326,12 @@ struct DirectFile::Impl {
     int fd = -1;
     uint64_t size = 0;
     uint32_t sector_align = 4096;
-    std::mutex mu;
+    mutable std::mutex mu;
     std::condition_variable cv_work, cv_done;
     std::deque<Pending> queue;
     std::deque<Completion> done;
     bool stop = false;
+    bool closing = false;
     std::vector<std::thread> pool;
 
 #if defined(__linux__)
@@ -340,6 +341,7 @@ struct DirectFile::Impl {
     int aio_efd = -1;
     int wake_efd = -1;
     size_t aio_inflight = 0;
+    size_t aio_waiters = 0;
     std::deque<Pending> aio_overflow;
     std::deque<Completion> aio_done;
     std::vector<iocb> aio_cbs;
@@ -477,8 +479,18 @@ struct DirectFile::Impl {
         aio_context_t ctx = 0;
         int afd = -1, wfd = -1;
         {
-            std::lock_guard<std::mutex> lk(mu);
+            std::unique_lock<std::mutex> lk(mu);
             if (!use_aio) return;
+            if (wake_efd >= 0) {
+                const uint64_t one = 1;
+                for (;;) {
+                    const ssize_t w = ::write(wake_efd, &one, sizeof one);
+                    if (w == (ssize_t) sizeof one) break;
+                    if (w < 0 && errno == EINTR) continue;
+                    break;
+                }
+            }
+            cv_done.wait(lk, [&] { return aio_waiters == 0; });
             use_aio = false;
             ctx = aio_ctx;
             afd = aio_efd;
@@ -557,21 +569,41 @@ bool DirectFile::open(const std::string& path, std::string& err) {
 }
 
 void DirectFile::close() {
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->closing = true;
+    }
+    impl_->cv_done.notify_all();
 #if defined(__linux__)
     impl_->close_aio();
 #endif
     impl_->stop_pool();
-    if (impl_->fd >= 0) ::close(impl_->fd);
-    impl_->fd = -1;
-    impl_->size = 0;
-    impl_->sector_align = alignment();
-    impl_->done.clear();
-    impl_->queue.clear();
+    int old_fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        old_fd = impl_->fd;
+        impl_->fd = -1;
+        impl_->size = 0;
+        impl_->sector_align = alignment();
+        impl_->done.clear();
+        impl_->queue.clear();
+        impl_->closing = false;
+    }
+    if (old_fd >= 0) ::close(old_fd);
 }
 
-bool DirectFile::is_open() const { return impl_->fd >= 0; }
-uint64_t DirectFile::size() const { return impl_->size; }
-uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
+bool DirectFile::is_open() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->fd >= 0 && !impl_->closing;
+}
+uint64_t DirectFile::size() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->size;
+}
+uint32_t DirectFile::sector_alignment() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->sector_align;
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};
@@ -579,37 +611,40 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 bool DirectFile::submit_batch(const ReadRequest* requests, size_t count, std::string& err) {
-    if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (count == 0) return true;
-    if (requests == nullptr) { err = "DirectFile: null batch"; return false; }
-    const uint32_t align = impl_->sector_align;
-    for (size_t i = 0; i < count; ++i) {
-        if (!validate_request(requests[i].offset, requests[i].buffer, requests[i].length, align)) {
-            err = "DirectFile: unaligned request";
-            return false;
-        }
-    }
-#if defined(__linux__)
-    if (impl_->use_aio) {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        if (!impl_->use_aio) { err = "DirectFile: not open"; return false; }
-        impl_->submit_aio_locked(requests, count);
-        return true;
-    }
-#endif
+    bool notify_pool = false;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->fd < 0 || impl_->closing) { err = "DirectFile: not open"; return false; }
+        if (count == 0) return true;
+        if (requests == nullptr) { err = "DirectFile: null batch"; return false; }
+        const uint32_t align = impl_->sector_align;
+        for (size_t i = 0; i < count; ++i) {
+            if (!validate_request(requests[i].offset, requests[i].buffer, requests[i].length, align)) {
+                err = "DirectFile: unaligned request";
+                return false;
+            }
+        }
+#if defined(__linux__)
+        if (impl_->use_aio) {
+            impl_->submit_aio_locked(requests, count);
+            return true;
+        }
+#endif
         for (size_t i = 0; i < count; ++i) {
             impl_->queue.push_back(Pending{requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag});
         }
+        notify_pool = true;
     }
-    if (count == 1) impl_->cv_work.notify_one();
-    else impl_->cv_work.notify_all();
+    if (notify_pool) {
+        if (count == 1) impl_->cv_work.notify_one();
+        else impl_->cv_work.notify_all();
+    }
     return true;
 }
 
 void DirectFile::wake() {
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->fd < 0 || impl_->closing) return;
 #if defined(__linux__)
     if (impl_->use_aio) {
         impl_->aio_done.push_back(Completion{WAKE_TAG, 0, true});
@@ -631,26 +666,24 @@ void DirectFile::wake() {
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     if (max <= 0 || out == nullptr) return 0;
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    if (impl_->fd < 0 || impl_->closing) return 0;
 #if defined(__linux__)
     if (impl_->use_aio) {
         const auto deadline = timeout_ms > 0
             ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
             : std::chrono::steady_clock::time_point{};
         for (;;) {
-            int afd = -1, wfd = -1;
+            if (!impl_->use_aio || impl_->fd < 0 || impl_->closing) return 0;
+            impl_->reap_aio_locked();
             int n = 0;
-            {
-                std::lock_guard<std::mutex> lk(impl_->mu);
-                if (!impl_->use_aio) return 0;
-                impl_->reap_aio_locked();
-                while (n < max && !impl_->aio_done.empty()) {
-                    out[n++] = impl_->aio_done.front();
-                    impl_->aio_done.pop_front();
-                }
-                if (n > 0 || timeout_ms == 0) return n;
-                afd = impl_->aio_efd;
-                wfd = impl_->wake_efd;
+            while (n < max && !impl_->aio_done.empty()) {
+                out[n++] = impl_->aio_done.front();
+                impl_->aio_done.pop_front();
             }
+            if (n > 0 || timeout_ms == 0) return n;
+            const int afd = impl_->aio_efd;
+            const int wfd = impl_->wake_efd;
             if (afd < 0 || wfd < 0) return 0;
             int poll_ms = -1;
             if (timeout_ms > 0) {
@@ -659,6 +692,8 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
                 const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
                 poll_ms = rem > 0 ? (int) rem : 1;
             }
+            ++impl_->aio_waiters;
+            lk.unlock();
             struct pollfd pfds[2];
             pfds[0].fd = afd;
             pfds[0].events = POLLIN;
@@ -667,22 +702,31 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             pfds[1].events = POLLIN;
             pfds[1].revents = 0;
             const int pr = ::poll(pfds, 2, poll_ms);
+            const int poll_err = errno;
+            lk.lock();
+            if (pr > 0 && !impl_->closing) {
+                if (pfds[0].revents & POLLIN) drain_eventfd(afd);
+                if (pfds[1].revents & POLLIN) drain_eventfd(wfd);
+            }
+            --impl_->aio_waiters;
+            if (impl_->closing && impl_->aio_waiters == 0) {
+                impl_->cv_done.notify_all();
+            }
+            if (impl_->closing || !impl_->use_aio || impl_->fd < 0) return 0;
             if (pr < 0) {
-                if (errno == EINTR) continue;
+                if (poll_err == EINTR) continue;
                 return 0;
             }
             if (pr == 0) return 0;
-            if (pfds[0].revents & POLLIN) drain_eventfd(afd);
-            if (pfds[1].revents & POLLIN) drain_eventfd(wfd);
         }
     }
 #endif
-    std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
-        auto ready = [&] { return !impl_->done.empty(); };
+        auto ready = [&] { return !impl_->done.empty() || impl_->closing || impl_->fd < 0; };
         if (timeout_ms < 0) impl_->cv_done.wait(lk, ready);
         else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     }
+    if (impl_->closing || impl_->fd < 0) return 0;
     int n = 0;
     while (n < max && !impl_->done.empty()) {
         out[n++] = impl_->done.front();

@@ -23,10 +23,12 @@ namespace strata::core {
 ///
 /// `experts_ram_bytes`: the native expert layout's total (every layer's blob x experts), 0 when it is not known.
 inline bool ple_resident_admit(std::optional<uint64_t> available, uint64_t table_bytes, uint64_t experts_ram_bytes,
-                               uint64_t headroom_bytes) {
+                               uint64_t headroom_bytes, uint64_t extra_ram_bytes = 0) {
     if (!available || table_bytes == 0 || experts_ram_bytes == 0) return false;
     if (table_bytes > UINT64_MAX - experts_ram_bytes) return false;
-    return conversation_memory_admit(available, table_bytes + experts_ram_bytes, headroom_bytes);
+    const uint64_t base = table_bytes + experts_ram_bytes;
+    if (base > UINT64_MAX - extra_ram_bytes) return false;
+    return conversation_memory_admit(available, base + extra_ram_bytes, headroom_bytes);
 }
 
 /// May the residency policy run at all?  STRATA_PLE_AUTO_RAM when it is set (0 off, anything else on: an explicit value wins), otherwise on
