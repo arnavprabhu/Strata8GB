@@ -170,6 +170,61 @@ test('close() synchronously flushes newest payload and prevents a stale in-fligh
   assert.deepEqual(fs.readdirSync(join(f.path, '..')), ['native-jobs.json'], 'stale temp file must be cleaned up');
 });
 
+test('close() and flush() re-flush final state when an older in-flight async rename completes late', async () => {
+  let releaseRename;
+  let renameStartedResolve;
+  const renameStarted = new Promise(r => { renameStartedResolve = r; });
+  const f = fixture({
+    promises: {
+      async rename(from, to) {
+        renameStartedResolve();
+        await new Promise(r => { releaseRename = r; });
+        return fs.promises.rename(from, to);
+      },
+    },
+  });
+  f.store.save([{ id: 'job-1', state: 'running' }]);
+  await renameStarted;
+  f.store.save([{ id: 'job-1', state: 'cancelled' }]);
+  f.store.close();
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.path)), [{ id: 'job-1', state: 'cancelled' }]);
+  releaseRename();
+  await f.store.flush();
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.path)), [{ id: 'job-1', state: 'cancelled' }], 'late async rename must not leave stale running state on disk');
+  assert.deepEqual(fs.readdirSync(join(f.path, '..')), ['native-jobs.json'], 'no leftover temporary files after late rename reconciliation');
+});
+
+test('close() and flush() restore earlier saved state when a reverted newer async rename completes late', async () => {
+  let renameCalls = 0;
+  let releaseSecondRename;
+  let secondRenameStartedResolve;
+  const secondRenameStarted = new Promise(r => { secondRenameStartedResolve = r; });
+  const f = fixture({
+    promises: {
+      async rename(from, to) {
+        renameCalls++;
+        if (renameCalls === 2) {
+          secondRenameStartedResolve();
+          await new Promise(r => { releaseSecondRename = r; });
+        }
+        return fs.promises.rename(from, to);
+      },
+    },
+  });
+  f.store.save([{ id: 'job-1', state: 'done' }]);
+  await f.store.flush();
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.path)), [{ id: 'job-1', state: 'done' }]);
+  f.store.save([{ id: 'job-1', state: 'running' }]);
+  await secondRenameStarted;
+  f.store.save([{ id: 'job-1', state: 'done' }]);
+  f.store.close();
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.path)), [{ id: 'job-1', state: 'done' }]);
+  releaseSecondRename();
+  await f.store.flush();
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.path)), [{ id: 'job-1', state: 'done' }], 'late rename of reverted snapshot must not overwrite earlier saved state');
+  assert.deepEqual(fs.readdirSync(join(f.path, '..')), ['native-jobs.json'], 'no leftover temporary files after revert reconciliation');
+});
+
 test('real controller polling survives the exact filesystem failure and still publishes state', async () => {
   const directory = fs.mkdtempSync(join(root, 'controller-'));
   const original = fs.promises.writeFile;

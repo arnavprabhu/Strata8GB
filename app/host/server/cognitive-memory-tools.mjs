@@ -62,7 +62,7 @@ export function createCognitiveMemoryToolExecutor({
     }
 
     if (name === 'memory_remember') {
-      const out = cognitiveMemoryStore.remember({
+      const out = await cognitiveMemoryStore.remember({
         title: args.title,
         content: args.content,
         kind: args.kind ?? 'convention',
@@ -74,7 +74,7 @@ export function createCognitiveMemoryToolExecutor({
       return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
     }
     if (name === 'memory_recall') {
-      const hits = cognitiveMemoryStore.recall({
+      const hits = await cognitiveMemoryStore.recall({
         query: args.query ?? '',
         kind: args.kind ?? null,
         workspacePath: wsPath,
@@ -85,12 +85,12 @@ export function createCognitiveMemoryToolExecutor({
       return { text: lines.join('\n\n') };
     }
     if (name === 'memory_list') {
-      const items = cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
+      const items = await cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
       if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
       return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
     }
     if (name === 'memory_forget') {
-      const res = cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
+      const res = await cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
       return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
     }
     if (name === 'workspace_search') {

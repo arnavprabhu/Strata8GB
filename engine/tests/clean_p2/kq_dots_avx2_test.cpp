@@ -15,6 +15,11 @@
 using namespace strata::quant;
 namespace kq = strata::kernels::cpu::kqd;
 
+static uint16_t special_half(std::mt19937_64& rng) {
+    static const uint16_t sp[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x7bff, 0xfbff, 0x3c00, 0xbc00};
+    return (rng() % 3 == 0) ? sp[rng() % (sizeof sp / sizeof sp[0])] : rand_half(rng, -10, 4);
+}
+
 int main(int argc, char** argv) {
     const long iters = argc > 1 ? atol(argv[1]) : 2000;
     std::mt19937_64 rng(777);
@@ -41,11 +46,11 @@ int main(int argc, char** argv) {
             for (auto& b : w) b = (uint8_t)rng();
             for (int b = 0; b < nb; ++b) {
                 if (k.w == Type::Q6_K) {
-                    put_half(&w[(size_t)b * k.wb + 208], rand_half(rng, -10, 4));
+                    put_half(&w[(size_t)b * k.wb + 208], special_half(rng));
                 } else {
-                    put_half(&w[(size_t)b * k.wb], rand_half(rng, -10, 4));
+                    put_half(&w[(size_t)b * k.wb], special_half(rng));
                     if (k.w == Type::Q4_K || k.w == Type::Q5_K || k.w == Type::Q5_1)
-                        put_half(&w[(size_t)b * k.wb + 2], rand_half(rng, -10, 4));
+                        put_half(&w[(size_t)b * k.wb + 2], special_half(rng));
                 }
             }
             std::vector<std::vector<uint8_t>> acts(nt, std::vector<uint8_t>((size_t)nb * k.ab));
@@ -65,8 +70,8 @@ int main(int argc, char** argv) {
                             std::memcpy(p, &d, 4);
                             for (int g = 0; g < 16; ++g) { int16_t s = 0; for (int i = 0; i < 16; ++i) s = (int16_t)(s + (int8_t)p[4 + 16 * g + i]); std::memcpy(p + 260 + 2 * g, &s, 2); }
                         } else {
-                            put_half(p, rand_half(rng, -10, 4));
-                            if (k.w == Type::Q5_1) put_half(p + 2, rand_half(rng, -10, 4));
+                            put_half(p, special_half(rng));
+                            if (k.w == Type::Q5_1) put_half(p + 2, special_half(rng));
                         }
                     }
                 }

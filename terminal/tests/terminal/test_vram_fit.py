@@ -274,6 +274,24 @@ class FitStart(unittest.TestCase):
         args, par, note = V.fit_start(self.cfg(), no_ctx, 8192, "sycl")
         self.assertNotIn("--max-context", args)
 
+    def test_prefill_is_appended_when_absent_from_args_on_8gb_sycl(self):
+        no_pf = list(self.ARGS)
+        i = no_pf.index("--prefill")
+        del no_pf[i:i + 2]
+        self.assertNotIn("--prefill", no_pf)
+        args, par, note = V.fit_start(self.cfg(), no_pf, 8192, "sycl")
+        self.assertIsNone(par)
+        self.assertIn("--prefill", args)
+        self.assertEqual(args[args.index("--prefill") + 1], "1024")
+        self.assertIn(V.NOTE_SLOW, note)
+
+    def test_engine_stop_reason_matches_all_four_oom_patterns(self):
+        import json
+        parity = json.loads((Path(__file__).resolve().parents[1] / "data" / "memory_fit_parity_cases.json").read_text(encoding="utf-8"))
+        for case in parity["vram_fit_oom_cases"]:
+            got = V.engine_stop_reason(["strata generate: starting", case["line"]])
+            self.assertEqual(got, case["expected"], case)
+
 
 class CudaSpill(unittest.TestCase):
     """The CUDA engine, measured on the RTX PRO 5000 held to 7942 / 8966 / 9990 / 12000 MiB by a memory hog (DF2-MEM, RESULTS-DF2MEM.md): an 8 GB NVIDIA card does not start
