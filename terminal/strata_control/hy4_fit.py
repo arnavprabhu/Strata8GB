@@ -59,7 +59,8 @@ ENGINE_KV_ROW_Q8_B = 12.0 * 656.0        # per position: the 12 sparse layers' Q
 ENGINE_IDX_B = 12.0 * 512.0 + 12.0 * 64.0  # per position: IndexPool iv/ig + the pooled keys (bytes; the pooled keys are max_ctx/4 x 256 B, i.e. 64 B a position)
 ENGINE_KVB_GB = 0.03                     # single-layer reusable FP16 wk/wv prefill scratch (28 MiB; decode reads quantized kv_b directly)
 ENGINE_WKV_GB = ENGINE_KVB_GB
-ENGINE_CUBLAS_GB = 0.08                  # 64 MiB reusable side-stream FP16 dequant + cuBLAS scratch
+ENGINE_CUBLAS_GB = 0.12                  # reusable side-stream FP16 dequant + cuBLAS workspace/handles
+ENGINE_DFLY_GB = 0.28                    # DFly2 runtime KV/logit/graph buffers (allocated after Runner::init)
 ENGINE_EMBED_HOST_GB = 0.38              # embed_tokens pinned in host RAM on discrete cards < 48 GiB
 ENGINE_HOST_EMBED_GB = ENGINE_EMBED_HOST_GB
 ENGINE_MARGIN_GB = 0.32
@@ -79,34 +80,49 @@ NOT_OFFERED = {"SQ-32": {"file": "Hy4-Flash-SQ-32.strata", "footprint_gb": 37.98
 
 
 def wddm_vram_floor_gb(vram_gib: float, *, windows: bool | None = None) -> float:
-    """Hard free-VRAM floor kept clear of experts (GB) so Windows WDDM compositor, DFly2, and cuBLAS never OOM (#6528):
-    >= 1.0 GiB on >= 12 GB cards, >= 600 MiB on 6-8 GB cards, >= 450 MiB on 4 GB cards."""
+    """Hard free-VRAM floor kept clear of experts (decimal GB) matching hy4_plan_math.h wddm_vram_floor_gb (#6528, #6693):
+    Windows: >= 30 GiB -> 2.15, >= 20 -> 1.61, >= 11 -> 1.074, >= 5.5 -> 0.644, else 0.483.
+    Linux:   >= 30 GiB -> 2.15, >= 20 -> 1.074, >= 11 -> 0.65, >= 5.5 -> 0.35, else 0.25."""
     import os as _os
     is_win = (_os.name == "nt") if windows is None else bool(windows)
     v = float(vram_gib or 0.0)
     if is_win:
+        if v >= 30.0:
+            return 2.15
+        if v >= 20.0:
+            return 1.61
         if v >= 11.0:
             return 1.074
         if v >= 5.5:
             return 0.644
         return 0.483
+    if v >= 30.0:
+        return 2.15
+    if v >= 20.0:
+        return 1.074
     if v >= 11.0:
-        return 0.50
+        return 0.65
     if v >= 5.5:
         return 0.35
     return 0.25
 
 
 def elastic_kv_init_slots(vram_gib: float | None, max_ctx: int = DEFAULT_CONTEXT, *, unified: bool = False) -> int:
-    """Initial elastic sparse-KV allocation (tokens) matching plan_memory: 4096 on <= 8 GB, 8192 on 12 GB, 16384 on 16..48 GB."""
+    """Initial elastic sparse-KV allocation (tokens) matching plan_memory (< 44 GiB): 4096 on <= 8 GB, 8192 on 12 GB, 16384 on 16..32 GB; full ctx on >= 44 GiB."""
     ctx = int(max_ctx or DEFAULT_CONTEXT)
     if unified or vram_gib is None:
         return ctx
-    v_gb = float(vram_gib) * GIB_TO_GB
-    if v_gb >= 48.0 * GIB_TO_GB:
+    v = float(vram_gib)
+    if v >= 44.0:
         return ctx
+    v_gb = v * GIB_TO_GB
     init = 4096 if v_gb <= 9.0 else (8192 if v_gb <= 13.5 else 16384)
     return min(ctx, init)
+
+
+def score_buffer_bytes(chunk: int, max_ctx: int) -> int:
+    """Indexer score buffer size in bytes (hy4_plan_math.h score_buffer_bytes, #6744)."""
+    return int(chunk) * (int(max_ctx) // 4 + 8) * 4
 
 
 def should_layer_split(cards: list[dict], *, windows: bool | None = None) -> bool:
@@ -142,54 +158,69 @@ def non_expert_gb(ctx: int | None = None) -> float:
     return VRAM_NON_EXPERT_GB + kv_extra_gb(ctx)
 
 
-def engine_plan(vram_gib: float, ctx: int | None = None, dense_gb: float = 5.80, kv_q8: bool = False) -> dict:
-    """HY4-CUDA's memory plan for a context on a card (plan_memory in engine/src/hy4flash/run/hy4_gpu_model.hip.h), mirrored:
+def engine_plan(vram_gib: float, ctx: int | None = None, dense_gb: float = 5.80, kv_q8: bool = False,
+                *, windows: bool | None = None, has_draft: bool = True, cuda: bool = True) -> dict:
+    """HY4-CUDA's memory plan for a context on a card (compute_plan_memory in engine/src/hy4flash/run/hy4_plan_math.h), mirrored:
     - Discrete cards (< 48 GiB) keep embed_tokens (0.38 GB) in pinned mapped host memory and use single-layer reusable wk/wv scratch (0.03 GB).
-    - Single discrete cards (< 48 GiB) with ctx > 16384 start with 16K KV+IndexPool slots and grow incrementally by reclaiming adaptive vcache slabs.
+    - Single discrete cards (< 44 GiB) start with elastic KV+IndexPool slots (4K/8K/16K) and grow incrementally by reclaiming adaptive vcache slabs.
     - Optional compressed Q8 MLA KV (`kv_q8=True`, 656 B/slot vs 1152 B/slot FP16, lossless FP16 RoPE) is available via `--kv q8` / `HY4_KV_Q8=1`.
-    Returns {chunk, work_gb, mask, dev_pos, trunk_gb, reserve_gb, host_need_gb, kv_q8, init_slots, host_embed}."""
+    Returns {chunk, work_gb, mask, dev_pos, trunk_gb, reserve_gb, host_kv_gb, host_need_gb, kv_q8, init_slots, host_embed, wddm_floor_gb}."""
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
     v = float(vram_gib)
     tot = v * GIB_TO_GB
+    wddm_floor = wddm_vram_floor_gb(v, windows=windows)
     host_embed = v < 48.0
-    trunk = dense_gb + ENGINE_DENSE_EXTRA_GB - (ENGINE_EMBED_HOST_GB if host_embed and dense_gb > 0.5 else 0.0)
+    trunk = dense_gb + ENGINE_DENSE_EXTRA_GB
+    if host_embed and trunk > 0.5:
+        trunk -= ENGINE_EMBED_HOST_GB
     kv_q8 = bool(kv_q8)
     kv_row_b = 656.0 if kv_q8 else 1152.0
     per_pos = 12.0 * kv_row_b + ENGINE_IDX_B
-    init_slots = 16384 if (v < 48.0 and n > 16384) else n
+    init_slots = elastic_kv_init_slots(v, n)
     kv_init_gb = ((init_slots + 8 + 15) // 16 * 16) * per_pos / 1e9
     wkv = ENGINE_KVB_GB
-    cublas_gb = 0.08
+    cublas_gb = ENGINE_CUBLAS_GB if cuda else 0.0
+    dfly_gb = ENGINE_DFLY_GB if has_draft else 0.0
 
     def est_work_gb(c: int) -> float:
-        arena = max(2.0 * c * 16384.0 * 4.0, float(c) * 16.0 * 1536.0 * 6.0) / 1e9
+        act_b = int(2.0 * c * 16384.0 * 4.0)
+        moe_b = int(float(c) * 16.0 * 1536.0 * 6.0)
+        arena = max(act_b, score_buffer_bytes(c, n), moe_b) / 1e9
         return arena + c * 0.195e6 / 1e9 + 0.22 + 30.0 * (512.0 + c) * kv_row_b / 1e9
 
-    chunk = (8192 if n >= 8192 else 4096) if tot >= 44.0 else (4096 if tot >= 15.0 else (2048 if tot >= 11.5 else 1024))
-    work_cap = 0.22 if tot >= 15.0 else 0.16
+    chunk = (8192 if n >= 8192 else 4096) if tot >= 44.0 else (4096 if tot >= 20.0 else (2048 if tot >= 11.5 else (1024 if tot >= 7.0 else 512)))
+    work_cap = 0.22 if tot >= 15.0 else (0.16 if tot >= 7.0 else 0.14)
     while chunk > 256 and est_work_gb(chunk) > work_cap * tot:
         chunk //= 2
-    while chunk > 256 and trunk + est_work_gb(chunk) + kv_init_gb + wkv + cublas_gb + 0.55 > tot:
+    while chunk > 256 and trunk + est_work_gb(chunk) + kv_init_gb + wkv + cublas_gb + dfly_gb + wddm_floor > tot:
         chunk //= 2
 
     work = est_work_gb(chunk)
     slots = (n + 8 + 15) // 16 * 16
     rows = 12.0 * slots * kv_row_b / 1e9
     pivg = (12.0 * n * 512.0 + 12.0 * (n // 4 + 8) * 256.0) / 1e9
-    mask = 1 if (trunk + work + pivg + rows + wkv + cublas_gb + 0.35 > tot) else 0
+    trunk_in_vram = 0.0 if tot < trunk + wddm_floor + 0.50 else trunk
+    mask = 1 if (trunk_in_vram + work + pivg + rows + wkv + cublas_gb + dfly_gb + wddm_floor > tot) else 0
     dev_pos = 0
     if mask & 1:
-        avail = tot - trunk - work - wkv - cublas_gb - 0.35
+        avail = tot - trunk_in_vram - work - wkv - cublas_gb - dfly_gb - wddm_floor
         dp = int(avail * 1e9 / per_pos) // 1024 * 1024 if avail > 0 else 0
-        if 4096 <= dp < n:
+        if 4096 <= dp < n and trunk_in_vram > 0.0:
             mask &= ~1
             dev_pos = dp
     host_kv = (rows + (pivg if dev_pos else 0.0)) if ((mask & 1) or dev_pos) else 0.0
-    host_need = (host_kv + ENGINE_MARGIN_GB) if host_kv > 0.0 else 0.0
-    kv_res = 0.0 if (mask & 1) else (kv_init_gb if init_slots < n else (dev_pos * per_pos / 1e9 if dev_pos else (rows + pivg)))
+    host_emb = 0.40 if host_embed else 0.0
+    host_trunk = trunk if trunk_in_vram == 0.0 else 0.0
+    host_bounce = (0.82 if tot >= 20.0 else (0.28 if tot >= 10.0 else 0.22)) if tot < 48.0 else 0.0
+    host_need = host_kv + host_emb + host_trunk + host_bounce + 0.35
+    full_kv_gb = rows + pivg
+    kv_res = 0.0 if (mask & 1) else (
+        (dev_pos * per_pos / 1e9) if dev_pos else (
+            kv_init_gb if (init_slots < n and tot < 30.0) else full_kv_gb
+        )
+    )
     pf_res = 0.0 if (mask != 0 or tot >= 64.0) else (0.82 if tot >= 21.5 else (0.56 if tot >= 14.5 else (0.34 if tot >= 10.0 else 0.22)))
-    margin = ENGINE_MARGIN_GB if tot < 14.5 else 0.45
-    reserve = work + kv_res + wkv + cublas_gb + pf_res + margin
+    reserve = work + kv_res + wkv + cublas_gb + dfly_gb + pf_res + wddm_floor
     return {
         "chunk": chunk,
         "work_gb": round(work, 3),
@@ -197,42 +228,47 @@ def engine_plan(vram_gib: float, ctx: int | None = None, dense_gb: float = 5.80,
         "dev_pos": dev_pos,
         "trunk_gb": round(trunk, 2),
         "reserve_gb": round(reserve, 3),
+        "host_kv_gb": round(host_kv, 3),
         "host_need_gb": round(host_need, 3),
         "kv_q8": kv_q8,
         "init_slots": init_slots,
         "host_embed": host_embed,
+        "wddm_floor_gb": wddm_floor,
     }
 
 
-def host_kv_gb(ctx: int | None = None, vram_gib: float = 8.0) -> float:
-    """Pinned host memory the engine's KV state takes at `ctx` tokens on a card of `vram_gib` (GB): ~3.02 GB at 128K on an 8 GiB card (Vt-free rows + IndexPool once a prompt
-    passes the ~94K positions the card keeps), 0 GB on >= 12 GiB cards that hold all 128K positions in VRAM."""
-    return engine_plan(vram_gib, ctx)["host_need_gb"]
+def host_kv_gb(ctx: int | None = None, vram_gib: float = 8.0, *, windows: bool | None = None) -> float:
+    """Pinned host memory the engine's KV state takes at `ctx` tokens on a card of `vram_gib` (GB): ~2.72 GB at 128K on an 8 GiB card (Vt-free rows + IndexPool once a prompt
+    passes the positions the card keeps), 0 GB on >= 12 GiB cards that hold all 128K positions in VRAM."""
+    return engine_plan(vram_gib, ctx, windows=windows)["host_kv_gb"]
 
 
-def kv_in_host(vram_gib: float | None, ctx: int | None = None) -> bool:
+def kv_in_host(vram_gib: float | None, ctx: int | None = None, *, windows: bool | None = None) -> bool:
     """Does the engine keep any of the KV state in pinned host memory on this card at this context (HY4-CUDA's rule, `engine_plan`)?  At the author's 20K and below the state stays in the card."""
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
-    return vram_gib is not None and n > AUTHOR_CONTEXT and engine_plan(vram_gib, n)["host_need_gb"] > 0.0
+    return vram_gib is not None and n > AUTHOR_CONTEXT and engine_plan(vram_gib, n, windows=windows)["host_kv_gb"] > 0.0
 
 
-def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None, vision: bool = False, extra_vram_gib: float = 0.0) -> dict:
+def compute(build: str, vram_gib: float, ram_gib: float, ctx: int | None = None, vision: bool = False, extra_vram_gib: float = 0.0, *, windows: bool | None = None) -> dict:
     """Where the expert bodies of `build` go on a PC with a card of `vram_gib` (plus optional `extra_vram_gib` on helper GPUs) and `ram_gib` of main memory (GiB): GB in video
     memory, in RAM, on the SSD.  At the author's 20K (and below) the author's rule holds.  Beyond it the engine's own plan decides (`engine_plan`): the primary card keeps the
-    buffers and the KV state it holds free of experts (on an 8 GiB card the first ~94K positions: growable KV), helper GPUs hold routed experts only, and mapped embed_tokens
-    (0.38 GB on < 48 GiB cards) plus any spilled host KV and pinned headroom come out of RAM."""
+    buffers and the KV state it holds free of experts (on an 8 GiB card growable KV), helper GPUs hold routed experts only, and mapped embed_tokens
+    (ENGINE_EMBED_HOST_GB on < 48 GiB cards) plus full host_need_gb and pinned headroom (when KV spills) come out of RAM."""
     info = BUILDS[build]
     n = DEFAULT_CONTEXT if ctx is None else int(ctx)
     if n > AUTHOR_CONTEXT and vram_gib > 0:
-        plan = engine_plan(vram_gib, n, info["dense_gb"])
+        plan = engine_plan(vram_gib, n, info["dense_gb"], windows=windows)
         primary_room = max(0.0, vram_gib * GIB_TO_GB - plan["trunk_gb"] - plan["reserve_gb"])
-        host = plan["host_need_gb"]
+        host_need = plan["host_need_gb"]
+        host_kv_spilled = plan["host_kv_gb"] > 0.0
     else:
         primary_room = max(0.0, vram_gib * GIB_TO_GB - info["dense_gb"] - non_expert_gb(ctx))
-        host = 0.0
+        host_need = 0.0
+        host_kv_spilled = False
     extra_room = max(0.0, float(extra_vram_gib) * GIB_TO_GB - PEER_OVERHEAD_GB) if extra_vram_gib and extra_vram_gib > 0 else 0.0
     gpu_room = primary_room + extra_room
-    ram_room = max(0.0, ram_gib * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - (VISION_GB if vision else 0.0) - ((host + HOST_PIN_HEADROOM_GB) if host > 0 else 0.0))
+    host_ram_cost = (host_need + HOST_PIN_HEADROOM_GB) if host_kv_spilled else host_need
+    ram_room = max(0.0, ram_gib * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - (VISION_GB if vision else 0.0) - host_ram_cost)
     in_vram = min(info["bodies_gb"], gpu_room)
     in_ram = min(info["bodies_gb"] - in_vram, ram_room)
     on_ssd = max(0.0, info["bodies_gb"] - in_vram - in_ram)

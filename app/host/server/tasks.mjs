@@ -47,6 +47,14 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
   const save = () => write(records);
   if (records.length) save();
   const list = () => records;
+  const listSummary = ({ includeArchived = false } = {}) =>
+    records
+      .filter(t => includeArchived || !t.archived)
+      .map(({ output, files, ...rest }) => ({
+        ...rest,
+        hasOutput: Boolean(output),
+        lastLine: rest.lastLine ?? (rest.status !== 'running' && output ? lastLine(output) : null),
+      }));
   function find(id) { const t = records.find(t => t.id === id); if (!t) throw new Error('Task not found.'); return t; }
   function put(input, id) {
     const old = id ? find(id) : null;
@@ -78,5 +86,5 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     return { removed: id };
   }
   function tick() { for (const t of records) if (t.enabled && !t.archived && t.status !== 'running' && t.nextRunAt && Date.parse(t.nextRunAt) <= now()) void execute(t.id); }
-  return { list, put, remove, execute, tick, stop: id => controllers.get(id)?.abort(), close: () => controllers.forEach(c => c.abort()) };
+  return { list, listSummary, put, remove, execute, tick, stop: id => controllers.get(id)?.abort(), close: () => controllers.forEach(c => c.abort()) };
 }

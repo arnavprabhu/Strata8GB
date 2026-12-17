@@ -601,5 +601,213 @@ class TestChecksTrustAndConfinement(TimeSkipCase):
         self.assertIn("modified", res_modified.stdout)
 
 
+class TestApplySymlinkConfinement(TimeSkipCase):
+    """Applying must refuse workspace or candidate symlinks before mutating any file."""
+
+    def _make_symlink(self, link_path: Path, target: Path, target_is_directory: bool = False) -> None:
+        try:
+            link_path.symlink_to(target, target_is_directory=target_is_directory)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable in this environment")
+
+    def test_apply_refuses_workspace_file_symlink_without_partial_mutation(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        canary = outside / "canary.txt"
+        canary.write_text("ORIGINAL_CANARY\n", encoding="utf-8")
+        self._make_symlink(self.ws / "link.txt", canary)
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            (candidate / "link.txt").write_text("OVERWRITTEN\n", encoding="utf-8")
+            return "created link.txt and updated doc.txt"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+
+        with self.assertRaises(ts.TimeSkipError) as ctx:
+            run.apply(dry_run=True)
+        self.assertIn("symlink", str(ctx.exception).lower())
+
+        with self.assertRaises(ts.TimeSkipError) as ctx:
+            run.apply()
+        self.assertIn("symlink", str(ctx.exception).lower())
+        self.assertEqual(canary.read_text(encoding="utf-8"), "ORIGINAL_CANARY\n")
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+        self.assertTrue((self.ws / "link.txt").is_symlink())
+
+    def test_apply_refuses_workspace_directory_symlink_without_mutating_external(self):
+        outside = self.tmp / "outside"
+        ext_dir = outside / "ext_dir"
+        ext_dir.mkdir(parents=True)
+        note = ext_dir / "note.txt"
+        note.write_text("ORIGINAL_NOTE\n", encoding="utf-8")
+        self._make_symlink(self.ws / "linked_dir", ext_dir, target_is_directory=True)
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            d = candidate / "linked_dir"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "note.txt").write_text("OVERWRITTEN_NOTE\n", encoding="utf-8")
+            (d / "created.txt").write_text("ESCAPED\n", encoding="utf-8")
+            return "wrote into linked_dir"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+
+        with self.assertRaises(ts.TimeSkipError) as ctx:
+            run.apply()
+        self.assertIn("symlink", str(ctx.exception).lower())
+        self.assertEqual(note.read_text(encoding="utf-8"), "ORIGINAL_NOTE\n")
+        self.assertFalse((ext_dir / "created.txt").exists())
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+
+    def test_apply_refuses_nested_workspace_directory_symlink(self):
+        outside = self.tmp / "outside"
+        ext_dir = outside / "ext_dir"
+        ext_dir.mkdir(parents=True)
+        (self.ws / "sub").mkdir()
+        self._make_symlink(self.ws / "sub" / "linked_dir", ext_dir, target_is_directory=True)
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            target_dir = candidate / "sub" / "linked_dir" / "deep"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "note.txt").write_text("ESCAPED\n", encoding="utf-8")
+            return "wrote nested file"
+
+        run, _ = self.start(revise, checks=[], max_attempts=1)
+        with self.assertRaises(ts.TimeSkipError):
+            run.apply(attempt=1)
+        self.assertFalse((ext_dir / "deep").exists())
+
+    def test_apply_refuses_candidate_file_and_directory_symlinks(self):
+        outside = self.tmp / "outside"
+        ext_dir = outside / "ext_dir"
+        ext_dir.mkdir(parents=True)
+        canary = outside / "canary.txt"
+        canary.write_text("ORIGINAL_CANARY\n", encoding="utf-8")
+
+        def revise_file_link(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            self._make_symlink(candidate / "evil.txt", canary)
+            return "created candidate file symlink"
+
+        run1, _ = self.start(revise_file_link, checks=[], max_attempts=1)
+        with self.assertRaises(ts.TimeSkipError) as ctx1:
+            run1.apply(attempt=1)
+        self.assertIn("symlink", str(ctx1.exception).lower())
+        self.assertFalse((self.ws / "evil.txt").exists())
+        self.assertFalse((self.ws / "evil.txt").is_symlink())
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+        self.assertEqual(canary.read_text(encoding="utf-8"), "ORIGINAL_CANARY\n")
+
+        def revise_dir_link(candidate: Path, prompt: str, index: int) -> str:
+            self._make_symlink(candidate / "evil_dir", ext_dir, target_is_directory=True)
+            return "created candidate dir symlink"
+
+        run2, _ = self.start(revise_dir_link, checks=[], max_attempts=1)
+        with self.assertRaises(ts.TimeSkipError) as ctx2:
+            run2.apply(attempt=1)
+        self.assertIn("symlink", str(ctx2.exception).lower())
+        self.assertFalse((self.ws / "evil_dir").exists())
+        self.assertFalse((self.ws / "evil_dir").is_symlink())
+
+    def test_apply_refuses_symlinked_destination_root(self):
+        ws_link = self.tmp / "ws_link"
+        self._make_symlink(ws_link, self.ws, target_is_directory=True)
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            return "added three"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+
+        with self.assertRaises(ts.TimeSkipError) as ctx:
+            run.apply(destination=ws_link)
+        self.assertIn("symlink", str(ctx.exception).lower())
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\n")
+
+    def test_apply_allows_unrelated_untouched_symlinks_in_workspace(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        canary = outside / "canary.txt"
+        canary.write_text("ORIGINAL_CANARY\n", encoding="utf-8")
+        self._make_symlink(self.ws / "unrelated.txt", canary)
+
+        def revise(candidate: Path, prompt: str, index: int) -> str:
+            (candidate / "doc.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+            return "added three"
+
+        run, _ = self.start(revise, checks=self.checks(
+            {"id": "has-three", "command": _has("three")},
+        ), max_attempts=1)
+
+        outcome = run.apply()
+        self.assertTrue(outcome["applied"], outcome)
+        self.assertEqual((self.ws / "doc.txt").read_text(encoding="utf-8"), "one\ntwo\nthree\n")
+        self.assertTrue((self.ws / "unrelated.txt").is_symlink())
+        self.assertEqual(canary.read_text(encoding="utf-8"), "ORIGINAL_CANARY\n")
+
+    def test_cli_apply_refuses_workspace_symlinks_and_preserves_canaries(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        strata_py = repo_root / "terminal" / "strata.py"
+        state_dir = self.tmp / "cli-state"
+        outside = self.tmp / "outside"
+        ext_dir = outside / "ext_dir"
+        ext_dir.mkdir(parents=True)
+        canary = outside / "canary.txt"
+        canary.write_text("ORIGINAL_CANARY\n", encoding="utf-8")
+        ext_note = ext_dir / "note.txt"
+        ext_note.write_text("ORIGINAL_NOTE\n", encoding="utf-8")
+        self._make_symlink(self.ws / "link.txt", canary)
+        self._make_symlink(self.ws / "linked_dir", ext_dir, target_is_directory=True)
+
+        # File-only check so attempt 1 is automatically retained without command trust.
+        checks_dir = self.ws / ".strata"
+        checks_dir.mkdir()
+        (checks_dir / "checks.json").write_text(json.dumps({
+            "checks": [{"id": "link-created", "file": "link.txt"}],
+        }), encoding="utf-8")
+
+        revise_cmd = (
+            f'"{sys.executable}" -c '
+            '"from pathlib import Path; '
+            "Path('link.txt').write_text('PWNED\\n', encoding='utf-8'); "
+            "Path('linked_dir').mkdir(exist_ok=True); "
+            "Path('linked_dir/note.txt').write_text('PWNED_DIR\\n', encoding='utf-8')\""
+        )
+        run_res = subprocess.run(
+            [
+                sys.executable, str(strata_py), "timeskip", "run",
+                "--workspace", str(self.ws),
+                "--prompt", "Create link.txt and linked_dir/note.txt",
+                "--attempts", "1",
+                "--revise-command", revise_cmd,
+                "--state-dir", str(state_dir),
+                "--output", "json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
+        run_id = json.loads(run_res.stdout)["run"]["id"]
+
+        apply_res = subprocess.run(
+            [
+                sys.executable, str(strata_py), "timeskip", "apply", run_id,
+                "--state-dir", str(state_dir),
+                "--output", "json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(apply_res.returncode, 2, apply_res.stdout + apply_res.stderr)
+        self.assertIn("symlink", apply_res.stdout.lower())
+        self.assertEqual(canary.read_text(encoding="utf-8"), "ORIGINAL_CANARY\n")
+        self.assertEqual(ext_note.read_text(encoding="utf-8"), "ORIGINAL_NOTE\n")
+
+
 if __name__ == "__main__":
     unittest.main()

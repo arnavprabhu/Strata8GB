@@ -66,19 +66,52 @@ class TestCMakePresets(unittest.TestCase):
         self.assertEqual(self.test["q4lite-sm89-check"]["filter"]["include"]["name"],
                          "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test")
 
+    def effective_cache_variables(self, name):
+        preset = self.configure[name]
+        merged = {}
+        parent = preset.get("inherits")
+        if isinstance(parent, str):
+            merged.update(self.effective_cache_variables(parent))
+        elif isinstance(parent, list):
+            for p in parent:
+                merged.update(self.effective_cache_variables(p))
+        merged.update(preset.get("cacheVariables", {}))
+        return merged
+
     def test_offload_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
-        expected_targets = ["pool_tasks_test", "pool_range_test", "ple_reader_test"]
+        expected_targets = [
+            "pool_tasks_test",
+            "pool_range_test",
+            "exchange_prefetch_drain_test",
+            "ple_reader_test",
+            "native_arithmetic_parity",
+            "pool_determinism",
+        ]
+        for base_name, c_flag in (("cpu-tsan", "-fsanitize=thread"),
+                                  ("cpu-asan-ubsan", "-fsanitize=address,undefined")):
+            base_cv = self.configure[base_name]["cacheVariables"]
+            self.assertIn(c_flag, base_cv["CMAKE_C_FLAGS"], base_name)
+            self.assertIn(c_flag, base_cv["CMAKE_CXX_FLAGS"], base_name)
+            self.assertEqual(base_cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON", base_name)
+
         for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
                              ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
-            cv = self.configure[name]["cacheVariables"]
+            cv = self.effective_cache_variables(name)
             self.assertEqual(cv["STRATA_NATIVE_EXPERTS"], "ON", name)
             self.assertEqual(cv["STRATA_PORTABLE"], "ON", name)
             self.assertEqual(cv["STRATA_CPU_PLE_SELFTEST"], "ON", name)
+            self.assertEqual(cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON", name)
             self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
+            self.assertIn(c_flag, cv["CMAKE_CXX_FLAGS"], name)
             self.assertEqual(self.build[name]["targets"], expected_targets, name)
             self.assertEqual(self.test[name]["filter"]["include"]["label"], "^offload-sanitizer$", name)
+
+        for release_name in ("cpu-check", "cpu-check-native", "cuda-compile", "hip-compile"):
+            cv = self.effective_cache_variables(release_name)
+            self.assertNotIn("CMAKE_C_FLAGS", cv, release_name)
+            self.assertNotIn("CMAKE_CXX_FLAGS", cv, release_name)
 
     def test_hy4_flash_cpu_tests_have_host_guard_label(self):
         with open(os.path.join(ROOT, "engine", "cmake", "hy4_flash_gguf.cmake"), encoding="utf-8") as f:
@@ -102,15 +135,23 @@ class TestCMakePresets(unittest.TestCase):
             root_text = f.read()
         self.assertRegex(root_text, r'add_test\(NAME kv_fp8_test COMMAND kv_fp8_test\)')
         self.assertRegex(root_text, r'add_test\(NAME loop_adapter_test COMMAND loop_adapter_test\)')
+        self.assertRegex(root_text, r'add_executable\(hip_uma_guard_test tests/hip/hip_uma_guard_test\.cpp\)')
+        self.assertRegex(root_text, r'add_test\(NAME hip_uma_guard_test COMMAND hip_uma_guard_test\)')
         with open(os.path.join(ROOT, "engine", "src", "inkling2", "CMakeLists.txt"), encoding="utf-8") as f:
             ink_text = f.read()
-        self.assertRegex(ink_text, r'add_test\(NAME strata_v1_1_inkling2_test\b')
+        self.assertRegex(ink_text, r'add_test\(NAME strata_v1_1_inkling2_test COMMAND strata_v1_1_inkling2_test --synthetic\)')
+        self.assertRegex(ink_text, r'add_executable\(ink_gguf_quant_cross_test \$\{CMAKE_CURRENT_SOURCE_DIR\}/cuda/ink_gguf_quant_cross_test\.cpp\)')
+        self.assertRegex(ink_text, r'target_link_libraries\(ink_gguf_quant_cross_test PRIVATE strata_quant\)')
+        self.assertRegex(ink_text, r'add_test\(NAME ink_gguf_quant_cross_test COMMAND ink_gguf_quant_cross_test\)')
 
     def test_cpu_cmake_labels_offload_sanitizer_tests(self):
         with open(os.path.join(ROOT, "engine", "cmake", "backends", "cpu.cmake"), encoding="utf-8") as f:
             text = f.read()
+        self.assertRegex(text, r'add_test\(NAME pool_determinism_sanitizer COMMAND pool_determinism --reps 2\)')
         for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test",
-                          "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest"):
+                          "exchange_prefetch_drain_test",
+                          "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest",
+                          "native_arithmetic_parity_mt1", "pool_determinism_sanitizer"):
             self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "offload-sanitizer"\)')
 
 
@@ -530,6 +571,17 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
         self.assertFalse(self.probed(seen))
 
     def test_offload_sanitizer_steps_build_targets_and_filter_label(self):
+        expected_targets = [
+            "pool_tasks_test",
+            "pool_range_test",
+            "exchange_prefetch_drain_test",
+            "ple_reader_test",
+            "native_arithmetic_parity",
+            "pool_determinism",
+        ]
+        with open(PRESETS_PATH, encoding="utf-8") as f:
+            presets_data = json.load(f)
+        build_presets = {p["name"]: p for p in presets_data["buildPresets"]}
         for step, preset in (("cmake-tsan-offload", "cpu-tsan-offload"),
                              ("cmake-asan-ubsan-offload", "cpu-asan-ubsan-offload")):
             seen, fake = self.fake_gpu_run(None)
@@ -542,7 +594,8 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
             build_cmds = [c for c in seen if "--build" in c]
             self.assertEqual(len(build_cmds), 1)
             t_idx = build_cmds[0].index("--target")
-            self.assertEqual(build_cmds[0][t_idx + 1:], ["pool_tasks_test", "pool_range_test", "ple_reader_test"])
+            self.assertEqual(build_cmds[0][t_idx + 1:], expected_targets)
+            self.assertEqual(build_presets[preset]["targets"], expected_targets, preset)
             ctest = [c for c in seen if "--output-junit" in c]
             self.assertEqual(len(ctest), 1)
             self.assertEqual(ctest[0][-2:], ["-L", "^offload-sanitizer$"])
@@ -559,9 +612,32 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
                 self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
         self.assertFalse(self.probed(seen))
         self.assertFalse(any("-L" in c for c in seen if "--output-junit" in c))
-        presets = {p["name"]: p for p in json.load(open(PRESETS_PATH, encoding="utf-8"))["configurePresets"]}
+        with open(PRESETS_PATH, encoding="utf-8") as f:
+            presets = {p["name"]: p for p in json.load(f)["configurePresets"]}
+        self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
         self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
+        self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+        self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
         self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
+        self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+
+    def test_py_tools_includes_metal_ckpt_contract(self):
+        seen = []
+
+        def fake(cmd, cwd, env, timeout, logfile, shell=False):
+            seen.append(list(cmd))
+            if "--junitxml" in cmd:
+                with open(cmd[cmd.index("--junitxml") + 1], "w", encoding="utf-8") as f:
+                    f.write(JUNIT_XML)
+            return 0, 0.1
+
+        with mock.patch.object(self.check, "have_module", return_value=True), \
+             mock.patch.object(self.check, "run_cmd", side_effect=fake):
+            res = self.check.STEP_FUNCS["py-tools"](self.ctx())
+        self.assertEqual(res.status, "passed")
+        self.assertEqual(len(seen), 1)
+        expected_path = os.path.join(ROOT, "engine", "src", "inkling2", "test_metal_ckpt_contract.py")
+        self.assertIn(expected_path, seen[0])
 
     def test_parse_device_list(self):
         usable, unusable = self.check.parse_device_list(

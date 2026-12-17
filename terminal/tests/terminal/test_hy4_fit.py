@@ -10,6 +10,7 @@ from pathlib import Path
 from strata_control import hy4_fit as F
 
 SPEC = json.loads((Path(__file__).resolve().parents[1] / "data" / "hy4_squant_fit_cases.json").read_text(encoding="utf-8"))
+PARITY = json.loads((Path(__file__).resolve().parents[1] / "data" / "memory_fit_parity_cases.json").read_text(encoding="utf-8"))
 
 
 class AuthorsRule(unittest.TestCase):
@@ -78,7 +79,7 @@ class Recommendation(unittest.TestCase):
             self.assertFalse(got["fits"])
             self.assertGreater(got["placement"]["ssd_gb"], 5.0)
             self.assertEqual(got["mode"], "cross_tier_ssd")
-        self.assertAlmostEqual(F.recommend(12, 32, False, 131072, True)["placement"]["ssd_gb"], 23.39, delta=0.05)
+        self.assertAlmostEqual(F.compute("SQ-64", 12, 32, 131072, True, windows=False)["ssd_gb"], 24.90, delta=0.05)
 
     def test_no_card(self):
         got = F.recommend(None, 64)
@@ -134,13 +135,13 @@ class Defaults0218(unittest.TestCase):
         # the resident cases stay resident (RAM takes what the card gives up, and the engine keeps the KV state in pinned host memory on a small card) ...
         for model, vram, ram in (('SQ-64', 12, 64), ('SQ-96', 12, 96), ('SQ-128', 12, 128), ('SQ-96', 8, 96)):
             self.assertEqual(F.compute(model, vram, ram, 131072, True)['ssd_gb'], 0.0, (model, vram, ram))
-        # ... and the ones that read from the SSD read more at 128K (26.50 GB on 12 GiB + 32 GiB with Vt-free MLA and 0.03 GB wkv scratch)
+        # ... and the ones that read from the SSD read more at 128K (24.90 GB on 12 GiB + 32 GiB Linux with DFly2, WDDM floor, and host_need_gb)
         # (the author's SQ-32 rows of the 32 GiB class are not offered any more; there SQ-64 is recommended and reads from the SSD, see test_the_32_gib_class_gets_sq_64_with_its_ssd_read_figure)
-        self.assertAlmostEqual(F.compute('SQ-64', 12, 32, 131072, True)['ssd_gb'], 23.39, delta=0.05)
+        self.assertAlmostEqual(F.compute('SQ-64', 12, 32, 131072, True, windows=False)['ssd_gb'], 24.90, delta=0.05)
 
     def test_the_home_pc_12_gib_card_and_64_gib_of_ram_at_128k(self):
-        r = F.compute("SQ-64", 12, 64, 131072, True)
-        self.assertEqual((r["vram_gb"], r["ram_gb"], r["ssd_gb"]), (5.22, 50.82, 0.0))      # 12 GiB at 128K with 16K growable FP16 slabs + host embed_tokens + single-layer wkv + 2x160MiB scratch: 5.22 GB of adaptive vcache experts in VRAM, all resident with 64 GiB
+        r = F.compute("SQ-64", 12, 64, 131072, True, windows=False)
+        self.assertEqual((r["vram_gb"], r["ram_gb"], r["ssd_gb"]), (4.74, 51.3, 0.0))        # 12 GiB at 128K with 8K elastic FP16 slabs + DFly2 + Linux floor + host embed_tokens: 4.74 GB in VRAM, all resident with 64 GiB
         self.assertEqual(F.recommend(12, 64, False, 131072, True)["build"], "SQ-64")
 
     def test_the_images_cost_the_ram_only(self):
@@ -155,47 +156,68 @@ class Defaults0218(unittest.TestCase):
 
     def test_an_8_gib_card_is_planned_at_128k_like_every_other(self):
         # owner, 2026-11-19: 128K is the default on every card and people change it themselves: no smaller context is recommended and nothing warns.
-        # With 16K growable FP16 KV slabs (up to ~94K in VRAM before host spill), host-mapped embed_tokens (-0.38 GB), single-layer wkv scratch (0.03 GB),
-        # and chunk=1024, an 8 GiB card keeps 1.44 GB of adaptive vcache experts at 128K and fits SQ-64 100% resident with 64 GiB RAM (0 GB SSD spill)!
+        # With growable FP16 KV (dev_pos ~78K in VRAM before host spill on Linux), DFly2, WDDM floor, host-mapped embed_tokens, and chunk=1024,
+        # an 8 GiB + 64 GiB PC runs SQ-64 near-resident (~1.74 GB from SSD).
         self.assertFalse(hasattr(F, "recommend_context"))
         self.assertFalse(hasattr(F, "context_fits"))
-        self.assertTrue(F.kv_in_host(8, 131072))
-        self.assertAlmostEqual(F.host_kv_gb(131072, 8.0), 3.04, delta=0.05)
-        r = F.compute("SQ-64", 8, 64, 131072, True)
-        self.assertEqual(F.mode(r["ssd_gb"]), "ram_vram_zero_ssd")
-        self.assertEqual(r["ssd_gb"], 0.0)
-        self.assertTrue(F.fits("SQ-64", 8, 64, False, 131072, True))
+        self.assertTrue(F.kv_in_host(8, 131072, windows=False))
+        self.assertAlmostEqual(F.host_kv_gb(131072, 8.0, windows=False), 2.718, delta=0.05)
+        r = F.compute("SQ-64", 8, 64, 131072, True, windows=False)
+        self.assertEqual(F.mode(r["ssd_gb"]), "near_resident_ssd")
+        self.assertAlmostEqual(r["ssd_gb"], 1.74, delta=0.05)
         best = F.recommend(8, 64, False, 131072, True)
         self.assertEqual(best["build"], "SQ-64")
-        self.assertTrue(best["fits"])
-        self.assertEqual(best["mode"], "ram_vram_zero_ssd")
-        self.assertEqual(best["placement"], {"vram_gb": 1.44, "ram_gb": 54.6, "ssd_gb": 0.0})
-        self.assertFalse(F.kv_in_host(48, 131072))
+        self.assertEqual(best["mode"], "near_resident_ssd")
+        self.assertFalse(F.kv_in_host(48, 131072, windows=False))
         self.assertGreater(F.compute("SQ-64", 8, 64, 20480, True)["vram_gb"], 0.0)
         self.assertFalse(F.kv_in_host(8, 20480))
 
     def test_the_engine_plan_mirrors_plan_memory(self):
-        # HY4-CUDA's plan_memory (hy4_gpu_model.hip.h) at 128K:
-        # 8 GiB: chunk=1024, 16K growable FP16 KV (dev_pos=94K before host spill), optional kv_q8=True fits full 128K in VRAM (0 host spill);
-        # 10-12 GiB: chunk=1024/2048, 16K growable FP16 KV, 0 host KV spill, ~5.2 GB vcache room on 12 GiB;
-        # 16-24 GiB: chunk=4096, FP16 MLA KV, 16K growable KV slabs, compact d_scratch reserved.
-        p8, p10, p12, p16, p24 = (F.engine_plan(v, 131072) for v in (8, 10, 12, 16, 24))
-        self.assertEqual((p8["mask"], p8["chunk"], p8["kv_q8"], p8["init_slots"]), (0, 1024, False, 16384))
-        self.assertGreaterEqual(p8["dev_pos"], 90000)
-        p8_q8 = F.engine_plan(8, 131072, kv_q8=True)
-        self.assertEqual((p8_q8["mask"], p8_q8["dev_pos"], p8_q8["kv_q8"], p8_q8["host_need_gb"]), (0, 0, True, 0.0))
-        self.assertEqual((p10["mask"], p10["chunk"], p10["kv_q8"], p10["init_slots"]), (0, 1024, False, 16384))
-        self.assertEqual((p12["mask"], p12["chunk"], p12["kv_q8"], p12["init_slots"]), (0, 2048, False, 16384))
-        self.assertEqual((p16["mask"], p16["chunk"], p16["kv_q8"], p16["host_need_gb"]), (0, 4096, False, 0.0))
+        # HY4-CUDA's compute_plan_memory (hy4_plan_math.h) at 128K:
+        # 8 GiB: chunk=1024, init_slots=4096, dev_pos=78848 (Linux) / 64512 (Windows)
+        # 12 GiB: chunk=2048, init_slots=8192, 0 host KV spill
+        # 16 GiB: chunk=2048 (#6614), init_slots=16384, 0 host KV spill
+        # 24 GiB: chunk=4096, init_slots=16384
+        p8, p10, p12, p16, p24 = (F.engine_plan(v, 131072, windows=False) for v in (8, 10, 12, 16, 24))
+        self.assertEqual((p8["mask"], p8["chunk"], p8["kv_q8"], p8["init_slots"]), (0, 1024, False, 4096))
+        self.assertEqual(p8["dev_pos"], 78848)
+        p8_q8 = F.engine_plan(8, 131072, kv_q8=True, windows=False)
+        self.assertEqual((p8_q8["mask"], p8_q8["dev_pos"], p8_q8["kv_q8"]), (0, 112640, True))
+        self.assertEqual((p10["mask"], p10["chunk"], p10["kv_q8"], p10["init_slots"]), (0, 1024, False, 8192))
+        self.assertEqual((p12["mask"], p12["chunk"], p12["kv_q8"], p12["init_slots"]), (0, 2048, False, 8192))
+        self.assertEqual((p16["mask"], p16["chunk"], p16["kv_q8"], p16["host_kv_gb"]), (0, 2048, False, 0.0))
         self.assertEqual((p24["mask"], p24["chunk"], p24["kv_q8"]), (0, 4096, False))
-        self.assertGreater(p24["reserve_gb"], p16["reserve_gb"])              # 2x384 MiB vs 2x256 MiB prefill scratch
-        self.assertFalse(F.kv_in_host(16, 131072))
-        self.assertFalse(F.kv_in_host(12, 131072))
+        self.assertGreater(p24["reserve_gb"], p16["reserve_gb"])
+        self.assertFalse(F.kv_in_host(16, 131072, windows=False))
+        self.assertFalse(F.kv_in_host(12, 131072, windows=False))
         # SQ-96 (larger dense trunk) on 8 GiB still uses growable KV with dev_pos spill protection
-        p8_sq96 = F.engine_plan(8, 131072, F.BUILDS["SQ-96"]["dense_gb"])
+        p8_sq96 = F.engine_plan(8, 131072, F.BUILDS["SQ-96"]["dense_gb"], windows=False)
         self.assertGreaterEqual(p8_sq96["dev_pos"], 4096)
         self.assertLess(p8_sq96["dev_pos"], 131072)
         self.assertGreater(p8_sq96["host_need_gb"], 1.5)
+
+    def test_shared_parity_fixture_matches_cpp_plan_memory(self):
+        cases = PARITY["hy4_plan_cases"]
+        self.assertGreaterEqual(len(cases), 24)
+        for c in cases:
+            got = F.engine_plan(c["vram_gib"], c["ctx"], c["dense_gb"], c["kv_q8"], windows=c["windows"])
+            exp = c["expected"]
+            self.assertEqual(got["chunk"], exp["chunk"], c)
+            self.assertEqual(got["init_slots"], exp["init_slots"], c)
+            self.assertEqual(got["mask"], exp["mask"], c)
+            self.assertEqual(got["dev_pos"], exp["dev_pos"], c)
+            self.assertAlmostEqual(got["wddm_floor_gb"], exp["wddm_floor_gb"], delta=0.002, msg=str(c))
+            self.assertAlmostEqual(got["reserve_gb"], exp["reserve_gb"], delta=0.002, msg=str(c))
+            self.assertAlmostEqual(got["host_need_gb"], exp["host_need_gb"], delta=0.002, msg=str(c))
+
+    def test_compute_deducts_full_host_need_and_embed_on_discrete_cards_under_48_gib(self):
+        # On 12 GiB + 32 GiB at 128K (no KV spill), compute must deduct host_need_gb (which includes host_emb >= ENGINE_EMBED_HOST_GB)
+        plan = F.engine_plan(12.0, 131072, F.BUILDS["SQ-64"]["dense_gb"], windows=False)
+        self.assertTrue(plan["host_embed"])
+        self.assertGreaterEqual(plan["host_need_gb"], F.ENGINE_EMBED_HOST_GB)
+        placed = F.compute("SQ-64", 12.0, 32.0, 131072, vision=False, windows=False)
+        expected_ram_room = 32.0 * F.GIB_TO_GB - F.OS_RESERVE_GB - F.HOT_ENGRAM_GB - plan["host_need_gb"]
+        self.assertAlmostEqual(placed["ram_gb"], round(expected_ram_room, 2), delta=0.02)
 
     def test_unified_memory_pays_the_cache_and_the_images_from_its_pool(self):
         strix = 107.87                                                        # what the GPU maps on Strix Halo (HY4-STRIX)
