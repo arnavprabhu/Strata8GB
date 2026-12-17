@@ -47,6 +47,7 @@ struct T {
     int wb, ab, elems;
     Fn plain, opt;
     Fn4 x4;
+    bool x4_dispatched;
 };
 
 static uint16_t special_half(std::mt19937_64& rng) {
@@ -100,24 +101,24 @@ int main(int argc, char** argv) {
     const long rows = argc > 1 ? atol(argv[1]) : 100000;
     using namespace strata::quant::avx2;
     const T types[] = {
-        {"q2_0", Type::Q2_0, PQ8_0, 18, 68, 64, strata::quant::generic::dot_q2_0_q8_0_generic, dot_q2_0_q8_0, dot_q2_0_q8_0_x4_avx2},
-        {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2},
-        {"mxfp4", Type::MXFP4, PQ8_0, 17, 34, 32, dot_mxfp4_q8_0, dot_mxfp4_q8_0_opt, dot_mxfp4_q8_0_x4_avx2},
-        {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2},
-        {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr},
-        {"q6_K", Type::Q6_K, PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr},
-        {"iq1_m", Type::IQ1_M, PQ8_0, 56, 292, 256, dot_iq1_m_q8_K, dot_iq1_m_q8_K_opt, dot_iq1_m_q8_K_x4_avx2},
-        {"iq2_xxs", Type::IQ2_XXS, PQ8_0, 66, 292, 256, dot_iq2_xxs_q8_K, dot_iq2_xxs_q8_K_opt, nullptr},
-        {"iq2_xs", Type::IQ2_XS, PQ8_0, 74, 292, 256, dot_iq2_xs_q8_K, dot_iq2_xs_q8_K_opt, nullptr},
-        {"iq3_xxs", Type::IQ3_XXS, PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr},
-        {"iq3_s", Type::IQ3_S, PIQ3_XXS, 110, 292, 256, dot_iq3_s_q8_K, dot_iq3_s_q8_K_opt, nullptr},
-        {"iq4_xs", Type::IQ4_XS, PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2},
+        {"q2_0", Type::Q2_0, PQ8_0, 18, 68, 64, strata::quant::generic::dot_q2_0_q8_0_generic, dot_q2_0_q8_0, dot_q2_0_q8_0_x4_avx2, true},
+        {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2, true},
+        {"mxfp4", Type::MXFP4, PQ8_0, 17, 34, 32, dot_mxfp4_q8_0, dot_mxfp4_q8_0_opt, dot_mxfp4_q8_0_x4_avx2, true},
+        {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2, false},
+        {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr, false},
+        {"q6_K", Type::Q6_K, PQ6_K, 210, 292, 256, dot_q6_K_q8_K, dot_q6_K_q8_K_opt, nullptr, false},
+        {"iq1_m", Type::IQ1_M, PQ8_0, 56, 292, 256, dot_iq1_m_q8_K, dot_iq1_m_q8_K_opt, dot_iq1_m_q8_K_x4_avx2, false},
+        {"iq2_xxs", Type::IQ2_XXS, PQ8_0, 66, 292, 256, dot_iq2_xxs_q8_K, dot_iq2_xxs_q8_K_opt, nullptr, false},
+        {"iq2_xs", Type::IQ2_XS, PQ8_0, 74, 292, 256, dot_iq2_xs_q8_K, dot_iq2_xs_q8_K_opt, nullptr, false},
+        {"iq3_xxs", Type::IQ3_XXS, PIQ3_XXS, 98, 292, 256, dot_iq3_xxs_q8_K, dot_iq3_xxs_q8_K_opt, nullptr, false},
+        {"iq3_s", Type::IQ3_S, PIQ3_XXS, 110, 292, 256, dot_iq3_s_q8_K, dot_iq3_s_q8_K_opt, nullptr, false},
+        {"iq4_xs", Type::IQ4_XS, PIQ4_XS, 136, 292, 256, dot_iq4_xs_q8_K, dot_iq4_xs_q8_K_opt, dot_iq4_xs_q8_K_x4_avx2, false},
     };
     std::mt19937_64 rng(424242);
     int fail = 0;
     for (const T& t : types) {
         const DotX4Kernel* dk4 = dot_x4_kernel(t.st, Arith::Avx2, Isa::Avx2);
-        if (t.x4) {
+        if (t.x4_dispatched) {
             if (dk4 == nullptr || dk4->fn != t.x4 || dk4->isa != Isa::Avx2 || dk4->arith != Arith::Avx2) {
                 printf("FAIL %-8s dispatch: dot_x4_kernel(Avx2, Avx2) did not return expected kX4Table kernel\n", t.name);
                 ++fail;

@@ -41,15 +41,32 @@ WIDE_PUBLIC = {
     "tq_rows_avx512", "q50_512_down_rows", "iq512_fused_gu_rows", "iq512_reference_gu_rows", "iq512x_rows",                        # trellis rows (tq_cpu.cpp: behind cpu_avx512_ok())
     "i8_cpu_avx512_quantize", "i8_cpu_avx512_expert", "i8_cpu_avx512_expert_wide",   # STRATA_RDNA23's int8 CPU expert (prefill.cpp: behind i8_cpu_avx512_supported, native_expert.cpp)
     "r23_avx512_transpose_vec", "r23_avx512_dot_rows", "r23_avx512_fwht128_transpose",   # q4lite's STRATA_RDNA23 CPU pool (q4_moe_cpu_rdna23.cpp: behind rdna23_avx512_supported)
+    # strata_quant AVX-512 tier kernels (dot_avx512.cpp, act_avx512.cpp, sk_codecs_avx512.cpp: dispatched behind caps() / Isa::Avx512)
+    "dot_q4_0_q8_0", "dot_q4_1_q8_1", "dot_q5_0_q8_0", "dot_q5_1_q8_1", "dot_q8_0_q8_0",
+    "dot_iq4_nl_q8_0", "dot_mxfp4_q8_0", "dot_nvfp4_q8_0",
+    "dot_q2_K_q8_K", "dot_q3_K_q8_K", "dot_q4_K_q8_K", "dot_q5_K_q8_K", "dot_q6_K_q8_K",
+    "dot_iq1_s_q8_K", "dot_iq1_m_q8_K", "dot_iq2_xxs_q8_K", "dot_iq2_xs_q8_K", "dot_iq2_s_q8_K",
+    "dot_iq3_xxs_q8_K", "dot_iq3_s_q8_K", "dot_iq4_xs_q8_K",
+    "dot_q2_0_q8_0_zmm", "dot_q8_0_q8_0_zmm", "dot_q4_K_q8_K_zmm", "dot_q5_K_q8_K_zmm", "dot_q6_K_q8_K_zmm",
+    "dot_iq4_xs_q8_K_zmm", "dot_iq3_xxs_q8_K_zmm", "dot_iq3_s_q8_K_zmm",
+    "dot_q2_0_q8_0_x4", "dot_q4_0_q8_0_x4", "dot_q8_0_q8_0_x4", "dot_mxfp4_q8_0_x4",
+    "dot_q4_K_q8_K_x4", "dot_q5_K_q8_K_x4", "dot_q6_K_q8_K_x4", "dot_iq4_xs_q8_K_x4", "dot_iq3_xxs_q8_K_x4",
+    "quantize_q8_0_avx512", "quantize_q8_1_avx512", "quantize_q8_K_avx512",
+    "quantize_q8_1_g64", "fwht64_f32", "dequant_sk_row", "dot_sk_q8_1_row", "gemm_sk_q8_1",
+    "dequant_sf4_row", "dot_sf4_f32_row", "dequant_mx8_row", "dot_mx8_f32_row", "dot_f32",
+    "dequant_paired2_sk_rows", "gemv_paired2_sk_q8_1", "gemm_paired2_sk_q8_1",
 }
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq_avx2.cpp", "kq_avx512.cpp", "nvfp4_avx512.cpp", "tq_avx512.cpp",
-                "q4_moe_cpu_rdna23_avx512.cpp")
+                "q4_moe_cpu_rdna23_avx512.cpp", "dot_avx512.cpp", "act_avx512.cpp", "sk_codecs_avx512.cpp")
 # Also compiled above the baseline (AVX2/FMA for nvfp4_avx2, AVX for the older CPUs' rows) and reached only behind a CPU
 # check.  STATIC INITIALISERS in any of these run on EVERY CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp
 # built a table in a constructor, the compiler used AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an
 # illegal instruction before main, with nothing in the log).  The initialisers must not exist: constexpr tables, or
 # function-local statics read behind the CPU check.
-INIT_FREE_OBJECTS = WIDE_OBJECTS + ("nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp")
+INIT_FREE_OBJECTS = WIDE_OBJECTS + (
+    "nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp",
+    "dot_avx2.cpp", "act_avx2.cpp", "dot_avx.cpp", "act_avx.cpp", "sk_codecs_avx2.cpp",
+)
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
