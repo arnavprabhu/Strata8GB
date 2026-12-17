@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -503,6 +504,56 @@ void test_act(sq::Type act, int rows) {
             }
         }
         close_group(g, {{k->name, h}});
+    }
+    if (act == sq::Type::Q8_K) {
+        // Dedicated non-golden edge-case pass with 0xAB-prefilled buffers so golden_x86.txt digests stay unchanged.
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        for (int nbk : {1, 2}) {
+            const int n = ti->blck * nbk;
+            const size_t bytes = (size_t) nbk * ti->bytes;
+            std::vector<std::vector<float>> edge_cases;
+            edge_cases.emplace_back((size_t) n, 0.0f);   // all-zero
+            {
+                std::vector<float> x((size_t) n);
+                for (int j = 0; j < n; ++j) x[(size_t) j] = (float) ((j % 7) - 3) * 1e-40f;   // denormals
+                edge_cases.push_back(std::move(x));
+            }
+            edge_cases.emplace_back((size_t) n, qnan);   // all-NaN
+            {
+                std::vector<float> x((size_t) n);
+                for (int j = 0; j < n; ++j) x[(size_t) j] = r.gauss();
+                for (int bI = 0; bI < nbk; ++bI) {
+                    x[(size_t) (bI * ti->blck + 5)] = 10.0f;
+                    x[(size_t) (bI * ti->blck + 255)] = qnan;   // final-lane NaN
+                }
+                edge_cases.push_back(std::move(x));
+            }
+            {
+                std::vector<float> x((size_t) n);
+                for (int j = 0; j < n; ++j) x[(size_t) j] = r.gauss();
+                for (int bI = 0; bI < nbk; ++bI) {
+                    x[(size_t) (bI * ti->blck + 5)] = -10.0f;
+                    x[(size_t) (bI * ti->blck + 37)] = qnan;    // same-lane NaN
+                }
+                edge_cases.push_back(std::move(x));
+            }
+            std::vector<uint8_t> a(bytes), b(bytes);
+            for (int ci = 0; ci < (int) edge_cases.size(); ++ci) {
+                std::memset(a.data(), 0xAB, bytes);
+                std::memset(b.data(), 0xAB, bytes);
+                sq::quantize_q8_K_ref(edge_cases[(size_t) ci].data(), a.data(), n);
+                k->fn(edge_cases[(size_t) ci].data(), b.data(), n);
+                ++g_checked;
+                if (std::memcmp(a.data(), b.data(), bytes) != 0) {
+                    size_t at = 0;
+                    while (a[at] == b[at]) ++at;
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "kernel %s n=%d edge case %d: first differing byte %zu (ref %02x ours %02x)",
+                                  k->name, n, ci, at, a[at], b[at]);
+                    fail(ti->name, buf);
+                }
+            }
+        }
     }
     if (g_verbose) std::printf("  act %-10s %-18s done\n", ti->name, k->name);
 }

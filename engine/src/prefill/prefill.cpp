@@ -3,6 +3,8 @@
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
+#include "strata/prefill/lm_budget_rule.hpp"
+#include "strata/prefill/lm_override.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
@@ -1966,9 +1968,10 @@ void Prefill::release() {
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
-    if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
-    if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
-    if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
+    lm_release_host_bufs(impl_->lm.R_host, impl_->lm.R_host_n,
+                         impl_->lm.tab_host, impl_->lm.tab_host_n,
+                         impl_->lm.idsw_host, impl_->lm.idsw_host_n,
+                         strata::core::host_free_tracked);
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t e : {impl_->lm.ev_in[b], impl_->lm.ev_done[b], impl_->lm.ev_out[b]})
             if (e) cudaEventDestroy(e);
@@ -9019,14 +9022,13 @@ int lm_r_env() {            // 0 auto, 1 vram, 2 host
     }();
     return v;
 }
-// VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk, 512 MiB when
-// it is on by default (a user who set nothing gets the wider margin)
-int64_t lm_margin_bytes(bool by_default) {
-    static const int64_t explicit_v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
-        return e ? (int64_t) std::atoll(e) << 20 : (int64_t) -1;
-    }();
-    return explicit_v >= 0 ? explicit_v : (int64_t) (by_default ? 512 : 96) << 20;
+// VRAM left free while a prompt runs (the verify windows, the driver): 96 MiB when STRATA_PREFILL_LAYER_MAJOR=1 asked for the walk,
+// or max(512 MiB, --vram-reserve-mib, Windows WDDM floor) when automatic (STRATA_PREFILL_LM_MARGIN_MIB overrides).
+int64_t lm_margin_bytes(bool automatic, int vram_reserve_mib, bool wddm_discrete, uint64_t total_vram_bytes) {
+    static const char* const margin_env = std::getenv("STRATA_PREFILL_LM_MARGIN_MIB");
+    static const char* const wddm_floor_env = std::getenv("STRATA_WDDM_VRAM_FLOOR");
+    return lm_effective_margin_bytes(margin_env, automatic, vram_reserve_mib, wddm_discrete,
+                                     total_vram_bytes, wddm_floor_env);
 }
 constexpr int64_t kLmDefaultTokens = 8192;
 // the super-chunk target when the walk is on by default and STRATA_PREFILL_LM_TOKENS is not set: the size measured (2x RTX A4000, 32K prompts)
@@ -9062,8 +9064,10 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
 void Prefill::lm_release() {
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
-    if (m.lm.dev) {
+    if (m.lm.dev || m.lm.R_host || m.lm.tab_host || m.lm.idsw_host) {
         cudaStreamSynchronize(m.cs);
+    }
+    if (m.lm.dev) {
         cudaFree(m.lm.dev);
     }
     m.lm.dev = nullptr;
@@ -9071,6 +9075,12 @@ void Prefill::lm_release() {
     m.lm.mixed_h = nullptr;
     m.lm.xa = nullptr;
     m.lm.ids = m.lm.tab = nullptr;
+    m.lm.tab_n = 0;
+    lm_release_host_bufs(m.lm.R_host, m.lm.R_host_n,
+                         m.lm.tab_host, m.lm.tab_host_n,
+                         m.lm.idsw_host, m.lm.idsw_host_n,
+                         strata::core::host_free_tracked);
+    m.lm.r_dev = false;
     m.lm.S = 0;
 }
 
@@ -9146,7 +9156,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }
-    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (lm_by_default_ ? kLmDefaultOnTokens : kLmDefaultTokens);
+    const int64_t want = lm_target_tokens(lm_tokens_env(), lm_activation_, kLmDefaultTokens, kLmDefaultOnTokens);
     int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
     S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
     if (cap > 0) {
@@ -9164,7 +9174,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
+    const int64_t margin = lm_margin_bytes(lm_activation_is_automatic(lm_activation_),
+                                           lm_vram_reserve_mib_, lm_wddm_discrete_, (uint64_t) total_b);
+    const int64_t room = (int64_t) free_b - margin;
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
         int64_t s = S;
@@ -9186,7 +9198,6 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         // --vram-reserve-later-mib, a smaller --max-context): the smallest super-chunk fit() tried, in the cheaper of
         // the row placements this mode allows, plus the margin kept free
         const int64_t s_min = S - (S - min_s) / m.T * m.T;
-        const int64_t margin = lm_margin_bytes(lm_by_default_);
         const int64_t need_mib = ((int64_t) dev_bytes(s_min, mode == 1) + margin + (1 << 20) - 1) >> 20;
         int dev = -1;
         if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = -1; }
@@ -9200,19 +9211,29 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);
     auto host_grow = [](int32_t*& p, size_t& have, size_t want_n) -> bool {
         if (have >= want_n) return true;
-        if (p) cudaFreeHost(p);
+        if (p) strata::core::host_free_tracked(p);
         p = nullptr;
         have = 0;
-        if (cudaHostAlloc((void**) &p, want_n * 4, cudaHostAllocDefault) != cudaSuccess) { cudaGetLastError(); p = nullptr; return false; }
+        if (strata::core::host_alloc_optional((void**) &p, want_n * 4, cudaHostAllocDefault) != cudaSuccess) {
+            p = nullptr;
+            return false;
+        }
         have = want_n;
         return true;
     };
     if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
-        why = "no pinned RAM for the routing tables"; return 0;
+        why = "no pinned RAM for the routing tables";
+        lm_release();
+        return 0;
     }
     if (!r_dev) {
         int32_t* rh = (int32_t*) lb.R_host;
-        if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) { why = "no pinned RAM for the residual rows"; lb.R_host = nullptr; return 0; }
+        if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) {
+            why = "no pinned RAM for the residual rows";
+            lb.R_host = nullptr;
+            lm_release();
+            return 0;
+        }
         lb.R_host = (float*) rh;
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
@@ -9220,6 +9241,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     if (cudaMalloc(&d, bytes) != cudaSuccess) {
         cudaGetLastError();
         why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
+        lm_release();
         return 0;
     }
     lb.dev = d;
@@ -10749,16 +10771,21 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #else
     constexpr bool lm_hip = false;
 #endif
-    // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
-    // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
+    // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off unless lm_override() (the single-card
+    // small-cache rule) or prefill_layer_major_default enables it.
+    const char* const lm_env = lm_env_explicit() ? lm_env_text() : nullptr;
+    const LmActivation lm_act = lm_activation_resolve(
+        lm_env, lm_override().load(std::memory_order_relaxed),
+        strata::prefill_layer_major_default(lm_hip, stage_count(), strata::qwen_defaults_026()));
 #ifdef STRATA_WITH_LOOP
     if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
 #else
     if (hand_in_ == nullptr && impl_ &&
 #endif
-        strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
-        const bool by_default = !lm_env_explicit();
-        for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_by_default_ = by_default;
+        lm_activation_enabled(lm_act)) {
+        const bool by_default = lm_act == LmActivation::kDefaultRule;
+        const bool is_auto = lm_activation_is_automatic(lm_act);
+        for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_activation_ = lm_act;
         std::string why;
         if (by_default) {
             static bool noted = false;
@@ -10792,7 +10819,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         static std::string said;   // once per reason (a short prompt is the common one; not worth a line when nobody asked for the walk)
         const bool is_short = why == "a short prompt";
-        if (why != said && !(by_default && is_short)) {
+        if (why != said && !(is_auto && is_short)) {
             said = why;
             std::fprintf(stderr, "strata prefill: layer-major off for this prompt: %s\n", why.c_str());
         }
