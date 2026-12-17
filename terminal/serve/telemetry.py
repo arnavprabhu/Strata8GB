@@ -1184,6 +1184,70 @@ class _Zes:
         return st.rxCounter, st.txCounter, st.timestamp
 
 
+def _scan_drm_fdinfo(proc_root: str):
+    """Scan `<proc_root>/<pid>` once and group parsed DRM fdinfo mappings by `drm-pdev` PCI address.
+
+    When `<pid>/fd` exists, inspect symlink targets with `os.readlink` and only open `<pid>/fdinfo/<fd>` for
+    `/dev/dri/` descriptors. Skip a PID immediately on `PermissionError` for `<pid>/fd`. Fall back to scanning
+    `<pid>/fdinfo` directly when `<pid>/fd` is missing (fake `/proc` trees in unit tests).
+    """
+    by_pdev = collections.defaultdict(list)
+    wall = time.monotonic_ns()
+    try:
+        proc_entries = os.scandir(proc_root)
+    except OSError:
+        return by_pdev, wall
+
+    def _collect(pid: str, fdinfo_path: str):
+        try:
+            with open(fdinfo_path, encoding="ascii", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            return
+        if "drm-pdev:" not in text:
+            return
+        kv = {}
+        for line in text.splitlines():
+            k, _, v = line.partition(":")
+            kv.setdefault(k, v.strip())
+        pdev = kv.get("drm-pdev")
+        if pdev:
+            by_pdev[pdev].append((pid, kv))
+
+    with proc_entries:
+        for entry in proc_entries:
+            pid = entry.name
+            if not (pid.isascii() and pid.isdigit()):
+                continue
+            fd_dir = os.path.join(entry.path, "fd")
+            fdinfo_dir = os.path.join(entry.path, "fdinfo")
+            try:
+                fd_entries = os.scandir(fd_dir)
+            except PermissionError:
+                continue
+            except (FileNotFoundError, NotADirectoryError):
+                try:
+                    fdinfo_entries = os.scandir(fdinfo_dir)
+                except OSError:
+                    continue
+                with fdinfo_entries:
+                    for fi_entry in fdinfo_entries:
+                        _collect(pid, fi_entry.path)
+                continue
+            except OSError:
+                continue
+            with fd_entries:
+                for fd_entry in fd_entries:
+                    try:
+                        target = os.readlink(fd_entry.path)
+                    except OSError:
+                        continue
+                    if not target.startswith("/dev/dri/"):
+                        continue
+                    _collect(pid, os.path.join(fdinfo_dir, fd_entry.name))
+    return by_pdev, wall
+
+
 class _Intel:
     """#5353: an Intel Arc card's readings from sysfs, for every route that starts serve/server.py (the packaged Terminal and app,
     the container), not only sycl/serve/server_intel.py. The discrete Intel cards in sysfs order (as setup numbers them): the xe
@@ -1217,6 +1281,7 @@ class _Intel:
         self.hwmon = None
         for n in sorted(glob.glob(f"{self.dev}/hwmon/hwmon*/name")) if self.dev else []:
             self.hwmon = os.path.dirname(n)
+        self._temp_input = None                 # resolved hwmon temperature input path, cached lazily on first read()
         self._e = None                          # (time, energy in uJ) of the last reading
         self.pci = os.path.basename(self.dev) if self.dev else ""   # "0000:03:00.0", as fdinfo's drm-pdev names it
         self.zes = zes if zes is not None else (_Zes(self.pci) if self.dev and sys.platform.startswith("linux") else None)
@@ -1293,27 +1358,23 @@ class _Intel:
                 return g(p, "current"), min(x for x in (card, slot) if x) if (card or slot) else None, w
         return None, None, None
 
-    def _busy(self):
+    def _busy(self, _fdinfo_cache=None):
         """#5988 (PR #5994): the load of the DRM clients on this card that this user can read in <proc>/<pid>/fdinfo, as a
         percentage between two reads. xe: render + compute cycles (per engine capacity) over the total cycles; i915: render +
         compute busy nanoseconds over the wall time. Only the card's own driver's clients count (one unit per reading). A client
         counts when it has an earlier reading and both of its counters moved forward; when no client does (all new, a reset, none),
         the load is unknown (None), never 0 % (GUI-1116's rules for #5994, 0f6994f52). A client open in several descriptors of
         one process counts once; an engine class with capacity 0 is left out."""
-        import glob
-        now, wall, mem, drivers = {}, time.monotonic_ns(), {}, {}
-        for f in glob.glob(f"{self._proc}/[0-9]*/fdinfo/*"):
-            try:
-                with open(f, encoding="ascii", errors="replace") as fh:
-                    text = fh.read()
-            except OSError:
-                continue
-            if f"drm-pdev:\t{self.pci}" not in text:
-                continue
-            kv = {}
-            for line in text.splitlines():
-                k, _, v = line.partition(":")
-                kv.setdefault(k, v.strip())
+        if _fdinfo_cache is not None:
+            scanned = _fdinfo_cache.get(self._proc)
+            if scanned is None:
+                scanned = _scan_drm_fdinfo(self._proc)
+                _fdinfo_cache[self._proc] = scanned
+            by_pdev, wall = scanned
+        else:
+            by_pdev, wall = _scan_drm_fdinfo(self._proc)
+        now, mem, drivers = {}, {}, {}
+        for pid, kv in by_pdev.get(self.pci, ()):
             cid, drv = kv.get("drm-client-id"), kv.get("drm-driver")
             try:
                 if drv == "xe":
@@ -1332,9 +1393,8 @@ class _Intel:
                 continue
             if not cid:
                 continue
-            # one client per (process, client id), however many descriptors hold it: the process is the folder above fdinfo, read
-            # with os.path (glob joins with the platform's separator, so a split on "/fdinfo/" kept the descriptor on Windows)
-            key = (os.path.basename(os.path.dirname(os.path.dirname(f))), cid)
+            # one client per (process, client id), however many descriptors hold it
+            key = (pid, cid)
             drivers[key] = drv
             if total:
                 now[key] = (busy, total)
@@ -1358,7 +1418,7 @@ class _Intel:
         used = sum(now[c][0] - prev[c][0] for c in moved)
         return max(0.0, min(100.0, 100.0 * used / max(now[c][1] - prev[c][1] for c in moved)))
 
-    def read(self):
+    def read(self, _fdinfo_cache=None):
         out = {"util": None, "mem_used": None, "mem_total": None, "temp": None, "power": None, "power_limit": None}
         st = self._stat()
         if st:
@@ -1369,9 +1429,13 @@ class _Intel:
             out["temp"] = st.get("temp_pkg")
             out["power"] = st.get("power_w")
             out["power_limit"] = st.get("power_cap_w")
-        busy = self._busy()                     # read every time, so the next read has a span to compare
-        if out["util"] is None:
-            out["util"] = busy
+        need_busy = out["util"] is None or (out["mem_used"] is None and (self.driver == "i915" or self.integrated))
+        if need_busy:
+            busy = self._busy(_fdinfo_cache=_fdinfo_cache)
+            if out["util"] is None:
+                out["util"] = busy
+        else:
+            self._busy_prev = {}
         if out["mem_used"] is None:
             used, total = self.zes.read() if self.zes is not None else (None, None)
             if self.driver == "i915":
@@ -1386,10 +1450,16 @@ class _Intel:
             out["mem_used"], out["mem_total"] = used, total
         if self.hwmon:
             if out["temp"] is None:
-                files = os.listdir(self.hwmon)
-                # temp*_label only: an xe card labels its energy counter "pkg" as well (energy2_label, microjoules; #6243)
-                src = next((lab[:-6] for lab in files if lab.startswith("temp") and lab.endswith("_label") and self._rd(f"{self.hwmon}/{lab}") == "pkg"), None)
-                v = self._rd(f"{self.hwmon}/{src or 'temp1'}_input")
+                if self._temp_input is None:
+                    try:
+                        files = os.listdir(self.hwmon)
+                    except OSError:
+                        files = None
+                    if files is not None:
+                        # temp*_label only: an xe card labels its energy counter "pkg" as well (energy2_label, microjoules; #6243)
+                        src = next((lab[:-6] for lab in files if lab.startswith("temp") and lab.endswith("_label") and self._rd(f"{self.hwmon}/{lab}") == "pkg"), None)
+                        self._temp_input = f"{self.hwmon}/{src or 'temp1'}_input"
+                v = self._rd(self._temp_input) if self._temp_input else None
                 out["temp"] = int(v) / 1000 if v and v.lstrip("-").isdigit() else None
             if out["power"] is None:
                 e, t = self._rd(f"{self.hwmon}/energy1_input"), time.time()
@@ -1783,7 +1853,8 @@ class Telemetry:
     def sample(self):
         s = {}
         if self.gpu.ok():
-            reads = [(i, g.read()) for i, g in self.gpus]
+            fdinfo_cache = {}
+            reads = [(i, g.read(_fdinfo_cache=fdinfo_cache) if isinstance(g, _Intel) else g.read()) for i, g in self.gpus]
             g = dict(reads[0][1])
             if len(reads) > 1:
                 def vals(k):

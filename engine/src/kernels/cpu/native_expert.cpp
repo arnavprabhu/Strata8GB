@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -460,7 +461,18 @@ const sq::ActKernel* q8k_avx512_kernel() {
             seed = seed * 1664525u + 1013904223u;
             x[(size_t) i] = ((float) ((int) (seed >> 8) % 2001) - 1000.f) * 0.001f;
         }
-        std::vector<uint8_t> got(row_size_of(kTQ8_K, n)), want(row_size_of(kTQ8_K, n));
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        // blocks 3..7: all-zero, denormals, all-NaN, final-lane NaN, same-lane NaN
+        for (int i = 0; i < 256; ++i) {
+            x[(size_t) (3 * 256 + i)] = 0.0f;
+            x[(size_t) (4 * 256 + i)] = (float) ((i % 7) - 3) * 1e-40f;
+            x[(size_t) (5 * 256 + i)] = qnan;
+        }
+        x[(size_t) (6 * 256 + 5)] = 2.5f;
+        x[(size_t) (6 * 256 + 255)] = qnan;
+        x[(size_t) (7 * 256 + 5)] = -2.5f;
+        x[(size_t) (7 * 256 + 37)] = qnan;
+        std::vector<uint8_t> got(row_size_of(kTQ8_K, n), 0xAB), want(row_size_of(kTQ8_K, n), 0xAB);
         k->fn(x.data(), got.data(), n);
         q8k_quant_avx2(x.data(), want.data(), n);
         return std::memcmp(got.data(), want.data(), got.size()) == 0 ? k : nullptr;

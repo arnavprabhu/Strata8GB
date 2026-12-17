@@ -3,11 +3,11 @@
 #include "strata/core/foresight_swap.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/platform/commit.hpp"   // #5742: commit_available
 
 #if defined(STRATA_NATIVE_EXPERTS)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/quant/types.hpp"   // the type ids (Strata's table, no ggml.h)
-#include "strata/platform/commit.hpp"   // #5742: commit_available
 #endif
 
 #include <cuda_runtime.h>
@@ -432,6 +432,59 @@ void test_pin_pacing() {
             page_cache_hint(info).find("STRATA_DROP_CACHE_ON_EXIT") != std::string::npos &&
             page_cache_hint(info).find("52.0 GiB") != std::string::npos, "the cache hint is incomplete");
     require(page_cache_hint("MemFree: 100 kB\nCached: 1000 kB\n").empty(), "a small cache was reported");
+
+    // Truncate paced complement on early RAM reserve stop:
+    // 2 layers x 3 experts, variable blob sizes (layer 0: 1000, layer 1: 1500), non-monotone ranked offsets.
+    const std::vector<uint64_t> blob_bytes = {1000, 1500};
+    const uint64_t kNone = kNoCacheComplement;
+    // Active entries in arena order:
+    //   (1,1) -> [0, 1500)
+    //   (0,2) -> [1500, 2500)
+    //   (1,0) -> [2500, 4000)
+    //   (0,0) -> [4000, 5000)
+    //   (0,1), (1,2) -> kNone (already on GPU)
+    const std::vector<uint64_t> base_offsets = {4000, kNone, 1500, 2500, 0, kNone};
+    const uint64_t total_bytes = 5000;
+
+    // 1) Full-fit no-op (got == bytes and got > bytes): returns bytes and leaves offsets untouched.
+    {
+        auto offsets = base_offsets;
+        require(truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, total_bytes) == total_bytes &&
+                    offsets == base_offsets,
+                "full-fit truncate should be a no-op");
+        require(truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, total_bytes + 500) == total_bytes &&
+                    offsets == base_offsets,
+                "over-fit truncate should be a no-op");
+    }
+    // 2) Exact expert boundary (got == 2500): keeps [0, 1500) and [1500, 2500), clears [2500, 4000) and [4000, 5000).
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 2500);
+        require(w == 2500, "exact boundary truncate returned wrong w");
+        require(offsets == std::vector<uint64_t>({kNone, kNone, 1500, kNone, 0, kNone}),
+                "exact boundary truncate did not clear tail entries");
+    }
+    // 3) Mid-blob stop (got == 3100, straddling (1,0) at [2500, 4000)): rounds down to 2500 and clears straddling + tail.
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 3100);
+        require(w == 2500, "mid-blob truncate did not round down to expert boundary");
+        require(offsets == std::vector<uint64_t>({kNone, kNone, 1500, kNone, 0, kNone}),
+                "mid-blob truncate did not clear straddling and tail entries");
+    }
+    // 4) Zero-fit stop (got == 0 and 0 < got < first blob size): returns 0 and clears all entries.
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 0);
+        require(w == 0 && offsets == std::vector<uint64_t>(6, kNone),
+                "got == 0 truncate did not clear all entries");
+    }
+    {
+        auto offsets = base_offsets;
+        const uint64_t w = truncate_cache_complement_plan(3, blob_bytes, offsets, total_bytes, 1499);
+        require(w == 0 && offsets == std::vector<uint64_t>(6, kNone),
+                "sub-first-blob truncate did not return 0 and clear all entries");
+    }
 }
 
 // NUMA split: per-slice byte ranges of one complement slot (page rule: a page holding a slice-0 byte is slice 0's)
@@ -1389,6 +1442,214 @@ void test_concurrent_resident_swap_reads() {
     std::cout << "concurrent resident swap reads: PASS\n";
 }
 
+// Persistent fetch worker pool: multi-layer prefetch(), prefetch_begin()/prefetch_end(), prefetch_pairs(),
+// set_fetch_threads() resizing, DecodeScope propagation, and close()/reopen worker reuse & clean teardown.
+void test_persistent_fetch_pool() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    constexpr int64_t layers = 8;
+    constexpr int64_t experts = 16;
+    TempDirectory dir(fs::current_path());
+    std::string err;
+    require(expert_layout_load(dir.path.string(), layers, experts, err), "could not load canonical layout: " + err);
+
+    // Fill each (layer, expert) blob with a distinct deterministic pattern (checking head, middle, tail bytes).
+    std::vector<uint8_t> expected_head((size_t) (layers * experts));
+    std::vector<uint8_t> expected_mid((size_t) (layers * experts));
+    std::vector<uint8_t> expected_tail((size_t) (layers * experts));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary | std::ios::trunc);
+        require((bool) out, "could not create persistent-pool experts.bin");
+        std::vector<uint8_t> buf((size_t) BLOB);
+        for (int64_t l = 0; l < layers; ++l) {
+            for (int64_t e = 0; e < experts; ++e) {
+                const uint8_t h = (uint8_t) ((l * 31 + e * 7 + 1) & 0xff);
+                const uint8_t m = (uint8_t) ((l * 17 + e * 13 + 3) & 0xff);
+                const uint8_t t = (uint8_t) ((l * 53 + e * 11 + 5) & 0xff);
+                std::fill(buf.begin(), buf.end(), m);
+                buf[0] = h;
+                buf[(size_t) BLOB / 2] = m;
+                buf[(size_t) BLOB - 1] = t;
+                expected_head[(size_t) (l * experts + e)] = h;
+                expected_mid[(size_t) (l * experts + e)] = m;
+                expected_tail[(size_t) (l * experts + e)] = t;
+                out.write((const char*) buf.data(), (std::streamsize) buf.size());
+            }
+        }
+        require((bool) out, "could not write persistent-pool experts.bin");
+    }
+    auto check_blob = [&](FileExpertSource& src, int64_t l, int64_t e, const char* ctx) {
+        const uint8_t* b = src.blob(l, e);
+        require(b != nullptr, std::string(ctx) + ": null blob");
+        const size_t idx = (size_t) (l * experts + e);
+        require(b[0] == expected_head[idx] && b[(size_t) BLOB / 2] == expected_mid[idx] &&
+                    b[(size_t) BLOB - 1] == expected_tail[idx],
+                std::string(ctx) + ": blob bytes mismatch");
+    };
+
+#if defined(__linux__)
+    // Part 1: staged mode (io_pf_ with STRATA_IO_PF_STAGE=1, STRATA_IO_PF_AHEAD=0) exercises fill_many() and
+    // prefetch_begin()/prefetch_end() with configurable fetch_threads_.
+    {
+        set_env("STRATA_IO_PF_STAGE", "1");
+        set_env("STRATA_IO_PF_AHEAD", "0");
+        set_env("STRATA_IO_PF_GATE", "0");
+        FileExpertSource src;
+        require(src.open(dir.path.string(), layers, experts, err), "staged open failed: " + err);
+        src.set_io_prefetch(true, 1);
+        require(src.io_prefetch(), "io prefetch did not turn on for persistent pool test");
+        require(src.fetch_worker_count() == 0 && src.fetch_worker_spawns() == 0,
+                "fetch workers spawned before any batch");
+
+        auto drop_all = [&] { (void) src.drop_cached_pages([](int64_t, int64_t) { return false; }); };
+
+        // Single-worker prefetch() must run on caller thread and spawn zero background workers.
+        src.set_fetch_threads(1);
+        drop_all();
+        const int64_t batch6[6] = {0, 1, 2, 3, 4, 5};
+        for (int64_t l = 0; l < layers; ++l) {
+            src.begin_layer(l, nullptr, 0);
+            src.prefetch(l, batch6, 6);
+            for (int64_t e : batch6) check_blob(src, l, e, "single-worker prefetch");
+        }
+        require(src.fetch_worker_count() == 0 && src.fetch_worker_spawns() == 0,
+                "single-worker fill_many spawned background fetch workers");
+
+        // Multi-worker prefetch(): nt=4 wakes 3 background workers + caller; reused across all layers & rounds.
+        src.set_fetch_threads(4);
+        for (int round = 0; round < 2; ++round) {
+            drop_all();
+            for (int64_t l = 0; l < layers; ++l) {
+                src.begin_layer(l, nullptr, 0);
+                int64_t ids[6];
+                for (int i = 0; i < 6; ++i) ids[i] = (round * 6 + i) % experts;
+                src.prefetch(l, ids, 6);
+                for (int64_t e : ids) check_blob(src, l, e, "multi-worker prefetch");
+            }
+        }
+        require(src.fetch_worker_count() == 3 && src.fetch_worker_spawns() == 3,
+                "fill_many did not lazily spawn and reuse exactly 3 persistent workers for fetch_threads=4");
+
+        // Lowering fetch_threads_ retains live workers without destroying or respawning them.
+        src.set_fetch_threads(2);
+        drop_all();
+        for (int64_t l = 0; l < layers; ++l) {
+            src.begin_layer(l, nullptr, 0);
+            const int64_t ids[4] = {2, 5, 8, 11};
+            src.prefetch(l, ids, 4);
+            for (int64_t e : ids) check_blob(src, l, e, "lowered fetch_threads prefetch");
+        }
+        require(src.fetch_worker_count() == 3 && src.fetch_worker_spawns() == 3,
+                "lowering fetch_threads_ destroyed or respawned persistent workers");
+
+        // Raising fetch_threads_ grows the pool lazily and reuses the grown pool.
+        src.set_fetch_threads(6);
+        drop_all();
+        for (int64_t l = 0; l < layers; ++l) {
+            src.begin_layer(l, nullptr, 0);
+            src.prefetch(l, batch6, 6);
+            for (int64_t e : batch6) check_blob(src, l, e, "raised fetch_threads prefetch");
+        }
+        require(src.fetch_worker_count() == 5 && src.fetch_worker_spawns() == 5,
+                "raising fetch_threads_ did not grow persistent pool lazily to 5");
+
+        // Multi-layer prefetch_begin()/wait_landed()/prefetch_end() inside DecodeScope:
+        // wakes nt=6 persistent workers (grows 5 -> 6 once) and reuses them across all layers & rounds.
+        {
+            FileExpertSource::DecodeScope dec_scope;
+            require(FileExpertSource::in_decode(), "DecodeScope did not mark decode thread");
+            for (int round = 0; round < 2; ++round) {
+                drop_all();
+                for (int64_t l = 0; l < layers; ++l) {
+                    src.begin_layer(l, nullptr, 0);
+                    int64_t ids[6];
+                    uint8_t state[6] = {};
+                    for (int i = 0; i < 6; ++i) ids[i] = (round * 5 + i + 1) % experts;
+                    const int64_t np = src.prefetch_begin(l, ids, 6, state);
+                    int64_t landed = 0;
+                    while (landed < np) {
+                        const int64_t got = src.wait_landed(l, ids, 6, state);
+                        if (got == 0) break;
+                        landed += got;
+                    }
+                    src.prefetch_end();
+                    for (int64_t e : ids) check_blob(src, l, e, "prefetch_begin/end");
+                }
+            }
+        }
+        require(src.fetch_worker_count() == 6 && src.fetch_worker_spawns() == 6,
+                "prefetch_begin/end spawned extra workers instead of reusing the persistent pool");
+
+        // close() must join all workers and reset state so reopen works cleanly.
+        src.close();
+        require(src.fetch_worker_count() == 0 && src.fetch_worker_spawns() == 0,
+                "close() did not stop persistent fetch workers");
+
+        require(src.open(dir.path.string(), layers, experts, err), "reopen after close failed: " + err);
+        src.set_io_prefetch(true, 1);
+        src.set_fetch_threads(4);
+        drop_all();
+        for (int64_t l = 0; l < layers; ++l) {
+            src.begin_layer(l, nullptr, 0);
+            uint8_t state[4] = {};
+            const int64_t ids[4] = {0, 3, 7, 12};
+            src.prefetch_begin(l, ids, 4, state);
+            src.prefetch_end();
+            for (int64_t e : ids) check_blob(src, l, e, "reopened prefetch_begin/end");
+        }
+        require(src.fetch_worker_count() == 4 && src.fetch_worker_spawns() == 4,
+                "reopened source did not reuse persistent fetch workers cleanly");
+        src.close();
+        require(src.fetch_worker_count() == 0, "second close() left fetch workers running");
+        set_env("STRATA_IO_PF_STAGE", nullptr);
+        set_env("STRATA_IO_PF_AHEAD", nullptr);
+        set_env("STRATA_IO_PF_GATE", nullptr);
+    }
+#endif
+
+    // Part 2: unbuffered (O_DIRECT / FILE_FLAG_NO_BUFFERING) multi-batch prefetch_pairs() and prefetch_begin()/end()
+    // verifying direct-I/O worker reuse and clean thread_local Scratch teardown in close().
+    {
+        FileExpertSource src;
+        require(src.open(dir.path.string(), layers, experts, err), "unbuffered pool open failed: " + err);
+        std::string why;
+        if (src.set_unbuffered(0, why, true)) {
+            // 32 pairs -> nt = min(4, (32+15)/16) = 2 -> 1 background worker + caller; reused across rounds.
+            for (int round = 0; round < 3; ++round) {
+                src.begin_layer(round % layers, nullptr, 0);
+                std::vector<std::pair<int32_t, int32_t>> pairs;
+                pairs.reserve(32);
+                const int64_t l0 = (round * 2) % layers;
+                const int64_t l1 = (l0 + 1) % layers;
+                for (int e = 0; e < 16; ++e) pairs.emplace_back((int32_t) l0, e);
+                for (int e = 0; e < 16; ++e) pairs.emplace_back((int32_t) l1, e);
+                src.prefetch_pairs(pairs.data(), (int64_t) pairs.size());
+                for (const auto& [l, e] : pairs) check_blob(src, l, e, "unbuffered prefetch_pairs");
+            }
+            require(src.fetch_worker_count() == 1 && src.fetch_worker_spawns() == 1,
+                    "unbuffered prefetch_pairs did not reuse its single background direct-I/O worker");
+            require(src.direct_fallbacks() == 0, "unbuffered prefetch_pairs fell back to mapping");
+
+            // prefetch_begin()/prefetch_end() with 16 experts per layer (nt = 1) reuses the same worker (no new spawn).
+            for (int64_t l = 0; l < layers; ++l) {
+                src.begin_layer(l, nullptr, 0);
+                int64_t ids[16];
+                uint8_t state[16] = {};
+                for (int i = 0; i < 16; ++i) ids[i] = i;
+                src.prefetch_begin(l, ids, 16, state);
+                src.prefetch_end();
+                for (int64_t e : ids) check_blob(src, l, e, "unbuffered prefetch_begin/end");
+            }
+            require(src.fetch_worker_count() == 1 && src.fetch_worker_spawns() == 1,
+                    "unbuffered prefetch_begin/end spawned extra workers");
+            require(src.direct_fallbacks() == 0, "unbuffered prefetch_begin/end fell back to mapping");
+        }
+        src.close();
+        require(src.fetch_worker_count() == 0, "unbuffered close() left fetch workers running");
+    }
+    std::cout << "persistent fetch worker pool: PASS\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1408,6 +1669,7 @@ int main(int argc, char** argv) {
         test_canonical_layout();
         test_unbuffered_reads();
         test_io_prefetch();
+        test_persistent_fetch_pool();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif
