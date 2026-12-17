@@ -86,12 +86,13 @@ export const qwen4LoopSource = build => isQwen4GgufBuild(build) ? 'gguf' : 'stra
 export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => (['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) || isQwen4GgufBuild(build)) && table[`${qwen4LoopSource(build)}/${String(backend || 'cuda').toLowerCase()}`] === true;
 /** The build name of a saved run config: from its model name (qwen4-35b-a3b-<build>), else from the model file it names (Qwen4-35B-A3B-<Build>.strata, or a .gguf trunk = UD-Q4_K_XL), else null. */
 export function qwen4BuildOfConfig(config) {
-  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|gsq-rco-iq2_s|gsq-rco-iq3_xxs)$/i.exec(String(config?.model_name ?? ''));
-  if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
+  const name = String(config?.model_name ?? '').toLowerCase();
+  const named = QWEN4_ALL_BUILDS.find(b => name === `${QWEN4_FAMILY}-${b.toLowerCase()}`);
+  if (named) return named;
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|UD-Q5_K_XL|UD-Q6_K_XL|UD-Q8_K_XL|GSQ-RCO-IQ2_S|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
-  return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
+  const trunk = /trunk40-([^/\\]+)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  return /\.gguf$/i.test(file) ? ((trunk && qwen4GgufBuildOf(trunk[1])) ?? QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */
 export const qwen4LoopReadyFor = (config, table = QWEN4_LOOP_READY) => qwen4LoopReady(qwen4BuildOfConfig(config), config?.backend, table);

@@ -1,11 +1,13 @@
 import './sandbox-start.mjs';    // before the state folder is chosen below
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { accessSync, constants, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { defaultModelDirectory } from './model-directory-default.mjs';
+import { makePrivate, makePrivateDir } from './private-file.mjs';
 
 /**
  * Prefer ~/.strata, the way the packaged app stores its data. Sandboxes and
@@ -18,8 +20,10 @@ function resolveHome() {
   );
   for (const dir of candidates) {
     try {
+      const dataDir = join(dir, 'data');
       mkdirSync(join(dir, 'models'), { recursive: true });
-      mkdirSync(join(dir, 'data'), { recursive: true });
+      mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      try { makePrivateDir(dataDir); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
       return dir;
     } catch {
       /* try the next candidate */
@@ -53,10 +57,24 @@ const DEFAULTS = {
 function read() {
   try {
     if (!existsSync(STATE_FILE)) return structuredClone(DEFAULTS);
+    try { makePrivate(STATE_FILE); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
     const parsed = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
     return { ...structuredClone(DEFAULTS), ...parsed, setup: migrateSetup(parsed.setup) };
   } catch {
     return structuredClone(DEFAULTS);
+  }
+}
+
+function writeStateFile(next) {
+  const temp = `${STATE_FILE}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    try { makePrivate(temp); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
+    renameSync(temp, STATE_FILE);
+    try { makePrivate(STATE_FILE); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
+  } catch (err) {
+    try { unlinkSync(temp); } catch { /* temp may not exist or already moved */ }
+    throw err;
   }
 }
 
@@ -137,7 +155,7 @@ export function changeModelsDirectory(directory) {
   const installedByDirectory = { ...state.installedByDirectory, [MODELS_DIR]: state.installed ?? {} };
   const updated = { ...state, modelsDir: next, installedByDirectory, installed: installedByDirectory[next] ?? {}, current: null, loaded: null };
   // Commit the preference before exposing it; a persistence error leaves the old library active.
-  writeFileSync(STATE_FILE, JSON.stringify(updated, null, 2));
+  writeStateFile(updated);
   state = updated; MODELS_DIR = next;
   return true;
 }
@@ -148,7 +166,7 @@ export function get() {
 
 export function save() {
   try {
-    writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+    writeStateFile(state);
   } catch (err) {
     console.error('[strata] could not persist state:', err.message);
   }
