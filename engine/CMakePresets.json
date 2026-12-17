@@ -38,6 +38,8 @@
         "STRATA_BUILD_TESTS": "ON",
         "STRATA_BUILD_CONVERSATION_TESTS": "ON",
         "STRATA_NATIVE_EXPERTS": "OFF",
+        "STRATA_INK_BUILD_PREFIX_TESTS": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
@@ -53,6 +55,8 @@
         "STRATA_BUILD_TESTS": "ON",
         "STRATA_BUILD_CONVERSATION_TESTS": "ON",
         "STRATA_NATIVE_EXPERTS": "OFF",
+        "STRATA_INK_BUILD_PREFIX_TESTS": "ON",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -66,8 +70,7 @@
       "cacheVariables": {
         "STRATA_NATIVE_EXPERTS": "ON",
         "STRATA_PORTABLE": "ON",
-        "STRATA_CPU_PLE_SELFTEST": "ON",
-        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer"
+        "STRATA_CPU_PLE_SELFTEST": "ON"
       }
     },
     {
@@ -78,8 +81,7 @@
       "cacheVariables": {
         "STRATA_NATIVE_EXPERTS": "ON",
         "STRATA_PORTABLE": "ON",
-        "STRATA_CPU_PLE_SELFTEST": "ON",
-        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+        "STRATA_CPU_PLE_SELFTEST": "ON"
       }
     },
     {
@@ -158,8 +160,8 @@
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cpu-tsan", "configurePreset": "cpu-tsan", "jobs": 0 },
     { "name": "cpu-asan-ubsan", "configurePreset": "cpu-asan-ubsan", "jobs": 0 },
-    { "name": "cpu-tsan-offload", "configurePreset": "cpu-tsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test"], "jobs": 0 },
-    { "name": "cpu-asan-ubsan-offload", "configurePreset": "cpu-asan-ubsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test"], "jobs": 0 },
+    { "name": "cpu-tsan-offload", "configurePreset": "cpu-tsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test", "native_arithmetic_parity", "pool_determinism"], "jobs": 0 },
+    { "name": "cpu-asan-ubsan-offload", "configurePreset": "cpu-asan-ubsan-offload", "targets": ["pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test", "native_arithmetic_parity", "pool_determinism"], "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
     { "name": "cuda-test", "configurePreset": "cuda-test", "jobs": 0 },
     { "name": "q4lite-sm89-check", "configurePreset": "q4lite-sm89-check", "targets": ["strata", "q4_8gb_budget_parity_test"], "jobs": 0 },
