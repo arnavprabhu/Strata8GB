@@ -932,6 +932,12 @@ public:
     double file_ms() const { return (double) file_us_.load(std::memory_order_relaxed) / 1000.0; }
     /// Threads `prefetch` reads the GGUF with (STRATA_FETCH_THREADS, default 8).
     void set_fetch_threads(int n) { fetch_threads_ = n < 1 ? 1 : n; }
+    /// Live persistent fetch workers and total workers spawned since open (diagnostics / tests).
+    size_t fetch_worker_count() const {
+        std::lock_guard<std::mutex> lk(fetch_mu_);
+        return fetch_workers_.size();
+    }
+    uint64_t fetch_worker_spawns() const { return fetch_worker_spawns_.load(std::memory_order_relaxed); }
     /// #286: read the experts straight from the drive (Windows: FILE_FLAG_NO_BUFFERING, overlapped; Linux: O_DIRECT and
     /// the kernel's asynchronous reads) instead of
     /// through the mapped files - the GGUF in place, or a pack's experts.bin - when the file cache could not keep them
@@ -1146,8 +1152,29 @@ private:
     uint64_t gate_prev_c_ = 0, gate_prev_u_ = 0;
     int64_t gate_closed_w_ = 0, gate_flips_ = 0;
     std::vector<Fill> async_todo_;
-    std::vector<std::thread> async_th_;
-    std::atomic<size_t> async_next_{0};
+    // Persistent fetch worker pool shared by prefetch_begin()/prefetch_end() and fill_many():
+    // keeps worker threads (and read_direct()'s thread_local Scratch AIO contexts / aligned buffers) alive across layers.
+    void fetch_worker();
+    void fetch_run_batch(const Fill* todo, size_t n, bool direct, bool track_end);
+    void fetch_start(size_t workers, const Fill* todo, size_t n, bool direct, bool dec, bool track_end);
+    void fetch_wait();
+    void fetch_stop();
+    std::vector<std::thread> fetch_workers_;
+    mutable std::mutex fetch_mu_;
+    std::condition_variable fetch_cv_;
+    std::condition_variable fetch_done_cv_;
+    uint64_t fetch_gen_ = 0;
+    size_t fetch_claim_ = 0;
+    size_t fetch_active_ = 0;
+    bool fetch_quit_ = false;
+    const Fill* fetch_todo_ = nullptr;
+    size_t fetch_todo_n_ = 0;
+    bool fetch_direct_ = false;
+    bool fetch_decode_ = false;
+    bool fetch_track_end_ = false;
+    bool fetch_async_ = false;
+    std::atomic<size_t> fetch_next_{0};
+    std::atomic<uint64_t> fetch_worker_spawns_{0};
     std::atomic<int64_t> async_end_ns_{0};
     std::chrono::steady_clock::time_point async_t0_{};
     double async_fill_us_ = 0;

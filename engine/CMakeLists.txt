@@ -1113,6 +1113,21 @@ endif()
 
 strata_cpu_tests()
 
+# GPU-free FileExpertSource test (including persistent fetch worker pool and unbuffered/staged I/O) using mock_cuda.
+if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET file_expert_source_test AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
+  add_executable(file_expert_source_test
+    tests/core/file_expert_source_test.cpp
+    src/core/expert_source.cpp
+    src/core/conversation_memory.cpp
+    src/platform/memory.cpp)
+  target_include_directories(file_expert_source_test PRIVATE tests/core/mock_cuda include)
+  target_link_libraries(file_expert_source_test PRIVATE strata_kernels_cpu Threads::Threads)
+  target_link_options(file_expert_source_test PRIVATE "LINKER:--unresolved-symbols=ignore-all")
+  add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
+  set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 120)
+endif()
+
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 
