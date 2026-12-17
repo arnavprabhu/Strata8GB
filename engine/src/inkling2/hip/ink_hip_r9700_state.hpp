@@ -5,6 +5,7 @@
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 #pragma once
 
+#include "ink_hip_async_ckpt_sync.hpp"
 #include "ink_hip_r9700_attn.hip.h"
 #include "ink_hip_r9700_cfg.hpp"
 #include "ink_hip_r9700_fp8.hip.h"
@@ -366,13 +367,13 @@ struct PendingAsyncCkpt {
     int seq_len = 0;
     GpuBuffer sc_k, sc_v, sc_attn, sc_mlp;
     hipEvent_t ev_dma_done = nullptr;
-    bool dma_inflight = false;
+    AsyncCkptDmaState dma_state;
     void release() noexcept {
         if (ev_dma_done) { (void)hipEventDestroy(ev_dma_done); ev_dma_done = nullptr; }
         free_gpu_buffer(sc_k); free_gpu_buffer(sc_v);
         free_gpu_buffer(sc_attn); free_gpu_buffer(sc_mlp);
         valid = false;
-        dma_inflight = false;
+        dma_state.reset();
         seq_len = 0;
     }
 };

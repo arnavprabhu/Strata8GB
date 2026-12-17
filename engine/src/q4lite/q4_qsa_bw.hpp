@@ -27,6 +27,12 @@ bool bw_qsa_two_pass_scores(const float* pooled, const float* dead, const float*
                             const int32_t* steps, int nq, int64_t max_blocks, int64_t active_blocks,
                             float* out_scores, cudaStream_t s);
 
+// Direct entry point for CUDA parity tests (runs the same two-pass pipeline + soundness fallback
+// without the nb >= 16384 or bw::qsa_fp8_on(dev) opt-in gate).
+bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, const float* q_idx,
+                                      const int32_t* steps, int nq, int64_t max_blocks, int64_t active_blocks,
+                                      float* out_scores, cudaStream_t s);
+
 void bw_qsa_release();
 
 }  // namespace strata::q4lite::gpu

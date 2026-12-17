@@ -29,8 +29,10 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/mtp_bounds.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
@@ -3274,6 +3276,8 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
                        float min_p, int* n_drafts, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     (void) Tn;
+    const int max_t = max_steps > 0 ? (max_steps < 0x7fffffff ? max_steps + 1 : max_steps) : 0;
+    max_steps = strata::core::clamp_mtp_draft_steps(max_t, max_steps, p, a, max_cells_);
     mrope_sync(p, a + max_steps + 1);
     int n = 0;
     int32_t tok = tokens[a];
@@ -3293,7 +3297,7 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
             drafts[j] = dout_.as<int32_t>()[j];
             if (probs) probs[j] = pj;
             ++n;
-            if (min_p > 0.0f && pj < min_p) break;
+            if (!strata::core::mtp_min_p_accepts(pj, min_p)) break;
         }
         if (n_drafts) *n_drafts = n;
         return true;
@@ -3321,7 +3325,7 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
         if (probs) probs[j] = pj;
         tok = d;
         ++n;
-        if (min_p > 0.0f && pj < min_p) break;
+        if (!strata::core::mtp_min_p_accepts(pj, min_p)) break;
     }
     if (n_drafts) *n_drafts = n;
     return true;

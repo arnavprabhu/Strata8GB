@@ -1153,11 +1153,15 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
     if (lane == 0 && d >= 0) {
         double pd = 0.0;
         for (int i = 0; i < n_keep; ++i)
-            if (sel_ids[i] == d) { pd = ex[i]; break; }
+            if (sel_ids[i] == d) { pd = strata::core::spec_positive_finite(ex[i]); break; }
         double qd = -1.0;
         if (has_q)
             for (int i = 0; i < strata::core::kSpecQEntries && qid[i] >= 0; ++i)
-                if (qid[i] == d) { qd = (double) qpr[i]; break; }
+                if (qid[i] == d) {
+                    const double v = strata::core::spec_positive_finite((double) qpr[i]);
+                    if (v > 0.0) qd = v;
+                    break;
+                }
         point = qd > 0.0 ? 0 : 1;
         const float u = philox_uniform(p.seed, pos | strata::core::kSpecCtrAccept);
         dec = (pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd)) ? 1 : 2;
@@ -1177,15 +1181,17 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
     point = __shfl_sync(kFullMask, point, 0);
     if (dec == 2) {   // the residual weights over p's support: max(0, p - q), or p without d for a point mass
         for (int i = lane; i < n_keep; i += 32) {
-            double wi;
-            if (point) {
-                wi = sel_ids[i] == d ? 0.0 : ex[i];
-            } else {
-                double qi = 0.0;
-                for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
-                    if (qid[j] == sel_ids[i]) { qi = (double) qpr[j]; break; }
-                wi = ex[i] - qi;
-                if (wi < 0.0) wi = 0.0;
+            const double pi = strata::core::spec_positive_finite(ex[i]);
+            double wi = 0.0;
+            if (pi > 0.0) {
+                if (point) {
+                    wi = sel_ids[i] == d ? 0.0 : pi;
+                } else {
+                    double qi = 0.0;
+                    for (int j = 0; j < strata::core::kSpecQEntries && qid[j] >= 0; ++j)
+                        if (qid[j] == sel_ids[i]) { qi = strata::core::spec_positive_finite((double) qpr[j]); break; }
+                    wi = strata::core::spec_residual_weight(pi, qi);
+                }
             }
             rw[i] = wi;
         }
@@ -1198,17 +1204,22 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         } else if (dec == 0) {   // no draft on this row: the plain sample, the exact-match sampler's own draw
             const float u = philox_uniform(p.seed, pos);
             double cum = 0.0;
+            int last = -1;
             tok = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
+            bool done = false;
             for (int i = 0; i < n_keep; ++i) {
+                if (!isfinite(ex[i]) || !(ex[i] > 0.0)) continue;
+                last = i;
                 cum += ex[i];
-                if ((double) u < cum) { tok = sel_ids[i]; break; }
+                if ((double) u < cum) { tok = sel_ids[i]; done = true; break; }
             }
+            if (!done && last >= 0) tok = sel_ids[last];
         } else if (dec == 1) {
             tok = d;
         } else {
             double sum = 0.0;
             for (int i = 0; i < n_keep; ++i) sum += rw[i];
-            if (!(sum > 0.0)) {
+            if (!isfinite(sum) || !(sum > 0.0)) {
                 if constexpr (Augmented) {
                     tok = kind == strata::core::proposal::RowKind::NullTail
                         ? strata::core::proposal::kProposalSamplerErrorToken : d;
@@ -1222,7 +1233,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
                 tok = sel_ids[0];
                 bool done = false;
                 for (int i = 0; i < n_keep; ++i) {
-                    if (!(rw[i] > 0.0)) continue;
+                    if (!isfinite(rw[i]) || !(rw[i] > 0.0)) continue;
                     last = i;
                     cum += rw[i] / sum;
                     if ((double) u < cum) { tok = sel_ids[i]; done = true; break; }

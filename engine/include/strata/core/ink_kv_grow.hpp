@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strata/core/ink_pin_rule.hpp"
+
 namespace strata::core {
 
 // Next global-K/V capacity (positions) when `needed_pos` does not fit in `old_cap`: whole 8K steps, at least what was asked,
@@ -62,6 +64,79 @@ inline int ink_kv_reach_ctx(int alloc_ctx, size_t vfree, size_t floor_b, size_t 
     const size_t reach = (size_t)std::max(0, alloc_ctx) + std::min<size_t>(more, (size_t)1 << 22);
     const int r = (int)std::min<size_t>(reach, (size_t)max_ctx) & ~255;
     return std::min(max_ctx, std::max(alloc_ctx, r));
+}
+
+// Maximum 64-aligned global KV context (tokens) that fits in mapped pinned host RAM:
+// enforces both the OS reserve (host_avail - host_os_res) and strata::ink_pin_rule
+// (Linux 45%, Windows min(16 GiB, 35%) + 8 GiB floor, STRATA_INK_PIN_GB override).
+inline int ink_kv_host_fit_ctx(uint64_t host_avail, uint64_t host_os_res, size_t per_pos_all_glob,
+                               int max_ctx, bool windows, const char* pin_env_gib) noexcept {
+    if (host_avail <= host_os_res || per_pos_all_glob == 0 || max_ctx <= 0) return 0;
+    const uint64_t ram_budget = host_avail - host_os_res;
+    const uint64_t max_by_ram = ram_budget / (uint64_t)per_pos_all_glob;
+    const int cap_ctx = (int)(std::min<uint64_t>((uint64_t)max_ctx, max_by_ram) & ~(uint64_t)63);
+    if (cap_ctx <= 0) return 0;
+    auto fits_pin = [&](int ctx) noexcept -> bool {
+        const uint64_t bytes = (uint64_t)ctx * (uint64_t)per_pos_all_glob;
+        return strata::ink_pin_rule(windows, bytes, host_avail, pin_env_gib).pin;
+    };
+    if (fits_pin(cap_ctx)) return cap_ctx;
+    int lo = 0;
+    int hi = cap_ctx / 64;
+    while (lo + 1 < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (fits_pin(mid * 64)) lo = mid;
+        else hi = mid;
+    }
+    return lo * 64;
+}
+
+// Gate a runtime host KV spill tail candidate (`hcap` tokens across 8 global visits) against both
+// available host RAM minus OS reserve and strata::ink_pin_rule. Optionally writes a refusal/acceptance reason.
+inline bool ink_kv_host_tail_allowed(int hcap, int max_slots, size_t per_visit_pos,
+                                     uint64_t host_avail, uint64_t host_os_res,
+                                     bool windows, const char* pin_env_gib,
+                                     const char** why_out = nullptr) noexcept {
+    if (hcap <= 0 || max_slots <= 0 || per_visit_pos == 0) {
+        if (why_out) *why_out = "invalid host tail geometry";
+        return false;
+    }
+    if (host_avail <= host_os_res) {
+        if (why_out) *why_out = "host RAM at or below OS reserve";
+        return false;
+    }
+    const uint64_t ram_budget = host_avail - host_os_res;
+    const uint64_t per_u = (uint64_t)per_visit_pos;
+    if (per_u > ram_budget / 8u) {
+        if (why_out) *why_out = "exceeds available host RAM minus OS reserve";
+        return false;
+    }
+    const uint64_t per_8 = 8u * per_u;
+    if ((uint64_t)max_slots > ram_budget / per_8) {
+        if (why_out) *why_out = "exceeds available host RAM minus OS reserve";
+        return false;
+    }
+    const uint64_t per_pos_all = per_8 * (uint64_t)max_slots;
+    if ((uint64_t)hcap > ram_budget / per_pos_all) {
+        if (why_out) *why_out = "exceeds available host RAM minus OS reserve";
+        return false;
+    }
+    const uint64_t bytes = (uint64_t)hcap * per_pos_all;
+    const strata::InkPinRule rule = strata::ink_pin_rule(windows, bytes, host_avail, pin_env_gib);
+    if (why_out) *why_out = rule.why;
+    return rule.pin;
+}
+
+// Atomic rollback of mapped host KV allocations across global visits 0..failed_visit inclusive,
+// leaving SWA visits (and any swa_in_host allocations) untouched.
+template <typename DescArray, typename FreeFn>
+inline void ink_kv_rollback_host_visits(int failed_visit, DescArray& kv_desc, FreeFn&& free_visit) noexcept {
+    for (int u = 0; u <= failed_visit; ++u) {
+        if (kv_desc[u].is_swa) continue;
+        free_visit(u);
+        kv_desc[u].host_cap = 0;
+        kv_desc[u].cap_pos = kv_desc[u].dev_cap;
+    }
 }
 
 }  // namespace strata::core

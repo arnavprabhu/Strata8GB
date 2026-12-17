@@ -619,7 +619,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
         conv(d.mlp, d.dyn, 320 * 4, base_m + 2 * N * 4, &d.h, d.h);
     }
     df2_rms(ds, d.h, d.fn, "norm.weight", B);
-    const int ND = d.ndraft;
+    const int ND = strata::core::dflash2_effective_drafts(d.ndraft, false, strata::core::dflash2_env_max_drafts());
     if (d.head_q8) {
         {   // rows 1..ND of fn to half (unless the final norm wrote them), then the Q8_0 head rows on the matrix units (8 columns wide whatever ND is: the cap saves top-k and selector work)
             if (!d.fuse_h) {
@@ -789,10 +789,8 @@ bool Window::df2_draft(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts,
         std::fprintf(stderr, "strata metal: DFlash2 stats after %lld rounds: GPU %.2f ms/round, run_graph %.2f ms, host before the graph %.2f ms\n", (long long) d.steady,
                      d.gpu_ms / (double) d.rounds, d.run_ms / (double) d.steady, d.host_ms / (double) d.steady);
     if (prof && d.rounds == 10) df2_prof(d.list[n_new]);
-    for (int i = 0; i < DF2_DRAFTS; ++i) {
-        drafts[i] = i < d.ndraft ? ot[i] : 0;                 // DF-04: past the cap token 0 with probability 0
-        if (probs) probs[i] = i < d.ndraft ? d.outbuf.as<float>()[16 + i] : 0.0f;
-    }
+    const int eff_draft = strata::core::dflash2_effective_drafts(d.ndraft, false, strata::core::dflash2_env_max_drafts());
+    strata::core::dflash2_mask_outputs(DF2_DRAFTS, eff_draft, ot, d.outbuf.as<float>() + 16, drafts, probs);
     if (!d.dump_path.empty() && d.rounds == d.dump_round) { df2_dump_write(s, anchor); d.dump_path.clear(); }
     ++d.rounds;
     (void) t0;
@@ -1106,7 +1104,7 @@ bool Dflash2Drafter::prepare(const float*, std::string& err) {
 }
 
 int Dflash2Drafter::effective_drafts() const {
-    return ndraft_;
+    return dflash2_effective_drafts(ndraft_, false, dflash2_env_max_drafts());
 }
 
 void Dflash2Drafter::set_max_drafts(int n) {

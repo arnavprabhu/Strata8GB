@@ -72,8 +72,9 @@ Result reference(const Case& c,int row,uint64_t seed,const Mass* alternate=nullp
         if(pd>0 && (double)uniform(seed,pos|strata::core::kSpecCtrAccept)*qd<pd)return {d,true};
     }
     std::array<double,3> weights{};
-    for(int i=0;i<3;++i)weights[i]=point?(IDs[i]==d?0:p[i]):std::max(0.0,p[i]-mass(q,IDs[i]));
-    if(weights[0]+weights[1]+weights[2]<=0)return {Error,false};
+    for(int i=0;i<3;++i)weights[i]=point?(IDs[i]==d?0:p[i]):strata::core::spec_residual_weight(p[i],mass(q,IDs[i]));
+    const double sum=weights[0]+weights[1]+weights[2];
+    if(!std::isfinite(sum) || !(sum>0))return {Error,false};
     return {choose(weights,uniform(seed,pos|strata::core::kSpecCtrResid),true),false};
 }
 struct Device {
@@ -103,7 +104,19 @@ std::vector<Case> cases() {
         {"inclusive threshold NULL",1,1,{}, {Mass{{.5f,0,0}}},{Mass{{.5f,.25f,.25f}}}},
         {"zero residual sentinel",1,1,{}, {Mass{{1,0,0}}},{Mass{{1,0,0}}},-1,true},
         {"legacy full-q parity",3,2,{A,B},{raw,raw},{raw,raw},-1,false,true},
-        {"missing offered mu sentinel",2,1,{B},{m},{raw}}
+        {"missing offered mu sentinel",2,1,{B},{m},{raw}},
+        {"MuOffer NaN offered qd sentinel",2,1,{A},{Mass{{std::numeric_limits<float>::quiet_NaN(),.25f,0}}},{raw}},
+        {"MuOffer +Inf offered qd sentinel",2,1,{A},{Mass{{std::numeric_limits<float>::infinity(),.25f,0}}},{raw}},
+        {"MuOffer -Inf offered qd sentinel",2,1,{A},{Mass{{-std::numeric_limits<float>::infinity(),.25f,0}}},{raw}},
+        {"MuOffer negative offered qd sentinel",2,1,{A},{Mass{{-0.5f,.25f,0}}},{raw}},
+        {"MuOffer NaN residual mu",2,1,{A},{Mass{{.625f,std::numeric_limits<float>::quiet_NaN(),0}}},{raw}},
+        {"MuOffer +Inf residual mu",2,1,{A},{Mass{{.625f,std::numeric_limits<float>::infinity(),0}}},{raw}},
+        {"MuOffer -Inf residual mu",2,1,{A},{Mass{{.625f,-std::numeric_limits<float>::infinity(),0}}},{raw}},
+        {"MuOffer negative residual mu",2,1,{A},{Mass{{.625f,-0.5f,0}}},{raw}},
+        {"NullTail NaN mu",1,1,{},{Mass{{.625f,std::numeric_limits<float>::quiet_NaN(),0}}},{raw}},
+        {"NullTail +Inf mu",1,1,{},{Mass{{.625f,std::numeric_limits<float>::infinity(),0}}},{raw}},
+        {"NullTail -Inf mu",1,1,{},{Mass{{.625f,-std::numeric_limits<float>::infinity(),0}}},{raw}},
+        {"NullTail negative mu",1,1,{},{Mass{{.625f,-0.5f,0}}},{raw}}
     };
 }
 int run() {

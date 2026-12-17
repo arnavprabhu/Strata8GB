@@ -12,6 +12,7 @@
 #endif
 #include "strata/quant/strata-quant-common.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -27,36 +28,50 @@
 
 namespace strata::quant {
 
+// Exact powers of two evaluated at compile time so lookup tables need no static constructors in wide-ISA TUs.
+constexpr float pow2i(int e) {
+    float r = 1.0f;
+    for (; e > 0; --e) r *= 2.0f;
+    for (; e < 0; ++e) r *= 0.5f;
+    return r;
+}
 
 /// ggml's ue4m3 (NVFP4 sub-block scales) decoder, halved as ggml does: a 256-entry table (the NVFP4 dots decode four scales a block, and the ldexp form made them
 /// five times slower than ggml's table lookup).  The values are those of the formula in ue4m3_formula.
-inline float ue4m3_formula(uint8_t x) {
+constexpr float ue4m3_formula(uint8_t x) {
     if (x == 0 || x == 0x7F) return 0.0f;
     const int exp = (x >> 3) & 0xF;
     const int man = x & 0x7;
-    const float raw = exp == 0 ? std::ldexp((float) man, -9) : std::ldexp(1.0f + (float) man / 8.0f, exp - 7);
+    const float raw = exp == 0 ? (float) man * pow2i(-9) : (1.0f + (float) man / 8.0f) * pow2i(exp - 7);
     return raw * 0.5f;
 }
 struct Ue4m3Table {
     float v[256];
-    Ue4m3Table() {
+    constexpr Ue4m3Table() : v{} {
         for (int i = 0; i < 256; ++i) v[i] = ue4m3_formula((uint8_t) i);
     }
 };
-inline const Ue4m3Table g_ue4m3_table;   // built before main (ggml's ggml_table_f32_ue4m3 is a plain global table too); nothing decodes a scale during static initialization
-inline float ue4m3_to_fp32(uint8_t x) { return g_ue4m3_table.v[x]; }
+inline constexpr Ue4m3Table g_ue4m3_table{};
+static_assert(g_ue4m3_table.v[0] == 0.0f && g_ue4m3_table.v[0x7F] == 0.0f &&
+              g_ue4m3_table.v[0x38] == 0.5f && g_ue4m3_table.v[0x40] == 1.0f,
+              "g_ue4m3_table must be compile-time constexpr");
+inline constexpr float ue4m3_to_fp32(uint8_t x) { return g_ue4m3_table.v[x]; }
 /// ggml's e8m0 (MXFP4) decoder, halved as ggml does: 256-entry table using the exact bit formula.
 struct E8m0HalfTable {
     float v[256];
-    E8m0HalfTable() {
+    constexpr E8m0HalfTable() : v{} {
         for (int i = 0; i < 256; ++i) {
             const uint32_t bits = i < 2 ? (0x00200000u << i) : (uint32_t) (i - 1) << 23;
-            v[i] = f32_from_bits(bits);
+            v[i] = std::bit_cast<float>(bits);
         }
     }
 };
-inline const E8m0HalfTable g_e8m0_half_table;
-inline float e8m0_to_fp32_half(uint8_t x) { return g_e8m0_half_table.v[x]; }
+inline constexpr E8m0HalfTable g_e8m0_half_table{};
+static_assert(std::bit_cast<uint32_t>(g_e8m0_half_table.v[0]) == 0x00200000u &&
+              std::bit_cast<uint32_t>(g_e8m0_half_table.v[1]) == 0x00400000u &&
+              g_e8m0_half_table.v[128] == 1.0f,
+              "g_e8m0_half_table must be compile-time constexpr");
+inline constexpr float e8m0_to_fp32_half(uint8_t x) { return g_e8m0_half_table.v[x]; }
 
 /// ggml's nearest_int: round half to even through the 2^23 + 2^22 magic number (|v| <= 4194303).
 inline int nearest_int(float v) {
