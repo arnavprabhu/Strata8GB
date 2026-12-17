@@ -171,7 +171,7 @@ export function TaskBoard({ query, canRun, onViewResult, onDeleteTask }: { query
       else if (action === 'stop-chat') stopChat(card.id);
       else if (action === 'stop-loop') stopLoop(card.id);
       else if (action === 'approve' || action === 'deny') { if (card.approve) answerChatTool(card.id, card.approve.messageId, card.approve.toolId, action === 'approve'); }
-      else if (action === 'continue') { if (task) continueTaskInNewChat(task); else continueChatInNewChat(card.id); }
+      else if (action === 'continue') { if (task) void continueTaskInNewChat(task); else continueChatInNewChat(card.id); }
       else if (action === 'dismiss' && card.source !== 'task') dismissChat(card.id);
       else return false;
       return true;
