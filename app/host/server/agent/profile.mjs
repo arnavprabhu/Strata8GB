@@ -539,7 +539,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // Compaction decides from what the model server measured, and its summary requests always fit the window (plugins/strata-context.mjs).
     { insert: [{ id: 'strata-context', name: CONTEXT_PLUGIN, config: contextOptimizer?.enabled ? { contextOptimizer } : {} }] },
     ...(workingMemory ? [{ insert: [
-      { id: 'strata-working-memory', name: WORKING_MEMORY_PLUGIN, config: {} },
+      { id: 'strata-working-memory', name: WORKING_MEMORY_PLUGIN, config: { blocked: tools.blockedFolders ?? [] } },
       { id: 'strata-edit-recovery', name: EDIT_RECOVERY_PLUGIN, config: {} },
     ] }] : []),
     ...(!tools.off.has('questions') ? [{ insert: [{ id: 'strata-questions', name: QUESTIONS_PLUGIN, config: {} }] }] : []),
@@ -576,8 +576,9 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // The approval gate's own settings are in it too (the blocked folders, the search service it names, whether web needs no question): the gate reads them once, when the
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
+  const workingMemoryEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-working-memory')) ?? null;
   const normalizeEnvRef = (_key, value) => (typeof value === 'string' && envRefBySentinel.has(value) ? `!!js process.env.${envRefBySentinel.get(value)}` : value);
-  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])], normalizeEnvRef)).digest('hex').slice(0, 16);
+  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : []), ...(workingMemoryEntry ? [workingMemoryEntry] : [])], normalizeEnvRef)).digest('hex').slice(0, 16);
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, mcpSkipped };
 }
 
