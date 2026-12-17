@@ -25,7 +25,25 @@ Measured on `unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, 4.25 bpw) with `RadixArk/
 | **Warm prefix reuse (205.6K turn 2)** | — | **196,608 cached tok** *(TTFT 6.09 s)* | — | — |
 | **Peak VRAM / Peak RSS** | 7,256 MiB | **7,642 MiB / 23.13 GiB** | ~7.6 GiB / ~22 GiB | — |
 
-> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the fork's non-upstreamed engine optimizations are cleanly rebased onto upstream `main` (`7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`).
+> **Note on engine baseline:** The qualified `iq4-256k` measurements above were produced on the custom `0.1.75.0` (`v0.2.28` + patch) `sm_89` binary. On `main`, the fork's non-upstreamed engine optimizations are cleanly rebased onto upstream `main` (`7f7dda380`, source tree version `0.1.75.2` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.28` metadata), which already merged Qwen4 CUDA DFlash2 + prefill `block-input` taps (`61c21fece`) and IQ2/IQ3 down experts (`54b6ae4be`). See the `0.1.75.2` hardware measurements on `main` (`82d5a57bb`) below.
+
+### Rebased `main` (`0.1.75.2`, `82d5a57bb`) Hardware Check (`tools/exp_runner.py`)
+
+Measured on the same machine (`RTX 4070 Laptop 8 GB`, NVIDIA driver `595.112.07`, `i9-13900H`, `30 GiB RAM`) with the `q4lite-sm89-check` binary built from `main` `82d5a57bb` using CUDA `13.1.115` and GCC `13.4.0` (`q4_8gb_budget_parity_test` and `cuda_spill_guard` both passed), running `tools/exp_runner.py --mode screen` and `--mode gate-256k` against `UD-IQ4_XS` + DFlash2 (`q4sel`, `iq4-256k` profile, 262,144 `int8` KV):
+
+| Metric | `main` `82d5a57bb` (`screen`) | `main` `82d5a57bb` (`gate-256k`) |
+| --- | ---: | ---: |
+| **Short decode median (64-tok probes)** | **114.4 tok/s** *(max 122.0)* | **116.9 tok/s** *(max 120.4)* |
+| **Cold 4K prefill (4,100 tok)** | **2,096.1 tok/s** *(2.13 s)* | **2,094.0 tok/s** *(2.16 s)* |
+| **Cold 24K prefill (24,732 tok)** | **2,624.3 tok/s** *(9.63 s)* | **2,623.8 tok/s** *(9.69 s)* |
+| **Cold 207K prefill (206,905 tok, 50% / 94%)** | — | **2,332.6 / 2,322.7 tok/s** *(88.9 / 89.3 s)* |
+| **Deep-context decode (206,905 tok, 50% / 94%)** | — | **86.2 / 76.8 tok/s** |
+| **Long-context needle retrieval (207K)** | — | **PASS / PASS** *(2 / 2 at 50% & 94%)* |
+| **Resident experts in VRAM** | **2,035 slots** *(19.9%)* | **2,035 slots** *(19.9%)* |
+| **Peak engine RSS (`VmHWM`)** | **21.84 GiB** | **22.17 GiB** |
+| **Peak VRAM (`nvidia-smi` on driver `595.112.07`)** | 8,021.5 MiB | 8,021.5 MiB |
+
+*Note on `nvidia-smi` peak VRAM:* On driver `595.112.07`, `nvidia-smi` reports `8,021.5 MiB` peak memory across `screen` and `gate-256k` (above the `<= 7,743 MiB` `exp_runner` ceiling calibrated on driver `595.99.02`), while the engine allocates 2,035 expert slots and completes all probes and 207K needles cleanly without OOM.
 
 ---
 
@@ -210,6 +228,6 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
-- The source version stays `0.1.75.2`, the version of upstream `7f7dda380` and of the `v0.2.28` Control packages. No `0.1.75.2` hardware numbers from the rebased `main` are published yet: the table above is from the `0.1.75.0` binary. They come from running `python tools/exp_runner.py --mode gate-256k` on the 8 GB `sm_89` machine.
+- The source version stays `0.1.75.2`, the version of upstream `7f7dda380` and of the `v0.2.28` Control packages. The top headline table is from the `0.1.75.0` binary (full 8-prompt 2K decode panel + 133K/239K prefill); the `0.1.75.2` `main` (`82d5a57bb`) table directly below it was measured with `python tools/exp_runner.py --mode screen` and `--mode gate-256k` on the same 8 GB `sm_89` machine (note `nvidia-smi` reported `8,021.5 MiB` on driver `595.112.07`, failing the `<= 7,743 MiB` VRAM threshold while all decode, prefill, RSS, slot, and 207K needle checks passed).
 - `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 15 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 4 in `libstrata_qwen35.a` (`k_attn_prep_k8v4` came with #30; all 15 were measured on `main` `90d8b1760` and `34ffbf956`, the other 14 also on `main` `73dd2dc95`). Each still needs a fix or a measured allowance. On builds without `sm_120`/`sm_121`, `engine/cmake/backends/cuda.cmake` skips targets marked `STRATA_NO_SASS`, so the host-only FP4 stub library is excluded from `cuda_spill_guard` and cannot turn the check into a skip. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
 - The Tier 2 runner reads engine processes through Linux `/proc` and samples NVIDIA cards with `nvidia-smi`. On other systems the engine RSS is not observed, so the gate fails rather than passing without it.

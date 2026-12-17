@@ -31,7 +31,7 @@
 
 | Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **108.1–111.1 tok/s** *(max 137.2)* | **93.2 tok/s** *(205.6K)* | **1,970 / 2,084 tok/s** *(239K)* | **2,028 slots** (19.8%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
+| **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **114.4–116.9 tok/s** *(64-tok; 108.1–111.1 2K)* | **76.8–86.2 tok/s** *(207K; 93.2 on 0.1.75.0)* | **2,095 / 2,328 tok/s** *(207K; 2,624 @ 24K)* | **2,035 slots** (19.9%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
 | **Qwen3.6-35B-A3B `UD-Q4_K_XL`** (`main` `k8v4` + `STRATA_Q36_MTP_SAMPLED`; 200K report on [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb)) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [docs/QWEN36.md](docs/QWEN36.md) · [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
 
 **What's added on `main` (over upstream `7f7dda380`):**
