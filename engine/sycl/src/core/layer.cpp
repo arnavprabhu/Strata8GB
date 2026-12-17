@@ -757,6 +757,34 @@ int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+void qsa_state_release(QsaState& st) {
+    if (st.owns_rope) {
+        strata::kernels::rope_table_release(st.cos_tab);
+        st.owns_rope = false;
+    }
+    if (st.host_step != nullptr) {
+        sycl::free(st.host_step, dpct::get_in_order_queue());
+        st.host_step = nullptr;
+    }
+    if (st.host_pos != nullptr) {
+        sycl::free(st.host_pos, dpct::get_in_order_queue());
+        st.host_pos = nullptr;
+    }
+    if (st.host_cpu_base != nullptr) {
+        sycl::free(st.host_cpu_base, dpct::get_in_order_queue());
+        if (g_kv_host_bytes >= st.host_allocation_bytes) g_kv_host_bytes -= st.host_allocation_bytes;
+        else g_kv_host_bytes = 0;
+    }
+    st.host = strata::kernels::KvHostPools{};
+    st.host_cpu_base = nullptr;
+    st.host_device_base = nullptr;
+    st.host_allocation_bytes = 0;
+    st.host_alloc_kind = QsaState::KvHostAllocKind::None;
+    st.host_step_owner.reset();
+    st.host_pos_owner.reset();
+    st.host_kv_owner.reset();
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -782,6 +810,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
+    qsa_state_release(st);
     st.kv_int8 = g_kv_int8 && !g_kv_q4;
     st.kv_q4 = g_kv_q4;
     // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
@@ -879,28 +908,32 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.attention_status = c.take<int32_t>(1);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
+    st.host_step = nullptr;
+    st.host_pos = nullptr;
     if (DPCT_CHECK_ERROR(
             st.host_step = (int32_t *)sycl::malloc_host(
                 strata::kernels::qsa_step_bytes() + sizeof(int32_t),
                 dpct::get_in_order_queue())) != 0 ||
-        /*
-        DPCT1048: The original value cudaHostAllocMapped is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
-        /*
-        DPCT1048: The original value cudaHostAllocPortable is not meaningful
-        in the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
-        DPCT_CHECK_ERROR(
-            st.host_pos = (int32_t *)sycl::malloc_host(
-                (size_t)s.n_head * 4, dpct::get_in_order_queue())) != 0) {
+        st.host_step == nullptr) {
+        st.host_step = nullptr;
+        qsa_state_release(st);
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
+    }
+    if (DPCT_CHECK_ERROR(
+            st.host_pos = (int32_t *)sycl::malloc_host(
+                (size_t)s.n_head * 4, dpct::get_in_order_queue())) != 0 ||
+        st.host_pos == nullptr) {
+        st.host_pos = nullptr;
+        qsa_state_release(st);
+        return 0;
     }
     st.host_step[strata::kernels::kStepCount] = 0;
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
+    st.host_cpu_base = nullptr;
+    st.host_device_base = nullptr;
+    st.host_allocation_bytes = 0;
+    st.host_alloc_kind = QsaState::KvHostAllocKind::None;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
@@ -918,15 +951,24 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         */
         if (DPCT_CHECK_ERROR(h = (uint8_t *)sycl::malloc_host(
                                  bytes, dpct::get_in_order_queue())) != 0 ||
-            DPCT_CHECK_ERROR(*(void **)&d = (uint8_t *)h) != 0) {
+            h == nullptr) {
             // under WSL the NVIDIA driver pins only ~1 GiB in all, which is less than 128K of 8-bit KV needs
             if (p.mode == 1) std::fprintf(stderr, "strata: KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
                                  "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident (under "
                                  "WSL the driver pins only about 1 GiB in all)\n", (double) bytes / 1073741824.0,
                                  (double) g_kv_host_bytes / 1073741824.0);
+            qsa_state_release(st);
+            return 0;
+        }
+        if (DPCT_CHECK_ERROR(*(void **)&d = (uint8_t *)h) != 0) {
+            sycl::free(h, dpct::get_in_order_queue());
+            qsa_state_release(st);
             return 0;
         }
         g_kv_host_bytes += bytes;
+        st.host_cpu_base = h;
+        st.host_device_base = d;
+        st.host_allocation_bytes = (size_t) bytes;
         Cursor hc{d};
         if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);

@@ -45,6 +45,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/conversation_spill.hpp"
 #include "strata/core/coupled_draft.hpp"
+#include "strata/core/mtp_bounds.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/gguf_expert_source.hpp"
 namespace strata::prefill { void set_nonresident_share(double share); }   // SYCL port: prefill.cpp
@@ -12398,7 +12399,7 @@ int main(int argc, char **argv) try {
                             bool decided = k >= S_mtp - 1;
                             if (!decided && req_spec_min_p > 0.0)
                                 for (int j = 0; j < k; ++j)
-                                    if (mtp.chain_prob()[j] < (float) req_spec_min_p) { decided = true; break; }
+                                    if (!strata::core::mtp_min_p_accepts(mtp.chain_prob()[j], (float) req_spec_min_p)) { decided = true; break; }
                             if (decided) {
                                 A.T = t_rule(mtp.chain_prob(), 0, std::min(k, S_mtp - 1));
                                 for (int i = 1; i < A.T; ++i) {
@@ -12443,7 +12444,7 @@ int main(int argc, char **argv) try {
                                 bool size_known = k >= base + S_mtp;
                                 if (!size_known && k > base + 1 && req_spec_min_p > 0.0)
                                     for (int j = base + 1; j < k; ++j)
-                                        if (op[j] < (float) req_spec_min_p) { size_known = true; break; }
+                                        if (!strata::core::mtp_min_p_accepts(op[j], (float) req_spec_min_p)) { size_known = true; break; }
                                 final = final || dead_b || size_known;
                             }
                             if (dead_b && !b_done) {
@@ -12490,7 +12491,7 @@ int main(int argc, char **argv) try {
                             bool decided = r == 1 || k >= base + S_mtp;
                             if (!decided && k > base + 1 && req_spec_min_p > 0.0)
                                 for (int j = base + 1; j < k; ++j)
-                                    if (op[j] < (float) req_spec_min_p) { decided = true; break; }
+                                    if (!strata::core::mtp_min_p_accepts(op[j], (float) req_spec_min_p)) { decided = true; break; }
                             if (decided) {
                                 float pa = 1.0f;
                                 if (chain_kind == 1) {
@@ -12676,14 +12677,22 @@ int main(int argc, char **argv) try {
                     if (on && !last) {
                         ++pl_on;
                         // the chain over A, forced through B's drafts: B's bonus guess and the next window's drafts
-                        mtp.set_source_R(V1(A).final_R(0));
-                        chain_n = std::min(strata::kernels::kVerifyMaxT - 1, B.T + S_mtp - 1);
-                        if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
-                            return die(err);
-                        chain_kind = 1;
-                        tre("CL", A.seq, 1);
-                        early_used = false;
-                        b_done = false;
+                        const int req_chain_n = std::min(strata::kernels::kVerifyMaxT - 1, B.T + S_mtp - 1);
+                        chain_n = strata::core::clamp_mtp_chain_steps(
+                            req_chain_n, mtp.max_t(), A.p, a, mtp.kv_state().max_cells);
+                        if (chain_n >= 1 && B.T - 1 <= chain_n) {
+                            mtp.set_source_R(V1(A).final_R(0));
+                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
+                                return die(err);
+                            chain_kind = 1;
+                            tre("CL", A.seq, 1);
+                            early_used = false;
+                            b_done = false;
+                        } else {
+                            chain_kind = 0;
+                            early_used = true;
+                            b_done = true;
+                        }
                         A = B;
                         B = PW{};
                     } else {
@@ -12699,18 +12708,27 @@ int main(int argc, char **argv) try {
                         // would finish it, and the other would wait for it forever)
                         B = PW{};
                         if (!last) {
-                            mtp.set_source_R(V1(A).final_R(0));
-                            chain_n = strata::kernels::kVerifyMaxT - 1;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                return die(err);
-                            chain_kind = 2;
-                            tre("CL", A.seq, 2);
-                            early_used = false;
-                            b_done = false;
+                            chain_n = strata::core::clamp_mtp_chain_steps(
+                                strata::kernels::kVerifyMaxT - 1, mtp.max_t(), A.p, a, mtp.kv_state().max_cells);
                             PW nA;
                             nA.seq = A.seq + 1;
                             nA.p = A.p + a + 1;
                             nA.tok[0] = outp[(size_t) a];
+                            if (chain_n >= 1) {
+                                mtp.set_source_R(V1(A).final_R(0));
+                                if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
+                                    return die(err);
+                                chain_kind = 2;
+                                tre("CL", A.seq, 2);
+                                early_used = false;
+                                b_done = false;
+                            } else {
+                                nA.T = 1;
+                                nA.ready = true;
+                                chain_kind = 0;
+                                early_used = true;
+                                b_done = true;
+                            }
                             A = nA;
                         }
                     }

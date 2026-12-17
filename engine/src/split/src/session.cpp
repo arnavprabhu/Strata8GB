@@ -580,7 +580,8 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             }
             int kmax = 0;
             double cum = 1.0;
-            for (; kmax < std::min(K_, df2::kDrafts); ++kmax) {
+            const int df2_limit = std::min(K_, e_.df2_effective_drafts());
+            for (; kmax < df2_limit; ++kmax) {
                 cum *= (double) rq[0].probs[kmax];
                 if (cum < df2_conf) break;
             }

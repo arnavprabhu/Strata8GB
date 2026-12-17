@@ -3485,9 +3485,13 @@ struct InkCudaRunner {
             const uint64_t host_avail = ink_ram_available_bytes();
             const uint64_t host_os_res = 2ull << 30;
             const size_t per_pos_all_glob = (size_t)8 * max_slots * per_visit_pos;
-            const int host_fit_ctx = (host_avail > host_os_res)
-                ? (int)std::min<size_t>((size_t)max_ctx, ((size_t)(host_avail - host_os_res) / std::max<size_t>(1, per_pos_all_glob)) & ~(size_t)63)
-                : max_ctx;
+#ifdef _WIN32
+            constexpr bool kWindowsHost = true;
+#else
+            constexpr bool kWindowsHost = false;
+#endif
+            const int host_fit_ctx = strata::core::ink_kv_host_fit_ctx(
+                host_avail, host_os_res, per_pos_all_glob, max_ctx, kWindowsHost, std::getenv("STRATA_INK_PIN_GB"));
 
             // COMPACT never ends with less than ~128 MiB free (rows lane 11-26): the device K/V is the elastic part of what compact allocates, so when the workspaces, the SWA ring and the
             // K/V of the floor above would leave less, the K/V that does not fit goes to mapped host memory (the Auto Host KV Offload below). An RTX 5080 (driver 595, CUDA 13.0) ended with
@@ -3711,8 +3715,7 @@ struct InkCudaRunner {
                        && alloc_mapped_host<float>(sc_n, host_kv_raw_vsc[v], kv_desc[v].h_v_sc);
                 }
                 if (!hok) {
-                    free_host_kv_visit(v);
-                    kv_desc[v].cap_pos = dcap;
+                    strata::core::ink_kv_rollback_host_visits(v, kv_desc, [&](int u) noexcept { free_host_kv_visit(u); });
                     kv_host_ctx = 0;
                     kv_alloc_ctx = dcap;
                     max_ctx = std::max(256, dcap);
@@ -4245,11 +4248,30 @@ struct InkCudaRunner {
     // The global K/V that VRAM cannot grow any further goes to mapped pinned host RAM: the WHOLE rest of the context first, else what this request needs. true: it did.
     bool kv_spill_tail(int new_cap) {
                     if (kv_offload_mode >= 0 && kv_host_ctx == 0) {
+                      const uint64_t host_avail = ink_ram_available_bytes();
+                      constexpr uint64_t host_os_res = 2ull << 30;
+                      const size_t per_visit_pos = kv_bytes_per_visit_pos(kv_dtype);
+                      const char* pin_env = std::getenv("STRATA_INK_PIN_GB");
+#ifdef _WIN32
+                      constexpr bool kWindowsHost = true;
+#else
+                      constexpr bool kWindowsHost = false;
+#endif
                       const int tails[2] = {strata::core::ink_kv_host_tail_full(kv_dev_ctx, max_ctx), strata::core::ink_kv_host_tail_need(kv_dev_ctx, new_cap)};
                       for (int ti = 0; ti < 2; ++ti) {
                         const int hcap = tails[ti];
                         if (ti == 1 && hcap == tails[0]) break;
                         if (hcap > 0) {
+                            const char* skip_why = "";
+                            if (!strata::core::ink_kv_host_tail_allowed(
+                                    hcap, max_slots, per_visit_pos, host_avail, host_os_res, kWindowsHost, pin_env, &skip_why)) {
+                                std::fprintf(stderr, "[InkCUDA] Skipping host KV spill tail (%d tokens, %.1f MiB): %s (avail %.1f MiB)\n",
+                                             hcap,
+                                             (8.0 * (double)max_slots * (double)hcap * (double)per_visit_pos) / 1048576.0,
+                                             skip_why,
+                                             (double)host_avail / 1048576.0);
+                                continue;
+                            }
                             if (m.ls_active) {
                                 for (int ss = 0; ss < m.n_stages; ++ss) {
                                     cudaSetDevice(m.stage_gpu[ss]);

@@ -15,25 +15,17 @@ namespace strata::q4lite {
 namespace {
 
 constexpr int kStepPos   = 0;
-constexpr int kStepNKv   = 1;
 constexpr int kStepWidth = 3;
 
-__device__ __constant__ float c_lloyd2[4] = {-1.5104f, -0.4528f, 0.4528f, 1.5104f};
+__device__ __constant__ float c_lloyd2[4] = {
+    kSealLloyd2[0], kSealLloyd2[1], kSealLloyd2[2], kSealLloyd2[3]
+};
 __device__ __constant__ float c_lloyd4[16] = {
-    -2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
-     0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f
+    kSealLloyd4[0],  kSealLloyd4[1],  kSealLloyd4[2],  kSealLloyd4[3],
+    kSealLloyd4[4],  kSealLloyd4[5],  kSealLloyd4[6],  kSealLloyd4[7],
+    kSealLloyd4[8],  kSealLloyd4[9],  kSealLloyd4[10], kSealLloyd4[11],
+    kSealLloyd4[12], kSealLloyd4[13], kSealLloyd4[14], kSealLloyd4[15]
 };
-// Midpoints between consecutive Lloyd-Max centroids for branchless/binary-search nearest-centroid quantization
-__device__ __constant__ float c_mid2[3] = {-0.9816f, 0.0f, 0.9816f};
-__device__ __constant__ float c_mid4[15] = {
-    -2.4008f, -1.8435f, -1.4371f, -1.09925f, -0.79955f, -0.5224f, -0.2582f,
-     0.0f,
-     0.2582f,  0.5224f,  0.79955f,  1.09925f,  1.4371f,  1.8435f,  2.4008f
-};
-
-__device__ __forceinline__ float seal_sign(int d) {
-    return (((static_cast<uint32_t>(d) * 0x9E3779B1u) >> 7) & 1u) ? -1.0f : 1.0f;
-}
 
 __device__ __forceinline__ uint16_t f32_to_f16_bits(float x) {
     return __half_as_ushort(__float2half_rn(x));
@@ -57,27 +49,7 @@ __device__ __forceinline__ void warp_fwht128(float v[4], int lane) {
             v[k] = hi ? (o - v[k]) : (v[k] + o);
         }
     }
-    constexpr float kNorm = 0.08838834764831845f;  // 1 / sqrt(128)
-#pragma unroll
-    for (int k = 0; k < 4; ++k) v[k] *= kNorm;
-}
-
-__device__ __forceinline__ uint32_t quant_lloyd2(float z) {
-    uint32_t c = 0;
-    c += (z >= c_mid2[0]);
-    c += (z >= c_mid2[1]);
-    c += (z >= c_mid2[2]);
-    return c;
-}
-
-__device__ __forceinline__ uint32_t quant_lloyd4(float z) {
-    // 4-step binary search over 15 sorted midpoints (exact nearest Lloyd-Max centroid)
-    int lo = 0;
-    if (z >= c_mid4[lo + 7]) lo += 8;
-    if (z >= c_mid4[lo + 3]) lo += 4;
-    if (z >= c_mid4[lo + 1]) lo += 2;
-    if (z >= c_mid4[lo])     lo += 1;
-    return static_cast<uint32_t>(lo);
+    for (int k = 0; k < 4; ++k) v[k] *= kSealFwht128Norm;
 }
 
 __global__ void k_seal_reset(int32_t* sealed_until) {
@@ -228,17 +200,17 @@ k_seal_encode_host(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
     const float inv_std = (std_q > 1e-12f) ? (1.0f / std_q) : 0.0f;
 
     if constexpr (BITS == 4) {
-        const uint32_t q0 = quant_lloyd4(res[0] * inv_std);
-        const uint32_t q1 = quant_lloyd4(res[1] * inv_std);
-        const uint32_t q2 = quant_lloyd4(res[2] * inv_std);
-        const uint32_t q3 = quant_lloyd4(res[3] * inv_std);
+        const uint32_t q0 = seal_quant_lloyd4(res[0] * inv_std);
+        const uint32_t q1 = seal_quant_lloyd4(res[1] * inv_std);
+        const uint32_t q2 = seal_quant_lloyd4(res[2] * inv_std);
+        const uint32_t q3 = seal_quant_lloyd4(res[3] * inv_std);
         dst_blk->codes[warp * 64 + lane * 2 + 0] = static_cast<uint8_t>(q0 | (q1 << 4));
         dst_blk->codes[warp * 64 + lane * 2 + 1] = static_cast<uint8_t>(q2 | (q3 << 4));
     } else {
-        const uint32_t q0 = quant_lloyd2(res[0] * inv_std);
-        const uint32_t q1 = quant_lloyd2(res[1] * inv_std);
-        const uint32_t q2 = quant_lloyd2(res[2] * inv_std);
-        const uint32_t q3 = quant_lloyd2(res[3] * inv_std);
+        const uint32_t q0 = seal_quant_lloyd2(res[0] * inv_std);
+        const uint32_t q1 = seal_quant_lloyd2(res[1] * inv_std);
+        const uint32_t q2 = seal_quant_lloyd2(res[2] * inv_std);
+        const uint32_t q3 = seal_quant_lloyd2(res[3] * inv_std);
         dst_blk->codes[warp * 32 + lane] = static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6));
     }
 }
@@ -376,17 +348,17 @@ k_seal_encode_dev_step(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_sea
     const float inv_std = (std_q > 1e-12f) ? (1.0f / std_q) : 0.0f;
 
     if constexpr (BITS == 4) {
-        const uint32_t q0 = quant_lloyd4(res[0] * inv_std);
-        const uint32_t q1 = quant_lloyd4(res[1] * inv_std);
-        const uint32_t q2 = quant_lloyd4(res[2] * inv_std);
-        const uint32_t q3 = quant_lloyd4(res[3] * inv_std);
+        const uint32_t q0 = seal_quant_lloyd4(res[0] * inv_std);
+        const uint32_t q1 = seal_quant_lloyd4(res[1] * inv_std);
+        const uint32_t q2 = seal_quant_lloyd4(res[2] * inv_std);
+        const uint32_t q3 = seal_quant_lloyd4(res[3] * inv_std);
         dst_blk->codes[warp * 64 + lane * 2 + 0] = static_cast<uint8_t>(q0 | (q1 << 4));
         dst_blk->codes[warp * 64 + lane * 2 + 1] = static_cast<uint8_t>(q2 | (q3 << 4));
     } else {
-        const uint32_t q0 = quant_lloyd2(res[0] * inv_std);
-        const uint32_t q1 = quant_lloyd2(res[1] * inv_std);
-        const uint32_t q2 = quant_lloyd2(res[2] * inv_std);
-        const uint32_t q3 = quant_lloyd2(res[3] * inv_std);
+        const uint32_t q0 = seal_quant_lloyd2(res[0] * inv_std);
+        const uint32_t q1 = seal_quant_lloyd2(res[1] * inv_std);
+        const uint32_t q2 = seal_quant_lloyd2(res[2] * inv_std);
+        const uint32_t q3 = seal_quant_lloyd2(res[3] * inv_std);
         dst_blk->codes[warp * 32 + lane] = static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6));
     }
 }
@@ -454,7 +426,6 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int n_kv  = steps[t * step_stride + kStepNKv];
     const int width = steps[t * step_stride + kStepWidth];
     const int su    = *sealed_until;
     const int32_t* ids = sel_ids + static_cast<size_t>(t) * cap;
@@ -486,15 +457,16 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
 
     for (int idx = global_warp; idx < width; idx += total_warps) {
         const int c = ids[idx];
-        if (c < 0 || c >= n_kv) continue;
+        const SealCellRoute route = sealkv_route_cell(c, su);
+        if (route.source == SealCellSource::Invalid) continue;
 
         float dot = 0.0f;
-        const bool is_sink = (c < kSealSinkToks);
-        const bool is_sealed = (!is_sink && c < su);
+        const bool is_sink = (route.source == SealCellSource::Sink);
+        const bool is_sealed = (route.source == SealCellSource::Sealed);
 
         if (is_sealed) {
-            const size_t blk_base = (static_cast<size_t>(c >> 4) * nkv + kvh) * 2;
-            const int sub = c & 15;
+            const size_t blk_base = (static_cast<size_t>(route.index) * nkv + kvh) * 2;
+            const int sub = route.sub;
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 float kr[4];
@@ -503,7 +475,7 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
             }
         } else {
             const uint16_t* ksrc = (is_sink ? k_sink : k_ring) +
-                                   static_cast<size_t>(is_sink ? c : (c & (kSealRingToks - 1))) * kv_stride + kvh * HD;
+                                   static_cast<size_t>(route.index) * kv_stride + kvh * HD;
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 const uint16_t* p = ksrc + hf * 128 + lane * 4;
@@ -531,8 +503,8 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
         }
 
         if (is_sealed) {
-            const size_t blk_base = (static_cast<size_t>(c >> 4) * nkv + kvh) * 2;
-            const int sub = c & 15;
+            const size_t blk_base = (static_cast<size_t>(route.index) * nkv + kvh) * 2;
+            const int sub = route.sub;
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 float vr[4];
@@ -542,7 +514,7 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
             }
         } else {
             const uint16_t* vsrc = (is_sink ? v_sink : v_ring) +
-                                   static_cast<size_t>(is_sink ? c : (c & (kSealRingToks - 1))) * kv_stride + kvh * HD;
+                                   static_cast<size_t>(route.index) * kv_stride + kvh * HD;
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 const uint16_t* vp = vsrc + hf * 128 + lane * 4;

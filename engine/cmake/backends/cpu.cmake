@@ -339,10 +339,14 @@ macro(strata_cpu_native_experts)
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   if(STRATA_CPU_X86)
-    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
-                                             src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp src/kernels/cpu/kq_avx512.cpp src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp
-                                             src/kernels/cpu/iq_avx1.cpp src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx2.cpp
-                                             src/kernels/cpu/tq_cpu.cpp src/kernels/cpu/tq_avx2.cpp src/kernels/cpu/tq_avx512.cpp)
+    # Order base-ISA TUs before AVX1/AVX2/AVX-512 TUs so COMDAT template instantiations
+    # (e.g. std::vector under ASan) resolve from base-ISA objects rather than AVX-512 objects.
+    target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/tq_cpu.cpp
+                                             src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
+                                             src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_dots_avx2.cpp
+                                             src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
+                                             src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp
+                                             src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/tq_avx512.cpp)
   else()
     # the trellis dispatcher alone (the DeepSeek engine's CPU lane and Gyro): tq_cpu.cpp runs its scalar rows when the x86 units are
     # not compiled (the Metal build does the same)
@@ -436,6 +440,7 @@ macro(strata_cpu_native_experts)
     add_test(NAME native_arithmetic_parity_kq256 COMMAND ${CMAKE_COMMAND} -E env
              STRATA_KQ256=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_mt1 COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ_MT_MIN=1 $<TARGET_FILE:native_arithmetic_parity>)
+    set_tests_properties(native_arithmetic_parity_mt1 PROPERTIES TIMEOUT 1500 LABELS "offload-sanitizer")
     add_test(NAME native_arithmetic_parity_no512 COMMAND ${CMAKE_COMMAND} -E env STRATA_NO_IQ512=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_ggml COMMAND ${CMAKE_COMMAND} -E env STRATA_NO_IQ512=1 STRATA_NO_IQ256=1 STRATA_NO_IQ4NL=1 $<TARGET_FILE:native_arithmetic_parity>)
     add_test(NAME native_arithmetic_parity_nvfp4_avx2 COMMAND ${CMAKE_COMMAND} -E env
@@ -451,6 +456,8 @@ macro(strata_cpu_native_experts)
     target_link_libraries(pool_determinism PRIVATE strata_kernels_cpu)
     add_test(NAME pool_determinism COMMAND pool_determinism --reps 20)
     set_tests_properties(pool_determinism PROPERTIES TIMEOUT 900)
+    add_test(NAME pool_determinism_sanitizer COMMAND pool_determinism --reps 2)
+    set_tests_properties(pool_determinism_sanitizer PROPERTIES TIMEOUT 1500 RUN_SERIAL TRUE LABELS "offload-sanitizer")
     add_executable(pool_tasks_test src/kernels/cpu/pool_tasks_test.cpp)
     target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
@@ -600,6 +607,11 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(pool_range_test PRIVATE strata_kernels_cpu)
   add_test(NAME pool_range_test COMMAND pool_range_test)
   set_tests_properties(pool_range_test PROPERTIES LABELS "offload-sanitizer")
+  # L3 prefetch drain before ExchangeStorage::commit recycles resident buffers (TSan/ASan, no GPU/model)
+  add_executable(exchange_prefetch_drain_test tests/core/exchange_prefetch_drain_test.cpp)
+  target_link_libraries(exchange_prefetch_drain_test PRIVATE strata_kernels_cpu)
+  add_test(NAME exchange_prefetch_drain_test COMMAND exchange_prefetch_drain_test)
+  set_tests_properties(exchange_prefetch_drain_test PROPERTIES LABELS "offload-sanitizer")
   # where the workers are placed (one per physical core by default) and --pool-cores (real pools, no model)
   add_executable(pool_cores_test src/kernels/cpu/pool_cores_test.cpp)
   target_link_libraries(pool_cores_test PRIVATE strata_kernels_cpu)
