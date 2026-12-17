@@ -323,11 +323,7 @@ int main(int argc, char** argv) {
     }
     // REVIEW-NV M3: the #8211 suffix index (8 ways + the 6-gram table) only with the switch on; otherwise the 0.1.75.1 index
     strata::spec::SuffixDrafter::set_v2_default(bw::enabled(o.device));
-    const bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
-    if (want_df2 && o.mtp.empty()) {
-        const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));
-        if (o.vram_reserve_mb < df2_res) o.vram_reserve_mb = df2_res;
-    }
+    bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
     // the CPU side of STRATA_RDNA23 in the shared code (ngram.cpp's row dedup reads strata::core::rdna23_cpu_active) follows this card's guard, as generate.cpp does it for strata
     if (gpu::rdna23_master_enabled() && !gpu::rdna23_check_device(o.device).active) strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
     if (o.mtp.empty() && !o.vram_reserve_set && gpu::rdna23_check_device(o.device).active) {
@@ -455,6 +451,30 @@ int main(int argc, char** argv) {
             o.vram_reserve_mb = res;
         }
     }
+    if (want_df2) {
+        uint64_t tot_b = 0;
+        uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+        if (o.vram_cap_mib > 0) {
+            const uint64_t cap_b = static_cast<uint64_t>(o.vram_cap_mib) << 20;
+            if (tot_b > cap_b) tot_b = cap_b;
+            if (free_b > cap_b) free_b = cap_b;
+        }
+        std::error_code fec;
+        const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+        const bool df2_auto_embed_host = (tot_b < (20ull << 30)) &&
+            !q4_dflash2_allow_gpu_embed(tot_b >> 20, free_b >> 20) &&
+            !(bw::enabled(o.device) && !fec && file_b > 0 && free_b > static_cast<uint64_t>(file_b) + (1536ull << 20));
+        const bool df2_embed_host = o.embed_host == 1 || (o.embed_host < 0 && df2_auto_embed_host);
+        const Q4Dflash2Plan plan_df2 = q4_dflash2_plan(
+            free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20),
+            o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel),
+            o.vram_reserve_mb, df2_embed_host, !o.mtp.empty(), bw::mtp_q8_on(o.device));
+        for (const std::string& n : plan_df2.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
+        o.max_tokens = plan_df2.chunk;
+        if (o.parallel > plan_df2.slots) o.parallel = plan_df2.slots;
+        if (plan_df2.drop_dflash2) want_df2 = false;
+        else o.vram_reserve_mb = plan_df2.reserve_mib;
+    }
     // STRATA_RDNA23's prefill stage buffer (q4_engine.cu ensure_pf_stage) is taken on the first prompt chunk, after the experts filled the card down to the reserve, so it
     // comes on top of the reserve computed above (the drafter's plan, or the RDNA23 bump).  An explicit --vram-reserve is the person's and is left as given.
     if (!o.vram_reserve_set && gpu::rdna23_pf_stage_on(o.device)) {
@@ -507,15 +527,17 @@ int main(int argc, char** argv) {
         total0 = static_cast<uint64_t>(o.vram_cap_mib) << 20;
         std::printf("vram cap: the card is held to %d MiB (ballast %llu MiB)\n", o.vram_cap_mib, static_cast<unsigned long long>(hold >> 20));
     }
+    const uint64_t eff_free0 = (o.vram_cap_mib > 0 && free0 > total0) ? total0 : free0;
     bool auto_embed_host = (total0 < (20ull << 30));
     if (auto_embed_host) {
-        // Keep embed_tokens on GPU on 12-16 GB cards when --dflash2 is requested (DFlash2 requires GPU-resident
-        // embed_tokens and reserves VRAM via q4_dflash2_reserve_mib) or when STRATA_NV_Q4/STRATA_BW_Q4 is active
-        // and the entire model fits in VRAM with >= 1.5 GiB headroom (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080).
+        // Keep embed_tokens on GPU on 12-16 GB cards when --dflash2 is requested and fits
+        // (DFlash2 requires GPU-resident embed_tokens and reserves VRAM via q4_dflash2_reserve_mib)
+        // or when STRATA_NV_Q4/STRATA_BW_Q4 is active and the entire model fits in VRAM with >= 1.5 GiB headroom
+        // (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080).
         std::error_code ef_ec;
         const std::uintmax_t ef_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, ef_ec);
-        if ((want_df2 && free0 >= (4ull << 30)) ||
-            (bw::enabled(o.device) && !ef_ec && ef_b > 0 && free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20))) {
+        if ((want_df2 && q4_dflash2_allow_gpu_embed(total0 >> 20, eff_free0 >> 20)) ||
+            (bw::enabled(o.device) && !ef_ec && ef_b > 0 && eff_free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20))) {
             auto_embed_host = false;
         }
     }
@@ -698,14 +720,32 @@ int main(int argc, char** argv) {
     }
     Q4Dflash2 df2;
     Q4Dflash2Runner df2_runner;
-    const bool use_df2 = want_df2;
+    bool use_df2 = want_df2;
     const int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : 8);
     const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : (bw::enabled(o.device) ? 0.35f : 0.0f);
     if (use_df2) {
-        if (!df2.load(o.dflash2, o.device, err)) { std::fprintf(stderr, "DFlash2 load: %s\n", err.c_str()); return 1; }
-        if (!df2.init(model, eng.stream(), err)) { std::fprintf(stderr, "DFlash2 init: %s\n", err.c_str()); return 1; }
-        if (!o.serve && !df2_runner.init(eng, df2, err)) { std::fprintf(stderr, "DFlash2 runner: %s\n", err.c_str()); return 1; }
-        std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+        if (!df2.load(o.dflash2, o.device, err)) {
+            std::fprintf(stderr, "strata-q4-lite: note: DFlash2 disabled (load failed: %s); falling back to %s\n",
+                         err.c_str(), use_mtp ? "MTP" : "plain decode");
+            df2.destroy();
+            err.clear();
+            use_df2 = false;
+        } else if (!df2.init(model, eng.stream(), err)) {
+            std::fprintf(stderr, "strata-q4-lite: note: DFlash2 disabled (init failed: %s); falling back to %s\n",
+                         err.c_str(), use_mtp ? "MTP" : "plain decode");
+            df2.destroy();
+            err.clear();
+            use_df2 = false;
+        } else if (!o.serve && !df2_runner.init(eng, df2, err)) {
+            std::fprintf(stderr, "strata-q4-lite: note: DFlash2 disabled (runner init failed: %s); falling back to %s\n",
+                         err.c_str(), use_mtp ? "MTP" : "plain decode");
+            df2_runner.destroy();
+            df2.destroy();
+            err.clear();
+            use_df2 = false;
+        } else {
+            std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+        }
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);

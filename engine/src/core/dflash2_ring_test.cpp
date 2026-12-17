@@ -206,6 +206,84 @@ int main(int argc, char** argv) {
         std::printf("    stash hits %lld, rebuilt %lld, missing %lld, cold %d\n", (long long) d.ring_stats.stash_hits, (long long) d.last_rebuilt, (long long) d.last_missing, (int) cold);
         check(cold && d.last_missing > 0 && d.last_rebuilt == 0, "no log of the lineage: cold, the missing rows are reported");
     }
+    {   // ---- 6 deep-context budget
+        std::printf("6 deep-context budget (STRATA_DF2_LOG_MIB=12)\n");
+        setenv("STRATA_DF2_LOG_MIB", "12", 1);
+        Dflash2Drafter d;
+        if (!fresh(d)) return 2;
+        unsetenv("STRATA_DF2_LOG_MIB");
+        const uint64_t budget = d.stash_budget_bytes();
+        const uint64_t chunk_bytes = 256ull * ((uint64_t) d.n_embd() + (uint64_t) (d.n_embd() / 32) * 4ull + 1ull);
+        const int64_t cap_chunks = (int64_t) (budget / chunk_bytes);
+        const int64_t total_pos = std::max<int64_t>(8192, (cap_chunks + 10) * 256);
+        const int64_t tail_P = total_pos - 700;
+        const int64_t tail_N = tail_P + 5;
+        std::vector<float> ref_tail;
+        std::vector<int64_t> ref_tail_tags;
+        bool within_budget = true;
+        if (!feed(d, dev, 4, 0, tail_P, err)) return 2;
+        if (d.ring_log_bytes() + d.ring_stash_bytes() > budget) within_budget = false;
+        if (!d.debug_ring(ref_tail, ref_tail_tags, err)) return 2;
+        if (!feed(d, dev, 4, tail_P, total_pos, err)) return 2;
+        if (d.ring_log_bytes() + d.ring_stash_bytes() > budget) within_budget = false;
+        std::printf("    fed %lld positions, live %.2f MiB, stash %.2f MiB, budget %.2f MiB\n",
+                    (long long) total_pos, (double) d.ring_log_bytes() / 1048576.0,
+                    (double) d.ring_stash_bytes() / 1048576.0, (double) budget / 1048576.0);
+        check(within_budget, "deep context keeps ring_log_bytes() + ring_stash_bytes() <= stash_budget_");
+        // Rewind within the retained tail: must rebuild bit-for-bit identically
+        {
+            const std::vector<int32_t> ids = ids_of(4, tail_N);
+            bool cold = true;
+            d.begin_request(ids.data(), tail_N, tail_P, &cold);
+            int wt = 0;
+            const int bad = count_bad(d, ref_tail, tail_N - 2047, tail_P, &wt);
+            std::printf("    tail rewind to %lld: rebuilt %lld, missing %lld, slots wrong %d (wrong tag %d), cold %d\n",
+                        (long long) tail_P, (long long) d.last_rebuilt, (long long) d.last_missing, bad, wt, (int) cold);
+            check(bad == 0 && d.last_missing == 0 && !cold, "retained tail rewind rebuilds every slot bit-for-bit identically");
+        }
+        // Rewind into trimmed older prefix: must cleanly report missing rows and set cold
+        {
+            const int64_t old_P = 2500, old_N = 2505;
+            const std::vector<int32_t> ids = ids_of(4, old_N);
+            bool cold = false;
+            d.begin_request(ids.data(), old_N, old_P, &cold);
+            std::printf("    trimmed prefix rewind to %lld: rebuilt %lld, missing %lld, cold %d\n",
+                        (long long) old_P, (long long) d.last_rebuilt, (long long) d.last_missing, (int) cold);
+            check(cold && d.last_missing > 0, "trimmed older positions cleanly report missing rows and cold");
+        }
+    }
+    {   // ---- 7 defer_rows failure fallback
+        std::printf("7 defer_rows failure fallback to immediate context()\n");
+        Dflash2Drafter d, dref;
+        if (!fresh(d) || !fresh(dref)) return 2;
+        const int tap_w = d.n_taps() * d.n_embd();
+        // Seed both with [0, 32)
+        if (!feed(d, dev, 5, 0, 32, err) || !feed(dref, dev, 5, 0, 32, err)) return 2;
+        // Defer [32, 48) into d, then simulate pinned-memory exhaustion on [48, 56)
+        float* dst = d.defer_rows(32, 16, err);
+        check(dst != nullptr, "initial defer_rows succeeds");
+        if (dst != nullptr) {
+            for (int r = 0; r < 16; ++r)
+                for (int i = 0; i < tap_w; ++i)
+                    dst[(size_t) r * (size_t) tap_w + (size_t) i] = tap_value(5, 32 + r, i);
+        }
+        d.debug_fail_defer(true);
+        std::string derr;
+        float* failed = d.defer_rows(48, 8, derr);
+        check(failed == nullptr && !derr.empty(), "simulated defer_rows failure returns nullptr with error");
+        // Immediate fallback: flush held rows via catch_up(), then replay [48, 56) directly via context()
+        bool ok = d.catch_up(48, err);
+        d.clear_deferred();
+        if (ok) ok = feed(d, dev, 5, 48, 56, err);
+        check(ok && !d.has_deferred(), "immediate catch_up + context fallback succeeds without error");
+        if (!feed(dref, dev, 5, 32, 56, err)) return 2;
+        std::vector<float> ref_kv;
+        std::vector<int64_t> ref_tags;
+        if (!dref.debug_ring(ref_kv, ref_tags, err)) return 2;
+        int wt = 0;
+        const int bad = count_bad(d, ref_kv, 0, 56, &wt);
+        check(bad == 0 && wt == 0, "defer_rows fallback ring matches uninterrupted reference bit-for-bit");
+    }
     std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
     return g_fail == 0 ? 0 : 1;
 }

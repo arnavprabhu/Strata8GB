@@ -118,6 +118,11 @@ public:
     // segment into a host ring per lane that the drafter takes at its first round
     void df2_attach(df2::Bridge& br);
     bool df2_on() const { return df2_ != nullptr; }
+#if FNX_DF2
+    int df2_effective_drafts() const { return df2_ ? df2_->effective_drafts() : df2::kDrafts; }
+#else
+    int df2_effective_drafts() const { return df2::kDrafts; }
+#endif
     struct Df2Req {
         int lane = 0, row0 = 0, used = 1, pos0 = 0, anchor = 0;   // rows row0 .. row0 + used - 1 of the last window were kept, the first at position pos0
         int tokens[df2::kDrafts] = {};

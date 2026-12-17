@@ -20,6 +20,9 @@ MAX_METADATA_KEYS = 4096
 MAX_STRING_BYTES = 1024 * 1024
 MAX_ARRAY_ITEMS = 500_000
 MAX_TENSORS = 100_000
+READ_CHUNK_BYTES = 256 * 1024
+_U32 = struct.Struct("<I")
+_U64 = struct.Struct("<Q")
 SCALAR_BYTES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
                 10: 8, 11: 8, 12: 8}
 CAPTURE_STRINGS = {"general.architecture", "tokenizer.ggml.model", "clip.projector_type"}
@@ -29,27 +32,101 @@ PRESENCE_KEYS = {"tokenizer.ggml.tokens", "tokenizer.ggml.merges"}
 class _Reader:
     def __init__(self, stream, size: int):
         self.stream, self.size, self.used = stream, size, 0
+        self._limit = min(size, MAX_HEADER_BYTES)
+        self._buf = b""
+        self._pos = 0
+        self._len = 0
+
+    def _fill(self, need: int) -> None:
+        rem = self._len - self._pos
+        if rem >= need:
+            return
+        chunks = [self._buf[self._pos:]] if rem else []
+        have = rem
+        stream_pos = self.used + rem
+        while have < need:
+            to_read = min(READ_CHUNK_BYTES - have, self._limit - stream_pos)
+            if to_read <= 0:
+                raise ProfileError("GGUF metadata is truncated", 5)
+            piece = self.stream.read(to_read)
+            if not piece:
+                raise ProfileError("GGUF metadata is truncated", 5)
+            chunks.append(piece)
+            got = len(piece)
+            have += got
+            stream_pos += got
+        self._buf = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        self._pos = 0
+        self._len = have
 
     def take(self, count: int) -> bytes:
-        if count < 0 or self.used + count > min(self.size, MAX_HEADER_BYTES):
+        if count < 0 or self.used + count > self._limit:
             raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
-        data = self.stream.read(count)
-        if len(data) != count:
-            raise ProfileError("GGUF metadata is truncated", 5)
+        pos = self._pos
+        end = pos + count
+        if end <= self._len:
+            self._pos = end
+            self.used += count
+            return self._buf[pos:end]
+        if count <= READ_CHUNK_BYTES:
+            self._fill(count)
+            self._pos = count
+            self.used += count
+            return self._buf[:count]
+        chunks = [self._buf[pos:]] if pos < self._len else []
+        have = self._len - pos
+        self._buf = b""
+        self._pos = 0
+        self._len = 0
+        while have < count:
+            piece = self.stream.read(count - have)
+            if not piece:
+                raise ProfileError("GGUF metadata is truncated", 5)
+            chunks.append(piece)
+            have += len(piece)
         self.used += count
-        return data
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
     def skip(self, count: int) -> None:
-        if count < 0 or self.used + count > min(self.size, MAX_HEADER_BYTES):
+        if count < 0 or self.used + count > self._limit:
             raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
-        self.stream.seek(count, os.SEEK_CUR)
+        end = self._pos + count
+        if end <= self._len:
+            self._pos = end
+            self.used += count
+            return
+        rem = self._len - self._pos
+        self._buf = b""
+        self._pos = 0
+        self._len = 0
+        self.stream.seek(count - rem, os.SEEK_CUR)
         self.used += count
 
     def u32(self) -> int:
-        return struct.unpack("<I", self.take(4))[0]
+        pos = self._pos
+        if pos + 4 <= self._len:
+            self._pos = pos + 4
+            self.used += 4
+            return _U32.unpack_from(self._buf, pos)[0]
+        if self.used + 4 > self._limit:
+            raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
+        self._fill(4)
+        self._pos = 4
+        self.used += 4
+        return _U32.unpack_from(self._buf, 0)[0]
 
     def u64(self) -> int:
-        return struct.unpack("<Q", self.take(8))[0]
+        pos = self._pos
+        if pos + 8 <= self._len:
+            self._pos = pos + 8
+            self.used += 8
+            return _U64.unpack_from(self._buf, pos)[0]
+        if self.used + 8 > self._limit:
+            raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5)
+        self._fill(8)
+        self._pos = 8
+        self.used += 8
+        return _U64.unpack_from(self._buf, 0)[0]
 
     def string(self, *, capture: bool = False) -> str | None:
         size = self.u64()
@@ -63,6 +140,43 @@ class _Reader:
         except UnicodeError:
             raise ProfileError("GGUF metadata has invalid UTF-8", 5) from None
 
+    def _skip_string_array(self, count: int) -> None:
+        unpack_u64 = _U64.unpack_from
+        max_str = MAX_STRING_BYTES
+        remaining = count
+        while remaining > 0:
+            buf = self._buf
+            pos = self._pos
+            start_pos = pos
+            buf_len = self._len
+            consumed = 0
+            try:
+                for consumed in range(remaining):
+                    size, = unpack_u64(buf, pos)
+                    if size > max_str:
+                        self._pos = pos + 8
+                        self.used += (pos + 8) - start_pos
+                        raise ProfileError("GGUF metadata string is too large to inspect", 5)
+                    next_pos = pos + 8 + size
+                    if next_pos > buf_len:
+                        self._pos = pos + 8
+                        self.used += (pos + 8) - start_pos
+                        self.skip(size)
+                        remaining -= consumed + 1
+                        break
+                    pos = next_pos
+                else:
+                    self._pos = pos
+                    self.used += pos - start_pos
+                    return
+            except struct.error:
+                self._pos = pos
+                self.used += pos - start_pos
+                remaining -= consumed
+                if self.used + 8 > self._limit:
+                    raise ProfileError("GGUF metadata exceeds the bounded inspection limit", 5) from None
+                self._fill(8)
+
     def value(self, kind: int, *, capture: bool = False) -> object:
         if kind == 8:
             return self.string(capture=capture)
@@ -71,8 +185,7 @@ class _Reader:
             if count > MAX_ARRAY_ITEMS:
                 raise ProfileError("GGUF metadata array exceeds the inspection limit", 5)
             if element_type == 8:
-                for _ in range(count):
-                    self.string()
+                self._skip_string_array(count)
             elif element_type in SCALAR_BYTES:
                 self.skip(count * SCALAR_BYTES[element_type])
             else:
@@ -80,8 +193,10 @@ class _Reader:
             return element_type, count
         if kind not in SCALAR_BYTES:
             raise ProfileError("GGUF metadata has an unsupported value type", 5)
-        if capture and kind in (4, 10):
-            return struct.unpack("<I" if kind == 4 else "<Q", self.take(SCALAR_BYTES[kind]))[0]
+        if capture and kind == 4:
+            return self.u32()
+        if capture and kind == 10:
+            return self.u64()
         self.skip(SCALAR_BYTES[kind])
         return None
 
@@ -202,11 +317,9 @@ def _native_inspect(path: Path) -> dict | None:
         return None
 
 
-def inspect_metadata(path: Path) -> dict:
-    """Return only bounded compatibility signals from one regular GGUF v3 shard (a link to one is followed)."""
-    native = _native_inspect(path)
-    if native is not None:
-        return native
+def _inspect_python_bundle(path: Path) -> dict:
+    """Single-pass Python header scan returning the exact `inspect_metadata` dict alongside
+    `general_name` and per-tensor GGML type IDs (`dict[str, int]`)."""
     try:
         path = real_model_file(Path(path))
         descriptor = os.open(path, os.O_RDONLY)
@@ -224,6 +337,8 @@ def inspect_metadata(path: Path) -> dict:
             if not 0 <= tensors <= MAX_TENSORS or keys > MAX_METADATA_KEYS:
                 raise ProfileError("GGUF tensor or metadata count exceeds the inspection limit", 5)
             found: dict[str, object] = {}
+            maker_name: str | None = None
+            seen_general_name = False
             for _ in range(keys):
                 key = reader.string(capture=True)
                 if key is None or len(key) > 256:
@@ -231,6 +346,20 @@ def inspect_metadata(path: Path) -> dict:
                 value_type = reader.u32()
                 if key in CAPTURE_STRINGS and value_type != 8:
                     raise ProfileError("GGUF architecture or tokenizer model is not a string", 5)
+                if key == "general.name" and not seen_general_name:
+                    seen_general_name = True
+                    if value_type == 8:
+                        raw_size = reader.u64()
+                        if raw_size > MAX_STRING_BYTES:
+                            raise ProfileError("GGUF metadata string is too large to inspect", 5)
+                        raw_bytes = reader.take(raw_size)
+                        try:
+                            maker_name = raw_bytes.decode("utf-8")
+                        except UnicodeError:
+                            maker_name = None
+                    else:
+                        reader.value(value_type)
+                    continue
                 value = reader.value(value_type, capture=key in CAPTURE_STRINGS or
                                      key == "general.alignment")
                 if key in CAPTURE_STRINGS:
@@ -246,6 +375,7 @@ def inspect_metadata(path: Path) -> dict:
                 raise ProfileError("GGUF tensor alignment is invalid", 5)
             tensor_types: dict[str, int] = {}
             expert_types: dict[str, int] = {}
+            tensor_type_ids: dict[str, int] = {}
             required_payload_bytes = 0
             extents: list[tuple[int, int]] = []
             for _ in range(tensors):
@@ -271,6 +401,7 @@ def inspect_metadata(path: Path) -> dict:
                 needed = offset + elements // geometry[0] * geometry[1]
                 required_payload_bytes = max(required_payload_bytes, needed)
                 extents.append((offset, needed))
+                tensor_type_ids[name] = type_id
                 tensor_types[type_name] = tensor_types.get(type_name, 0) + 1
                 if "_exps" in name or ".experts." in name:
                     expert_types[type_name] = expert_types.get(type_name, 0) + 1
@@ -282,16 +413,39 @@ def inspect_metadata(path: Path) -> dict:
                 raise ProfileError("GGUF tensor payload is shorter than its directory requires", 5)
             if tensors == 1 and details.st_size - (data_start + required_payload_bytes) >= 64:
                 raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
-            return {"architecture": found.get("general.architecture"),
-                    "projector_type": found.get("clip.projector_type"),
-                    "tokenizer_model": found.get("tokenizer.ggml.model"),
-                    "tokenizer_tokens_present": found.get("tokenizer.ggml.tokens") is True,
-                    "tokenizer_merges_present": found.get("tokenizer.ggml.merges") is True,
-                    "tensor_count_reported": tensors, "tensor_count_scanned": tensors,
-                    "tensor_types": dict(sorted(tensor_types.items())),
-                    "expert_tensor_types": dict(sorted(expert_types.items())),
-                    "header_bytes_scanned": reader.used,
-                    "payload_bytes_required": required_payload_bytes,
-                    "payload_extent_valid": True}
+            metadata = {"architecture": found.get("general.architecture"),
+                        "projector_type": found.get("clip.projector_type"),
+                        "tokenizer_model": found.get("tokenizer.ggml.model"),
+                        "tokenizer_tokens_present": found.get("tokenizer.ggml.tokens") is True,
+                        "tokenizer_merges_present": found.get("tokenizer.ggml.merges") is True,
+                        "tensor_count_reported": tensors, "tensor_count_scanned": tensors,
+                        "tensor_types": dict(sorted(tensor_types.items())),
+                        "expert_tensor_types": dict(sorted(expert_types.items())),
+                        "header_bytes_scanned": reader.used,
+                        "payload_bytes_required": required_payload_bytes,
+                        "payload_extent_valid": True}
+            return {"metadata": metadata, "general_name": maker_name,
+                    "tensor_types": tensor_type_ids, "from_native": False}
     except OSError:
         raise ProfileError("GGUF metadata could not be read", 5) from None
+
+
+def inspect_shard_bundle(path: Path) -> dict:
+    """Single-pass shard inspection returning `metadata` (exact `inspect_metadata` dict),
+    `general_name`, and per-tensor GGML `tensor_types`. When the opt-in native helper answers,
+    `from_native` is True and callers fall back to `general_name()` and `tensor_types()`."""
+    native = _native_inspect(path)
+    if native is not None:
+        return {"metadata": native, "general_name": None, "tensor_types": None, "from_native": True}
+    return _inspect_python_bundle(path)
+
+
+def inspect_metadata(path: Path) -> dict:
+    """Return only bounded compatibility signals from one regular GGUF v3 shard (a link to one is followed)."""
+    native = _native_inspect(path)
+    if native is not None:
+        return native
+    return _inspect_python_bundle(path)["metadata"]
+
+
+_DEFAULT_INSPECT_METADATA = inspect_metadata

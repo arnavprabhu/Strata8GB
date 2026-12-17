@@ -57034,24 +57034,7 @@
    "parse": "flag",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 13413
-    },
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 13415
-    },
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 13426
-    },
-    {
-     "file": "engine/src/program/generate.cpp",
-     "line": 13428
-    }
-   ],
+   "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
