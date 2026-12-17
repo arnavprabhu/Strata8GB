@@ -25,11 +25,14 @@ struct MockHipCounters {
     int event_record_calls = 0;
     int stream_synchronize_main_calls = 0;
     int stream_synchronize_aux_calls = 0;
+    int stream_wait_event_failures_remaining = 0;
+    int event_synchronize_failures_remaining = 0;
 };
 
 struct MockPendingCkpt {
     bool has_event = true;
     bool valid = false;
+    int seq_len = 0;
     AsyncCkptDmaState dma_state;
 };
 
@@ -45,6 +48,19 @@ struct MockVisitKvPool {
             }
         }
         cap_pages = new_cap;
+    }
+
+    bool release(MockHipCounters& hip) {
+        if (aux_dma_stream != nullptr) {
+            if (hip.stream_synchronize_aux_calls >= 0 && hip.stream_wait_event_failures_remaining > 0) {
+                --hip.stream_wait_event_failures_remaining;
+                return false;
+            }
+            ++hip.stream_synchronize_aux_calls;
+        }
+        cap_pages = 0;
+        aux_dma_stream = nullptr;
+        return true;
     }
 };
 
@@ -66,27 +82,38 @@ struct MockBackend {
         }
     }
 
-    void wait_async_ckpt_on_stream(int slot) {
-        if (!async_ckpt) return;
-        if (slot < 0 || slot >= static_cast<int>(pend_ckpt.size())) return;
+    bool wait_async_ckpt_on_stream(int slot) {
+        if (!async_ckpt) return true;
+        if (slot < 0 || slot >= static_cast<int>(pend_ckpt.size())) return true;
         auto& pc = pend_ckpt[static_cast<size_t>(slot)];
-        if (pc.has_event && pc.dma_state.need_stream_wait()) {
-            ++hip.stream_wait_event_calls;
+        if (!pc.has_event || !pc.dma_state.need_stream_wait()) return true;
+        ++hip.stream_wait_event_calls;
+        if (hip.stream_wait_event_failures_remaining > 0) {
+            --hip.stream_wait_event_failures_remaining;
+            return false;
         }
+        pc.dma_state.mark_stream_waited();
+        return true;
     }
 
-    void drain_async_ckpt_host(int slot) {
-        if (!async_ckpt) return;
-        if (slot < 0 || slot >= static_cast<int>(pend_ckpt.size())) return;
+    bool drain_async_ckpt_host(int slot) {
+        if (!async_ckpt) return true;
+        if (slot < 0 || slot >= static_cast<int>(pend_ckpt.size())) return true;
         auto& pc = pend_ckpt[static_cast<size_t>(slot)];
-        if (pc.has_event && pc.dma_state.need_host_sync()) {
-            ++hip.event_synchronize_calls;
+        if (!pc.has_event || !pc.dma_state.need_host_sync()) return true;
+        ++hip.event_synchronize_calls;
+        if (hip.event_synchronize_failures_remaining > 0) {
+            --hip.event_synchronize_failures_remaining;
+            return false;
         }
+        pc.dma_state.mark_host_synced();
+        return true;
     }
 
-    // Mirrors HipBackend::save_prompt_checkpoint() with optional mid-transfer hipMemcpyAsync failure.
-    bool save_prompt_checkpoint(int slot, bool fail_mid_copy = false) {
-        drain_async_ckpt_host(slot);
+    // Mirrors HipBackend::save_prompt_checkpoint() with optional mid-transfer hipMemcpyAsync failure
+    // (early KV-copy failure) or later sc_* copy failure.
+    bool save_prompt_checkpoint(int slot, bool fail_mid_copy = false, bool fail_sc_copy = false) {
+        if (!drain_async_ckpt_host(slot)) return false;
         const bool use_async = async_ckpt && dma_stream != nullptr &&
                                slot >= 0 && slot < static_cast<int>(pend_ckpt.size()) &&
                                pend_ckpt[static_cast<size_t>(slot)].valid;
@@ -94,25 +121,35 @@ struct MockBackend {
             auto& pc = pend_ckpt[static_cast<size_t>(slot)];
             if (pc.has_event) ++hip.event_record_calls;
             pc.dma_state.on_dma_submitted();
-            if (fail_mid_copy) return false;
+            if (fail_mid_copy) {
+                pc.valid = false;
+                pc.seq_len = 0;
+                return false;
+            }
+            if (fail_sc_copy) {
+                pc.valid = false;
+                pc.seq_len = 0;
+                return false;
+            }
             pc.valid = false;
         }
         return true;
     }
 
     void restore_prompt_checkpoint(int slot) {
-        wait_async_ckpt_on_stream(slot);
+        (void)wait_async_ckpt_on_stream(slot);
     }
 
     void decode_step(int slot) {
-        wait_async_ckpt_on_stream(slot);
+        (void)wait_async_ckpt_on_stream(slot);
     }
 
-    void free_slot(int slot) {
-        drain_async_ckpt_host(slot);
+    bool free_slot(int slot) {
+        if (!drain_async_ckpt_host(slot)) return false;
         if (async_ckpt && slot >= 0 && slot < static_cast<int>(pend_ckpt.size())) {
             pend_ckpt[static_cast<size_t>(slot)].valid = false;
         }
+        return true;
     }
 };
 
@@ -126,18 +163,27 @@ void test_state_machine_basics() {
     CHECK(!s.dma_inflight);
     CHECK(!s.stream_waited);
 
-    // After submission: first stream wait returns true, subsequent calls are idempotent
+    // After submission: first stream wait is requested, and querying does not consume it
     s.on_dma_submitted();
     CHECK(s.dma_inflight);
     CHECK(!s.stream_waited);
     CHECK(s.need_stream_wait());
     CHECK(s.dma_inflight);
+    CHECK(!s.stream_waited);
+    CHECK(s.need_stream_wait());
+    // Failed hipStreamWaitEvent would NOT call mark_stream_waited(); state remains armed.
+    s.mark_stream_waited();
+    CHECK(s.dma_inflight);
     CHECK(s.stream_waited);
     CHECK(!s.need_stream_wait());
-    CHECK(!s.need_stream_wait());
 
-    // Host sync is STILL required after stream wait, and clears both flags
+    // Host sync is STILL required after stream wait; querying does not clear state
     CHECK(s.need_host_sync());
+    CHECK(s.dma_inflight);
+    CHECK(s.stream_waited);
+    CHECK(s.need_host_sync());
+    // Failed hipEventSynchronize would NOT call mark_host_synced(); state remains armed.
+    s.mark_host_synced();
     CHECK(!s.dma_inflight);
     CHECK(!s.stream_waited);
     CHECK(!s.need_stream_wait());
@@ -146,6 +192,7 @@ void test_state_machine_basics() {
     // Direct host sync without prior stream wait clears both flags
     s.on_dma_submitted();
     CHECK(s.need_host_sync());
+    s.mark_host_synced();
     CHECK(!s.dma_inflight);
     CHECK(!s.stream_waited);
     CHECK(!s.need_stream_wait());
@@ -153,7 +200,7 @@ void test_state_machine_basics() {
 
     // reset() clears both flags from either state
     s.on_dma_submitted();
-    CHECK(s.need_stream_wait());
+    s.mark_stream_waited();
     s.reset();
     CHECK(!s.dma_inflight);
     CHECK(!s.stream_waited);
@@ -172,7 +219,7 @@ void test_disabled_async_ckpt_zero_hip_calls() {
     b.decode_step(0);
     b.restore_prompt_checkpoint(0);
     b.swa_pool.grow_pool(32, b.hip);
-    b.free_slot(0);
+    CHECK(b.free_slot(0));
 
     CHECK(b.hip.stream_wait_event_calls == 0);
     CHECK(b.hip.event_synchronize_calls == 0);
@@ -192,7 +239,9 @@ void test_lifecycle_mock_hip_counts() {
 
     // 2. First async save on slot 0
     b.pend_ckpt[0].valid = true;
+    b.pend_ckpt[0].seq_len = 42;
     CHECK(b.save_prompt_checkpoint(0));
+    CHECK(!b.pend_ckpt[0].valid);
     CHECK(b.hip.event_record_calls == 1);
     CHECK(b.hip.event_synchronize_calls == 0);
     CHECK(b.hip.stream_wait_event_calls == 0);
@@ -207,6 +256,7 @@ void test_lifecycle_mock_hip_counts() {
 
     // 4. Re-save on slot 0 -> MUST still run hipEventSynchronize despite prior stream wait
     b.pend_ckpt[0].valid = true;
+    b.pend_ckpt[0].seq_len = 42;
     CHECK(b.save_prompt_checkpoint(0));
     CHECK(b.hip.event_synchronize_calls == 1);
     CHECK(b.hip.event_record_calls == 2);
@@ -222,19 +272,92 @@ void test_lifecycle_mock_hip_counts() {
     CHECK(b.hip.stream_synchronize_aux_calls == 1);
 
     // 7. Free slot 0 -> drains host sync once; second free is a no-op
-    b.free_slot(0);
+    CHECK(b.free_slot(0));
     CHECK(b.hip.event_synchronize_calls == 2);
-    b.free_slot(0);
+    CHECK(b.free_slot(0));
     CHECK(b.hip.event_synchronize_calls == 2);
 
-    // 8. Partial hipMemcpyAsync failure still records event & marks DMA in-flight so later free drains it
+    // 8. Partial hipMemcpyAsync failure (early KV copy) still records event & marks DMA in-flight so later free drains it
     b.pend_ckpt[1].valid = true;
+    b.pend_ckpt[1].seq_len = 42;
     CHECK(!b.save_prompt_checkpoint(1, /*fail_mid_copy=*/true));
+    CHECK(!b.pend_ckpt[1].valid);
+    CHECK(b.pend_ckpt[1].seq_len == 0);
     CHECK(b.hip.event_record_calls == 3);
     CHECK(b.pend_ckpt[1].dma_state.dma_inflight);
-    b.free_slot(1);
+    CHECK(b.free_slot(1));
     CHECK(b.hip.event_synchronize_calls == 3);
     CHECK(!b.pend_ckpt[1].dma_state.dma_inflight);
+}
+
+void test_failed_sync_retains_inflight_for_retry() {
+    MockBackend b;
+    b.init(/*n_slots=*/1, /*enable_async_ckpt=*/true);
+    b.pend_ckpt[0].valid = true;
+    b.pend_ckpt[0].seq_len = 8;
+    CHECK(b.save_prompt_checkpoint(0));
+    CHECK(b.pend_ckpt[0].dma_state.dma_inflight);
+
+    // Failed host sync must keep dma_inflight armed so a retry still synchronizes.
+    b.hip.event_synchronize_failures_remaining = 1;
+    CHECK(!b.free_slot(0));
+    CHECK(b.hip.event_synchronize_calls == 1);
+    CHECK(b.pend_ckpt[0].dma_state.dma_inflight);
+    CHECK(b.pend_ckpt[0].dma_state.need_host_sync());
+
+    // Retry succeeds and clears state.
+    CHECK(b.free_slot(0));
+    CHECK(b.hip.event_synchronize_calls == 2);
+    CHECK(!b.pend_ckpt[0].dma_state.dma_inflight);
+    CHECK(b.free_slot(0));
+    CHECK(b.hip.event_synchronize_calls == 2);
+
+    // Failed stream wait must keep stream_wait pending so a later decode retries it.
+    b.pend_ckpt[0].valid = true;
+    b.pend_ckpt[0].seq_len = 8;
+    CHECK(b.save_prompt_checkpoint(0));
+    CHECK(!b.pend_ckpt[0].dma_state.stream_waited);
+    b.hip.stream_wait_event_failures_remaining = 1;
+    b.decode_step(0);
+    CHECK(b.hip.stream_wait_event_calls == 1);
+    CHECK(!b.pend_ckpt[0].dma_state.stream_waited);
+    CHECK(b.pend_ckpt[0].dma_state.need_stream_wait());
+    b.decode_step(0);
+    CHECK(b.hip.stream_wait_event_calls == 2);
+    CHECK(b.pend_ckpt[0].dma_state.stream_waited);
+    CHECK(b.pend_ckpt[0].dma_state.dma_inflight);
+}
+
+void test_failed_async_save_clears_pending_valid() {
+    MockBackend b;
+    b.init(/*n_slots=*/2, /*enable_async_ckpt=*/true);
+
+    // Late sc_* copy failure branch.
+    b.pend_ckpt[0].valid = true;
+    b.pend_ckpt[0].seq_len = 64;
+    CHECK(!b.save_prompt_checkpoint(0, /*fail_mid_copy=*/false, /*fail_sc_copy=*/true));
+    CHECK(!b.pend_ckpt[0].valid);
+    CHECK(b.pend_ckpt[0].seq_len == 0);
+    CHECK(b.pend_ckpt[0].dma_state.dma_inflight);
+
+    // Early KV-copy failure branch.
+    b.pend_ckpt[1].valid = true;
+    b.pend_ckpt[1].seq_len = 128;
+    CHECK(!b.save_prompt_checkpoint(1, /*fail_mid_copy=*/true));
+    CHECK(!b.pend_ckpt[1].valid);
+    CHECK(b.pend_ckpt[1].seq_len == 0);
+    CHECK(b.pend_ckpt[1].dma_state.dma_inflight);
+}
+
+void test_pool_release_syncs_and_retains_on_failure() {
+    MockBackend b;
+    b.init(/*n_slots=*/1, /*enable_async_ckpt=*/true);
+    b.swa_pool.grow_pool(16, b.hip);
+    b.hip.stream_wait_event_failures_remaining = 1;
+    CHECK(!b.swa_pool.release(b.hip));
+    CHECK(b.swa_pool.aux_dma_stream != nullptr);
+    CHECK(b.swa_pool.release(b.hip));
+    CHECK(b.swa_pool.aux_dma_stream == nullptr);
 }
 
 }  // namespace
@@ -243,6 +366,9 @@ int main() {
     test_state_machine_basics();
     test_disabled_async_ckpt_zero_hip_calls();
     test_lifecycle_mock_hip_counts();
+    test_failed_sync_retains_inflight_for_retry();
+    test_failed_async_save_clears_pending_valid();
+    test_pool_release_syncs_and_retains_on_failure();
     if (failed == 0) std::printf("ink_hip_async_ckpt_sync_test: ok\n");
     return failed == 0 ? 0 : 1;
 }

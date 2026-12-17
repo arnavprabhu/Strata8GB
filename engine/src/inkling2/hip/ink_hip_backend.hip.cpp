@@ -280,22 +280,39 @@ struct VisitKvPool {
     size_t page_bytes() const noexcept { return static_cast<size_t>(kKvPageTokens) * kv_dim * (is_fp8 ? 1u : 2u); }
     size_t scale_page_bytes() const noexcept { return static_cast<size_t>(kKvPageTokens) * sizeof(float); }
 
-    void drop_pool_buffers() {
+    // Waits for any async checkpoint DMA reading this pool to finish on the host timeline.
+    // The stream pointer is kept on failure so a later retry (or teardown) can synchronize again.
+    bool sync_aux_dma(std::string* err = nullptr) {
+        if (aux_dma_stream == nullptr) return true;
+        if (hipStreamSynchronize(aux_dma_stream) != hipSuccess) {
+            (void)hipGetLastError();
+            if (err != nullptr) *err = "[ink-hip] kv pool aux dma sync failed";
+            return false;
+        }
+        return true;
+    }
+
+    // Frees the pool's KV buffers only after async checkpoint DMA on aux_dma_stream has completed.
+    bool drop_pool_buffers(std::string* err = nullptr) {
+        if (!sync_aux_dma(err)) return false;
         if (vmm) {
             k_pool = GpuBuffer{}; v_pool = GpuBuffer{}; k_scales = GpuBuffer{}; v_scales = GpuBuffer{};
             r_k.release(); r_v.release(); r_ks.release(); r_vs.release();
             vmm = false;
-            return;
+            return true;
         }
         free_gpu_buffer(k_pool);
         free_gpu_buffer(v_pool);
         free_gpu_buffer(k_scales);
         free_gpu_buffer(v_scales);
+        return true;
     }
 
-    void release() {
+    // Self-contained teardown: synchronizes aux_dma_stream before freeing anything. On sync failure the buffers
+    // are retained (and aux_dma_stream kept) so a later call can retry instead of freeing memory DMA still uses.
+    bool release(std::string* err = nullptr) {
+        if (!drop_pool_buffers(err)) return false;
         free_gpu_buffer(d_pt);
-        drop_pool_buffers();
         free_pages.clear();
         h_pt.clear();
         cap_pages = used_pages = 0;
@@ -303,10 +320,11 @@ struct VisitKvPool {
         src = nullptr;
         vmm_max_pages = 0;
         aux_dma_stream = nullptr;
+        return true;
     }
 
     bool init(bool swa, bool fp8, bool uma, int n_slots, int max_pages, int kvd, std::string& err, KvChunkSource* chunk_src = nullptr) {
-        release();
+        if (!release(&err)) return false;
         is_swa = swa;
         is_fp8 = fp8;
         is_uma = uma;
@@ -405,6 +423,10 @@ struct VisitKvPool {
             }
         }
         if (cap_pages > 0) {
+            if (!sync_aux_dma(&err)) {
+                free_gpu_buffer(nk); free_gpu_buffer(nv); free_gpu_buffer(nks); free_gpu_buffer(nvs);
+                return false;
+            }
             const size_t old_b = static_cast<size_t>(cap_pages) * page_bytes();
             bool ok = hipMemcpyAsync(nk.dev_ptr, k_pool.dev_ptr, old_b, hipMemcpyDefault, st) == hipSuccess &&
                       hipMemcpyAsync(nv.dev_ptr, v_pool.dev_ptr, old_b, hipMemcpyDefault, st) == hipSuccess;
@@ -419,7 +441,10 @@ struct VisitKvPool {
                 return false;
             }
         }
-        drop_pool_buffers();
+        if (!drop_pool_buffers(&err)) {
+            free_gpu_buffer(nk); free_gpu_buffer(nv); free_gpu_buffer(nks); free_gpu_buffer(nvs);
+            return false;
+        }
         k_pool = nk; v_pool = nv; k_scales = nks; v_scales = nvs;
         cap_pages = cap;
         host_offload = true;
@@ -3122,22 +3147,33 @@ public:
         return true;
     }
 
-    void wait_async_ckpt_on_stream(int slot) noexcept {
-        if (!r9700_ || !r9700_->cfg.async_ckpt) return;
-        if (slot < 0 || slot >= static_cast<int>(r9700_->pend_ckpt.size())) return;
+    // Enqueues hipStreamWaitEvent on stream_ and only marks the stream-ordered stage complete on hipSuccess.
+    // On failure the state stays armed so a later call retries.
+    bool wait_async_ckpt_on_stream(int slot) noexcept {
+        if (!r9700_ || !r9700_->cfg.async_ckpt) return true;
+        if (slot < 0 || slot >= static_cast<int>(r9700_->pend_ckpt.size())) return true;
         auto& pc = r9700_->pend_ckpt[slot];
-        if (pc.ev_dma_done && pc.dma_state.need_stream_wait()) {
-            (void)hipStreamWaitEvent(stream_, pc.ev_dma_done, 0);
+        if (!pc.ev_dma_done || !pc.dma_state.need_stream_wait()) return true;
+        if (hipStreamWaitEvent(stream_, pc.ev_dma_done, 0) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
         }
+        pc.dma_state.mark_stream_waited();
+        return true;
     }
 
-    void drain_async_ckpt_host(int slot) noexcept {
-        if (!r9700_ || !r9700_->cfg.async_ckpt) return;
-        if (slot < 0 || slot >= static_cast<int>(r9700_->pend_ckpt.size())) return;
+    // Host-synchronizes ev_dma_done and clears the inflight state only after hipEventSynchronize() returns hipSuccess.
+    bool drain_async_ckpt_host(int slot) noexcept {
+        if (!r9700_ || !r9700_->cfg.async_ckpt) return true;
+        if (slot < 0 || slot >= static_cast<int>(r9700_->pend_ckpt.size())) return true;
         auto& pc = r9700_->pend_ckpt[slot];
-        if (pc.ev_dma_done && pc.dma_state.need_host_sync()) {
-            (void)hipEventSynchronize(pc.ev_dma_done);
+        if (!pc.ev_dma_done || !pc.dma_state.need_host_sync()) return true;
+        if (hipEventSynchronize(pc.ev_dma_done) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
         }
+        pc.dma_state.mark_host_synced();
+        return true;
     }
 
     bool alloc_slot(int slot, int max_ctx, KvDtype /*kv_dtype*/, std::string& err) override {
@@ -3162,7 +3198,10 @@ public:
             const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
             const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
             const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
-            drain_async_ckpt_host(slot);
+            if (!drain_async_ckpt_host(slot)) {
+                err = "hip: async checkpoint DMA sync failed";
+                return false;
+            }
             if (!(!mem_info_.is_uma && !swa_pools_[0].host_offload && ck.alloc_dev(need_kvb, need_scb))) {
                 (void)ck.alloc_host(need_kvb, need_scb);
             }
@@ -3189,7 +3228,7 @@ public:
 
     void free_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_) return;
-        drain_async_ckpt_host(slot);
+        if (!drain_async_ckpt_host(slot)) return;
         for (auto& p : swa_pools_) p.free_slot_pages(slot);
         for (auto& p : glob_pools_) p.free_slot_pages(slot);
         slots_[slot].release();
@@ -3206,7 +3245,7 @@ public:
 
     void reset_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return;
-        drain_async_ckpt_host(slot);
+        if (!drain_async_ckpt_host(slot)) return;
         auto& sl = slots_[slot];
         if (has_df2_) { df2_->reset_slot(slot, 0); df2_skip_[slot] = df2_plain_run_[slot] = 0; }
         sl.seq_len = 0;
@@ -3372,7 +3411,7 @@ public:
         }
         const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
         const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
-        drain_async_ckpt_host(slot);
+        if (!drain_async_ckpt_host(slot)) return false;
         const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
         if (!(try_vram_ckpt && ck.alloc_dev(need_kvb, need_scb)) && !ck.alloc_host(need_kvb, need_scb)) return false;
         const int kv_dim = c_.n_kv * c_.head_dim;
@@ -3430,6 +3469,8 @@ public:
                 auto& pc = r9700_->pend_ckpt[slot];
                 if (pc.ev_dma_done) (void)hipEventRecord(pc.ev_dma_done, copy_st);
                 pc.dma_state.on_dma_submitted();
+                pc.valid = false;
+                pc.seq_len = 0;
             }
             return false;
         }
@@ -3441,8 +3482,12 @@ public:
             ok = ok && hipMemcpyAsync(ck.sc_mlp.dev_ptr, pc.sc_mlp.dev_ptr, static_cast<size_t>(c_.n_visits) * h_one, hipMemcpyDeviceToDevice, copy_st) == hipSuccess;
             if (pc.ev_dma_done) (void)hipEventRecord(pc.ev_dma_done, copy_st);
             pc.dma_state.on_dma_submitted();
-            if (!ok) { (void)hipGetLastError(); return false; }
             pc.valid = false;
+            if (!ok) {
+                (void)hipGetLastError();
+                pc.seq_len = 0;
+                return false;
+            }
         } else {
             k_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
                 reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr),
@@ -15141,6 +15186,9 @@ private:
         if (r9700_) {
             r9700_->release();
             r9700_.reset();
+            // r9700_->release() synchronized and destroyed dma_stream; pools must not call it again.
+            for (auto& p : swa_pools_) p.aux_dma_stream = nullptr;
+            for (auto& p : glob_pools_) p.aux_dma_stream = nullptr;
         }
         halo_.reset();
         if (df2_) { df2_->free_all(); df2_.reset(); }
@@ -15184,8 +15232,14 @@ private:
         slots_.clear();
         for (auto& ck : ckpts_) ck.release();
         ckpts_.clear();
-        for (auto& p : swa_pools_) p.release();
-        for (auto& p : glob_pools_) p.release();
+        for (auto& p : swa_pools_) {
+            std::string perr;
+            if (!p.release(&perr)) std::fprintf(stderr, "[ink-hip] swa pool teardown: %s (buffers retained)\n", perr.c_str());
+        }
+        for (auto& p : glob_pools_) {
+            std::string perr;
+            if (!p.release(&perr)) std::fprintf(stderr, "[ink-hip] global pool teardown: %s (buffers retained)\n", perr.c_str());
+        }
         swa_pools_.clear(); glob_pools_.clear();
         free_gpu_buffer(d_sconv_k_all_); free_gpu_buffer(d_sconv_v_all_);
         free_gpu_buffer(d_sconv_attn_all_); free_gpu_buffer(d_sconv_mlp_all_);
