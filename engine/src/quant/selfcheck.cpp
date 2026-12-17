@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -294,11 +295,37 @@ bool check_act(const ActKernel& k, std::string* why) {
         const int n = ti->blck * c;
         std::vector<float> x((size_t) n);
         for (float& v : x) v = (float) ((int) (r.next() % 20001) - 10000) * (1.0f / 977.0f);   // arbitrary values, ties are improbable
-        std::vector<uint8_t> a((size_t) c * ti->bytes), b((size_t) c * ti->bytes);
+        std::vector<uint8_t> a((size_t) c * ti->bytes, 0xAB), b((size_t) c * ti->bytes, 0xAB);
         ref->fn(x.data(), a.data(), n);
         k.fn(x.data(), b.data(), n);
         if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
             if (why) *why = std::string(k.name) + ": the blocks differ from the reference quantizer";
+            return false;
+        }
+    }
+    if (k.act == Type::Q8_K) {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        constexpr int nb = 5;
+        const int n = ti->blck * nb;
+        std::vector<float> x((size_t) n, 0.0f);
+        // block 0: all-zero; block 1: denormals; block 2: all-NaN;
+        // block 3: finite max at x[5] + NaN at x[255]; block 4: finite max at x[5] + NaN at x[37]
+        for (int i = 0; i < ti->blck; ++i) {
+            x[(size_t) (1 * ti->blck + i)] = (float) ((i % 7) - 3) * 1e-40f;
+            x[(size_t) (2 * ti->blck + i)] = qnan;
+            const float fin = (float) ((int) (r.next() % 2001) - 1000) * 0.001f;
+            x[(size_t) (3 * ti->blck + i)] = fin;
+            x[(size_t) (4 * ti->blck + i)] = fin;
+        }
+        x[(size_t) (3 * ti->blck + 5)] = 10.0f;
+        x[(size_t) (3 * ti->blck + 255)] = qnan;
+        x[(size_t) (4 * ti->blck + 5)] = -10.0f;
+        x[(size_t) (4 * ti->blck + 37)] = qnan;
+        std::vector<uint8_t> a((size_t) nb * ti->bytes, 0xAB), b((size_t) nb * ti->bytes, 0xAB);
+        ref->fn(x.data(), a.data(), n);
+        k.fn(x.data(), b.data(), n);
+        if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
+            if (why) *why = std::string(k.name) + ": edge-case blocks differ from the reference quantizer";
             return false;
         }
     }
