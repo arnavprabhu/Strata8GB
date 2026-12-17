@@ -253,7 +253,7 @@ struct PleReader::Impl {
             }
             j.keepalive = false;
             free_slots.push_back(s);
-            return error.empty() ? pump() : true;
+            return true;
         }
         if (!c.ok) {
             error = "PleReader: a table read failed";
@@ -289,7 +289,7 @@ struct PleReader::Impl {
         }
         j.uses.clear();
         free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return true;
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -310,6 +310,7 @@ struct PleReader::Impl {
             }
             if (!finish(got[i])) ok = false;   // drain the rest of this batch so no completed slot is stranded
         }
+        if (error.empty() && !pump()) ok = false;
         return ok;
     }
 
@@ -324,7 +325,7 @@ struct PleReader::Impl {
                 ++i;
             }
         }
-        return true;
+        return error.empty() ? pump() : true;
     }
 
     /// Caller-thread mode: process whatever has completed; blocks up to `timeout_ms` for the first completion.
@@ -474,6 +475,126 @@ uint32_t PleReader::page_bytes() const { return impl_->page_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio) {
     Impl& m = *impl_;
+    constexpr size_t kStackMisses = 64;
+    // In threaded mode, large batches (n > kStackMisses, e.g. prompt prefill) split the critical section so
+    // hash-map deduplication, Job allocation, and std::sort run outside m.mu without stalling the I/O worker.
+    if (m.threaded && n > kStackMisses) {
+        struct PendingRow {
+            uint32_t row;
+            uint8_t* dst;
+        };
+        std::vector<PendingRow> pending_rows;
+        bool scanned_cache = false;
+        uint32_t rb = 0;
+        uint32_t page_bytes = 0;
+        uint64_t table_offset = 0;
+        uint64_t n_rows = 0;
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            if (!m.error.empty() || m.stop || n > UINT32_MAX) {
+                const uint32_t id = m.next_ticket++;
+                if (m.next_ticket == 0) m.next_ticket = 1;
+                m.last_issue_us = now_us();
+                if (n > UINT32_MAX && m.error.empty()) {
+                    m.error = "PleReader: more than 2^32 rows in one issue";
+                }
+                m.tickets[id].pending = 0;
+                return Ticket{id};
+            }
+            rb = m.row_bytes;
+            page_bytes = m.page_bytes;
+            table_offset = m.table_offset;
+            n_rows = m.n_rows;
+            if (m.cache.sets > 0) {
+                scanned_cache = true;
+                pending_rows.reserve(n);
+                uint64_t hits = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    uint8_t* dst = out_raw + i * rb;
+                    const uint32_t r = rows[i];
+                    if (r >= n_rows) {
+                        pending_rows.push_back(PendingRow{r, dst});
+                        continue;
+                    }
+                    if (const uint8_t* hit = m.cache.find(r)) {
+                        std::memcpy(dst, hit, rb);
+                        ++hits;
+                        continue;
+                    }
+                    pending_rows.push_back(PendingRow{r, dst});
+                }
+                m.stats.requests += n;
+                m.stats.cache_hits += hits;
+            }
+        }
+        // Unlocked phase: zero-fill out-of-range rows, deduplicate misses by aligned page offset, and sort jobs.
+        std::unordered_map<uint64_t, size_t> by_page;
+        std::vector<Job> jobs;
+        uint64_t dedup_rows = 0;
+        auto add_row = [&](uint32_t r, uint8_t* dst) {
+            if (r >= n_rows) {
+                std::memset(dst, 0, rb);
+                return;
+            }
+            const uint64_t at = table_offset + (uint64_t) r * rb;
+            const uint64_t first = at / page_bytes * page_bytes;
+            const uint32_t length = (uint32_t) ((at + rb - 1) / page_bytes * page_bytes - first + page_bytes);
+            auto f = by_page.find(first);
+            if (f != by_page.end()) {
+                Job& j = jobs[f->second];
+                j.length = std::max(j.length, length);
+                j.uses.push_back(Use{r, (uint32_t) (at - first), dst});
+                ++dedup_rows;
+                return;
+            }
+            by_page.emplace(first, jobs.size());
+            Job j;
+            j.offset = first;
+            j.length = length;
+            j.uses.push_back(Use{r, (uint32_t) (at - first), dst});
+            jobs.push_back(std::move(j));
+        };
+        if (scanned_cache) {
+            for (const PendingRow& pr : pending_rows) add_row(pr.row, pr.dst);
+        } else {
+            for (size_t i = 0; i < n; ++i) add_row(rows[i], out_raw + i * rb);
+        }
+        std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
+
+        uint32_t id = 0;
+        bool has_jobs = false;
+        bool rearm = false;
+        {
+            std::unique_lock<std::mutex> lk(m.mu);
+            id = m.next_ticket++;
+            if (m.next_ticket == 0) m.next_ticket = 1;
+            const double now = now_us();
+            rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
+            m.last_issue_us = now;
+            TicketState& ts = m.tickets[id];
+            if (!m.error.empty() || m.stop) {
+                ts.pending = 0;
+                return Ticket{id};
+            }
+            if (!scanned_cache) m.stats.requests += n;
+            m.stats.dedup_rows += dedup_rows;
+            std::deque<Job>& dst_q = (prio == Priority::Urgent) ? m.urgent_queue : m.prefetch_queue;
+            for (Job& j : jobs) {
+                j.ticket = id;
+                dst_q.push_back(std::move(j));
+            }
+            ts.pending = (uint32_t) jobs.size();
+            has_jobs = ts.pending > 0;
+        }
+        if (has_jobs) {
+            m.cv_work.notify_one();
+            m.file.wake();
+        } else if (rearm) {
+            m.cv_work.notify_one();
+        }
+        return Ticket{id};
+    }
+
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
     if (m.threaded) lk.lock();
     const uint32_t id = m.next_ticket++;
@@ -501,7 +622,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
     std::deque<Job>& dst_q = (prio == Priority::Urgent) ? m.urgent_queue : m.prefetch_queue;
-    constexpr size_t kStackMisses = 64;
     uint32_t n_jobs = 0;
     if (n <= kStackMisses) {
         Miss misses[kStackMisses];
