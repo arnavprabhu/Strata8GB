@@ -300,18 +300,24 @@ pub fn original_environment(record: Option<&str>) -> Option<Vec<(String, String)
 
 /// The new Strata gets none of this process's files above stderr. This process got them from the window process that restarted it: the AppImage
 /// runtime's keep-alive pipe and its fd to /tmp/.mount_*, WebKit's /proc and cgroup files. A child that inherits them keeps the old AppImage's runtime and
-/// mount alive until the new app quits (seen in the 0.2.14 gate). They are closed in the child only, between fork and exec: closing them in this process
-/// would end this AppImage's own mount under it (the keep-alive pipe), which is what the first try did.
+/// mount alive until the new app quits (seen in the 0.2.14 gate). They are marked close-on-exec in the child only, between fork and exec: closing them in
+/// this process would end this AppImage's own mount under it (the keep-alive pipe), which is what the first try did.
 #[cfg(unix)]
 fn close_fds_in_child(cmd: &mut Command) {
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::ffi::c_int;
     use std::os::unix::process::CommandExt;
-    // SAFETY: runs in the forked child before exec; close() is async-signal-safe, and nothing in the child uses these numbers (stdio is 0..=2,
-    // already set to /dev/null). A number that is not open only gives EBADF, which the drop ignores.
+    extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    // SAFETY: runs in the forked child before exec; fcntl(F_SETFD, FD_CLOEXEC) is async-signal-safe, leaves Rust std's internal CLOEXEC error pipe
+    // open until exec succeeds so spawn errors are still reported, and causes the kernel to close every descriptor >= 3 on exec. Unopened descriptors
+    // return -1 with EBADF, which is ignored.
     unsafe {
         cmd.pre_exec(|| {
             for fd in 3..4096 {
-                drop(OwnedFd::from_raw_fd(fd));
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
             }
             Ok(())
         });
@@ -710,5 +716,15 @@ mod tests {
         assert!(opened("HTTP/1.1 200 OK\r\n\r\n{\"mode\":\"browser\",\"opened\":true}"));
         assert!(!opened("HTTP/1.1 200 OK\r\n\r\n{\"mode\":\"browser\",\"opened\":false}"));
         assert!(!opened("not json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_fds_in_child_preserves_spawn_errors() {
+        let mut cmd = Command::new("/nonexistent/strata-close-fds-test-binary");
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        close_fds_in_child(&mut cmd);
+        let err = cmd.spawn().expect_err("spawning a nonexistent path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }
