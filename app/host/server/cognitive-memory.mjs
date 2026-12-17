@@ -9,6 +9,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+
+const WORKER_URL = new URL('./cognitive-memory-worker.mjs', import.meta.url);
+const CLOSE_TIMEOUT_MS = 5000;
 
 const VECTOR_DIM = 256;
 const RRF_K = 60;
@@ -633,4 +637,164 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
   }
 
   return { remember, recall, list, forget, forgetWorkspace, recallForFirstTurn, consolidateTurn, close, dbPath };
+}
+
+export function createCognitiveMemoryManager({ dataDir }) {
+  const dbPath = join(dataDir, 'memory', 'cognitive.db');
+  let worker = null;
+  let nextId = 1;
+  let closingPromise = null;
+  const pending = new Map();
+
+  function deserializeError(errInfo) {
+    const err = new Error(errInfo?.message ?? 'Cognitive memory worker request failed.');
+    if (errInfo?.name) err.name = errInfo.name;
+    if (errInfo?.code !== undefined) err.code = errInfo.code;
+    return err;
+  }
+
+  function updateWorkerRef(w) {
+    if (!w) return;
+    let hasPending = false;
+    for (const entry of pending.values()) {
+      if (entry.worker === w) {
+        hasPending = true;
+        break;
+      }
+    }
+    if (hasPending) w.ref();
+    else w.unref();
+  }
+
+  function rejectPendingForWorker(w, reason) {
+    for (const [id, entry] of pending) {
+      if (entry.worker !== w) continue;
+      pending.delete(id);
+      entry.reject(reason);
+    }
+    if (worker === w) {
+      worker = null;
+    }
+  }
+
+  function ensureWorker() {
+    if (worker) return worker;
+    const w = new Worker(WORKER_URL, {
+      workerData: { dataDir },
+    });
+    w.unref();
+
+    w.on('message', msg => {
+      const entry = pending.get(msg?.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      updateWorkerRef(w);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        entry.reject(deserializeError(msg.error));
+      }
+    });
+
+    w.on('error', err => {
+      const failure = err instanceof Error
+        ? err
+        : new Error(`Cognitive memory worker error: ${String(err)}`);
+      rejectPendingForWorker(w, failure);
+    });
+
+    w.on('exit', code => {
+      const reason = new Error(`Cognitive memory worker exited unexpectedly (code ${code}).`);
+      rejectPendingForWorker(w, reason);
+    });
+
+    worker = w;
+    return w;
+  }
+
+  function callWorker(op, payload, targetWorker = null) {
+    const w = targetWorker ?? ensureWorker();
+    const id = nextId++;
+    return new Promise((resolvePromise, rejectPromise) => {
+      pending.set(id, { worker: w, resolve: resolvePromise, reject: rejectPromise });
+      w.ref();
+      try {
+        w.postMessage({ id, op, payload });
+      } catch (err) {
+        pending.delete(id);
+        updateWorkerRef(w);
+        rejectPromise(err);
+      }
+    });
+  }
+
+  function remember(params = {}) {
+    return callWorker('remember', params);
+  }
+
+  function recall(params = {}) {
+    return callWorker('recall', params);
+  }
+
+  function list(params = {}) {
+    return callWorker('list', params);
+  }
+
+  function forget(params = {}) {
+    return callWorker('forget', params);
+  }
+
+  function forgetWorkspace(workspacePath) {
+    return callWorker('forgetWorkspace', { workspacePath });
+  }
+
+  function recallForFirstTurn(params = {}) {
+    return callWorker('recallForFirstTurn', params);
+  }
+
+  function consolidateTurn(params = {}) {
+    return callWorker('consolidateTurn', params);
+  }
+
+  async function close() {
+    if (closingPromise) return closingPromise;
+    const w = worker;
+    if (!w) return;
+    worker = null;
+
+    closingPromise = (async () => {
+      const keepAlive = setTimeout(() => {}, 60_000);
+      let closeTimer = null;
+      try {
+        await Promise.race([
+          callWorker('close', null, w),
+          new Promise(resolveTimeout => {
+            closeTimer = setTimeout(resolveTimeout, CLOSE_TIMEOUT_MS);
+            closeTimer.unref?.();
+          }),
+        ]);
+      } catch {
+        // Worker may have already exited
+      } finally {
+        if (closeTimer) clearTimeout(closeTimer);
+        try { await w.terminate(); } catch { /* ignore */ }
+        clearTimeout(keepAlive);
+        closingPromise = null;
+      }
+    })();
+    return closingPromise;
+  }
+
+  return {
+    remember,
+    recall,
+    list,
+    forget,
+    forgetWorkspace,
+    recallForFirstTurn,
+    consolidateTurn,
+    close,
+    dbPath,
+    _getWorker: () => worker,
+  };
 }

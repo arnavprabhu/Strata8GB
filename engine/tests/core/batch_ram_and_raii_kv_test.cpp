@@ -3,6 +3,7 @@
 //   2. Pinned memory reserve ordering under STRATA_TEST_PIN_BUDGET_MIB (pin_budget.hpp)
 //   3. Deterministic RAII pinned KV ownership, non-owning copy safety, and rollback accounting
 #include "strata/core/batch_ram_budget.hpp"
+#include "strata/core/batch_vram_budget.hpp"
 #include "strata/core/pin_budget.hpp"
 
 #include <atomic>
@@ -134,6 +135,198 @@ void test_batch_ram_budget() {
     }
 }
 
+void test_batch_vram_budget() {
+    // 1. Env override parsing: unset/empty = auto enforced; 0/negative = disabled; positive = custom MiB floor
+    {
+        const auto def = parse_slot_vram_reserve_env(nullptr);
+        check(def.check && !def.explicit_env && def.reserve_mib == 0, "unset STRATA_SLOT_VRAM_RESERVE_MIB: auto enforced");
+        const auto empty = parse_slot_vram_reserve_env("");
+        check(empty.check && !empty.explicit_env && empty.reserve_mib == 0, "empty STRATA_SLOT_VRAM_RESERVE_MIB: auto enforced");
+        const auto off = parse_slot_vram_reserve_env("0");
+        check(!off.check && off.explicit_env && off.reserve_mib == 0, "STRATA_SLOT_VRAM_RESERVE_MIB=0 disables check");
+        const auto neg = parse_slot_vram_reserve_env("-64");
+        check(!neg.check && neg.explicit_env && neg.reserve_mib == 0, "negative STRATA_SLOT_VRAM_RESERVE_MIB disables check");
+        const auto custom = parse_slot_vram_reserve_env("1024");
+        check(custom.check && custom.explicit_env && custom.reserve_mib == 1024, "positive STRATA_SLOT_VRAM_RESERVE_MIB sets custom MiB");
+        const auto frac = parse_slot_vram_reserve_env("0.5");
+        check(frac.check && frac.explicit_env && frac.reserve_mib == 1, "small positive fractional env clamps to 1 MiB");
+    }
+
+    // 2. Single-GPU Linux/TCC without drafter: fits vs clamps, includes pending native head + late alloc
+    {
+        BatchSlotVramStageInput s;
+        s.device = 0;
+        s.total_bytes = 8 * GiB;
+        s.free_bytes = 3500 * MiB;
+        s.slot_session_bytes = 600 * MiB;
+        s.base_reserve_mib = 480;
+        s.wddm_discrete = false;
+        s.pending_head_bytes = 500 * MiB;
+        // total reserve = (480 + 256) MiB + 500 MiB = 1236 MiB; remaining = 2264 MiB -> 3 slots of 600 MiB
+        const auto plan = plan_batch_slot_vram({s}, 6);
+        check(plan.check_enabled && plan.clamped, "Linux 8 GB tight VRAM clamps 6 -> 3");
+        check(plan.stages.size() == 1, "single stage returned");
+        check(plan.stages[0].effective_reserve_mib == 480, "non-WDDM keeps base_reserve_mib");
+        check(plan.stages[0].late_alloc_mib == 256, "non-WDDM uses 256 MiB late alloc");
+        check(plan.stages[0].total_reserve_bytes == (480 + 256 + 500) * MiB, "reserves base + late + pending head");
+        check(plan.final_fit == 3 && plan.limiting_stage == 0, "admits 3 slots");
+    }
+
+    // 3. Windows WDDM discrete GPU (8 GB, 12 GB, 16 GB) enforces wddm_vram_safety_floor_mib + wddm_late_alloc_mib
+    {
+        BatchSlotVramStageInput s;
+        s.device = 0;
+        s.total_bytes = 8 * GiB;
+        s.free_bytes = 3000 * MiB;
+        s.slot_session_bytes = 700 * MiB;
+        s.base_reserve_mib = 480; // below 8 GB WDDM floor (640 MiB)
+        s.reserve_given = false;
+        s.wddm_discrete = true;
+        // effective_reserve = 640 MiB, late_alloc = 192 MiB -> total_reserve = 832 MiB; remaining = 2168 MiB -> 3 slots
+        // (leaves 3000 - 2100 = 900 MiB >= 640 + 192 MiB)
+        const auto p8 = plan_batch_slot_vram({s}, 4);
+        check(p8.stages[0].effective_reserve_mib == kWddmFloor6To8GMib, "8 GB WDDM raises floor to 640 MiB");
+        check(p8.stages[0].late_alloc_mib == kWddmLateAllocMib, "WDDM uses 192 MiB late alloc");
+        check(p8.final_fit == 3 && p8.clamped, "8 GB WDDM clamps 4 -> 3 keeping floor intact");
+
+        // 12 GB WDDM raises floor to 960 MiB
+        s.total_bytes = 12 * GiB;
+        s.free_bytes = 3200 * MiB;
+        // effective = 960 + 192 = 1152 MiB; remaining = 2048 MiB -> 2 slots of 700 MiB
+        const auto p12 = plan_batch_slot_vram({s}, 4);
+        check(p12.stages[0].effective_reserve_mib == kWddmFloor10To12GMib, "12 GB WDDM raises floor to 960 MiB");
+        check(p12.final_fit == 2 && p12.clamped, "12 GB WDDM clamps 4 -> 2");
+
+        // 16 GB WDDM raises floor to 1280 MiB
+        s.total_bytes = 16 * GiB;
+        s.free_bytes = 3500 * MiB;
+        // effective = 1280 + 192 = 1472 MiB; remaining = 2028 MiB -> 2 slots of 700 MiB
+        const auto p16 = plan_batch_slot_vram({s}, 4);
+        check(p16.stages[0].effective_reserve_mib == kWddmFloor16GPlusMib, "16 GB WDDM raises floor to 1280 MiB");
+        check(p16.final_fit == 2 && p16.clamped, "16 GB WDDM clamps 4 -> 2");
+
+        // STRATA_WDDM_VRAM_FLOOR=0 disables the WDDM floor raise (keeps base_reserve_mib 480)
+        s.wddm_floor_env = "0";
+        const auto p_no_floor = plan_batch_slot_vram({s}, 4);
+        check(p_no_floor.stages[0].effective_reserve_mib == 480, "STRATA_WDDM_VRAM_FLOOR=0 keeps base_reserve_mib");
+        check(p_no_floor.final_fit == 4 && !p_no_floor.clamped, "without WDDM floor, 4 slots fit");
+
+        // STRATA_SLOT_VRAM_RESERVE_MIB=0 disables the pre-carve check entirely even on WDDM
+        s.wddm_floor_env = nullptr;
+        const auto p_off = plan_batch_slot_vram({s}, 4, parse_slot_vram_reserve_env("0"));
+        check(!p_off.check_enabled && !p_off.clamped && p_off.final_fit == 4, "STRATA_SLOT_VRAM_RESERVE_MIB=0 disables check");
+
+        // STRATA_SLOT_VRAM_RESERVE_MIB=2048 enforces explicit custom reserve floor
+        const auto p_custom = plan_batch_slot_vram({s}, 4, parse_slot_vram_reserve_env("2048"));
+        check(p_custom.stages[0].effective_reserve_mib == 2048, "custom STRATA_SLOT_VRAM_RESERVE_MIB sets 2048 MiB floor");
+        // 2048 + 192 = 2240 MiB; remaining = 3500 - 2240 = 1260 MiB -> 1 slot of 700 MiB
+        check(p_custom.final_fit == 1 && p_custom.clamped, "custom 2048 MiB reserve clamps 4 -> 1");
+    }
+
+    // 4. Solo MTP and solo DFlash2 downstream estimates (draft_layer_need_bytes / dflash2_need_bytes) + per-slot drafter overhead
+    {
+        BatchSlotVramStageInput s;
+        s.device = 0;
+        s.total_bytes = 12 * GiB;
+        s.free_bytes = 6000 * MiB;
+        s.slot_session_bytes = 500 * MiB;
+        s.base_reserve_mib = 550;
+        s.wddm_discrete = false;
+        s.carries_drafter = true;
+        s.has_mtp = true;
+        s.mtp_layer_bytes = 840 * MiB;
+        s.pending_head_bytes = 500 * MiB;
+        // draft_layer_need_bytes(840, 500) = 840 + 500 + 220 + 1550 = 3110 MiB
+        // remaining = 6000 - 3110 = 2890 MiB -> 5 slots of 500 MiB
+        const auto p_mtp = plan_batch_slot_vram({s}, 8);
+        check(p_mtp.stages[0].drafter_need_bytes == (840 + 500 + 220 + 1550) * MiB, "solo MTP uses draft_layer_need_bytes");
+        check(p_mtp.stages[0].total_reserve_bytes == p_mtp.stages[0].drafter_need_bytes, "drafter_need_bytes governs total reserve");
+        check(p_mtp.final_fit == 5 && p_mtp.clamped, "solo MTP clamps 8 -> 5");
+
+        // Adding --batch-mtp per-slot private KV + scratch (e.g. 200 MiB/slot) prices each slot at 700 MiB
+        s.slot_drafter_bytes = 200 * MiB;
+        // remaining = 2890 MiB -> 4 slots of 700 MiB
+        const auto p_bmtp = plan_batch_slot_vram({s}, 8);
+        check(p_bmtp.stages[0].per_slot_bytes == 700 * MiB, "--batch-mtp adds per-slot drafter overhead");
+        check(p_bmtp.final_fit == 4 && p_bmtp.clamped, "--batch-mtp clamps 8 -> 4");
+
+        // Solo DFlash2 + STRATA_BATCH_DF2 per-slot private ring (128 MiB/slot)
+        s.has_mtp = false;
+        s.has_dflash2 = true;
+        s.dflash2_pack_bytes = 760 * MiB;
+        s.slot_drafter_bytes = kSlotDf2PrivateBytes;
+        // dflash2_need_bytes(760, 500) = 760 + 250 + 500 + 220 + 1550 = 3280 MiB
+        // remaining = 6000 - 3280 = 2720 MiB; per_slot = 500 + 128 = 628 MiB -> 4 slots
+        const auto p_df2 = plan_batch_slot_vram({s}, 8);
+        check(p_df2.stages[0].drafter_need_bytes == (760 + 250 + 500 + 220 + 1550) * MiB, "solo DFlash2 uses dflash2_need_bytes");
+        check(p_df2.stages[0].per_slot_bytes == 628 * MiB, "STRATA_BATCH_DF2 prices 128 MiB per-slot private ring");
+        check(p_df2.final_fit == 4 && p_df2.clamped, "STRATA_BATCH_DF2 clamps 8 -> 4");
+
+        // Both solo MTP and solo DFlash2 active on the same stage adds DFlash2 pack + 250 MiB ring on top of MTP
+        s.has_mtp = true;
+        const auto p_both = plan_batch_slot_vram({s}, 8);
+        check(p_both.stages[0].drafter_need_bytes == (840 + 500 + 220 + 1550 + 760 + 250) * MiB,
+              "both MTP and DFlash2 reserve combined solo drafter footprint");
+        // remaining = 6000 - 4120 = 1880 MiB; per_slot = 628 MiB -> 2 slots
+        check(p_both.final_fit == 2 && p_both.clamped, "combined drafters clamp 8 -> 2");
+    }
+
+    // 5. Multi-GPU layer split: clamps to minimum stage and aligns down to multiple of stage_count
+    {
+        BatchSlotVramStageInput s0;
+        s0.device = 0;
+        s0.total_bytes = 12 * GiB;
+        s0.free_bytes = 6000 * MiB;
+        s0.slot_session_bytes = 500 * MiB;
+        s0.base_reserve_mib = 700;
+        s0.later = false;
+        s0.carries_drafter = false;
+
+        BatchSlotVramStageInput s1;
+        s1.device = 1;
+        s1.total_bytes = 12 * GiB;
+        s1.free_bytes = 4400 * MiB;
+        s1.slot_session_bytes = 500 * MiB;
+        s1.base_reserve_mib = 700;
+        s1.later = true;
+        s1.carries_drafter = true;
+        s1.has_mtp = true;
+        s1.mtp_layer_bytes = 840 * MiB;
+        s1.pending_head_bytes = 0; // last stage head already loaded before bslot_ss
+        // stage 1: draft_layer_need_bytes(840, 0) = 2610 MiB; stage_reserve = (700 + 256 + 96 + 1000) = 2052 MiB
+        // total_reserve = 2610 MiB; remaining = 4400 - 2610 = 1790 MiB -> 3 slots
+        // 2-stage alignment: 3 > 2 -> aligned down to 2 slots!
+        const auto plan = plan_batch_slot_vram({s0, s1}, 6);
+        check(plan.limiting_stage == 1, "stage 1 (carrying drafter) is the limiting stage");
+        check(plan.min_stage_fit == 3, "stage 1 fits 3 raw slots");
+        check(plan.aligned_fit == 2 && plan.final_fit == 2 && plan.clamped, "2-stage split aligns 3 -> 2 slots");
+    }
+
+    // 6. Fewer than 2 slots fit (0 or 1) + edge cases (0 requested, 0 slot bytes, free <= reserve)
+    {
+        BatchSlotVramStageInput s;
+        s.device = 0;
+        s.total_bytes = 8 * GiB;
+        s.free_bytes = 1200 * MiB;
+        s.slot_session_bytes = 600 * MiB;
+        s.base_reserve_mib = 700;
+        // reserve = 700 + 256 = 956 MiB; remaining = 244 MiB -> 0 slots (< 2 -> caller disables --batch)
+        const auto p0 = plan_batch_slot_vram({s}, 4);
+        check(p0.final_fit == 0 && p0.clamped, "tight VRAM admits 0 slots");
+
+        s.free_bytes = 500 * MiB; // free < reserve
+        const auto p_under = plan_batch_slot_vram({s}, 4);
+        check(p_under.final_fit == 0 && p_under.clamped, "free < reserve safely admits 0 without underflow");
+
+        const auto p_req0 = plan_batch_slot_vram({s}, 0);
+        check(p_req0.final_fit == 0 && !p_req0.clamped, "requested_slots=0 returns 0 unclamped");
+
+        s.slot_session_bytes = 0;
+        const auto p_zero_slot = plan_batch_slot_vram({s}, 4);
+        check(p_zero_slot.final_fit == 4 && !p_zero_slot.clamped, "zero per-slot bytes admits requested_slots");
+    }
+}
+
 void test_pin_reserve_before_batch_kv_and_raii_cleanup() {
     // Set test pin budget before first pin_detail::st() access:
     // 200 MiB total ceiling, 32 MiB soft reserve + 64 MiB hard reserve = 96 MiB reserved -> 104 MiB left for batch KV.
@@ -259,6 +452,7 @@ void test_pin_reserve_before_batch_kv_and_raii_cleanup() {
 
 int main() {
     test_batch_ram_budget();
+    test_batch_vram_budget();
     test_pin_reserve_before_batch_kv_and_raii_cleanup();
     std::printf("batch_ram_and_raii_kv_test: %d checks passed\n", g_checks);
     return 0;

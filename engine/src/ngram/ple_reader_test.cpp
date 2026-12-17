@@ -1406,11 +1406,310 @@ void cancelled_inflight_then_close_does_not_hang(const std::string& dir) {
     if (g_fail == 0) std::printf("ple close after a cancelled in-flight ticket (both I/O modes, reader and table): OK\n");
 }
 
+// Regression test for batched pump() at completion boundaries and unlocked preparation of large issues (n > 64):
+// 1) Queue saturation (n > max_inflight) in both threaded and caller-thread modes, with and without row cache,
+//    verifying bit-identical output and ReaderStats counters.
+// 2) Batched delayed-completion release under queue saturation via set_injected_delay_us.
+// 3) Concurrent large/small issue(), cancel(), and set_injected_delay_us() in threaded mode.
+// 4) Worker I/O error propagation during large issues without hanging.
+void saturated_batch_and_unlocked_issue_tests(const std::string& dir, bool fast = false) {
+    const uint32_t rb = ng::ROW_BYTES;
+    const uint32_t N = fast ? 16384u : 32768u;
+    const std::string path = dir + "/ple_saturated_unlocked.bin";
+    if (!make_table(path, N, rb)) { CHECK(false, "cannot write saturated-batch table"); return; }
+
+    // 1. Saturated batches (n > max_inflight and n > 64) in both threaded and caller-thread modes.
+    for (bool thr : {false, true}) {
+        for (uint64_t cache : {0ull, 4096ull}) {
+            ng::PleReader rd;
+            std::string err;
+            const uint32_t max_inflight = 16;
+            CHECK(rd.open(path, HEADER, N, max_inflight, cache, err, thr, rb),
+                  "saturated open (thr=%d cache=%llu): %s", (int) thr, (unsigned long long) cache, err.c_str());
+            if (!rd.is_open()) continue;
+
+            const uint64_t page = rd.page_bytes();
+            const size_t n_rows = fast ? 256u : 512u;
+            std::vector<uint32_t> rows;
+            rows.reserve(n_rows);
+            // Mix distinct pages, shared-page duplicates, straddling rows, and out-of-range rows.
+            for (size_t i = 0; i < n_rows; ++i) {
+                if (i % 17 == 0) {
+                    rows.push_back(N + (uint32_t) i);                 // out of range -> zero-filled unlocked
+                } else if (i % 5 == 0) {
+                    rows.push_back((uint32_t) ((i / 5) * 46u) % N);   // distinct pages
+                } else if (i % 5 == 1) {
+                    rows.push_back((uint32_t) ((i / 5) * 46u + 1u) % N); // same page as previous -> dedup
+                } else {
+                    rows.push_back((uint32_t) ((i * 53u) % N));
+                }
+            }
+
+            std::set<uint64_t> distinct_pages;
+            size_t in_range = 0;
+            for (uint32_t r : rows) {
+                if (r < N) {
+                    ++in_range;
+                    distinct_pages.insert((HEADER + (uint64_t) r * rb) / page * page);
+                }
+            }
+
+            for (int pass = 0; pass < 2; ++pass) {
+                const ng::ReaderStats before = rd.snapshot();
+                CHECK(check_rows(rd, rows, N, rb, thr ? "saturated threaded" : "saturated sync"),
+                      "saturated check_rows failed (thr=%d cache=%llu pass=%d)",
+                      (int) thr, (unsigned long long) cache, pass);
+                const ng::ReaderStats after = rd.snapshot();
+                CHECK(after.requests - before.requests == rows.size(),
+                      "saturated requests mismatch (thr=%d cache=%llu pass=%d): %llu vs %zu",
+                      (int) thr, (unsigned long long) cache, pass,
+                      (unsigned long long) (after.requests - before.requests), rows.size());
+                if (cache == 0) {
+                    CHECK(after.cache_hits == before.cache_hits,
+                          "saturated unexpected cache hits with cache=0");
+                    CHECK(after.dedup_rows - before.dedup_rows == in_range - distinct_pages.size(),
+                          "saturated dedup_rows mismatch (thr=%d pass=%d): %llu vs %zu",
+                          (int) thr, pass, (unsigned long long) (after.dedup_rows - before.dedup_rows),
+                          in_range - distinct_pages.size());
+                    CHECK(after.reads - before.reads == distinct_pages.size(),
+                          "saturated reads mismatch (thr=%d pass=%d): %llu vs %zu",
+                          (int) thr, pass, (unsigned long long) (after.reads - before.reads),
+                          distinct_pages.size());
+                } else if (pass == 1) {
+                    CHECK(after.cache_hits > before.cache_hits,
+                          "saturated second pass with cache>0 had no cache hits (thr=%d)", (int) thr);
+                }
+            }
+            rd.close();
+        }
+    }
+
+    // 2. Batched delayed-completion release under queue saturation.
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, thr, rb),
+              "saturated delay open (thr=%d): %s", (int) thr, err.c_str());
+        if (!rd.is_open()) continue;
+        rd.set_injected_delay_us(2000.0);
+        const size_t n_rows = 128;
+        std::vector<uint32_t> rows(n_rows);
+        for (size_t i = 0; i < n_rows; ++i) rows[i] = (uint32_t) ((i * 46u) % N);
+        const ng::ReaderStats before = rd.snapshot();
+        CHECK(check_rows(rd, rows, N, rb, thr ? "saturated delay threaded" : "saturated delay sync"),
+              "saturated delay check_rows failed (thr=%d)", (int) thr);
+        const ng::ReaderStats after = rd.snapshot();
+        CHECK(after.requests - before.requests == n_rows,
+              "saturated delay requests mismatch (thr=%d)", (int) thr);
+        CHECK(after.late_injected > before.late_injected,
+              "saturated delay had no late_injected (thr=%d)", (int) thr);
+        rd.close();
+    }
+
+    // 3. Concurrent large/small issue(), cancel(), and set_injected_delay_us() in threaded mode.
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 2048, err, true, rb), "concurrent saturated open: %s", err.c_str());
+        if (rd.is_open()) {
+            rd.set_injected_delay_us(1000.0);
+            const int iters = fast ? 6 : 16;
+            std::atomic<int> thread_failures{0};
+            std::atomic<uint64_t> expected_requests{0};
+
+            auto verify_buf = [&](const std::vector<uint32_t>& rows, const std::vector<uint8_t>& out) -> bool {
+                std::vector<uint8_t> want(rb);
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    if (rows[i] >= N) std::memset(want.data(), 0, rb);
+                    else expected_row(rows[i], rb, want.data());
+                    if (std::memcmp(want.data(), &out[i * rb], rb) != 0) return false;
+                }
+                return true;
+            };
+
+            std::vector<std::thread> threads;
+            // Two threads issuing large batches (n > 64) with mixed priority, duplicates, and out-of-range rows.
+            for (int tid = 0; tid < 2; ++tid) {
+                threads.emplace_back([&, tid] {
+                    std::mt19937 rng((uint32_t) (101 + tid));
+                    const size_t batch_n = 160;
+                    std::vector<uint32_t> rows(batch_n);
+                    std::vector<uint8_t> out(batch_n * rb);
+                    for (int it = 0; it < iters; ++it) {
+                        for (size_t i = 0; i < batch_n; ++i) {
+                            rows[i] = (i % 19 == 0) ? (N + (uint32_t) i) : (rng() % N);
+                        }
+                        const auto prio = ((it + tid) % 2 == 0) ? ng::PleReader::Priority::Urgent
+                                                                : ng::PleReader::Priority::Prefetch;
+                        const auto tk = rd.issue(rows.data(), rows.size(), out.data(), prio);
+                        expected_requests.fetch_add(batch_n, std::memory_order_relaxed);
+                        std::string e;
+                        if (!rd.collect(tk, e) || !verify_buf(rows, out)) {
+                            thread_failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+            // One thread issuing large prefetch batches and cancelling half of them.
+            threads.emplace_back([&] {
+                std::mt19937 rng(303);
+                const size_t batch_n = 128;
+                std::vector<uint32_t> rows(batch_n);
+                std::vector<uint8_t> out(batch_n * rb);
+                for (int it = 0; it < iters; ++it) {
+                    for (size_t i = 0; i < batch_n; ++i) rows[i] = rng() % N;
+                    const auto tk = rd.issue(rows.data(), rows.size(), out.data(), ng::PleReader::Priority::Prefetch);
+                    expected_requests.fetch_add(batch_n, std::memory_order_relaxed);
+                    if (it % 2 == 0) {
+                        rd.cancel(tk);
+                    } else {
+                        std::string e;
+                        if (!rd.collect(tk, e) || !verify_buf(rows, out)) {
+                            thread_failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                }
+            });
+            // One thread toggling set_injected_delay_us while issuing small urgent batches (n <= 64).
+            threads.emplace_back([&] {
+                std::mt19937 rng(404);
+                const size_t batch_n = 16;
+                std::vector<uint32_t> rows(batch_n);
+                std::vector<uint8_t> out(batch_n * rb);
+                for (int it = 0; it < iters; ++it) {
+                    rd.set_injected_delay_us((it % 2 == 0) ? 1500.0 : 0.0);
+                    for (size_t i = 0; i < batch_n; ++i) rows[i] = rng() % N;
+                    const auto tk = rd.issue(rows.data(), rows.size(), out.data(), ng::PleReader::Priority::Urgent);
+                    expected_requests.fetch_add(batch_n, std::memory_order_relaxed);
+                    std::string e;
+                    if (!rd.collect(tk, e) || !verify_buf(rows, out)) {
+                        thread_failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
+
+            for (auto& th : threads) th.join();
+            CHECK(thread_failures.load() == 0, "concurrent saturated issue/cancel/delay had %d failures",
+                  thread_failures.load());
+            const ng::ReaderStats st = rd.snapshot();
+            CHECK(st.requests == expected_requests.load(),
+                  "concurrent saturated requests mismatch: %llu vs %llu",
+                  (unsigned long long) st.requests, (unsigned long long) expected_requests.load());
+            rd.close();
+        }
+    }
+
+    // 4. Worker I/O error propagation during large issues (n > 64) must not hang.
+    {
+        const std::string trunc_path = dir + "/ple_saturated_trunc.bin";
+        std::error_code cp_ec;
+        std::filesystem::copy_file(path, trunc_path, std::filesystem::copy_options::overwrite_existing, cp_ec);
+        CHECK(!cp_ec, "cannot copy table for large-issue error test: %s", cp_ec.message().c_str());
+        if (!cp_ec) {
+            auto go = std::async(std::launch::async, [&] {
+                ng::PleReader rd;
+                std::string err;
+                if (!rd.open(trunc_path, HEADER, N, 8, 0, err, true, rb)) return false;
+                std::error_code tr_ec;
+                std::filesystem::resize_file(trunc_path, 4096, tr_ec);
+                if (tr_ec) { rd.close(); return false; }
+
+                const size_t batch_n = 128;
+                std::vector<uint32_t> rows(batch_n);
+                for (size_t i = 0; i < batch_n; ++i) rows[i] = (uint32_t) (500u + i * 46u);
+                std::vector<uint8_t> out1(batch_n * rb), out2(batch_n * rb);
+                // Issue two large batches back-to-back so the second can race with the worker error between phases 1 and 2.
+                const auto t1 = rd.issue(rows.data(), rows.size(), out1.data());
+                const auto t2 = rd.issue(rows.data(), rows.size(), out2.data());
+                std::string e1, e2, e3;
+                const bool ok1 = rd.collect(t1, e1);
+                const bool ok2 = rd.collect(t2, e2);
+                // Third large issue after error is already set must return error immediately without hanging.
+                const auto t3 = rd.issue(rows.data(), rows.size(), out1.data());
+                const bool ok3 = rd.collect(t3, e3);
+                rd.close();
+                return !ok1 && !e1.empty() && !ok2 && !e2.empty() && !ok3 && !e3.empty();
+            });
+            if (go.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+                std::fprintf(stderr, "FAIL: large-issue error propagation test hung\n");
+                std::_Exit(3);
+            }
+            CHECK(go.get(), "large-issue error propagation did not return errors cleanly");
+            std::error_code rm_ec;
+            std::filesystem::remove(trunc_path, rm_ec);
+        }
+    }
+
+    // 5. Large issue() while the reader is stopping/closing must return a ticket whose collect() fails with an error,
+    //    never a false success with unwritten row bytes. Both early-return branches of the unlocked large-issue path:
+    //    phase 1 (stop already set) and phase 2 (close() starts during the unlocked preparation).
+    for (int branch = 1; branch <= 2; ++branch) {
+        auto go = std::async(std::launch::async, [&] {
+            ng::PleReader rd;
+            std::string err;
+            if (!rd.open(path, HEADER, N, 16, 0, err, true, rb)) return false;
+            rd.set_injected_delay_us(800e3);
+            // Hold the worker in a delayed read so close() sets `stop` and then waits in join(), leaving the
+            // reader observably stopped for ~800 ms without freeing its state.
+            std::vector<uint32_t> probe(16);
+            for (size_t i = 0; i < probe.size(); ++i) probe[i] = (uint32_t) i;
+            std::vector<uint8_t> probe_out(probe.size() * rb);
+            (void) rd.issue(probe.data(), probe.size(), probe_out.data(), ng::PleReader::Priority::Prefetch);
+            const double t0 = now_us();
+            while (rd.snapshot().reads == 0 && now_us() - t0 < 2e6) std::this_thread::yield();
+            if (rd.snapshot().reads == 0) { rd.close(); return false; }
+
+            bool ok = true;
+            std::string collect_err;
+            if (branch == 1) {
+                auto closer = std::async(std::launch::async, [&] { rd.close(); });
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));   // let close() set `stop` before join()
+                std::vector<uint32_t> rows(128, N);                          // out-of-range: no I/O needed
+                std::vector<uint8_t> out(rows.size() * rb, 0xCC);
+                const auto t = rd.issue(rows.data(), rows.size(), out.data());
+                ok = rd.collect(t, collect_err);
+                closer.wait();
+            } else {
+                // A large batch whose unlocked preparation takes long enough for close() to set `stop` before phase 2.
+                const size_t batch_n = 1000000;
+                std::vector<uint32_t> rows(batch_n, N);                      // out-of-range: no jobs queued, no hang
+                std::vector<uint8_t> out(batch_n * rb, 0xCC);
+                std::atomic<bool> started{false};
+                ng::PleReader::Ticket t;
+                auto issuer = std::async(std::launch::async, [&] {
+                    started.store(true);
+                    t = rd.issue(rows.data(), rows.size(), out.data());
+                });
+                while (!started.load()) std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                auto closer = std::async(std::launch::async, [&] { rd.close(); });
+                issuer.wait();
+                ok = rd.collect(t, collect_err);
+                closer.wait();
+            }
+            return !ok && !collect_err.empty();
+        });
+        if (go.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: large-issue closing test (branch %d) hung\n", branch);
+            std::_Exit(3);
+        }
+        CHECK(go.get(), "large issue while closing (branch %d) returned a false success or empty error", branch);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (g_fail == 0) std::printf("ple saturated batch pump and unlocked large issue: OK\n");
+}
+
 void all_formats_round_trip(const std::string& dir, bool fast = false) {
     ram_decode_batch_matches_mmap(dir);
     rdna23_direct_dedup_and_parallel_matches_mmap(dir);
     priority_and_cancel_tests(dir);
     cancelled_inflight_then_close_does_not_hang(dir);
+    saturated_batch_and_unlocked_issue_tests(dir, fast);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);

@@ -55,23 +55,21 @@ int main(int argc, char** argv) {
     unsigned count = 0;
     gpu(cudaMemcpy(&count, value, sizeof(unsigned), cudaMemcpyDeviceToHost));
     check(count == 4096, "all graph nodes executed");
-    if (threaded) {
-        // An early service failure must release the graph before joining.
-        *host = 0;
-        std::atomic<bool> released{false};
-        {
-            strata::core::HostGraphLaunch launch(exec, stream, 0, true,
-                [&] { released = true; *(volatile unsigned*)host = 1; });
-        }
-        check(released, "early return releases device waits");
-        gpu(cudaStreamSynchronize(stream));
-        gpu(cudaMemcpy(&count, value, sizeof(unsigned), cudaMemcpyDeviceToHost));
-        check(count == 8192, "early return drains the actual graph");
-        if (argc > 1 && std::strcmp(argv[1], "--errors") == 0) {
-            strata::core::HostGraphLaunch invalid(exec, stream, -1, true, [] {});
-            check(invalid.finish() == cudaErrorInvalidDevice, "launch-thread device error propagated");
-            (void)cudaGetLastError();
-        }
+    // An early service failure must release the graph on both threaded and synchronous launches.
+    *host = 0;
+    std::atomic<bool> released{false};
+    {
+        strata::core::HostGraphLaunch launch(exec, stream, 0, threaded,
+            [&] { released = true; *(volatile unsigned*)host = 1; });
+    }
+    check(released, "early return releases device waits");
+    gpu(cudaStreamSynchronize(stream));
+    gpu(cudaMemcpy(&count, value, sizeof(unsigned), cudaMemcpyDeviceToHost));
+    check(count == 8192, "early return drains the actual graph");
+    if (threaded && argc > 1 && std::strcmp(argv[1], "--errors") == 0) {
+        strata::core::HostGraphLaunch invalid(exec, stream, -1, true, [] {});
+        check(invalid.finish() == cudaErrorInvalidDevice, "launch-thread device error propagated");
+        (void)cudaGetLastError();
     }
     gpu(cudaGraphExecDestroy(exec));
     gpu(cudaGraphDestroy(graph));
