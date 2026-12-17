@@ -243,25 +243,35 @@ function collectObservedEntries(log, cwd = null) {
   const start = Math.max(0, log.length - HISTORY_EVENTS);
   for (let index = start; index < log.length; index++) {
     const event = log[index];
-    const data = event?.data ?? {};
-    if (event?.type === 'tool/call') {
-      if (data.name === 'read' && typeof data.callId === 'string') {
-        const args = parseArguments(data.arguments);
-        const requested = typeof args.file_path === 'string' ? args.file_path : typeof args.path === 'string' ? args.path : null;
-        readCalls.set(data.callId, { requested });
-      }
-      continue;
+    if (event?.type !== 'tool/call') continue;
+    const data = event.data ?? {};
+    if (data.name === 'read' && typeof data.callId === 'string') {
+      const args = parseArguments(data.arguments);
+      const requested = typeof args.file_path === 'string' ? args.file_path : typeof args.path === 'string' ? args.path : null;
+      readCalls.set(data.callId, { requested });
     }
+  }
+  for (let index = log.length - 1; index >= start; index--) {
+    const event = log[index];
     if (event?.type !== 'tool/result') continue;
+    const data = event?.data ?? {};
     if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
     const callId = data.message?.toolCallId;
     const call = typeof callId === 'string' ? readCalls.get(callId) : null;
     if (!call) continue;
     const observed = extractObservedRef(data, call, cwd);
     if (!observed) continue;
-    seen.set(pathKey(observed.path), { ...observed, time: event.time });
+    const key = pathKey(observed.path);
+    const existing = seen.get(key);
+    if (existing) {
+      // Preserve first-seen order from the forward window while keeping the latest read.
+      seen.delete(key);
+      seen.set(key, existing);
+    } else {
+      seen.set(key, { ...observed, time: event.time });
+    }
   }
-  return [...seen.values()];
+  return [...seen.values()].reverse();
 }
 
 function buildDiffSummary(lines, content) {
@@ -315,8 +325,22 @@ export function detectExternalChanges(log, blocked = [], cwd = null) {
 }
 
 /** Async version of detectExternalChanges using bounded-concurrency fs/promises I/O. */
-export async function detectExternalChangesAsync(log, options = {}) {
-  const { signal, blocked = [], cwd = null } = options ?? {};
+export async function detectExternalChangesAsync(log, options = {}, cwdArg = null, optsArg = null) {
+  let signal;
+  let blocked = [];
+  let cwd = null;
+  if (Array.isArray(options)) {
+    blocked = options;
+    if (typeof cwdArg === 'string' || cwdArg === null) {
+      cwd = cwdArg;
+      signal = optsArg?.signal;
+    } else {
+      signal = cwdArg?.signal;
+      cwd = typeof cwdArg?.cwd === 'string' ? cwdArg.cwd : null;
+    }
+  } else {
+    ({ signal, blocked = [], cwd = null } = options ?? {});
+  }
   if (signal?.aborted || !Array.isArray(log)) return [];
   const entries = collectObservedEntries(log, cwd);
   if (!entries.length) return [];
