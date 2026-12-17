@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArguments } from '../events.mjs';
+import { blockedFolderIn } from './strata-gate.mjs';
 
 export const name = 'strata-working-memory';
 export const inject = ['jobs'];
@@ -138,7 +139,70 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
 
 const XML_READ_HEADER = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n/u;
 
-function extractObservedRef(data) {
+function matchesRequestedPath(observedPath, requested, cwd = null) {
+  if (typeof requested !== 'string' || !requested.trim()) return false;
+  const trimmed = requested.trim().replace(/^@/u, '');
+  const observedKey = pathKey(observedPath);
+  if (isAbsolute(trimmed)) {
+    return observedKey === pathKey(trimmed) || pathKey(resolve(observedPath)) === pathKey(resolve(trimmed));
+  }
+  if (typeof cwd === 'string' && cwd.trim()) {
+    return pathKey(resolve(observedPath)) === pathKey(resolve(cwd.trim(), trimmed));
+  }
+  return false;
+}
+
+function resolveExistingRealpath(filePath) {
+  try { return realpathSync.native(filePath); } catch { /* may be deleted */ }
+  const tail = [];
+  let cur = filePath;
+  for (let i = 0; i < 64; i++) {
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/u, ''));
+    cur = parent;
+    try {
+      const realParent = realpathSync.native(cur);
+      return join(realParent, ...tail);
+    } catch { /* walk up */ }
+  }
+  return null;
+}
+
+function isBlockedPath(filePath, blocked, cwd = null) {
+  if (!Array.isArray(blocked) || !blocked.length) return false;
+  if (blockedFolderIn({ name: 'read', arguments: { file_path: filePath } }, blocked, cwd)) return true;
+  const real = resolveExistingRealpath(filePath);
+  if (real && real !== filePath && blockedFolderIn({ name: 'read', arguments: { file_path: real } }, blocked, cwd)) return true;
+  return false;
+}
+
+async function resolveExistingRealpathAsync(filePath) {
+  try { return await realpath(filePath); } catch { /* may be deleted */ }
+  const tail = [];
+  let cur = filePath;
+  for (let i = 0; i < 64; i++) {
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/u, ''));
+    cur = parent;
+    try {
+      const realParent = await realpath(cur);
+      return join(realParent, ...tail);
+    } catch { /* walk up */ }
+  }
+  return null;
+}
+
+async function isBlockedPathAsync(filePath, blocked, cwd = null) {
+  if (!Array.isArray(blocked) || !blocked.length) return false;
+  if (blockedFolderIn({ name: 'read', arguments: { file_path: filePath } }, blocked, cwd)) return true;
+  const real = await resolveExistingRealpathAsync(filePath);
+  if (real && real !== filePath && blockedFolderIn({ name: 'read', arguments: { file_path: real } }, blocked, cwd)) return true;
+  return false;
+}
+
+function extractObservedRef(data, call, cwd = null) {
   if (typeof data?.meta?.path === 'string' && isAbsolute(data.meta.path)) {
     return { path: data.meta.path, metaLines: Array.isArray(data.meta.lines) ? data.meta.lines : null };
   }
@@ -147,7 +211,7 @@ function extractObservedRef(data) {
     for (const part of content) {
       if (part?.type !== 'text' || typeof part.text !== 'string' || !part.text.includes('<path>')) continue;
       const m = XML_READ_HEADER.exec(part.text);
-      if (!m || !isAbsolute(m[1])) continue;
+      if (!m || !isAbsolute(m[1]) || !matchesRequestedPath(m[1], call?.requested, cwd)) continue;
       const contentStart = m.index + m[0].length;
       const contentEnd = part.text.indexOf('</content>', contentStart);
       if (contentEnd !== -1) {
@@ -173,27 +237,31 @@ function extractObservedLines(entry) {
   return null;
 }
 
-function collectObservedEntries(log) {
+function collectObservedEntries(log, cwd = null) {
+  const readCalls = new Map();
   const seen = new Map();
   const start = Math.max(0, log.length - HISTORY_EVENTS);
-  for (let index = log.length - 1; index >= start; index--) {
+  for (let index = start; index < log.length; index++) {
     const event = log[index];
-    if (event?.type !== 'tool/result') continue;
-    const data = event.data ?? {};
-    if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
-    const observed = extractObservedRef(data);
-    if (!observed) continue;
-    const key = pathKey(observed.path);
-    const existing = seen.get(key);
-    if (existing) {
-      // Preserve first-seen order from the forward window while keeping the latest read.
-      seen.delete(key);
-      seen.set(key, existing);
-    } else {
-      seen.set(key, { ...observed, time: event.time });
+    const data = event?.data ?? {};
+    if (event?.type === 'tool/call') {
+      if (data.name === 'read' && typeof data.callId === 'string') {
+        const args = parseArguments(data.arguments);
+        const requested = typeof args.file_path === 'string' ? args.file_path : typeof args.path === 'string' ? args.path : null;
+        readCalls.set(data.callId, { requested });
+      }
+      continue;
     }
+    if (event?.type !== 'tool/result') continue;
+    if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
+    const callId = data.message?.toolCallId;
+    const call = typeof callId === 'string' ? readCalls.get(callId) : null;
+    if (!call) continue;
+    const observed = extractObservedRef(data, call, cwd);
+    if (!observed) continue;
+    seen.set(pathKey(observed.path), { ...observed, time: event.time });
   }
-  return [...seen.values()].reverse();
+  return [...seen.values()];
 }
 
 function buildDiffSummary(lines, content) {
@@ -217,13 +285,14 @@ function modifiedChange(entry, st, diff) {
   };
 }
 
-/** Detect files read/written earlier in this session whose mtime moved externally between turns. */
-export function detectExternalChanges(log) {
+/** Detect files read earlier in this session whose mtime moved externally between turns. */
+export function detectExternalChanges(log, blocked = [], cwd = null) {
   if (!Array.isArray(log)) return [];
-  const entries = collectObservedEntries(log);
+  const entries = collectObservedEntries(log, cwd);
   const changes = [];
   for (const entry of entries) {
     try {
+      if (isBlockedPath(entry.path, blocked, cwd)) continue;
       let st;
       try {
         st = statSync(entry.path);
@@ -247,9 +316,9 @@ export function detectExternalChanges(log) {
 
 /** Async version of detectExternalChanges using bounded-concurrency fs/promises I/O. */
 export async function detectExternalChangesAsync(log, options = {}) {
-  const signal = options?.signal;
+  const { signal, blocked = [], cwd = null } = options ?? {};
   if (signal?.aborted || !Array.isArray(log)) return [];
-  const entries = collectObservedEntries(log);
+  const entries = collectObservedEntries(log, cwd);
   if (!entries.length) return [];
 
   const results = new Array(entries.length);
@@ -262,6 +331,8 @@ export async function detectExternalChangesAsync(log, options = {}) {
       if (index >= entries.length) return;
       const entry = entries[index];
       try {
+        if (await isBlockedPathAsync(entry.path, blocked, cwd)) continue;
+        if (signal?.aborted) return;
         let st;
         try {
           st = await stat(entry.path);
@@ -290,7 +361,8 @@ export async function detectExternalChangesAsync(log, options = {}) {
   return results.filter(Boolean);
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
+  const blocked = Array.isArray(config?.blocked) ? config.blocked : [];
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
     const decision = await next();
     // Only attach memory to a turn the user is already starting. A memory note
@@ -303,7 +375,10 @@ export function apply(ctx) {
     // would promote the parent's work to evidence for the child's task.
     if (session.header?.parentSession || session.header?.origin === 'subagent') return decision;
     const jobs = ctx.jobs.list(session.id).filter(job => job.owner === session.id && ['running', 'stopping'].includes(job.status));
-    const external = await detectExternalChangesAsync(session.log, { signal });
+    let cwd = null;
+    try { cwd = ctx.workingDirectory?.get?.(session) || session.header?.cwd || null; }
+    catch { cwd = session.header?.cwd || null; }
+    const external = await detectExternalChangesAsync(session.log, { signal, blocked, cwd });
     if (signal.aborted) return decision;
     const text = workingBrief(session.log, jobs, directions.map(firstText), external);
     if (!text) return decision;
