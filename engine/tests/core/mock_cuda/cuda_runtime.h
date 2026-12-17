@@ -35,6 +35,9 @@ typedef CUstream_st* cudaStream_t;
 typedef CUevent_st* cudaEvent_t;
 typedef CUgraph_st* cudaGraph_t;
 typedef CUgraphExec_st* cudaGraphExec_t;
+struct cudaDeviceProp {
+    char luid[8];
+};
 
 constexpr unsigned cudaHostAllocDefault = 0x00;
 
@@ -51,6 +54,7 @@ struct Counters {
     int host_free_calls = 0;
     int host_register_calls = 0;
     int host_unregister_calls = 0;
+    int host_get_device_ptr_calls = 0;
     int fail_host_alloc_on = -1;
     int fail_host_register_on = -1;
     std::set<void*> live_host_allocs;
@@ -144,6 +148,11 @@ inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
 inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
 inline cudaError_t cudaGetDevice(int* d) { if (d) *d = 0; return cudaSuccess; }
+inline cudaError_t cudaGetDeviceCount(int* count) { if (count) *count = 1; return cudaSuccess; }
+inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int) {
+    if (prop) std::memset(prop, 0, sizeof(*prop));
+    return cudaSuccess;
+}
 inline cudaError_t cudaMallocHost(void** p, size_t bytes) { return cudaHostAlloc(p, bytes, cudaHostAllocDefault); }
 inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     auto& c = strata_mock_cuda::counters();
@@ -155,7 +164,11 @@ inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     *p = q;
     return cudaSuccess;
 }
-inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) { *d = h; return cudaSuccess; }
+inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) {
+    ++strata_mock_cuda::counters().host_get_device_ptr_calls;
+    *d = h;
+    return cudaSuccess;
+}
 inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) { if (n) std::memmove(d, s, n); return cudaSuccess; }
 inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t = nullptr) { return cudaMemcpy(d, s, n, k); }
 inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind,

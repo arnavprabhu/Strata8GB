@@ -1592,12 +1592,14 @@ void FileExpertSource::close() {
         else std::free(xstage_);
     }
     xstage_ = nullptr;
+    xstage_dev_ = nullptr;
     xstage_pinned_ = false;
     xstage_cap_ = 0;
     xstage_blob_ = 0;
     override_.reset();
     override_count_ = 0;
     staged_.clear();
+    soft_in_.clear();
     exchange_storage_.clear();
     exchanges_ = 0;
     file_reads_.store(0);
@@ -4900,7 +4902,10 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         if (xstage_pinned_) (void) cudaFreeHost(xstage_);
         else std::free(xstage_);
         xstage_ = nullptr;
+        xstage_dev_ = nullptr;
+        xstage_pinned_ = false;
         xstage_cap_ = 0;
+        xstage_blob_ = 0;
     }
     if ((uint64_t)n > std::numeric_limits<size_t>::max() / blob) {
         err = "FileExpertSource: exchange allocation size overflow"; return false;
@@ -4990,8 +4995,10 @@ bool FileExpertSource::soft_commit_exchanges() {
         if (cudaHostGetDevicePointer(&d, xstage_, 0) != cudaSuccess || d == nullptr) { (void) cudaGetLastError(); return false; }
         xstage_dev_ = (const uint8_t*) d;
     }
-    if (soft_in_.empty()) soft_in_.assign((size_t) blobs_, SIZE_MAX);
-    for (const Exchange& x : staged_) soft_in_[x.out] = x.in;
+    if (blobs_ <= 0) return false;
+    if (soft_in_.size() != (size_t) blobs_) soft_in_.assign((size_t) blobs_, SIZE_MAX);
+    for (const Exchange& x : staged_)
+        if (x.out < soft_in_.size()) soft_in_[x.out] = x.in;
     return true;
 }
 
@@ -5011,7 +5018,7 @@ int64_t FileExpertSource::commit_exchanges() {
     int64_t n = 0;
     fs_hold_staged(true);   // #2134: both experts' bytes move (in's place takes out's bytes, out leaves its buffer)
     for (const Exchange& x : staged_)
-        if (!soft_in_.empty()) soft_in_[x.out] = SIZE_MAX;
+        if (x.out < soft_in_.size()) soft_in_[x.out] = SIZE_MAX;
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_blob(x.out);
         if (exchange_storage_.active()) {
@@ -5259,6 +5266,8 @@ void FileExpertSource::commit_copies() {
 int64_t FileExpertSource::commit_flip() {
     int64_t n = 0;
     fs_hold_staged(true);   // (already held by commit_copies; idempotent)
+    for (const Exchange& x : staged_)
+        if (x.out < soft_in_.size()) soft_in_[x.out] = SIZE_MAX;
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_blob(x.out);
         if (exchange_storage_.active()) {   // STRATA_EXCHANGE_ROTATE: the same ownership transfer as commit_exchanges
@@ -5376,7 +5385,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).host != nullptr;
     // soft_commit_exchanges: a staged `out` is judged by the place it will take (`in`'s), as after the commit
-    const size_t at_index = !soft_in_.empty() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
+    const size_t at_index = index < soft_in_.size() && soft_in_[index] != SIZE_MAX ? soft_in_[index] : index;
     if (at_index >= complement_offsets_count_) return false;
     const uint64_t at = complement_offsets_[at_index].load(std::memory_order_acquire);
     if (at == kNoComplement) return false;
@@ -5389,9 +5398,9 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     if (!pinned(layer, expert) || complement_device_ == nullptr) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (exchange_storage_.active()) return exchange_storage_.resident(index).device;
-    if (!soft_in_.empty() && soft_in_[index] != SIZE_MAX) {   // soft_commit_exchanges: out is read from its exchange buffer
+    if (index < soft_in_.size() && soft_in_[index] != SIZE_MAX) {   // soft_commit_exchanges: out is read from its exchange buffer
         const uint8_t* ov = override_blob(index);
-        return ov == nullptr || xstage_dev_ == nullptr
+        return ov == nullptr || xstage_ == nullptr || xstage_dev_ == nullptr
                    ? nullptr : xstage_dev_ + (size_t) (ov - xstage_);
     }
     const uint64_t at = complement_offsets_[index].load(std::memory_order_acquire);

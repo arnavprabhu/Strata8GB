@@ -267,6 +267,19 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
       set_tests_properties(pinned_session_policy_${scenario} PROPERTIES TIMEOUT 60)
     endforeach()
   endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_exchange_alias_test.cpp")
+    add_executable(file_expert_source_exchange_alias_test
+      tests/core/file_expert_source_exchange_alias_test.cpp
+      src/core/expert_source.cpp
+      src/core/conversation_memory.cpp
+      src/platform/memory.cpp)
+    target_include_directories(file_expert_source_exchange_alias_test PRIVATE tests/core/mock_cuda include)
+    target_link_libraries(file_expert_source_exchange_alias_test PRIVATE strata_kernels_cpu Threads::Threads)
+    target_compile_options(file_expert_source_exchange_alias_test PRIVATE -fno-pie)
+    target_link_options(file_expert_source_exchange_alias_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
+    add_test(NAME file_expert_source_exchange_alias_test COMMAND file_expert_source_exchange_alias_test)
+    set_tests_properties(file_expert_source_exchange_alias_test PROPERTIES TIMEOUT 60)
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/session_capture_cleanup_test.cpp")
     add_executable(session_capture_cleanup_test tests/core/session_capture_cleanup_test.cpp src/core/session.cpp)
     target_include_directories(session_capture_cleanup_test PRIVATE tests/core/mock_cuda include)
