@@ -296,6 +296,65 @@ void test_qsa_two_pass_case(const char* name, int64_t n_bid, int64_t tail_w, int
     cudaFree(d_out); cudaFree(d_steps); cudaFree(d_q); cudaFree(d_dead); cudaFree(d_pooled);
 }
 
+// Mixed n_bid case at the global envelope boundary: query 0 has n_bid=4096 (256 per-row envelopes)
+// while the batch active_blocks=4097 gives global n_env=257, so global selection prunes envelope 0
+// and the fallback soundness check must use global n_env rather than per-row n_bid.
+void test_qsa_mixed_nbid_boundary_case(const char* name, const std::vector<float>& pooled,
+                                       const std::vector<float>& q_idx) {
+    const int nq = 2;
+    const int64_t n_bids[2] = {4096, 4097};
+    const int64_t max_blocks = 4098;
+    const int64_t active_blocks = 4097;
+    const int64_t width = 2048;
+    std::vector<float> dead(gpu::kQsaEnvIdxDim, 0.25f);
+    std::vector<int32_t> steps(static_cast<size_t>(nq) * K::kStepCount, 0);
+    for (int qi = 0; qi < nq; ++qi) {
+        const int64_t n_kv = n_bids[qi] * gpu::kQsaEnvR;
+        steps[qi * K::kStepCount + K::kStepPos]   = static_cast<int32_t>(n_kv - 1);
+        steps[qi * K::kStepCount + K::kStepNKv]   = static_cast<int32_t>(n_kv);
+        steps[qi * K::kStepCount + K::kStepNBid]  = static_cast<int32_t>(n_bids[qi]);
+        steps[qi * K::kStepCount + K::kStepWidth] = static_cast<int32_t>(width);
+    }
+
+    float *d_pooled = nullptr, *d_dead = nullptr, *d_q = nullptr, *d_out = nullptr;
+    int32_t* d_steps = nullptr;
+    CK(cudaMalloc(&d_pooled, pooled.size() * sizeof(float)));
+    CK(cudaMalloc(&d_dead, dead.size() * sizeof(float)));
+    CK(cudaMalloc(&d_q, q_idx.size() * sizeof(float)));
+    CK(cudaMalloc(&d_steps, steps.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_out, static_cast<size_t>(nq) * static_cast<size_t>(max_blocks) * sizeof(float)));
+    CK(cudaMemcpy(d_pooled, pooled.data(), pooled.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_dead, dead.data(), dead.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_q, q_idx.data(), q_idx.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_steps, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    const bool ok = gpu::bw_qsa_two_pass_scores_unchecked(
+        d_pooled, d_dead, d_q, d_steps, nq, max_blocks, active_blocks, d_out, 0);
+    CHECK(ok);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> got(static_cast<size_t>(nq) * static_cast<size_t>(max_blocks));
+    CK(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<float> ref;
+    host_ref_qsa_scores(pooled, dead, q_idx, steps, nq, max_blocks, ref);
+
+    for (int qi = 0; qi < nq; ++qi) {
+        const int64_t n_bid = n_bids[qi];
+        const int64_t need_blocks = gpu::qsa_env_needed_blocks(n_bid * gpu::kQsaEnvR, n_bid, width);
+        const float* g_row = got.data() + static_cast<size_t>(qi) * static_cast<size_t>(max_blocks);
+        const float* r_row = ref.data() + static_cast<size_t>(qi) * static_cast<size_t>(max_blocks);
+        CHECK(std::fabs(g_row[n_bid] - r_row[n_bid]) < 1e-3f * (std::fabs(r_row[n_bid]) + 1.0f));
+        const auto top_got = select_top_blocks(g_row, n_bid, need_blocks > 0 ? need_blocks : n_bid);
+        const auto top_ref = select_top_blocks(r_row, n_bid, need_blocks > 0 ? need_blocks : n_bid);
+        if (top_got != top_ref) {
+            std::printf("FAIL %s qi=%d: top-K mismatch (mixed n_bid/global n_env)\n", name, qi);
+            ++g_bad;
+        }
+    }
+
+    cudaFree(d_out); cudaFree(d_steps); cudaFree(d_q); cudaFree(d_dead); cudaFree(d_pooled);
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +422,33 @@ int main() {
             }
         }
         test_qsa_two_pass_case("subnormal_zero", n_bid, 3, 2048 + 3, pooled, q_idx);
+    }
+
+    // 2e. >256 global envelopes with mixed n_bid queries (row n_bid=4096, batch active_blocks=4097)
+    // Query 0 has per-row 256 envelopes but global selection sees 257 and prunes envelope 0, whose
+    // top-512 blocks must still be recovered by the device fallback using the global n_env.
+    {
+        const int64_t max_blocks = 4098;
+        std::vector<float> q_mixed(static_cast<size_t>(2) * gpu::kQsaEnvIdxHeads * gpu::kQsaEnvIdxDim,
+                                   1.0f / static_cast<float>(gpu::kQsaEnvIdxDim));
+        std::vector<float> pooled(static_cast<size_t>(max_blocks) * gpu::kQsaEnvIdxDim, 0.0f);
+        auto fill_blk = [&](int64_t b, float val) {
+            for (int d = 0; d < gpu::kQsaEnvIdxDim; ++d) {
+                pooled[static_cast<size_t>(b) * gpu::kQsaEnvIdxDim + d] = val;
+            }
+        };
+        // Envelope 0: tight uniform blocks with fine score 4 * 1.25 = 5.
+        for (int64_t b = 0; b < gpu::kQsaEnvGroup; ++b) fill_blk(b, 1.25f);
+        // Envelopes 1..255: huge within-block cancellation -> fine ~0, upper bound ~2 + margin*300000 > 5.
+        for (int64_t b = gpu::kQsaEnvGroup; b < 256 * gpu::kQsaEnvGroup; ++b) {
+            for (int d = 0; d < gpu::kQsaEnvIdxDim; ++d) {
+                const bool odd = (d & 1) != 0;
+                pooled[static_cast<size_t>(b) * gpu::kQsaEnvIdxDim + d] = odd ? -299999.0f : 300000.0f;
+            }
+        }
+        // Block 4096 (envelope 256, outside query 0's n_bid): very high so envelope 256 is selected.
+        fill_blk(4096, 500.0f);
+        test_qsa_mixed_nbid_boundary_case("mixed_nbid_global_env_boundary", pooled, q_mixed);
     }
 
     gpu::bw_qsa_release();

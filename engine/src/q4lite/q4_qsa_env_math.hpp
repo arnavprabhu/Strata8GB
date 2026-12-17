@@ -31,8 +31,14 @@ inline constexpr uint16_t kQsaF16MaxFiniteBits = 0x7BFFu;  // 65504.0f
 inline constexpr uint8_t  kQsaFp8MaxPosBits    = 0x7Eu;    // +448.0f (0x7F is NaN in E4M3FN)
 inline constexpr uint8_t  kQsaFp8MaxNegBits    = 0xFEu;    // -448.0f (0xFF is NaN in E4M3FN)
 
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define STRATA_QSA_ENV_DEVICE 1
+#else
+#define STRATA_QSA_ENV_DEVICE 0
+#endif
+
 STRATA_QSA_ENV_HD uint32_t qsa_f32_to_bits(float x) {
-#if defined(__CUDA_ARCH__)
+#if STRATA_QSA_ENV_DEVICE
     return __float_as_uint(x);
 #else
     uint32_t u = 0;
@@ -42,7 +48,7 @@ STRATA_QSA_ENV_HD uint32_t qsa_f32_to_bits(float x) {
 }
 
 STRATA_QSA_ENV_HD float qsa_bits_to_f32(uint32_t u) {
-#if defined(__CUDA_ARCH__)
+#if STRATA_QSA_ENV_DEVICE
     return __uint_as_float(u);
 #else
     float x = 0.0f;
@@ -221,12 +227,12 @@ STRATA_QSA_ENV_HD int64_t qsa_env_needed_blocks(int64_t n_kv, int64_t n_bid, int
 }
 
 // Soundness check for Pass 2 pruning:
-// When envelopes were pruned (n_env > kQsaEnvTopK), Pass 2 is provably exact (including lowest-index
-// tie-breaking) if it found at least `need_blocks` completed blocks strictly exceeding `max_pruned`.
-// Otherwise, trigger the device-side exact fallback pass.
-STRATA_QSA_ENV_HD bool qsa_env_needs_fallback(int64_t n_kv, int64_t n_bid, int64_t width,
+// `n_env` is the global envelope count over the batch's active blocks (the same count that envelope
+// selection used). When envelopes were pruned (n_env > kQsaEnvTopK), Pass 2 is provably exact
+// (including lowest-index tie-breaking) if it found at least `need_blocks` completed blocks strictly
+// exceeding `max_pruned`. Otherwise, trigger the device-side exact fallback pass.
+STRATA_QSA_ENV_HD bool qsa_env_needs_fallback(int64_t n_kv, int64_t n_bid, int64_t width, int64_t n_env,
                                               float max_pruned, int32_t pass2_strict_cnt) {
-    const int64_t n_env = (n_bid + kQsaEnvGroup - 1) / kQsaEnvGroup;
     if (n_env <= kQsaEnvTopK) return false;
     if (max_pruned <= -1.0e29f) return false;  // no envelope was pruned
     const int64_t need_blocks = qsa_env_needed_blocks(n_kv, n_bid, width);

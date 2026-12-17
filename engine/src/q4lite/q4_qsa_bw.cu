@@ -273,10 +273,9 @@ __global__ void __launch_bounds__(256) k_bw_score_env_fp8(
     int64_t max_env,
     float* __restrict__ env_scores) {
     const int64_t qi = blockIdx.y;
-    const int64_t n_bid = steps[qi * K::kStepCount + K::kStepNBid];
-    const int64_t n_env = (n_bid + kEnvGroup - 1) / kEnvGroup;
+    const int64_t n_env = max_env;  // global envelope count over batch active_blocks
     const int64_t e = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
-    if (e >= n_env || e >= max_env) return;
+    if (e >= n_env) return;
     const int lane = threadIdx.x & 31;
     const float sc = qsa_f16_bits_to_f32(env_sc[e]);
 
@@ -326,8 +325,8 @@ __global__ void __launch_bounds__(256) k_bw_select_top_env(
     __shared__ int s_cnt;
 
     const int64_t qi = blockIdx.x;
-    const int64_t n_bid = steps[qi * K::kStepCount + K::kStepNBid];
-    const int64_t n_env = (n_bid + kEnvGroup - 1) / kEnvGroup;
+    (void)steps;
+    const int64_t n_env = max_env;  // global envelope count over batch active_blocks
     const int t = threadIdx.x;
     int32_t* out = top_env_ids + qi * kTopEnv;
 
@@ -478,13 +477,14 @@ __global__ void __launch_bounds__(256) k_bw_score_fine_fallback(
     const float* __restrict__ max_pruned,
     const int32_t* __restrict__ pass2_strict_cnt,
     int64_t max_blocks,
+    int64_t n_env,
     float* __restrict__ out) {
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * K::kStepCount;
     const int64_t n_kv = st[K::kStepNKv];
     const int64_t n_bid = st[K::kStepNBid];
     const int64_t width = st[K::kStepWidth];
-    if (!qsa_env_needs_fallback(n_kv, n_bid, width, max_pruned[qi], pass2_strict_cnt[qi])) return;
+    if (!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, max_pruned[qi], pass2_strict_cnt[qi])) return;
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -615,7 +615,7 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
         pooled, dead, q_idx, steps, ws->top_env_ids, ws->top_env_cnt, ws->max_pruned, max_blocks, out_scores, ws->pass2_strict_cnt);
     // 5. Device-side soundness fallback for any query where Pass 2 did not find enough blocks strictly above max_pruned
     k_bw_score_fine_fallback<<<dim3(static_cast<unsigned>((nb + 7) / 8), static_cast<unsigned>(nq)), 256, 0, s>>>(
-        pooled, dead, q_idx, steps, ws->max_pruned, ws->pass2_strict_cnt, max_blocks, out_scores);
+        pooled, dead, q_idx, steps, ws->max_pruned, ws->pass2_strict_cnt, max_blocks, n_env, out_scores);
     return true;
 #endif
 }

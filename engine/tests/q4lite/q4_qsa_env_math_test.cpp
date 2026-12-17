@@ -196,29 +196,31 @@ void test_pruned_envelope_fallback() {
     // Case 1: n_env <= kTopEnv (256) -> never needs fallback
     {
         const int64_t n_bid = 256 * kQsaEnvGroup;  // exactly 256 envelopes = 4096 blocks
+        const int64_t n_env = (n_bid + kQsaEnvGroup - 1) / kQsaEnvGroup;
         const int64_t n_kv = n_bid * kQsaEnvR;
         const int64_t width = 2048;
-        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, -1.0e30f, 0));
-        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, 10.0f, 0));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, -1.0e30f, 0));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 10.0f, 0));
     }
 
     // Case 2: n_env > kTopEnv (300 envelopes = 4800 blocks), width = 2048 (need 512 blocks)
     {
         const int64_t n_bid = 300 * kQsaEnvGroup;  // 4800 blocks
+        const int64_t n_env = (n_bid + kQsaEnvGroup - 1) / kQsaEnvGroup;
         const int64_t n_kv = n_bid * kQsaEnvR + 2; // 2 tail tokens
         const int64_t width = 2048 + 2;            // 512 completed blocks + 2 tail tokens
         CHECK(qsa_env_needed_blocks(n_kv, n_bid, width) == 512);
 
         // Enough blocks strictly above max_pruned -> sound, no fallback
-        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, 5.0f, 512));
-        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, 5.0f, 1000));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 512));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 1000));
 
         // Fewer than 512 blocks strictly above max_pruned -> must trigger fallback
-        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, 5.0f, 511));
-        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, 5.0f, 0));
+        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 511));
+        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 0));
 
         // All envelopes tied at cutoff score 5.0f -> 0 blocks strictly > 5.0f -> triggers fallback!
-        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, 5.0f, 0));
+        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 0));
     }
 
     // Case 3: End-to-end host simulation of Pass 1 + Pass 2 + fallback on 300 envelopes
@@ -256,7 +258,7 @@ void test_pruned_envelope_fallback() {
             }
         }
         CHECK(strict_cnt == 0);
-        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, max_pruned, strict_cnt));
+        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, n_env, max_pruned, strict_cnt));
 
         // Subcase 3b: 600 strong blocks planted in 40 envelopes -> Pass 2 finds >= 512 strictly above max_pruned
         std::vector<float> pooled_sep(static_cast<size_t>(n_bid) * kQsaEnvIdxDim, 0.0f);
@@ -286,7 +288,25 @@ void test_pruned_envelope_fallback() {
             }
         }
         CHECK(strict_sep >= 600);
-        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, max_pruned_sep, strict_sep));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, max_pruned_sep, strict_sep));
+    }
+
+    // Case 4: Global envelope count boundary mismatch (row n_bid=4096, batch nb=4097 -> global 257 env > 256)
+    {
+        const int64_t n_bid = 4096;                 // per-row envelopes = 256
+        const int64_t batch_nb = 4097;              // global envelopes = 257
+        const int64_t n_env = (batch_nb + kQsaEnvGroup - 1) / kQsaEnvGroup;
+        CHECK(n_env == 257);
+        const int64_t n_kv = n_bid * kQsaEnvR;
+        const int64_t width = 2048;                 // 512 completed blocks needed
+        CHECK(qsa_env_needed_blocks(n_kv, n_bid, width) == 512);
+        // Selection pruned an envelope globally, so soundness check must use global n_env=257.
+        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 511));
+        CHECK(qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 0));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, 5.0f, 512));
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, n_env, -1.0e30f, 0));
+        // With no global pruning (global n_env <= 256), no fallback is needed.
+        CHECK(!qsa_env_needs_fallback(n_kv, n_bid, width, 256, 5.0f, 0));
     }
 }
 
