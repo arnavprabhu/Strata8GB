@@ -26,10 +26,15 @@ namespace strata::quant::avx2 {
 #define DECL(N)                                                                                                         \
     void dot_##N(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);                                                        \
     void dot_##N##_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
-DECL(q8_0_q8_0) DECL(mxfp4_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq1_m_q8_K) DECL(iq2_xxs_q8_K) DECL(iq2_xs_q8_K) DECL(iq3_xxs_q8_K) DECL(iq3_s_q8_K) DECL(iq4_xs_q8_K)
+DECL(q4_0_q8_0) DECL(q4_1_q8_1) DECL(q5_0_q8_0) DECL(q5_1_q8_1) DECL(q8_0_q8_0) DECL(iq4_nl_q8_0) DECL(mxfp4_q8_0) DECL(q4_K_q8_K) DECL(q5_K_q8_K) DECL(q6_K_q8_K) DECL(iq1_m_q8_K) DECL(iq2_xxs_q8_K) DECL(iq2_xs_q8_K) DECL(iq3_xxs_q8_K) DECL(iq3_s_q8_K) DECL(iq4_xs_q8_K)
 void dot_q2_0_q8_0(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT x, const void* STRATA_RESTRICT y);
 void dot_q2_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q4_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q4_1_q8_1_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q5_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_q5_1_q8_1_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
+void dot_iq4_nl_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_mxfp4_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
 void dot_iq1_m_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w, size_t rb, const void* STRATA_RESTRICT a);
@@ -102,7 +107,12 @@ int main(int argc, char** argv) {
     using namespace strata::quant::avx2;
     const T types[] = {
         {"q2_0", Type::Q2_0, PQ8_0, 18, 68, 64, strata::quant::generic::dot_q2_0_q8_0_generic, dot_q2_0_q8_0, dot_q2_0_q8_0_x4_avx2, true},
+        {"q4_0", Type::Q4_0, PQ8_0, 18, 34, 32, dot_q4_0_q8_0, dot_q4_0_q8_0_opt, dot_q4_0_q8_0_x4_avx2, true},
+        {"q4_1", Type::Q4_1, PQ5_1, 20, 36, 32, dot_q4_1_q8_1, dot_q4_1_q8_1_opt, dot_q4_1_q8_1_x4_avx2, true},
+        {"q5_0", Type::Q5_0, PQ8_0, 22, 34, 32, dot_q5_0_q8_0, dot_q5_0_q8_0_opt, dot_q5_0_q8_0_x4_avx2, true},
+        {"q5_1", Type::Q5_1, PQ5_1, 24, 36, 32, dot_q5_1_q8_1, dot_q5_1_q8_1_opt, dot_q5_1_q8_1_x4_avx2, true},
         {"q8_0", Type::Q8_0, PQ8_0, 34, 34, 32, dot_q8_0_q8_0, dot_q8_0_q8_0_opt, dot_q8_0_q8_0_x4_avx2, true},
+        {"iq4_nl", Type::IQ4_NL, PQ8_0, 18, 34, 32, dot_iq4_nl_q8_0, dot_iq4_nl_q8_0_opt, dot_iq4_nl_q8_0_x4_avx2, true},
         {"mxfp4", Type::MXFP4, PQ8_0, 17, 34, 32, dot_mxfp4_q8_0, dot_mxfp4_q8_0_opt, dot_mxfp4_q8_0_x4_avx2, true},
         {"q4_K", Type::Q4_K, PQ4_K, 144, 292, 256, dot_q4_K_q8_K, dot_q4_K_q8_K_opt, dot_q4_K_q8_K_x4_avx2, false},
         {"q5_K", Type::Q5_K, PQ5_K, 176, 292, 256, dot_q5_K_q8_K, dot_q5_K_q8_K_opt, nullptr, false},
@@ -157,11 +167,12 @@ int main(int argc, char** argv) {
                         p[0] = (rng() % 3 == 0) ? sp_e[rng() % (sizeof sp_e / sizeof sp_e[0])] : (uint8_t)rng();
                     } else {
                         put_half(p + (t.pt == PQ6_K ? 208 : 0), special_half(rng));
-                        if (t.pt == PQ4_K || t.pt == PQ5_K) put_half(p + 2, special_half(rng));
+                        if (t.pt == PQ4_K || t.pt == PQ5_K || t.st == Type::Q4_1 || t.st == Type::Q5_1) put_half(p + 2, special_half(rng));
                     }
                 }
             // activation
-            const bool real = (it & 1) == 0 && t.st != Type::Q8_0 && t.st != Type::Q2_0 && t.st != Type::MXFP4;
+            const bool real = (it & 1) == 0 && t.st != Type::Q8_0 && t.st != Type::Q2_0 && t.st != Type::MXFP4 && t.st != Type::Q4_0 && t.st != Type::Q4_1 &&
+                              t.st != Type::Q5_0 && t.st != Type::Q5_1 && t.st != Type::IQ4_NL;
             if (real) {
                 std::vector<float> x(n);
                 std::normal_distribution<float> nd(0.f, (rng() % 4 == 0) ? 1e-3f : 1.f);
@@ -176,9 +187,13 @@ int main(int argc, char** argv) {
                             put_half(pk, special_half(rng));
                             for (int i = 0; i < 32; ++i) pk[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
                         }
-                    } else if (t.st == Type::Q8_0 || t.st == Type::MXFP4) {
+                    } else if (t.st == Type::Q8_0 || t.st == Type::MXFP4 || t.st == Type::Q4_0 || t.st == Type::Q5_0 || t.st == Type::IQ4_NL) {
                         put_half(p, special_half(rng));
                         for (int i = 0; i < 32; ++i) p[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
+                    } else if (t.st == Type::Q4_1 || t.st == Type::Q5_1) {
+                        put_half(p, special_half(rng));
+                        put_half(p + 2, special_half(rng));
+                        for (int i = 0; i < 32; ++i) p[4 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
                     } else {
                         static const float extreme_d[] = {
                             0.0f, -0.0f,

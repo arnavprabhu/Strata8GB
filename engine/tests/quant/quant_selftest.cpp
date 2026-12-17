@@ -92,6 +92,12 @@ int main() {
         CHECK(sq::dot_x4_kernel(sq::Type::IQ1_M, sq::Arith::Avx2, sq::Isa::Avx2) == nullptr, "iq1_m should not dispatch AVX2 x4 kernel");
         CHECK(sq::dot_x4_kernel(sq::Type::Q8_0, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q8_0 missing AVX2 x4 kernel");
         CHECK(sq::dot_x4_kernel(sq::Type::Q2_0, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q2_0 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::MXFP4, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "mxfp4 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q4_0, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q4_0 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q4_1, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q4_1 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q5_0, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q5_0 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::Q5_1, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "q5_1 missing AVX2 x4 kernel");
+        CHECK(sq::dot_x4_kernel(sq::Type::IQ4_NL, sq::Arith::Avx2, sq::Isa::Avx2) != nullptr, "iq4_nl missing AVX2 x4 kernel");
     }
 
     std::printf("quant_selftest: %d dot kernels, %d x4 dot kernels, %d activation kernels checked, %d failures -> %s\n", dots, dots_x4, acts, g_fail, g_fail ? "FAIL" : "PASS");
