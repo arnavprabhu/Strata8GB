@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { parseArguments } from '../events.mjs';
+import { blockedFolderIn } from './strata-gate.mjs';
 
 export const name = 'strata-working-memory';
 export const inject = ['jobs'];
@@ -122,7 +123,45 @@ export function workingBrief(log, jobs = [], currentDirections = [], externalCha
 
 const XML_READ_BLOCK = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>\s*<content>\r?\n([\s\S]*?)<\/content>/u;
 
-function extractObservedFile(data) {
+function matchesRequestedPath(observedPath, requested, cwd = null) {
+  if (typeof requested !== 'string' || !requested.trim()) return false;
+  const trimmed = requested.trim().replace(/^@/u, '');
+  const observedKey = pathKey(observedPath);
+  if (isAbsolute(trimmed)) {
+    return observedKey === pathKey(trimmed) || pathKey(resolve(observedPath)) === pathKey(resolve(trimmed));
+  }
+  if (typeof cwd === 'string' && cwd.trim()) {
+    return pathKey(resolve(observedPath)) === pathKey(resolve(cwd.trim(), trimmed));
+  }
+  return false;
+}
+
+function resolveExistingRealpath(filePath) {
+  try { return realpathSync.native(filePath); } catch { /* may be deleted */ }
+  const tail = [];
+  let cur = filePath;
+  for (let i = 0; i < 64; i++) {
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/u, ''));
+    cur = parent;
+    try {
+      const realParent = realpathSync.native(cur);
+      return join(realParent, ...tail);
+    } catch { /* walk up */ }
+  }
+  return null;
+}
+
+function isBlockedPath(filePath, blocked, cwd = null) {
+  if (!Array.isArray(blocked) || !blocked.length) return false;
+  if (blockedFolderIn({ name: 'read', arguments: { file_path: filePath } }, blocked, cwd)) return true;
+  const real = resolveExistingRealpath(filePath);
+  if (real && real !== filePath && blockedFolderIn({ name: 'read', arguments: { file_path: real } }, blocked, cwd)) return true;
+  return false;
+}
+
+function extractObservedFile(data, call, cwd = null) {
   if (typeof data?.meta?.path === 'string' && isAbsolute(data.meta.path)) {
     const rawLines = Array.isArray(data.meta.lines)
       ? data.meta.lines.map(l => (typeof l === 'string' ? l : typeof l?.text === 'string' ? l.text : ''))
@@ -134,7 +173,7 @@ function extractObservedFile(data) {
     for (const part of content) {
       if (part?.type !== 'text' || typeof part.text !== 'string') continue;
       const m = XML_READ_BLOCK.exec(part.text);
-      if (m && isAbsolute(m[1])) {
+      if (m && isAbsolute(m[1]) && matchesRequestedPath(m[1], call?.requested, cwd)) {
         const numbered = [];
         for (const rawLine of m[2].split(/\r?\n/)) {
           const lm = /^\d+:\s?(.*)$/.exec(rawLine);
@@ -147,21 +186,34 @@ function extractObservedFile(data) {
   return null;
 }
 
-/** Detect files read/written earlier in this session whose mtime moved externally between turns. */
-export function detectExternalChanges(log) {
+/** Detect files read earlier in this session whose mtime moved externally between turns. */
+export function detectExternalChanges(log, blocked = [], cwd = null) {
   if (!Array.isArray(log)) return [];
+  const readCalls = new Map();
   const seen = new Map();
   for (const event of log.slice(-HISTORY_EVENTS)) {
-    if (event.type !== 'tool/result') continue;
     const data = event.data ?? {};
+    if (event.type === 'tool/call') {
+      if (data.name === 'read' && typeof data.callId === 'string') {
+        const args = parseArguments(data.arguments);
+        const requested = typeof args.file_path === 'string' ? args.file_path : typeof args.path === 'string' ? args.path : null;
+        readCalls.set(data.callId, { requested });
+      }
+      continue;
+    }
+    if (event.type !== 'tool/result') continue;
     if (data.message?.isError === true || !Number.isFinite(event.time)) continue;
-    const observed = extractObservedFile(data);
+    const callId = data.message?.toolCallId;
+    const call = typeof callId === 'string' ? readCalls.get(callId) : null;
+    if (!call) continue;
+    const observed = extractObservedFile(data, call, cwd);
     if (!observed) continue;
     seen.set(pathKey(observed.path), { path: observed.path, time: event.time, lines: observed.lines });
   }
   const changes = [];
   for (const entry of seen.values()) {
     try {
+      if (isBlockedPath(entry.path, blocked, cwd)) continue;
       if (!existsSync(entry.path)) {
         changes.push({ path: clip(entry.path, 200), status: 'deleted' });
         continue;
@@ -186,7 +238,8 @@ export function detectExternalChanges(log) {
   return changes;
 }
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
+  const blocked = Array.isArray(config?.blocked) ? config.blocked : [];
   ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
     const decision = await next();
     // Only attach memory to a turn the user is already starting. A memory note
@@ -199,7 +252,10 @@ export function apply(ctx) {
     // would promote the parent's work to evidence for the child's task.
     if (session.header?.parentSession || session.header?.origin === 'subagent') return decision;
     const jobs = ctx.jobs.list(session.id).filter(job => job.owner === session.id && ['running', 'stopping'].includes(job.status));
-    const external = detectExternalChanges(session.log);
+    let cwd = null;
+    try { cwd = ctx.workingDirectory?.get?.(session) || session.header?.cwd || null; }
+    catch { cwd = session.header?.cwd || null; }
+    const external = detectExternalChanges(session.log, blocked, cwd);
     const text = workingBrief(session.log, jobs, directions.map(firstText), external);
     if (!text) return decision;
     const note = {
