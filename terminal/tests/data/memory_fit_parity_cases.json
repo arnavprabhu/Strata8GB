@@ -1,0 +1,499 @@
+{
+  "description": "Canonical cross-language memory-fit parity test vectors shared by C++ (hy4_plan_math_test.cpp), Python (test_hy4_fit.py, test_vram_fit.py, test_ssd_streaming_fit.py, test_unsloth_all_tiers.py), and TypeScript (native-fit.test.mjs).",
+  "hy4_plan_cases": [
+    {
+      "vram_gib": 8.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 1024,
+        "init_slots": 4096,
+        "mask": 0,
+        "dev_pos": 78848,
+        "wddm_floor_gb": 0.35,
+        "reserve_gb": 3.259,
+        "host_need_gb": 3.688
+      }
+    },
+    {
+      "vram_gib": 8.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 1024,
+        "init_slots": 4096,
+        "mask": 0,
+        "dev_pos": 64512,
+        "wddm_floor_gb": 0.644,
+        "reserve_gb": 3.255,
+        "host_need_gb": 3.688
+      }
+    },
+    {
+      "vram_gib": 8.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 1024,
+        "init_slots": 4096,
+        "mask": 0,
+        "dev_pos": 72704,
+        "wddm_floor_gb": 0.35,
+        "reserve_gb": 3.249,
+        "host_need_gb": 6.406
+      }
+    },
+    {
+      "vram_gib": 8.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 1024,
+        "init_slots": 4096,
+        "mask": 0,
+        "dev_pos": 59392,
+        "wddm_floor_gb": 0.644,
+        "reserve_gb": 3.267,
+        "host_need_gb": 6.406
+      }
+    },
+    {
+      "vram_gib": 12.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 8192,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 0.65,
+        "reserve_gb": 2.6,
+        "host_need_gb": 1.03
+      }
+    },
+    {
+      "vram_gib": 12.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 8192,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.074,
+        "reserve_gb": 3.024,
+        "host_need_gb": 1.03
+      }
+    },
+    {
+      "vram_gib": 12.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 8192,
+        "mask": 0,
+        "dev_pos": 241664,
+        "wddm_floor_gb": 0.65,
+        "reserve_gb": 7.676,
+        "host_need_gb": 6.466
+      }
+    },
+    {
+      "vram_gib": 12.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 8192,
+        "mask": 0,
+        "dev_pos": 221184,
+        "wddm_floor_gb": 1.074,
+        "reserve_gb": 7.675,
+        "host_need_gb": 6.466
+      }
+    },
+    {
+      "vram_gib": 16.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 0.65,
+        "reserve_gb": 2.99,
+        "host_need_gb": 1.03
+      }
+    },
+    {
+      "vram_gib": 16.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.074,
+        "reserve_gb": 3.414,
+        "host_need_gb": 1.03
+      }
+    },
+    {
+      "vram_gib": 16.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 0.65,
+        "reserve_gb": 3.225,
+        "host_need_gb": 1.03
+      }
+    },
+    {
+      "vram_gib": 16.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 2048,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.074,
+        "reserve_gb": 3.649,
+        "host_need_gb": 1.03
+      }
+    },
+    {
+      "vram_gib": 24.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.074,
+        "reserve_gb": 4.446,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 24.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.61,
+        "reserve_gb": 4.982,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 24.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.074,
+        "reserve_gb": 4.916,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 24.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 1.61,
+        "reserve_gb": 5.452,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 32.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 7.9,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 32.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 7.9,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 32.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 11.088,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 32.0,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 4096,
+        "init_slots": 16384,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 11.088,
+        "host_need_gb": 1.57
+      }
+    },
+    {
+      "vram_gib": 47.4,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 8192,
+        "init_slots": 131072,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 9.444,
+        "host_need_gb": 0.75
+      }
+    },
+    {
+      "vram_gib": 47.4,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 8192,
+        "init_slots": 131072,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 9.444,
+        "host_need_gb": 0.75
+      }
+    },
+    {
+      "vram_gib": 47.4,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": false,
+      "expected": {
+        "chunk": 8192,
+        "init_slots": 262144,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 13.102,
+        "host_need_gb": 0.75
+      }
+    },
+    {
+      "vram_gib": 47.4,
+      "ctx": 262144,
+      "dense_gb": 5.8,
+      "kv_q8": false,
+      "windows": true,
+      "expected": {
+        "chunk": 8192,
+        "init_slots": 262144,
+        "mask": 0,
+        "dev_pos": 0,
+        "wddm_floor_gb": 2.15,
+        "reserve_gb": 13.102,
+        "host_need_gb": 0.75
+      }
+    },
+    {
+      "vram_gib": 8.0,
+      "ctx": 131072,
+      "dense_gb": 5.8,
+      "kv_q8": true,
+      "windows": false,
+      "expected": {
+        "chunk": 1024,
+        "init_slots": 4096,
+        "mask": 0,
+        "dev_pos": 112640,
+        "wddm_floor_gb": 0.35,
+        "reserve_gb": 3.266,
+        "host_need_gb": 2.908
+      }
+    }
+  ],
+  "ssd_streaming_cases": [
+    {
+      "name": "4gb_card_3_9_gib_hybrid_ssd",
+      "memory_gb": 78.0,
+      "ram_gb": 16.0,
+      "vram_gb": 3.9,
+      "py_mode": "gpu_ram_ssd",
+      "ts_mode": "hybrid_ssd",
+      "in_memory_label": null
+    },
+    {
+      "name": "4gb_card_3_9_gib_low_ram_gpu_ssd_only",
+      "memory_gb": 78.0,
+      "ram_gb": 12.0,
+      "vram_gb": 3.9,
+      "py_mode": "gpu_ssd_only",
+      "ts_mode": "gpu_ssd_only",
+      "in_memory_label": null
+    },
+    {
+      "name": "4gb_card_3_9_gib_in_memory",
+      "memory_gb": 20.0,
+      "ram_gb": 64.0,
+      "vram_gb": 3.9,
+      "py_mode": "in_memory",
+      "ts_mode": "in_memory",
+      "in_memory_label": "GPU + RAM"
+    },
+    {
+      "name": "sub_threshold_3_4_gib_cpu_ssd_only",
+      "memory_gb": 78.0,
+      "ram_gb": 16.0,
+      "vram_gb": 3.4,
+      "py_mode": "cpu_ssd_only",
+      "ts_mode": "cpu_ssd_only",
+      "in_memory_label": null
+    },
+    {
+      "name": "no_gpu_cpu_ssd_only",
+      "memory_gb": 78.0,
+      "ram_gb": 16.0,
+      "vram_gb": 0.0,
+      "py_mode": "cpu_ssd_only",
+      "ts_mode": "cpu_ssd_only",
+      "in_memory_label": null
+    },
+    {
+      "name": "12gb_card_low_ram_gpu_ssd_only",
+      "memory_gb": 78.0,
+      "ram_gb": 12.0,
+      "vram_gb": 12.0,
+      "py_mode": "gpu_ssd_only",
+      "ts_mode": "gpu_ssd_only",
+      "in_memory_label": null
+    }
+  ],
+  "adaptive_hip_cases": [
+    {
+      "model": "UD-Q4_K_XL",
+      "vram_gb": 24.0,
+      "ram_gb": 64.0,
+      "ctx": 32768,
+      "backend": "hip",
+      "expect_mid_flags": false,
+      "expect_mode": "mid_coverage_standard"
+    },
+    {
+      "model": "UD-Q4_K_XL",
+      "vram_gb": 24.0,
+      "ram_gb": 64.0,
+      "ctx": 32768,
+      "backend": "cuda",
+      "expect_mid_flags": true,
+      "expect_mode": "mid_coverage_fast"
+    }
+  ],
+  "vram_fit_oom_cases": [
+    {
+      "line": "strata generate: session state does not fit in VRAM",
+      "expected": "session state does not fit in VRAM"
+    },
+    {
+      "line": "strata serve: head out of memory while allocating logits",
+      "expected": "head out of memory while allocating logits"
+    },
+    {
+      "line": "strata generate: native dense projections failed to allocate on device",
+      "expected": "native dense projections failed to allocate on device"
+    },
+    {
+      "line": "strata generate: weights does not fit in remaining VRAM",
+      "expected": "weights does not fit in remaining VRAM"
+    }
+  ]
+}
