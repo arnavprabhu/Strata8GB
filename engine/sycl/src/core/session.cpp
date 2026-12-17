@@ -122,7 +122,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                 return qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                                       st, share_rope) != 0;
             },
-            strata::kernels::rope_table_release))
+            strata::kernels::rope_table_release,
+            [](QsaState& st) { qsa_state_release(st); }))
         return 0;
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
@@ -138,7 +139,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    release_session_qsa_states(s, strata::kernels::rope_table_release);
+    release_session_qsa_states(s, strata::kernels::rope_table_release,
+                               [](QsaState& st) { qsa_state_release(st); });
 }
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
@@ -219,6 +221,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             for (int64_t i = 0; i < g.n_layers; ++i) gr.preP[k][i] = nullptr;
         }
     }
+    gr.capacity = (int) g.n_layers;
     gr.split_captured = split;
     gr.n = 0;
 
@@ -293,16 +296,18 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 std::exit(1);
             }
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        if (!capture(/*post=*/false, &gr.execs[l], "pre")) { session_graphs_free(gr); return false; }
+        if (!capture(/*post=*/true, &gr.posts[l], "post")) { session_graphs_free(gr); return false; }
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
+            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) { session_graphs_free(gr); return false; }
+            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) { session_graphs_free(gr); return false; }
             // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
             // differ only in the one stage between them and not in how many nodes their graphs carry.
             for (int k = 1; k <= 5; ++k)
-                if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
+                if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k)) {
+                    session_graphs_free(gr);
                     return false;
+                }
         }
         ++gr.n;
         if (qsa) ++qsa_index;
@@ -700,40 +705,7 @@ catch (sycl::exception const &exc) {
 }
 
 void session_graphs_free(SessionGraphs& gr) {
-    if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i) delete (gr.execs[i]);
-        delete[] gr.execs;
-    }
-    if (gr.posts) {
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.posts[i] != nullptr) delete (gr.posts[i]);
-        delete[] gr.posts;
-    }
-    if (gr.preA) {
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.preA[i] != nullptr) delete (gr.preA[i]);
-        delete[] gr.preA;
-    }
-    if (gr.preB) {
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.preB[i] != nullptr) delete (gr.preB[i]);
-        delete[] gr.preB;
-    }
-    for (int k = 0; k < 5; ++k) {
-        if (gr.preP[k] == nullptr) continue;
-        for (int64_t i = 0; i < gr.n; ++i)
-            if (gr.preP[k][i] != nullptr) delete (gr.preP[k][i]);
-        delete[] gr.preP[k];
-        gr.preP[k] = nullptr;
-    }
-    gr.preA = nullptr;
-    gr.preB = nullptr;
-    gr.split_captured = false;
-    gr.posts = nullptr;
-    gr.execs = nullptr;
-    gr.parts_dev = nullptr;
-    gr.n = 0;
-    gr.captured = false;
+    free_session_graph_arrays(gr, [](auto p) { delete p; });
 }
 
 bool SessionLoopScratch::init(size_t parts_bytes_in, std::string &err) try {
