@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <set>
 
 enum cudaError_t {
@@ -89,6 +90,9 @@ struct Counters {
     std::set<cudaStream_t> active_captures;
     std::set<cudaGraph_t> live_graphs;
     std::set<cudaGraphExec_t> live_graph_execs;
+    std::function<cudaError_t(int)> on_set_device;
+    std::function<cudaError_t(cudaStream_t)> on_stream_query;
+    std::function<cudaError_t(cudaGraphExec_t, cudaStream_t)> on_graph_launch;
 };
 inline Counters& counters() {
     static Counters c;
@@ -146,7 +150,11 @@ inline cudaError_t cudaHostUnregister(void* p) {
 inline const char* cudaGetErrorString(cudaError_t) { return "mock cuda error"; }
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
-inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
+inline cudaError_t cudaSetDevice(int dev) {
+    auto& c = strata_mock_cuda::counters();
+    if (c.on_set_device) return c.on_set_device(dev);
+    return cudaSuccess;
+}
 inline cudaError_t cudaGetDevice(int* d) { if (d) *d = 0; return cudaSuccess; }
 inline cudaError_t cudaGetDeviceCount(int* count) { if (count) *count = 1; return cudaSuccess; }
 inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int) {
@@ -218,7 +226,11 @@ inline cudaError_t cudaStreamSynchronize(cudaStream_t) {
     if (c.fail_stream_sync_on == c.stream_sync_calls) return cudaErrorUnknown;
     return cudaSuccess;
 }
-inline cudaError_t cudaStreamQuery(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamQuery(cudaStream_t s) {
+    auto& c = strata_mock_cuda::counters();
+    if (c.on_stream_query) return c.on_stream_query(s);
+    return cudaSuccess;
+}
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t s, cudaStreamCaptureMode) {
     auto& c = strata_mock_cuda::counters();
     ++c.stream_begin_capture_calls;
@@ -257,7 +269,11 @@ inline cudaError_t cudaGraphInstantiate(cudaGraphExec_t* e, cudaGraph_t g, unsig
     return cudaSuccess;
 }
 inline cudaError_t cudaGraphUpload(cudaGraphExec_t, cudaStream_t) { return cudaSuccess; }
-inline cudaError_t cudaGraphLaunch(cudaGraphExec_t, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaGraphLaunch(cudaGraphExec_t g, cudaStream_t s) {
+    auto& c = strata_mock_cuda::counters();
+    if (c.on_graph_launch) return c.on_graph_launch(g, s);
+    return cudaSuccess;
+}
 inline cudaError_t cudaGraphDestroy(cudaGraph_t g) {
     auto& c = strata_mock_cuda::counters();
     ++c.graph_destroy_calls;

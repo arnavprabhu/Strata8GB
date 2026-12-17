@@ -14826,9 +14826,15 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = stage_ver_p(st, par);
                         if (!v.in_flight()) continue;
                         any = true;
-                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) return;
+                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) {
+                            strata::core::release_gpu_waits(stderr);
+                            return;
+                        }
                         if (v.done(e2)) v.pl_finish(nullptr, e2);
-                        else if (!e2.empty()) return;
+                        else if (!e2.empty()) {
+                            strata::core::release_gpu_waits(stderr);
+                            return;
+                        }
                     }
                 if (!any) break;
             }

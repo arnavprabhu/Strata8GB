@@ -910,6 +910,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(vram_guard_test tests/platform/vram_guard_test.cpp src/platform/vram_guard.cpp)
   target_include_directories(vram_guard_test PRIVATE include)
   add_test(NAME vram_guard_test COMMAND vram_guard_test)
+  # HostGraphLaunch synchronous/threaded wait release and LaunchProbeGuard RAII teardown (mock CUDA, no GPU)
+  find_package(Threads REQUIRED)
+  add_executable(host_graph_launch_cpu_test tests/core/host_graph_launch_cpu_test.cpp)
+  target_include_directories(host_graph_launch_cpu_test PRIVATE tests/core/mock_cuda include)
+  target_link_libraries(host_graph_launch_cpu_test PRIVATE Threads::Threads)
+  add_test(NAME host_graph_launch_cpu_test COMMAND host_graph_launch_cpu_test)
+  set_tests_properties(host_graph_launch_cpu_test PROPERTIES TIMEOUT 60)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
