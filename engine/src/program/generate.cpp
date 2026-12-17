@@ -6866,9 +6866,23 @@ int main(int argc, char** argv) {
             constexpr bool rdna23_ram_guard = false;
             const bool halo_ple_unlocked_mmap = false;
 #endif
+            uint64_t df2_host_ram = 0;
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL)
+            if (o.draft == "dflash2" && !o.draft_model.empty()) {
+                const char* solo_e = std::getenv("STRATA_SOLO_DF2_DEFER");
+                const bool solo_defer_est = solo_e != nullptr ? solo_e[0] != '0' : g_nv8211_main;
+                df2_host_ram = strata::core::Dflash2Drafter::estimate_host_ram_bytes(o.draft_model, (int) g.n_embd, solo_defer_est);
+                const char* batch_df2_e = std::getenv("STRATA_BATCH_DF2");
+                if (!(batch_df2_e != nullptr && batch_df2_e[0] == '0') && !o.draft_auto && o.batch >= 2 && o.serve) {
+                    const char* batch_defer_e = std::getenv("STRATA_BATCH_DF2_DEFER");
+                    const bool batch_defer_est = !(batch_defer_e != nullptr && batch_defer_e[0] == '0');
+                    df2_host_ram += (uint64_t) o.batch * strata::core::Dflash2Drafter::estimate_host_ram_bytes(o.draft_model, (int) g.n_embd, batch_defer_est);
+                }
+            }
+#endif
             if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
-                need + experts_ram + (20ull << 30) > *available) {
-                if (need + experts_ram + (14ull << 30) > *available) {
+                need + experts_ram + df2_host_ram + (20ull << 30) > *available) {
+                if (need + experts_ram + df2_host_ram + (14ull << 30) > *available) {
                     std::fprintf(stderr, "strata generate: --ple-io direct kept under STRATA_RDNA23=1 "
                                          "(table %.1f GiB + experts %.1f GiB + 14.0 GiB headroom > %.1f GiB available; "
                                          "preserves >= 14 GiB MemAvailable)\n",
@@ -6897,7 +6911,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30, df2_host_ram)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = !halo_ple_unlocked_mmap;
@@ -14812,9 +14826,15 @@ int main(int argc, char** argv) {
                         strata::core::Verifier& v = stage_ver_p(st, par);
                         if (!v.in_flight()) continue;
                         any = true;
-                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) return;
+                        if (v.service(&drive_pool_split, PSD[par], e2) < 0) {
+                            strata::core::release_gpu_waits(stderr);
+                            return;
+                        }
                         if (v.done(e2)) v.pl_finish(nullptr, e2);
-                        else if (!e2.empty()) return;
+                        else if (!e2.empty()) {
+                            strata::core::release_gpu_waits(stderr);
+                            return;
+                        }
                     }
                 if (!any) break;
             }
@@ -16922,8 +16942,8 @@ int main(int argc, char** argv) {
                             if (a_ram_due[hi] && a_gap_seq[hi] <= a_ram_mark[hi]) return true;
                     std::fill(a_ram_due.begin(), a_ram_due.end(), (uint8_t) 0);
                     astate = AState::Commit;
-                    if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
                     pool.drain_prefetch();
+                    if (src.exchange_rotation()) continue;   // STRATA_EXCHANGE_ROTATE: no bytes move, the flip is all there is
                     src.unpublish_staged_evictions();
                     ajob->post([&] { src.commit_copies(); });
                     if (!drain) return true;
@@ -17878,6 +17898,7 @@ int main(int argc, char** argv) {
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf_set ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        std::vector<uint8_t> slot_df2_defer(bs.size(), batch_df2_defer ? 1 : 0);
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                                     ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
@@ -18636,14 +18657,15 @@ int main(int argc, char** argv) {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
+                    const bool defer_on = batch_df2_defer && slot_df2_defer[(size_t) b] != 0;
                     bool skip_df2_for_sfx = false;
-                    if (batch_sfx_on && batch_df2_skip_min > 0 && batch_df2_defer) {
+                    if (batch_sfx_on && batch_df2_skip_min > 0 && defer_on) {
                         auto& sx = sync_batch_sfx(b);
                         int32_t probe_tok[strata::kernels::kVerifyMaxT];
                         const int pk = sx.propose(std::min<int>(batch_df2_skip_min, (int) strata::kernels::kVerifyMaxT - 1), probe_tok);
                         if (sx.last_match() >= 3 && pk >= batch_df2_skip_min) skip_df2_for_sfx = true;
                     }
-                    if (!skip_df2_for_sfx && (nrow[t] > 1 || !batch_df2_defer)) {
+                    if (!skip_df2_for_sfx && (nrow[t] > 1 || !defer_on)) {
                         // this window carried drafts for the slot: its drafter takes the committed rows' taps and drafts again
                         if (d.has_deferred() && !d.catch_up(pos[first[t]], err)) {
                             std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -18660,6 +18682,23 @@ int main(int argc, char** argv) {
                     } else {
                         // Flush before exceeding DFlash2's 2048-row host ring so consecutive suffix commits never overwrite unlogged rows.
                         const int64_t p0 = pos[first[t]];
+                        auto replay_immediate = [&](int start_off) -> bool {
+                            slot_df2_defer[(size_t) b] = 0;
+                            if (d.has_deferred() && !d.catch_up(p0 + start_off, err)) {
+                                std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                return false;
+                            }
+                            d.clear_deferred();
+                            for (int off = start_off; off < kp; off += strata::core::Dflash2Drafter::kRows) {
+                                const int m = std::min(strata::core::Dflash2Drafter::kRows, kp - off);
+                                if (!ver.gather_taps(d.landing(), d.device(), first[t] + off, m, 0, d.stream(), err) ||
+                                    !d.context(d.landing(), m, p0 + off, err)) {
+                                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
+                            }
+                            return true;
+                        };
                         if (d.has_deferred() && d.deferred_count() + kp > 2000) {
                             if (!d.catch_up(p0, err)) {
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
@@ -18671,15 +18710,25 @@ int main(int argc, char** argv) {
                         const int off0 = (int) (p0 % 2048);
                         const int n1 = std::min(kp, 2048 - off0);
                         float* dst1 = d.defer_rows(p0, n1, err);
-                        if (dst1 == nullptr || !ver.gather_taps_host(dst1, first[t], n1, err)) {
-                            std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
-                            return false;
-                        }
-                        if (n1 < kp) {
-                            float* dst2 = d.defer_rows(p0 + n1, kp - n1, err);
-                            if (dst2 == nullptr || !ver.gather_taps_host(dst2, first[t] + n1, kp - n1, err)) {
+                        if (dst1 == nullptr) {
+                            std::fprintf(stderr, "strata batch DFlash2 slot %d: %s; falling back to immediate context replay\n", b, err.c_str());
+                            err.clear();
+                            if (!replay_immediate(0)) return false;
+                        } else {
+                            if (!ver.gather_taps_host(dst1, first[t], n1, err)) {
                                 std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
                                 return false;
+                            }
+                            if (n1 < kp) {
+                                float* dst2 = d.defer_rows(p0 + n1, kp - n1, err);
+                                if (dst2 == nullptr) {
+                                    std::fprintf(stderr, "strata batch DFlash2 slot %d: %s; falling back to immediate context replay\n", b, err.c_str());
+                                    err.clear();
+                                    if (!replay_immediate(n1)) return false;
+                                } else if (!ver.gather_taps_host(dst2, first[t] + n1, kp - n1, err)) {
+                                    std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                                    return false;
+                                }
                             }
                         }
                         sl.draft_ready = false;
@@ -24222,7 +24271,7 @@ int main(int argc, char** argv) {
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
-            static const bool solo_df2_defer = [] {
+            static bool solo_df2_defer = [] {
 #if defined(STRATA_GPU_METAL)
                 return false;
 #else
@@ -24293,18 +24342,40 @@ int main(int argc, char** argv) {
                     const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                     if (kd > 0 && pk.lookup) {
                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                        bool deferred_ok = false;
                         if (solo_df2_defer && n_stages == 1) {
                             if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             const int off0 = (int) (dfr_pos % 2048);
                             const int n1 = std::min(dfr_n, 2048 - off0);
                             float* dst1 = df2.defer_rows(dfr_pos, n1, err);
-                            if (dst1 == nullptr || !ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (n1 < dfr_n) {
-                                float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
-                                if (dst2 == nullptr || !ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (dst1 == nullptr) {
+                                std::fprintf(stderr, "strata solo DFlash2: %s; falling back to immediate context replay\n", err.c_str());
+                                err.clear();
+                                solo_df2_defer = false;
+                            } else {
+                                if (!ver.gather_taps_host(dst1, 0, n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                if (n1 < dfr_n) {
+                                    float* dst2 = df2.defer_rows(dfr_pos + n1, dfr_n - n1, err);
+                                    if (dst2 == nullptr) {
+                                        std::fprintf(stderr, "strata solo DFlash2: %s; falling back to immediate context replay\n", err.c_str());
+                                        err.clear();
+                                        solo_df2_defer = false;
+                                        if (!flush_solo_df2(dfr_pos + n1)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                        const size_t tap_stride = (size_t) df2.n_taps() * (size_t) df2.n_embd();
+                                        if (!df2.context(ver.tap_dev() + (size_t) n1 * tap_stride, dfr_n - n1, dfr_pos + n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                        deferred_ok = true;
+                                    } else {
+                                        if (!ver.gather_taps_host(dst2, n1, dfr_n - n1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                                        solo_dfr_cnt += dfr_n;
+                                        deferred_ok = true;
+                                    }
+                                } else {
+                                    solo_dfr_cnt += dfr_n;
+                                    deferred_ok = true;
+                                }
                             }
-                            solo_dfr_cnt += dfr_n;
-                        } else {
+                        }
+                        if (!deferred_ok) {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                             if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }

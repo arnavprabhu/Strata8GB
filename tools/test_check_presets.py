@@ -84,6 +84,7 @@ class TestCMakePresets(unittest.TestCase):
         expected_targets = [
             "pool_tasks_test",
             "pool_range_test",
+            "exchange_prefetch_drain_test",
             "ple_reader_test",
             "native_arithmetic_parity",
             "pool_determinism",
@@ -148,6 +149,7 @@ class TestCMakePresets(unittest.TestCase):
             text = f.read()
         self.assertRegex(text, r'add_test\(NAME pool_determinism_sanitizer COMMAND pool_determinism --reps 2\)')
         for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test",
+                          "exchange_prefetch_drain_test",
                           "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest",
                           "native_arithmetic_parity_mt1", "pool_determinism_sanitizer"):
             self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "offload-sanitizer"\)')
@@ -572,6 +574,7 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
         expected_targets = [
             "pool_tasks_test",
             "pool_range_test",
+            "exchange_prefetch_drain_test",
             "ple_reader_test",
             "native_arithmetic_parity",
             "pool_determinism",

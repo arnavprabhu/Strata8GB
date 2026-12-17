@@ -903,6 +903,10 @@ static bool df2_mapped_ring_on() {
 }
 
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
+    if (debug_fail_defer_) {
+        err = "dflash2: the deferred-rows buffer does not fit in pinned memory";
+        return nullptr;
+    }
     if (dpend_ == nullptr) {
         const OnDevice on_device(device_);
         const size_t bytes = (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4;
@@ -1050,6 +1054,12 @@ bool Dflash2Drafter::Lineage::logged(int64_t pos) const {
     return pos >= 0 && c < chunks.size() && chunks[c] && chunks[c]->ok[(size_t) (pos % kLogChunk)] != 0;
 }
 
+bool Dflash2Drafter::Lineage::has_chunks() const {
+    for (const auto& c : chunks)
+        if (c) return true;
+    return false;
+}
+
 uint64_t Dflash2Drafter::Lineage::bytes() const {
     uint64_t b = (uint64_t) hist.capacity() * 4;
     for (const auto& c : chunks)
@@ -1091,6 +1101,61 @@ uint64_t Dflash2Drafter::ring_stash_bytes() const {
     uint64_t b = 0;
     for (const Lineage& l : stash_) b += l.bytes();
     return b;
+}
+
+uint64_t Dflash2Drafter::max_host_ram_bytes(bool defer_enabled) const {
+    const uint64_t log_bytes = log_on_ ? stash_budget_ : 0;
+    const uint64_t defer_bytes = defer_enabled
+        ? (uint64_t) kRing2048 * (uint64_t) taps_.size() * (uint64_t) N_ * 4ull
+        : 0;
+    return log_bytes + defer_bytes;
+}
+
+uint64_t Dflash2Drafter::estimate_host_ram_bytes(const std::string& pack_path, int fallback_n_embd, bool defer_enabled) {
+    const char* off = std::getenv("STRATA_DF2_RING_LOG");
+    const bool log_on = !(off && off[0] == '0');
+    uint64_t log_budget = 256ull << 20;
+    if (const char* e = std::getenv("STRATA_DF2_LOG_MIB"); e && e[0])
+        log_budget = (uint64_t) std::max(0, std::atoi(e)) << 20;
+    const uint64_t log_bytes = log_on ? log_budget : 0;
+    if (!defer_enabled) return log_bytes;
+
+    int n_embd = fallback_n_embd > 0 ? fallback_n_embd : 2560;
+    size_t n_taps = 5;
+    if (!pack_path.empty()) {
+        if (std::FILE* f = std::fopen(pack_path.c_str(), "rb")) {
+            uint32_t hdr[3] = {};
+            if (std::fread(hdr, 4, 3, f) == 3 && std::memcmp(hdr, "DF2P", 4) == 0 && hdr[1] == 1 && hdr[2] <= (16u << 20)) {
+                std::string index(hdr[2], ' ');
+                if (std::fread(index.data(), 1, hdr[2], f) == hdr[2]) {
+                    for (size_t i = 0; i < index.size();) {
+                        const size_t j = index.find('\n', i);
+                        if (j == std::string::npos) break;
+                        const std::string line = index.substr(i, j - i);
+                        i = j + 1;
+                        char k[64], v[256];
+                        if (std::sscanf(line.c_str(), "cfg %63s %255s", k, v) == 2) {
+                            if (std::strcmp(k, "hidden") == 0) {
+                                const int h = std::atoi(v);
+                                if (h > 0) n_embd = h;
+                            } else if (std::strcmp(k, "taps") == 0) {
+                                size_t cnt = 0;
+                                for (const char* q = v; *q;) {
+                                    ++cnt;
+                                    while (*q && *q != ',') ++q;
+                                    if (*q == ',') ++q;
+                                }
+                                if (cnt > 0) n_taps = cnt;
+                            }
+                        }
+                    }
+                }
+            }
+            std::fclose(f);
+        }
+    }
+    const uint64_t defer_bytes = (uint64_t) kRing2048 * (uint64_t) n_taps * (uint64_t) n_embd * 4ull;
+    return log_bytes + defer_bytes;
 }
 
 // The log is OFF until this has allocated its pinned staging: a drafter that never ran alloc() (a --parallel slot's clone) keeps the old behaviour instead of
@@ -1135,6 +1200,15 @@ void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
     epoch_ = src.epoch_;
     ring_hi_ = src.ring_hi_;
     have_ctx_ = src.have_ctx_;
+    if (log_on_ && stash_budget_ > 0) {
+        uint64_t stash_bytes = ring_stash_bytes();
+        const uint64_t cur_bytes = cur_.bytes();
+        while (!stash_.empty() && cur_bytes + stash_bytes > stash_budget_) {
+            stash_bytes -= std::min(stash_bytes, stash_.front().bytes());
+            stash_.pop_front();
+            ++ring_stats.stash_evictions;
+        }
+    }
 }
 
 void Dflash2Drafter::invalidate_ring() {
@@ -1143,13 +1217,49 @@ void Dflash2Drafter::invalidate_ring() {
     for (int64_t& t : slot_pos_) t = -1;
 }
 
+void Dflash2Drafter::trim_log_to_budget(int64_t active_hi_pos) {
+    if (!log_on_) return;
+    uint64_t stash_bytes = ring_stash_bytes();
+    uint64_t cur_bytes = cur_.bytes();
+    while (!stash_.empty() && cur_bytes + stash_bytes > stash_budget_) {
+        stash_bytes -= std::min(stash_bytes, stash_.front().bytes());
+        stash_.pop_front();
+        ++ring_stats.stash_evictions;
+    }
+    if (cur_bytes + stash_bytes <= stash_budget_) return;
+    const int64_t win_lo = std::max<int64_t>(0, active_hi_pos - (int64_t) kRing + 1);
+    const size_t win_lo_chunk = (size_t) (win_lo / kLogChunk);
+    auto chunk_bytes = [](const std::shared_ptr<LogChunk>& c) -> uint64_t {
+        return c ? (uint64_t) c->q.size() + (uint64_t) c->d.size() * 4 + (uint64_t) c->ok.size() : 0;
+    };
+    // Evict oldest non-window chunks first, keeping at least the active kRing window whenever stash_budget_ can hold it.
+    for (size_t c = 0; c < cur_.chunks.size() && c < win_lo_chunk && cur_bytes + stash_bytes > stash_budget_; ++c) {
+        if (!cur_.chunks[c]) continue;
+        const uint64_t cb = chunk_bytes(cur_.chunks[c]);
+        cur_.chunks[c].reset();
+        cur_bytes -= std::min(cur_bytes, cb);
+    }
+    // If stash_budget_ is too small for the full kRing window, drop oldest remaining chunks until within budget.
+    for (size_t c = win_lo_chunk; c < cur_.chunks.size() && cur_bytes + stash_bytes > stash_budget_; ++c) {
+        if (!cur_.chunks[c]) continue;
+        const uint64_t cb = chunk_bytes(cur_.chunks[c]);
+        cur_.chunks[c].reset();
+        cur_bytes -= std::min(cur_bytes, cb);
+    }
+}
+
 void Dflash2Drafter::stash_push(Lineage&& l) {
-    if (!log_on_ || stash_budget_ == 0 || l.hist.size() < 128 || l.chunks.empty()) return;
+    if (!log_on_ || stash_budget_ == 0 || l.hist.size() < 128 || !l.has_chunks()) return;
     stash_.push_back(std::move(l));
     ++ring_stats.stash_stores;
-    uint64_t total = ring_stash_bytes();
-    while (!stash_.empty() && total > stash_budget_) {
-        total -= std::min(total, stash_.front().bytes());
+    uint64_t stash_bytes = ring_stash_bytes();
+    const uint64_t cur_bytes = cur_.bytes();
+    while (stash_.size() > 1 && cur_bytes + stash_bytes > stash_budget_) {
+        stash_bytes -= std::min(stash_bytes, stash_.front().bytes());
+        stash_.pop_front();
+        ++ring_stats.stash_evictions;
+    }
+    if (stash_.size() == 1 && stash_.front().bytes() > stash_budget_) {
         stash_.pop_front();
         ++ring_stats.stash_evictions;
     }
@@ -1169,15 +1279,21 @@ void Dflash2Drafter::log_flush() {
 }
 
 void Dflash2Drafter::log_rows(int64_t pos0, int n, const int8_t* q, const float* d) {
+    if (stash_budget_ == 0 || n <= 0) return;
     const size_t blocks = N_ / 32;
+    bool grew = false;
     for (int i = 0; i < n; ++i) {
         const int64_t pos = pos0 + i;
-        LogChunk& ch = cur_.writable((size_t) (pos / kLogChunk), N_);
+        const size_t chunk = (size_t) (pos / kLogChunk);
+        const bool was_private = chunk < cur_.chunks.size() && cur_.chunks[chunk] && cur_.chunks[chunk].use_count() == 1;
+        LogChunk& ch = cur_.writable(chunk, N_);
+        if (!was_private) grew = true;
         const size_t r = (size_t) (pos % kLogChunk);
         std::memcpy(&ch.q[r * N_], q + (size_t) i * N_, N_);
         std::memcpy(&ch.d[r * blocks], d + (size_t) i * blocks, blocks * sizeof(float));
         ch.ok[r] = 1;
     }
+    if (grew) trim_log_to_budget(pos0 + n - 1);
 }
 
 bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err) {
@@ -1364,7 +1480,10 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
     if (pos0 < 0) return;
     if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0, N_); }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
+    const size_t prev_cap = cur_.hist.capacity();
     cur_.hist.insert(cur_.hist.end(), toks, toks + n);
+    if (log_on_ && stash_budget_ > 0 && cur_.hist.capacity() != prev_cap && cur_.bytes() + ring_stash_bytes() > stash_budget_)
+        trim_log_to_budget(pos0 + n - 1);
 }
 
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
