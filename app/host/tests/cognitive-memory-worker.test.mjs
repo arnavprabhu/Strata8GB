@@ -122,6 +122,8 @@ test('worker-thread createCognitiveMemoryManager matches createCognitiveMemorySt
       assert.deepEqual(normalizeMemory(w.memory), normalizeMemory(s.memory));
       syncSaved.push(s);
       workerSaved.push(w);
+      // Keep each remember call in a distinct millisecond so list() ordering is deterministic across the two stores.
+      await new Promise(resolve => setTimeout(resolve, 2));
     }
 
     // 3. recall() parity (query, standing, kind filter)
