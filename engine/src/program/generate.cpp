@@ -24458,7 +24458,7 @@ int main(int argc, char** argv) {
                 if (!flush_solo_df2(p)) return false;
                 // Overlap anchor token PLE NVMe prefetch with DFlash2 GPU pass (anchor is already known).
                 int32_t pf_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                const bool ple_pf_on = ss.ple.ready() && ss.ple.table != nullptr;
+                const bool ple_pf_on = strata::kernels::ple_prefetch_enabled() && ss.ple.ready() && ss.ple.table != nullptr;
                 auto pf_one = [&](int32_t tok) {
                     uint32_t rows16[strata::kernels::PLE_N_HEADS];
                     strata::kernels::ngram_rows(&tok, pf_prev, 1, ss.ple.consts, rows16);
@@ -26954,7 +26954,7 @@ int main(int argc, char** argv) {
                 static const bool wait_commit_first = std::getenv("STRATA_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 int32_t pf_prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                const bool ple_pf_on = ss.ple.ready() && ss.ple.table != nullptr;
+                const bool ple_pf_on = strata::kernels::ple_prefetch_enabled() && ss.ple.ready() && ss.ple.table != nullptr;
                 auto pf_one = [&](int32_t tok) {
                     uint32_t rows16[strata::kernels::PLE_N_HEADS];
                     strata::kernels::ngram_rows(&tok, pf_prev, 1, ss.ple.consts, rows16);

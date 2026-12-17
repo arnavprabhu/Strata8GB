@@ -29,6 +29,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/mtp_bounds.hpp"
