@@ -34,8 +34,10 @@ public:
 
     ~HostGraphLaunch() {
         // On an early service failure, release the GPU's mapped waits before
-        // joining a launcher that may be blocked behind those waits.
-        if (worker_.joinable() && !finished_) release_waits_();
+        // joining a launcher that may be blocked behind those waits (or, on a
+        // synchronous launch that succeeded, before the caller unwinds).
+        if (!finished_ && (worker_.joinable() || error_ == cudaSuccess) && release_waits_)
+            release_waits_();
         if (worker_.joinable()) worker_.join();
     }
 
@@ -48,6 +50,10 @@ public:
     }
     cudaError_t finish() {
         if (worker_.joinable()) worker_.join();
+        // A launch error leaves the graph unstarted, but a peer/autonomous
+        // graph can still have spin kernels waiting on this stage. Release
+        // them before marking finished_ so teardown does not skip the fallback.
+        if (error_ != cudaSuccess && release_waits_) release_waits_();
         finished_ = true;
         return error_;
     }
@@ -59,6 +65,24 @@ private:
     cudaError_t error_ = cudaSuccess;
     std::thread worker_;
     bool finished_ = false;
+};
+
+// RAII guard for diagnostic launch-probe threads so any early return between
+// thread start and normal completion signals `done` and joins cleanly.
+struct LaunchProbeGuard {
+    std::atomic<bool> done{false};
+    std::thread th;
+
+    LaunchProbeGuard() = default;
+    LaunchProbeGuard(const LaunchProbeGuard&) = delete;
+    LaunchProbeGuard& operator=(const LaunchProbeGuard&) = delete;
+
+    void stop() {
+        done.store(true, std::memory_order_release);
+        if (th.joinable()) th.join();
+    }
+
+    ~LaunchProbeGuard() { stop(); }
 };
 
 } // namespace strata::core
