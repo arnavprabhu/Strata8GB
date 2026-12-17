@@ -428,5 +428,162 @@ class GpuReaderFallback(unittest.TestCase):
             self.assertIsInstance(telemetry.gpu_reader(0), telemetry._Nvml)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "symlink"), "sysfs trees with symlinks: Linux")
+class IntelTelemetryEfficiency(unittest.TestCase):
+    def test_non_drm_fd_symlinks_are_not_opened_in_fdinfo(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            b70_tree(root)
+            proc = root / "proc"
+            # PID 111 has a non-DRM socket/file fd and a DRM render node fd
+            (proc / "111" / "fd").mkdir(parents=True)
+            os.symlink("/tmp/regular-file", proc / "111" / "fd" / "3")
+            fdinfo(root, 111, 3, "pos:\t0\nflags:\t02000002\n")
+            os.symlink("/dev/dri/renderD128", proc / "111" / "fd" / "4")
+            # PID 222 has an unreadable fd directory (PermissionError)
+            (proc / "222" / "fd").mkdir(parents=True)
+            fdinfo(root, 222, 1, "drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t99\n")
+
+            def set_cycles(busy, total):
+                fdinfo(root, 111, 4, f"drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t7\n"
+                                     f"drm-cycles-rcs:\t0\ndrm-cycles-ccs:\t{busy}\ndrm-total-cycles-ccs:\t{total}\n")
+
+            set_cycles(1000, 10000)
+            r = telemetry._Intel(0, sysfs=str(root), stat=str(root / "none.json"), proc=str(proc), zes=NoZes())
+
+            opened = []
+            real_open = open
+            real_scandir = os.scandir
+            denied_fd_dir = str(proc / "222" / "fd")
+
+            def spy_open(path, *args, **kwargs):
+                opened.append(os.fspath(path))
+                return real_open(path, *args, **kwargs)
+
+            def spy_scandir(path="."):
+                if os.fspath(path) == denied_fd_dir:
+                    raise PermissionError("simulated EACCES on another user's /proc/<pid>/fd")
+                return real_scandir(path)
+
+            with mock.patch("builtins.open", side_effect=spy_open), \
+                    mock.patch.object(telemetry.os, "scandir", side_effect=spy_scandir):
+                self.assertIsNone(r.read()["util"])
+                set_cycles(6000, 20000)
+                self.assertAlmostEqual(r.read()["util"], 50.0, places=3)
+
+            self.assertNotIn(str(proc / "111" / "fdinfo" / "3"), opened, "non-DRM fdinfo must not be opened")
+            self.assertNotIn(str(proc / "222" / "fdinfo" / "1"), opened, "PermissionError on fd must skip fdinfo")
+            self.assertIn(str(proc / "111" / "fdinfo" / "4"), opened, "DRM fdinfo must be opened")
+
+    def test_fresh_gpustat_skips_proc_scan_and_clears_busy_prev(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            b70_tree(root)
+            stat = root / "gpustat.json"
+
+            def set_cycles(busy, total):
+                fdinfo(root, 111, 5, f"drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t42\n"
+                                     f"drm-cycles-rcs:\t0\ndrm-cycles-ccs:\t{busy}\ndrm-total-cycles-ccs:\t{total}\n")
+
+            set_cycles(1000, 10000)
+            r = telemetry._Intel(0, sysfs=str(root), stat=str(stat), proc=str(root / "proc"), zes=NoZes())
+            self.assertIsNone(r.read()["util"])
+            self.assertTrue(r._busy_prev, "initial fallback populates _busy_prev")
+
+            # Fresh gpustat.json supplies both load and VRAM -> must skip /proc scan and clear _busy_prev
+            stat.write_text(json.dumps({"ts": time.time(), "busy_pct": 37, "vram_used_mb": 1024, "vram_total_mb": 32768}))
+            with mock.patch.object(telemetry, "_scan_drm_fdinfo", wraps=telemetry._scan_drm_fdinfo) as scan:
+                out = r.read()
+                scan.assert_not_called()
+            self.assertEqual((out["util"], out["mem_used"]), (37, 1024 * 2**20))
+            self.assertEqual(r._busy_prev, {}, "skipping _busy must clear stale _busy_prev")
+
+            # When gpustat.json later becomes stale, first fallback tick must not compute a stale delta
+            stat.write_text(json.dumps({"ts": time.time() - 60, "busy_pct": 99}))
+            set_cycles(9000, 20000)
+            self.assertIsNone(r.read()["util"], "first fallback after skipped ticks must be unknown, not a stale delta")
+            set_cycles(12000, 30000)
+            self.assertAlmostEqual(r.read()["util"], 30.0, places=3)
+
+    def test_gpustat_without_vram_still_scans_for_i915_memory(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            a750_tree(root)
+            stat = root / "gpustat.json"
+            stat.write_text(json.dumps({"ts": time.time(), "busy_pct": 44}))
+            fdinfo(root, 444, 7, "drm-driver:\ti915\ndrm-pdev:\t0000:2d:00.0\ndrm-client-id:\t3\n"
+                                 "drm-engine-render:\t0 ns\ndrm-engine-compute:\t0 ns\n"
+                                 "drm-resident-local0:\t4194304 KiB\n")
+            r = telemetry._Intel(0, sysfs=str(root), stat=str(stat), proc=str(root / "proc"), zes=FakeZes())
+            out = r.read()
+            self.assertEqual(out["util"], 44)
+            self.assertEqual(out["mem_used"], 4 * 2**30)
+
+    def test_multi_gpu_sample_scans_proc_once_per_tick(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            b70_tree(root)                                            # card 1 -> 0000:03:00.0
+            b70_2 = pci(root, "0000:04:00.0", "0x8086", "0xe223")
+            (b70_2 / "tile0").mkdir()
+            h2 = b70_2 / "hwmon" / "hwmon4"
+            write(h2 / "name", "xe\n")
+            write(h2 / "temp1_label", "pkg\n"); write(h2 / "temp1_input", "55000\n")
+            write(h2 / "energy1_input", "2000000\n")
+            write(h2 / "power1_cap", "230000000\n")
+            link_card(root, 2, b70_2)
+
+            def set_clients(busy0, tot0, busy1, tot1):
+                fdinfo(root, 101, 5, f"drm-driver:\txe\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t1\n"
+                                     f"drm-cycles-rcs:\t0\ndrm-cycles-ccs:\t{busy0}\ndrm-total-cycles-ccs:\t{tot0}\n")
+                fdinfo(root, 102, 5, f"drm-driver:\txe\ndrm-pdev:\t0000:04:00.0\ndrm-client-id:\t2\n"
+                                     f"drm-cycles-rcs:\t0\ndrm-cycles-ccs:\t{busy1}\ndrm-total-cycles-ccs:\t{tot1}\n")
+
+            r0 = telemetry._Intel(0, sysfs=str(root), stat=str(root / "none.json"), proc=str(root / "proc"), zes=NoZes())
+            r1 = telemetry._Intel(1, sysfs=str(root), stat=str(root / "none.json"), proc=str(root / "proc"), zes=NoZes())
+            t = object.__new__(telemetry.Telemetry)
+            t.gpus = [(0, r0), (1, r1)]
+            t.gpu = r0
+            t.ps = None
+            t.fallback = telemetry._CpuRamFallback()
+            t.extra = None
+            t._disk_prev = None
+
+            set_clients(0, 1000, 0, 1000)
+            with mock.patch.object(telemetry, "_scan_drm_fdinfo", wraps=telemetry._scan_drm_fdinfo) as scan:
+                s1 = t.sample()
+                self.assertEqual(scan.call_count, 1, "first tick must scan /proc once for both Intel GPUs")
+                self.assertIsNone(s1["gpu_util"])
+                set_clients(200, 2000, 600, 2000)
+                s2 = t.sample()
+                self.assertEqual(scan.call_count, 2, "second tick must scan /proc once for both Intel GPUs")
+
+            self.assertAlmostEqual(s2["gpus"][0]["util"], 20.0, places=3)
+            self.assertAlmostEqual(s2["gpus"][1]["util"], 60.0, places=3)
+            self.assertAlmostEqual(s2["gpu_util"], 40.0, places=3)
+
+    def test_hwmon_listdir_runs_once_across_repeated_reads(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            h = b70_tree(root)
+            r = telemetry._Intel(0, sysfs=str(root), stat=str(root / "none.json"), proc=str(root / "proc"), zes=NoZes())
+            hwmon_calls = 0
+            real_listdir = os.listdir
+
+            def spy_listdir(path="."):
+                nonlocal hwmon_calls
+                if os.fspath(path) == str(h):
+                    hwmon_calls += 1
+                return real_listdir(path)
+
+            with mock.patch.object(telemetry.os, "listdir", side_effect=spy_listdir):
+                self.assertEqual(r.read()["temp"], 52.0)
+                write(h / "temp2_input", "58000\n")
+                self.assertEqual(r.read()["temp"], 58.0)
+                write(h / "temp2_input", "61000\n")
+                self.assertEqual(r.read()["temp"], 61.0)
+
+            self.assertEqual(hwmon_calls, 1, "hwmon directory should be listed only once across repeated reads")
+
+
 if __name__ == "__main__":
     unittest.main()

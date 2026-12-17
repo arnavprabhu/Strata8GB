@@ -285,5 +285,163 @@ class Events(unittest.TestCase):
         self.assertFalse(svc._apply_event(item, {"event": "progress", "label": "something else", "done_bytes": 1, "total_bytes": 2}))
 
 
+class FlushAndLocking(Base):
+    def test_idle_download_skips_wait_loop_writes_and_active_download_respects_tick(self):
+        from strata_control import atomic
+
+        idle_script = self.root / "idle_child.py"
+        idle_script.write_text("import time\ntime.sleep(2.0)\n", encoding="utf-8")
+        idle_item = svc.add("idle", self.files(1_000_000), start=False)
+
+        save_calls = []
+        replace_calls = []
+        orig_save = svc._save
+        orig_replace = atomic.replace
+
+        def count_save(data):
+            save_calls.append(time.monotonic())
+            return orig_save(data)
+
+        def count_replace(*args, **kwargs):
+            replace_calls.append(time.monotonic())
+            return orig_replace(*args, **kwargs)
+
+        with mock.patch.object(svc, "_save", side_effect=count_save), mock.patch.object(atomic, "replace", side_effect=count_replace):
+            svc.run_item(idle_item["id"], child=lambda item, spec: [sys.executable, str(idle_script)], tick=0.4)
+
+        # 3 lifecycle saves outside the wait loop: running, child pid, final teardown
+        self.assertEqual(len(save_calls) - 3, 0, f"expected 0 idle wait-loop _save calls, got {len(save_calls) - 3}")
+        self.assertEqual(len(replace_calls) - 3, 0, f"expected 0 idle wait-loop atomic.replace calls, got {len(replace_calls) - 3}")
+
+        active_script = self.root / "active_child.py"
+        active_script.write_text(
+            "import json, time\n"
+            "end = time.monotonic() + 2.0\n"
+            "done = 0\n"
+            "while time.monotonic() < end:\n"
+            "    done += 10_000\n"
+            "    print(json.dumps({'schema_version': 1, 'event': 'progress', 'label': 'part-1.gguf', 'done_bytes': done, 'total_bytes': 1_000_000}), flush=True)\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        active_item = svc.add("active", self.files(1_000_000), start=False)
+        save_calls.clear()
+        replace_calls.clear()
+
+        with mock.patch.object(svc, "_save", side_effect=count_save), mock.patch.object(atomic, "replace", side_effect=count_replace):
+            svc.run_item(active_item["id"], child=lambda item, spec: [sys.executable, str(active_script)], tick=0.4)
+
+        wait_saves = len(save_calls) - 3
+        wait_replaces = len(replace_calls) - 3
+        self.assertGreaterEqual(wait_saves, 1)
+        self.assertLessEqual(wait_saves, 5, f"expected at most 5 active wait-loop _save calls, got {wait_saves}")
+        self.assertLessEqual(wait_replaces, 5, f"expected at most 5 active wait-loop atomic.replace calls, got {wait_replaces}")
+
+    def test_concurrent_pump_mutations_and_flush_snapshots_stay_consistent(self):
+        burst_script = self.root / "burst_child.py"
+        burst_script.write_text(
+            "import json, time\n"
+            "for name in ('part-1.gguf', 'part-2.gguf'):\n"
+            "    print(json.dumps({'schema_version': 1, 'event': 'file', 'name': name, 'state': 'downloading'}), flush=True)\n"
+            "    for i in range(1, 201):\n"
+            "        print(json.dumps({'schema_version': 1, 'event': 'progress', 'label': name, 'done_bytes': i * 5000, 'total_bytes': 1_000_000}), flush=True)\n"
+            "        if i % 20 == 0:\n"
+            "            time.sleep(0.005)\n"
+            "    print(json.dumps({'schema_version': 1, 'event': 'file', 'name': name, 'state': 'done'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        item = svc.add("burst", self.files(1_000_000, 1_000_000), start=False)
+        errors = []
+        last_done = 0
+        orig_save = svc._save
+
+        def checking_save(data):
+            nonlocal last_done
+            try:
+                cur = svc._find(data, item["id"])
+                if cur is not None:
+                    self.assertEqual(len(cur["files"]), 2)
+                    for f in cur["files"]:
+                        self.assertIsInstance(f["done_bytes"], int)
+                        self.assertIsInstance(f["total_bytes"], int)
+                        self.assertGreaterEqual(f["done_bytes"], 0)
+                        self.assertLessEqual(f["done_bytes"], f["total_bytes"])
+                    self.assertGreaterEqual(cur["done_bytes"], last_done)
+                    last_done = cur["done_bytes"]
+            except Exception as exc:                      # noqa: BLE001
+                errors.append(exc)
+            return orig_save(data)
+
+        with mock.patch.object(svc, "_save", side_effect=checking_save):
+            final = svc.run_item(item["id"], child=lambda it, spec: [sys.executable, str(burst_script)], tick=0.01)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(final, "done")
+        saved = svc._find(svc._load(), item["id"])
+        self.assertEqual(saved["percent"], 100)
+        self.assertEqual(saved["done_bytes"], 2_000_000)
+
+    def test_pause_and_cancel_stop_idle_download_within_one_second(self):
+        idle_script = self.root / "sleep_child.py"
+        idle_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+        for action, expected in (("pause", "paused"), ("cancel", "cancelled")):
+            item = svc.add(f"idle-{action}", self.files(1_000_000), start=False)
+            result = {}
+
+            def run_target(item_id=item["id"], out=result):
+                out["state"] = svc.run_item(item_id, child=lambda it, spec: [sys.executable, str(idle_script)], tick=0.4)
+
+            t = threading.Thread(target=run_target, daemon=True)
+            t.start()
+            self.threads.append(t)
+            wait_for(lambda item_id=item["id"]: (svc._find(svc._load(), item_id) or {}).get("child") is not None)
+
+            with mock.patch.object(svc, "_kill_child_of", lambda _id: None):
+                t0 = time.monotonic()
+                getattr(svc, action)(item["id"])
+                t.join(timeout=2.0)
+                elapsed = time.monotonic() - t0
+
+            self.assertFalse(t.is_alive(), f"run_item did not stop after {action}")
+            self.assertLess(elapsed, 1.0, f"{action} took {elapsed:.3f}s on idle download")
+            self.assertEqual(result.get("state"), expected)
+
+    def test_list_items_is_lock_free_with_live_worker_and_recovers_orphans_under_lock(self):
+        item = svc.add("running-item", self.files(500_000), start=False)
+        svc._mutate(item["id"], lambda i: i.update(state="running"))
+        svc._worker_file().write_text(
+            json.dumps({"pid": os.getpid(), "token": svc._token(os.getpid()), "started": time.time(), "owner_pid": None}),
+            encoding="utf-8",
+        )
+
+        lock_calls = 0
+        orig_locked = svc._locked
+
+        def counting_locked(*args, **kwargs):
+            nonlocal lock_calls
+            lock_calls += 1
+            return orig_locked(*args, **kwargs)
+
+        with mock.patch.object(svc, "_locked", side_effect=counting_locked):
+            for _ in range(5):
+                listing = svc.list_items()
+                self.assertTrue(listing["worker"])
+                self.assertEqual(listing["items"][0]["state"], "running")
+            self.assertEqual(lock_calls, 0)
+
+            svc._worker_file().unlink()
+            recovered = svc.list_items()
+            self.assertFalse(recovered["worker"])
+            self.assertEqual(recovered["items"][0]["state"], "paused")
+            self.assertIn("Resume", recovered["items"][0]["error"])
+            self.assertEqual(lock_calls, 1)
+
+            # Subsequent polls with no orphaned running/verifying items stay lock-free
+            after = svc.list_items()
+            self.assertEqual(after["items"][0]["state"], "paused")
+            self.assertEqual(lock_calls, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
