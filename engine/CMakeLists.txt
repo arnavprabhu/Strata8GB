@@ -672,6 +672,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(q4_mtp_stats_test tests/q4lite/q4_mtp_stats_test.cpp)
   target_include_directories(q4_mtp_stats_test PRIVATE src/q4lite)
   add_test(NAME q4_mtp_stats_test COMMAND q4_mtp_stats_test)
+  add_executable(q4_sealkv_math_test tests/q4lite/q4_sealkv_math_test.cpp)
+  target_include_directories(q4_sealkv_math_test PRIVATE src/q4lite)
+  add_test(NAME q4_sealkv_math_test COMMAND q4_sealkv_math_test)
+  add_executable(q4_qsa_env_math_test tests/q4lite/q4_qsa_env_math_test.cpp)
+  target_include_directories(q4_qsa_env_math_test PRIVATE src/q4lite)
+  add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
