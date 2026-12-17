@@ -129,6 +129,13 @@ bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve)
 /// The paced registration takes the next `step` bytes only while the RAM available after it (cgroup limits included)
 /// is still above `reserve`.
 bool pin_step_fits(uint64_t available, uint64_t step, uint64_t reserve);
+/// Truncate a cache complement plan to the expert-aligned boundary `w <= got` when paced faulting stops early
+/// (`got < bytes`): every entry in `offsets` that does not fit completely within `[0, got)` is reset to
+/// `kNoCacheComplement` so it falls back to file reads.  When `got >= bytes`, returns `bytes` without modifying
+/// `offsets`.
+uint64_t truncate_cache_complement_plan(
+    int64_t n_expert, const std::vector<uint64_t>& layer_blob_bytes,
+    std::vector<uint64_t>& offsets, uint64_t bytes, uint64_t got);
 /// Parses `key` ("MemFree") of a /proc/meminfo text; 0 when absent.
 uint64_t meminfo_bytes(const std::string& meminfo_text, const std::string& key);
 
