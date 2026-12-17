@@ -341,7 +341,36 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},te
  let mcpIdleTimer=null;
  function clearMcpIdle(){if(mcpIdleTimer){clearTimeout(mcpIdleTimer);mcpIdleTimer=null;}}
  function touchMcpIdle(){clearMcpIdle();if(!child||closing||!(mcpIdleMs>0))return;mcpIdleTimer=setTimeout(()=>{mcpIdleTimer=null;const installRunning=!!installStart||[...jobs.values()].some(j=>j.kind==='install'&&j.state==='running');if(pending.size===0&&!connecting&&!installRunning)disconnect();else if(child&&!closing)touchMcpIdle();},mcpIdleMs);mcpIdleTimer.unref?.();}
- function send(method,params,timeout=30000){clearMcpIdle();return new Promise((resolve,reject)=>{const id=++seq;const alarm=setTimeout(()=>{pending.delete(id);touchMcpIdle();reject(new Error('The native engine did not respond in time. Check engine logs.'));},timeout);alarm.unref?.();pending.set(id,{resolve,reject,alarm});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});}
+ function isWritableStdin(stdin){return !!stdin&&typeof stdin.write==='function'&&!stdin.destroyed&&!stdin.writableEnded;}
+ function send(method,params,timeout=30000){
+  clearMcpIdle();
+  return new Promise((resolve,reject)=>{
+   const target=child,stdin=target?.stdin;
+   if(!target||!isWritableStdin(stdin)){
+    if(target&&child===target)disconnect();
+    reject(new Error('Native control connection closed.'));
+    return;
+   }
+   const id=++seq;
+   let settled=false;
+   const failWrite=error=>{
+    if(settled)return;
+    settled=true;
+    clearTimeout(alarm);
+    pending.delete(id);
+    if(child===target){snapshot.error=error?.message??String(error);disconnect();}
+    reject(error instanceof Error?error:new Error(String(error)));
+   };
+   const alarm=setTimeout(()=>{pending.delete(id);touchMcpIdle();reject(new Error('The native engine did not respond in time. Check engine logs.'));},timeout);
+   alarm.unref?.();
+   pending.set(id,{resolve,reject,alarm});
+   try{
+    stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n',error=>{if(error)failWrite(error);});
+   }catch(error){
+    failWrite(error);
+   }
+  });
+ }
  function disconnect(){clearMcpIdle();child?.kill();child=null;definitions=[];for(const p of pending.values()){clearTimeout(p.alarm);p.reject(new Error('Native control connection closed.'));}pending.clear();}
  async function connect(){if(closing)throw new Error("The host is shutting down.");if(child&&definitions.length){touchMcpIdle();return;}if(!connecting)connecting=startClient().finally(()=>{connecting=null;});return connecting;}
  async function startClient(){
@@ -354,12 +383,25 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},te
   const modelsEnv=modelsDir?{STRATA_MODELS_DIR:modelsDir}:{};
   const baseEnv=packaged?installerEnvironment(control.control,{installDir:folder,modelPort:configuredPort}):{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',...portEnv};
   const client=child=spawnProcess(py0.command,[...py0.args,script,...(packaged?['--root',folder,'--src',control.control.dir]:[])],{cwd:packaged?control.control.dir:folder,windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...baseEnv,...modelsEnv}});
+  client.stdin?.on?.('error',error=>{if(child===client){snapshot.error=error?.message??String(error);disconnect();}});
   client.stdout.on('data',chunk=>{if(child!==client)return;buffer+=chunk.toString();let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let message;try{message=JSON.parse(line);}catch{continue;}const p=pending.get(message.id);if(p){clearTimeout(p.alarm);pending.delete(message.id);if(pending.size===0)touchMcpIdle();message.error?p.reject(new Error(message.error.message)):p.resolve(message.result);}}});
   child.stderr.on('data',chunk=>append('control',chunk.toString()));
   client.on('error',error=>{if(child===client){snapshot.error=error.message;disconnect();}});
   client.on('exit',()=>{if(child===client){clearMcpIdle();child=null;for(const p of pending.values()){clearTimeout(p.alarm);p.reject(new Error('Strata control stopped. Python 3.10 or newer is required.'));}pending.clear();}});
   await send('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'Strata UI',version:'0.1.0'}});
-  child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
+  if(child!==client||!isWritableStdin(client.stdin)){if(child===client)disconnect();throw new Error('Native control connection closed.');}
+  let notifyError=null;
+  try{
+   client.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n',error=>{
+    if(!error)return;
+    notifyError=error;
+    if(child===client){snapshot.error=error?.message??String(error);disconnect();}
+   });
+  }catch(error){
+   if(child===client){snapshot.error=error?.message??String(error);disconnect();}
+   throw error;
+  }
+  if(notifyError)throw notifyError instanceof Error?notifyError:new Error(String(notifyError));
   definitions=(await send('tools/list',{})).tools??[];
   touchMcpIdle();
  }
