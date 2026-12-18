@@ -284,6 +284,11 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the
   list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
 endif()
 strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
+# SYCL port (the B70 box, 2026-09-30): the PLE rows of a 2,184-token prompt are ~27k random 4 KB O_DIRECT reads; with
+# 16 threads they took 466 ms (p50 1.0 ms per read), with 64 332 ms (0.7 ms) - the drive wants a deeper queue than
+# 16 blocking threads give it. STRATA_IO_THREADS still overrides.
+set_property(SOURCE ${STRATA_ROOT}/src/platform/direct_file.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+  STRATA_DIRECT_FILE_DEFAULT_THREADS_LINUX=64)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp)   # port-only: the int8 DPAS (ESIMD) prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
