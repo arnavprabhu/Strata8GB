@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -99,8 +101,15 @@ struct Miss {
 
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
+    uint32_t jobs = 0;     // STRATA_PLE_TRACE: jobs issued, and when it was issued / first submitted / last completed
+    double t_issue = 0, t_first = 0, t_last = 0;
     bool cancelled = false;
 };
+
+bool ple_trace() {
+    static const bool v = std::getenv("STRATA_PLE_TRACE") != nullptr;
+    return v;
+}
 
 }  // namespace
 
@@ -195,6 +204,10 @@ struct PleReader::Impl {
                 last_read_us = j.issued_us;
                 continue;
             }
+            if (ple_trace()) {
+                auto tt = tickets.find(j.ticket);
+                if (tt != tickets.end() && tt->second.t_first == 0) tt->second.t_first = t0;
+            }
             batch_slots.push_back(s);
             batch_reqs.push_back(ReadRequest{j.offset, slot_buf(s), j.length, s});
         }
@@ -285,6 +298,7 @@ struct PleReader::Impl {
         }
         if (it != tickets.end()) {
             if (it->second.pending > 0) --it->second.pending;
+            if (ple_trace()) it->second.t_last = now_us();
             if (it->second.cancelled && it->second.pending == 0) tickets.erase(it);
         }
         j.uses.clear();
@@ -587,6 +601,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
                 dst_q.push_back(std::move(j));
             }
             ts.pending = (uint32_t) jobs.size();
+            ts.jobs = ts.pending;
+            if (ple_trace()) ts.t_issue = now_us();
             has_jobs = ts.pending > 0;
         }
         if (has_jobs) {
@@ -712,6 +728,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         for (Job& j : jobs) dst_q.push_back(std::move(j));
     }
     ts.pending = n_jobs;
+    ts.jobs = ts.pending;
+    if (ple_trace()) ts.t_issue = now_us();
     const bool has_jobs = ts.pending > 0;
     if (m.threaded) {
         lk.unlock();
@@ -768,6 +786,13 @@ bool PleReader::collect(Ticket t, std::string& err) {
         if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
         if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
         m.stats.wait_us += now_us() - start;
+        if (ple_trace() && it->second.jobs > 0 && it->second.jobs < 200) {
+            const TicketState& ts = it->second;
+            const double now = now_us();
+            std::fprintf(stderr, "ple trace: %3u jobs  issue->submit %8.1f  submit->last %8.1f  last->return %8.1f  "
+                         "collect wait %8.1f us\n", ts.jobs, ts.t_first - ts.t_issue, ts.t_last - ts.t_first,
+                         now - ts.t_last, now - start);
+        }
         m.tickets.erase(it);
         return true;
     }
