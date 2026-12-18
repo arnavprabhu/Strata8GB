@@ -593,6 +593,7 @@ private:
     // prompts on the matrix units (prompt_chunk below)
     struct PromptGemm;
     PromptGemm* pg_ = nullptr;
+    void pg_free();
     const int32_t* cut_ids_ = nullptr;    // the routed ids the handshake reads (a prompt chunk's; else ids_)
     const mtl::Buffer* mtp_src_ = nullptr;   // the rows the draft layer's prompt K/V read (a prompt chunk's; else R_)
     double pg_ms_ = 0;
@@ -2346,8 +2347,15 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+    if (g_stream_window == this) g_stream_window = nullptr;
+    if (cx_) mtp_wait();
     df2_free();
-    if (logpos_) std::fclose(logpos_);
+    pg_free();
+    st_.reset();
+    if (logpos_) {
+        std::fclose(logpos_);
+        logpos_ = nullptr;
+    }
     print_prof();
 }
 
@@ -3365,7 +3373,26 @@ struct Window::PromptGemm {
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
+
+    void free_all(mtl::Context& cx) {
+        mtl::Buffer* all[] = {
+            &R, &bo, &inj[0], &inj[1], &xnh, &V, &loh, &mixed, &mixh, &qkv, &z, &al, &be, &ygh, &gqn, &gkn, &gvc,
+            &ggb, &gkq, &go, &yg, &qfull, &kcur, &vcur, &iqr, &ikr, &qcur, &qcurh, &qidx, &scores, &qids, &part, &XQ,
+            &xqh, &logits, &ids, &wts, &bcnt, &boff, &eoff, &tiles, &meta, &stok, &sw, &pos, &XS, &HS, &YE, &yr, &gsh,
+            &ush, &hh, &ys, &sgv, &emb, &embh, &pkey, &pval, &keyn, &qn, &gated, &normW,
+            &WD, &WU, &Wqkv, &Wz, &Wal, &Wbe, &Wout, &Wq, &Wk, &Wv, &Wiq, &Wik, &Wr, &Wsg, &Wshg, &Wshu, &Wshd, &Wpk,
+            &Wpv, &mixr,
+        };
+        for (mtl::Buffer* b : all) cx.free(*b);
+    }
 };
+
+void Window::pg_free() {
+    if (!pg_) return;
+    if (cx_) pg_->free_all(*cx_);
+    delete pg_;
+    pg_ = nullptr;
+}
 
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
 

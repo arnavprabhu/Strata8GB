@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -373,6 +374,7 @@ int main(int argc, char** argv) {
                          ? "the verify is skipped and the output is WRONG ON PURPOSE"
                          : "the drafts are random; the output must still be the plain greedy one");
 
+    std::unique_ptr<mtl::Context> cx_owner;
     strata::hy4_flash::Model m;
     // Every --consistency-* control this build has.  A spelling that is not in this list is a STARTUP ERROR, not a
     // silently dropped argument: a build that does not have the flag would otherwise run the comparison with FREE
@@ -511,7 +513,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    mtl::Context cx;
+    cx_owner = std::make_unique<mtl::Context>();
+    mtl::Context& cx = *cx_owner;
     cx.lock_safe_math();   // every library this engine compiles is safe-math, and a fast-math switch is fatal
     std::printf("  device         %s, working set %.2f GB\n", cx.device_name().c_str(),
                 (double) cx.recommended_working_set() / 1e9);

@@ -6,6 +6,7 @@
 #include "resource_path.h"
 
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <time.h>
 
@@ -527,18 +528,43 @@ Buffer Context::wrap(void* p, size_t bytes) {
     return r;
 }
 
+Buffer Context::wrap_munmap(void* p, size_t bytes) {
+    Buffer r;
+    @autoreleasepool {   // (see alloc: the engine's host threads have no pool of their own)
+        id<MTLBuffer> b = [impl_->dev newBufferWithBytesNoCopy:p
+                                                       length:bytes
+                                                      options:MTLResourceStorageModeShared
+                                                  deallocator:^(void* ptr, NSUInteger len) {
+                                                      munmap(ptr, (size_t) len);
+                                                  }];
+        if (!b) {
+            munmap(p, bytes);
+            std::fprintf(stderr, "mtl: wrap_munmap %zu failed\n", bytes);
+            std::exit(4);
+        }
+        impl_->track(b);
+        r.handle = (__bridge_retained void*)b;
+    }
+    allocated_ += bytes;
+    r.ptr = p;
+    r.bytes = bytes;
+    return r;
+}
+
 void Context::free(Buffer& b) {
-    if (b.chunks) {
-        for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
+    @autoreleasepool {
+        if (b.chunks) {
+            for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
+            b = Buffer{};
+            return;
+        }
+        if (b.handle) {
+            id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
+            if (!b.bias) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
+            x = nil;
+        }
         b = Buffer{};
-        return;
     }
-    if (b.handle) {
-        id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
-        if (!b.bias) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
-        x = nil;
-    }
-    b = Buffer{};
 }
 
 static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {

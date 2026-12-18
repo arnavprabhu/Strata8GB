@@ -57,7 +57,8 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/stream_teardown_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -73,6 +74,10 @@ foreach(src ${STRATA_METAL_TESTS})
     add_test(NAME arena_budget COMMAND arena_budget_test)
   endif()
 endforeach()
+
+add_executable(stream_teardown_test tests/stream_teardown_test.cpp src/engine/stream.cpp)
+target_include_directories(stream_teardown_test PRIVATE src/engine)
+target_link_libraries(stream_teardown_test PRIVATE mtl_rt)
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
 # the fork's ggml-quants.c (STRATA_FORK_GGML_SRC = the fork checkout's ggml/src) - no fork ggml build; without
