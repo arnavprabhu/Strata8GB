@@ -388,7 +388,7 @@ int main(int argc, char** argv) {
     const int gfails = run_graph_case(rng);
     if (gfails < 0) {
         std::printf("SKIP: no thread-block clusters on this card / build (compute capability %d)\n", major);
-        return 0;
+        return 77;
     }
     if (do_bench) return bench();
     int fails = 0, cases = 0;

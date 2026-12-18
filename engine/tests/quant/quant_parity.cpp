@@ -795,7 +795,7 @@ int main(int argc, char** argv) {
     // K-quant dots: those flavours are not the contract.  The first is skipped, the second is run for information and its differences do not fail the test.
     if (!ggml_cpu_has_dotprod()) {
         std::printf("quant_parity: SKIPPED, this ggml-cpu is built without the dot product extension (not the Neon contract)\n");
-        return 0;
+        return 77;
     }
     if (ggml_cpu_has_sve()) {
         g_info_only = true;
