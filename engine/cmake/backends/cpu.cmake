@@ -767,6 +767,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
 
+  # Unified q4lite host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU, no weights)
+  add_executable(q4_host_budget_test tests/q4lite/q4_host_budget_test.cpp src/core/conversation_memory.cpp)
+  target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+  add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
+
   # Plan v0.3 P2: CPU-only PLE reader & PleTable selftest (no GPU runtime needed; GPU builds define ple_reader_test
   # in strata_gpu_engine.cmake). Fast mode runs in CPU presets/CI; set STRATA_CPU_PLE_SELFTEST_FULL=ON for the 500k-row stress test.
   option(STRATA_CPU_PLE_SELFTEST "Build and register the CPU-only fast PLE reader selftests (standard and RDNA2/3)" OFF)

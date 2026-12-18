@@ -2,6 +2,7 @@
 #include "q4_model.hpp"
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
+#include "q4_host_budget.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -102,6 +103,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         }
     }
     const uint64_t host_bytes = total - vram_bytes;
+    if (!check_non_elastic_host_budget(host_bytes, plan.host_ram_budget, err)) return false;
 
     // ---- pool and pinned block; placement in file order so that neighbouring slabs of one kind are contiguous in the pool
     std::vector<uint32_t> by_file(n);

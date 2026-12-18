@@ -67,6 +67,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp
   ${engine_root}/src/platform/memory.cpp
+  ${engine_root}/src/core/conversation_memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
   ${engine_root}/src/ling32/ling32_vision.cpp
@@ -227,6 +228,12 @@ add_test(NAME q4_sealkv_math_test COMMAND q4_sealkv_math_test)
 add_executable(q4_qsa_env_math_test ${engine_root}/tests/q4lite/q4_qsa_env_math_test.cpp)
 target_include_directories(q4_qsa_env_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
+
+# Unified host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU)
+add_executable(q4_host_budget_test ${engine_root}/tests/q4lite/q4_host_budget_test.cpp)
+target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(q4_host_budget_test PRIVATE q4lite_core)
+add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
 
 # CUDA parity test for sealkv_attention and bw_qsa_two_pass_scores (skips with code 77 without a GPU)
 if(NOT Q4LITE_HIP)
