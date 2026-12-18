@@ -4,6 +4,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/session_drain.hpp"
 #include "session_lifecycle.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -46,6 +47,19 @@ uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 uint64_t gdn_state_floats(const ModelGeometry& g) {
     return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+}
+
+bool drain_sycl_queue_bounded(dpct::queue_ptr cs, int timeout_ms = kDefaultDrainTimeoutMs) noexcept {
+    return bounded_drain(
+        [cs]() -> DrainPollResult {
+            return cs->ext_oneapi_empty() ? DrainPollResult::Ready : DrainPollResult::Busy;
+        },
+        [cs]() { cs->wait(); },
+        []() { return strata::device_is_lost(); },
+        [](const std::exception& exc) {
+            if (strata::is_device_lost(exc.what())) strata::mark_device_lost();
+        },
+        timeout_ms);
 }
 
 }  // namespace
@@ -139,6 +153,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
+    if (s.poisoned || strata::device_is_lost()) {
+        s.mark_poisoned();
+        s.qsa_states = nullptr;
+        s.qsa_alloc = 0;
+        return;
+    }
     release_session_qsa_states(s, strata::kernels::rope_table_release,
                                [](QsaState& st) { qsa_state_release(st); });
 }
@@ -709,6 +729,11 @@ void session_graphs_free(SessionGraphs& gr) {
 }
 
 bool SessionLoopScratch::init(size_t parts_bytes_in, std::string &err) try {
+    if (poisoned || strata::device_is_lost()) {
+        poisoned = true;
+        err = "SessionLoopScratch::init: scratch is poisoned";
+        return false;
+    }
     if (y_miss != nullptr || probe != nullptr) {
         err = "SessionLoopScratch::init: already initialised";
         return false;
@@ -770,6 +795,14 @@ void SessionLoopScratch::free() {
         pinned = false;
         pinned_core = {};
     }
+    if (poisoned || strata::device_is_lost()) {
+        // Intentionally leak GPU-referenced probe and y_miss until process exit to prevent GPU page faults.
+        probe = nullptr;
+        y_miss = nullptr;
+        parts_bytes = 0;
+        poisoned = true;
+        return;
+    }
     if (probe != nullptr) { dpct::destroy_event(probe); probe = nullptr; }
     if (y_miss != nullptr) {
         strata::host_free_polled(y_miss, dpct::get_in_order_queue()); y_miss = nullptr;
@@ -781,6 +814,12 @@ bool session_loop(const ModelGeometry &g, int64_t pos, int32_t pos_base,
                   SessionState &s, SessionGraphs &gr, PoolFn pool, HitFn hits,
                   void *user, bool overlap, void *stream, std::string &err,
                   float *dump_layers, SessionLoopScratch *scratch) try {
+    if (s.poisoned || (scratch != nullptr && scratch->poisoned) || strata::device_is_lost()) {
+        s.mark_poisoned();
+        if (scratch != nullptr) scratch->poisoned = true;
+        err = "session_loop: session is poisoned";
+        return false;
+    }
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
@@ -827,6 +866,10 @@ bool session_loop(const ModelGeometry &g, int64_t pos, int32_t pos_base,
         err = "session_loop: the scratch was sized for a different k or n_embd";
         return false;
     }
+    // Constructed AFTER local_free so its destructor drains `cs` BEFORE LocalFree destroys `probe` or
+    // frees `y_miss`. Armed right before the first async submission and disarmed after final sync succeeds.
+    auto drain_guard = make_session_loop_drain_guard(
+        s, *scratch, [cs]() noexcept { return drain_sycl_queue_bounded(cs); });
 
     // HOST-side staging for the pool's answer.  It is copied to `gr.parts_dev` before the next launch, on the
     // same stream, so the ordering is the stream's and no captured node is needed for it.
@@ -849,6 +892,7 @@ bool session_loop(const ModelGeometry &g, int64_t pos, int32_t pos_base,
     memory, so you may need to call wait() on event return by memcpy API to
     ensure synchronization behavior.
     */
+    drain_guard.arm();
     cs->memcpy(gr.parts_dev, y_miss, parts_bytes);
     doorbell_reset(*s.db);
     uint32_t expected = 0;
@@ -1057,6 +1101,9 @@ bool session_loop(const ModelGeometry &g, int64_t pos, int32_t pos_base,
             // THE COMPARISON ARM.  The same sequence with the pipeline removed: the CPU does not start until the
             // layer is over, so nothing overlaps and the difference is attributable to the doorbell alone.
             if (DPCT_CHECK_ERROR(cs->wait()) != 0) {
+                s.mark_poisoned();
+                scratch->poisoned = true;
+                drain_guard.disarm();
                 err = "session_loop: sync at layer " + std::to_string(l);
                 return false;
             }
@@ -1099,8 +1146,12 @@ bool session_loop(const ModelGeometry &g, int64_t pos, int32_t pos_base,
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
     if (DPCT_CHECK_ERROR(cs->wait()) != 0) {
+        s.mark_poisoned();
+        scratch->poisoned = true;
+        drain_guard.disarm();
         err = "session_loop: final sync"; return false;
     }
+    drain_guard.disarm();
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -1301,6 +1352,12 @@ catch (sycl::exception const &exc) {
 bool session_run_token(const ModelGeometry &g, int64_t pos, int32_t pos_base,
                        SessionState &s, TokenGraph &tg, PoolFn pool, void *user,
                        float *y_miss_host, void *stream, std::string &err) try {
+    if (s.poisoned || tg.poisoned || strata::device_is_lost()) {
+        s.mark_poisoned();
+        tg.poisoned = true;
+        err = "session_run_token: session or token graph is poisoned";
+        return false;
+    }
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     dpct::queue_ptr cs = strata::q_of(stream);
@@ -1334,6 +1391,17 @@ bool session_run_token(const ModelGeometry &g, int64_t pos, int32_t pos_base,
     }();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
+    auto abort_and_drain = [&]() noexcept {
+        abort_and_drain_token_graph(
+            flag,
+            []() {
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
+                _mm_sfence();
+#endif
+            },
+            [cs, &tg]() noexcept { return drain_sycl_queue_bounded(cs, tg.drain_timeout_ms); },
+            s, tg);
+    };
     using Clock = std::chrono::steady_clock;
     double tg_pool_max = 0;   // the slowest CPU step of this token (ms), for the message
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -1353,8 +1421,19 @@ bool session_run_token(const ModelGeometry &g, int64_t pos, int32_t pos_base,
                 // SYCL port fix: cudaStreamQuery's answer (0 finished, 1 still running) was lost in the migration
                 // (DPCT_CHECK_ERROR of ext_oneapi_empty() is always 0), so ANY wait over 2 ms was reported as
                 // "graph finished". Layers whose GPU time exceeds 2 ms (host-mirrored experts read over PCIe) failed that way.
-                const dpct::err0 q = cs->ext_oneapi_empty() ? 0 : 1;
+                dpct::err0 q = 1;
+                try {
+                    q = cs->ext_oneapi_empty() ? 0 : 1;
+                } catch (const sycl::exception& exc) {
+                    if (strata::is_device_lost(exc.what())) strata::mark_device_lost();
+                    abort_and_drain();
+                    s.mark_poisoned();
+                    tg.poisoned = true;
+                    err = "session_run_token: queue query failed at layer " + std::to_string(l) + ": " + exc.what();
+                    return false;
+                }
                 if (q != 1 && *seq < want) {
+                    if (q != 0) abort_and_drain();
                     err = "session_run_token: layer " + std::to_string(l) +
                           " never rang (" +
                           /*
@@ -1370,7 +1449,8 @@ bool session_run_token(const ModelGeometry &g, int64_t pos, int32_t pos_base,
                     return false;
                 }
             }
-            if (now - t0 > std::chrono::seconds(20)) {
+            if (now - t0 > std::chrono::milliseconds(tg.wait_timeout_ms)) {
+                abort_and_drain();
                 err = "session_run_token: timed out waiting for layer " + std::to_string(l);
                 return false;
             }
@@ -1404,6 +1484,8 @@ bool session_run_token(const ModelGeometry &g, int64_t pos, int32_t pos_base,
     rewritten.
     */
     if (se != 0) {
+        s.mark_poisoned();
+        tg.poisoned = true;
         err = std::string("session_run_token: ") +
               dpct::get_error_string_dummy(se);
         return false;
@@ -1430,6 +1512,18 @@ catch (sycl::exception const &exc) {
 }
 
 void token_graph_free(TokenGraph& tg) {
+    if (tg.poisoned || strata::device_is_lost()) {
+        // Intentionally leak exec and wrec until process exit: a wedged graph or lost device
+        // may still reference these buffers, and freeing them risks a GPU page fault or hang.
+        tg.exec = nullptr;
+        tg.wrec = nullptr;
+        tg.captured = false;
+        tg.n_layers = 0;
+        tg.y_src = nullptr;
+        tg.parts_bytes = 0;
+        tg.poisoned = true;
+        return;
+    }
     if (tg.exec) delete (tg.exec);
     if (tg.wrec) strata::host_free_polled(tg.wrec, dpct::get_in_order_queue());
     tg = TokenGraph{};

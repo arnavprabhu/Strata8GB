@@ -216,7 +216,11 @@ __global__ void doorbell_ring_kernel(uint32_t* seq) {
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
-    while (*flag != want) strata_spin_pause();
+    for (;;) {
+        const uint32_t v = *flag;
+        if (v == want || v == strata::kernels::kDoorbellAbort) break;
+        strata_spin_pause();
+    }
     __threadfence_system();
 }
 

@@ -92,10 +92,14 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
 /// incrementing in memory is what makes the count advance under cudaGraphLaunch.
 void doorbell_ring(uint32_t* d_seq, void* stream);
 
+/// Reserved doorbell flag value written by the host to abort an in-flight `doorbell_wait` kernel immediately
+/// on timeout or mid-token error so the active token graph can drain without deadlocking stream/queue sync.
+inline constexpr uint32_t kDoorbellAbort = 0xFFFFFFFFu;
+
 /// Plan v0.3 P3 token graph: one thread spins until the host-written `*d_flag` equals the ring value `*d_seq`
-/// (both mapped pinned memory), then fences so everything the host wrote before the flag is visible to the
-/// nodes that follow.  Captured once per layer between `pre[l]` and the parts copy; it is what lets one graph
-/// hold the whole token (bench/micro/device_wait.cu: 5.2 us per handoff, no driver call).
+/// or `kDoorbellAbort` (both mapped pinned memory), then fences so everything the host wrote before the flag
+/// is visible to the nodes that follow.  Captured once per layer between `pre[l]` and the parts copy; it is
+/// what lets one graph hold the whole token (bench/micro/device_wait.cu: 5.2 us per handoff, no driver call).
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream);
 
 /// Plan v0.3 P3 token graph: copy `n` floats from MAPPED pinned host memory (`src` is its device pointer) into
