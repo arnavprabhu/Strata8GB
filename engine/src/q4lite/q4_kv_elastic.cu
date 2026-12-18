@@ -77,17 +77,32 @@ uint64_t KvElastic::full_bytes_total() const {
 
 bool KvElastic::ensure(int64_t cells, std::string& err) {
     Impl& I = *p_;
+    std::vector<int64_t> old_mapped(I.pools.size(), 0);
+    std::vector<int64_t> need_chunks(I.pools.size(), 0);
     int64_t total_delta = 0, from_driver = 0;
-    for (const auto& q : I.pools) total_delta += std::max<int64_t>(0, q->chunks_for(cells, I.gran) - q->mapped);
+    for (size_t i = 0; i < I.pools.size(); ++i) {
+        old_mapped[i] = I.pools[i]->mapped;
+        need_chunks[i] = I.pools[i]->chunks_for(cells, I.gran);
+        total_delta += std::max<int64_t>(0, need_chunks[i] - old_mapped[i]);
+    }
     if (total_delta == 0) return true;
     std::vector<unsigned long long> h;
     h.reserve(static_cast<size_t>(total_delta));
+    auto release_chunks = [&] {
+        const size_t drv = static_cast<size_t>(std::min<int64_t>(from_driver, static_cast<int64_t>(h.size())));
+        for (size_t j = 0; j < drv; ++j) core::vmm_chunk_free(h[j]);
+        if (src_ && drv < h.size()) {
+            std::vector<unsigned long long> borrowed(h.begin() + static_cast<std::ptrdiff_t>(drv), h.end());
+            src_->give(borrowed);
+        }
+    };
+    const uint64_t keep = std::max(kDriverKeepBytes, reserve_bytes_);
     if (src_) {
-        // free card memory first (a big card holds every expert and still has room: Compact at 1M context needs 11.5 GiB of KV, its experts are 8.2 GiB), keeping 1 GiB for what the
+        // free card memory first (a big card holds every expert and still has room: Compact at 1M context needs 11.5 GiB of KV, its experts are 8.2 GiB), keeping `keep` for what the
         // run allocates later; only the rest comes out of the expert prefix (the cards with less than that spare behave exactly as before)
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > kDriverKeepBytes) {
-            const int64_t can = static_cast<int64_t>((fr - kDriverKeepBytes) / I.gran);
+        if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > keep) {
+            const int64_t can = static_cast<int64_t>((fr - keep) / I.gran);
             for (int64_t i = 0, n = std::min<int64_t>(total_delta, can); i < n; ++i) {
                 const unsigned long long c = core::vmm_chunk_new();
                 if (!c) break;
@@ -96,31 +111,56 @@ bool KvElastic::ensure(int64_t cells, std::string& err) {
         }
         from_driver = static_cast<int64_t>(h.size());
         const int64_t rest = total_delta - from_driver;
-        if (rest > 0 && !src_->take(rest, h)) {
-            for (auto x : h) core::vmm_chunk_free(x);
+        if (rest > 0 && (!src_->take(rest, h) || static_cast<int64_t>(h.size()) < total_delta)) {
+            release_chunks();
             err = "the KV cannot grow to " + std::to_string(cells) + " cells: no expert chunk left to give (the card is too small for this context)";
             return false;
         }
     } else {
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr <= keep ||
+            static_cast<int64_t>((fr - keep) / I.gran) < total_delta) {
+            err = "the KV cannot grow to " + std::to_string(cells) + " cells: insufficient free device memory above VRAM reserve";
+            return false;
+        }
         for (int64_t i = 0; i < total_delta; ++i) {
             const unsigned long long c = core::vmm_chunk_new();
-            if (!c) { for (auto x : h) core::vmm_chunk_free(x); err = "the KV cannot grow to " + std::to_string(cells) + " cells: out of device memory"; return false; }
+            if (!c) {
+                for (auto x : h) core::vmm_chunk_free(x);
+                err = "the KV cannot grow to " + std::to_string(cells) + " cells: out of device memory";
+                return false;
+            }
             h.push_back(c);
         }
+        from_driver = static_cast<int64_t>(h.size());
     }
     size_t k = 0;
-    for (auto& q : I.pools) {
-        const int64_t need = q->chunks_for(cells, I.gran);
-        if (need <= q->mapped) continue;
-        const int64_t old_mapped = q->mapped;
-        if (!q->range.map_range(old_mapped, need, [&] { return k < h.size() ? h[k++] : 0ull; })) {
-            for (size_t j = k; j < h.size(); ++j) core::vmm_chunk_free(h[j]);   // the chunks not handed to a range yet
+    for (size_t i = 0; i < I.pools.size(); ++i) {
+        auto& q = I.pools[i];
+        const int64_t old_m = old_mapped[i];
+        const int64_t need = need_chunks[i];
+        if (need <= old_m) continue;
+        const size_t delta = static_cast<size_t>(need - old_m);
+        if (!q->range.map_range_atomic(old_m, need, h.data() + k, delta)) {
+            for (size_t p = i; p-- > 0;) {
+                auto& prev = I.pools[p];
+                for (int64_t c = need_chunks[p] - 1; c >= old_mapped[p]; --c) {
+                    (void) prev->range.unmap(c);
+                }
+                prev->mapped = old_mapped[p];
+            }
+            release_chunks();
             err = "the KV could not map its chunks";
             return false;
         }
         q->mapped = need;
-        if (q->extra > 0 && need > old_mapped) {
-            cudaMemset(q->range.base() + static_cast<size_t>(old_mapped) * I.gran, 0, static_cast<size_t>(need - old_mapped) * I.gran);
+        k += delta;
+    }
+    for (size_t i = 0; i < I.pools.size(); ++i) {
+        auto& q = I.pools[i];
+        if (q->extra > 0 && need_chunks[i] > old_mapped[i]) {
+            cudaMemset(q->range.base() + static_cast<size_t>(old_mapped[i]) * I.gran, 0,
+                       static_cast<size_t>(need_chunks[i] - old_mapped[i]) * I.gran);
         }
     }
     {

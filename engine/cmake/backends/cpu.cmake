@@ -767,6 +767,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
 
+  # Elastic KV VRAM reserve enforcement and atomic multi-pool rollback regression gate (mock CUDA + mock VMM, no GPU)
+  add_executable(q4_kv_elastic_test tests/q4lite/q4_kv_elastic_test.cpp)
+  target_include_directories(q4_kv_elastic_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/mock_cuda)
+  target_include_directories(q4_kv_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
+  add_test(NAME q4_kv_elastic_test COMMAND q4_kv_elastic_test)
+
   # Plan v0.3 P2: CPU-only PLE reader & PleTable selftest (no GPU runtime needed; GPU builds define ple_reader_test
   # in strata_gpu_engine.cmake). Fast mode runs in CPU presets/CI; set STRATA_CPU_PLE_SELFTEST_FULL=ON for the 500k-row stress test.
   option(STRATA_CPU_PLE_SELFTEST "Build and register the CPU-only fast PLE reader selftests (standard and RDNA2/3)" OFF)
