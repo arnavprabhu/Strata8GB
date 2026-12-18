@@ -43,7 +43,7 @@ inline void cud(CUresult e, const char* what) {
 inline size_t pf_card_bytes = 0;
 // a buffer of n T's, zeroed and owned. A failure names the card, what is free there and what the prompt path already
 // holds: which of the two this allocation died between is the whole question when the pool is sized from free VRAM
-template <typename T> T* palloc(size_t n) {
+template <typename T> T* palloc(OwnedList& owned, size_t n) {
     void* p = nullptr;
     const cudaError_t e = cudaMalloc(&p, n * sizeof(T));
     if (e != cudaSuccess) {
@@ -56,32 +56,32 @@ template <typename T> T* palloc(size_t n) {
                                  ": " + cudaGetErrorString(e) + " (" + std::to_string(fr >> 20) + " MiB free; the prompt path holds " +
                                  std::to_string(pf_card_bytes >> 20) + " MiB there already)");
     }
+    owned.own_dev(p);
     pf_card_bytes += n * sizeof(T);
     ckc(FNX_ZERO_DEV(p, n * sizeof(T)), "cudaMemset");
-    own_dev(p);
     return (T*) p;
 }
 
 // FNX_HOSTRING: n zeroed values of page-locked, mapped, portable host memory both cards reach (the prompt path's exchange
-// buffers and flags), released by ~Engine
-template <typename T> T* hpalloc(size_t n) {
+// buffers and flags), released by owned
+template <typename T> T* hpalloc(OwnedList& owned, size_t n) {
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) throw std::runtime_error("prefill: cudaHostAlloc of " + std::to_string(n * sizeof(T) >> 20) + " MiB: " + cudaGetErrorString(e));
+    owned.own_pinned(p);
     std::memset(p, 0, n * sizeof(T));
-    own_pinned(p);
     return (T*) p;
 }
 
 #if FNX_HIP
-// FNX_PF_PEER: n zeroed values of fine-grained device memory on the current card (the other cards' kernels store into it; hip/peer.h enabled the access), released by ~Engine
-template <typename T> T* ppalloc(size_t n) {
+// FNX_PF_PEER: n zeroed values of fine-grained device memory on the current card (the other cards' kernels store into it; hip/peer.h enabled the access), released by owned
+template <typename T> T* ppalloc(OwnedList& owned, size_t n) {
     void* p = nullptr;
     if (hipExtMallocWithFlags(&p, n * sizeof(T), hipDeviceMallocFinegrained) != hipSuccess)
         throw std::runtime_error("prefill: fine-grained device allocation of " + std::to_string(n * sizeof(T) >> 10) + " KiB failed");
+    owned.own_dev(p);
     pf_card_bytes += n * sizeof(T);
     ckc(FNX_ZERO_DEV(p, n * sizeof(T)), "peer buffer clear");
-    own_dev(p);
     return (T*) p;
 }
 #endif
