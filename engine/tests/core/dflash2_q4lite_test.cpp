@@ -1,5 +1,6 @@
 // RTX CUDA regression. Run this executable twice, with STRATA_DF2_ATTN_TC=0 and =1.
-// Optional directory argument enables DF2P/graph tests (temporary pack removed on success).
+// Optional directory argument enables DF2P/graph tests (temporary pack removed on scope exit).
+// Skips with exit code 77 when no CUDA device is present.
 #include "strata/core/dflash2.hpp"
 #include "strata/kernels/dflash2.hpp"
 
@@ -14,6 +15,12 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 using strata::core::Dflash2Drafter;
@@ -217,8 +224,25 @@ void make_pack(const std::filesystem::path& path, Shape s) {
     require(bool(f), "pack write failed");
 }
 
+struct TempFileGuard {
+    std::filesystem::path path;
+    ~TempFileGuard() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+long current_pid() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
 void graph(const std::filesystem::path& dir, Shape s) {
-    const auto pack = dir / ("synthetic-df2-" + std::to_string(s.hidden) + ".pack");
+    const auto pack = dir / ("synthetic-df2-" + std::to_string(s.hidden) + "-" + std::to_string(current_pid()) + ".pack");
+    TempFileGuard pack_guard{pack};
     make_pack(pack, s);
     constexpr int vocab = 1024, ctx = 17;
     const size_t tap_width = 5 * s.hidden;
@@ -235,7 +259,10 @@ void graph(const std::filesystem::path& dir, Shape s) {
     Dflash2Drafter d;
     std::string err;
     require(d.load(pack.string(), 0, err), err);
-    std::filesystem::remove(pack);
+    {
+        std::error_code ec;
+        std::filesystem::remove(pack, ec);
+    }
     require(d.bind_raw([&](const int32_t*, int n, float* out, cudaStream_t cs) {
         check(cudaMemcpyAsync(out, embed.p, n * s.hidden * sizeof(float), cudaMemcpyDeviceToDevice, cs));
     }, weights.p, 8, vocab, {}, err), err);
@@ -276,6 +303,12 @@ void graph(const std::filesystem::path& dir, Shape s) {
 } // namespace
 
 int main(int argc, char** argv) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+        (void) cudaGetLastError();
+        std::printf("dflash2_q4lite_test: no device, skipped\n");
+        return 77;
+    }
     try {
         const char* env = std::getenv("STRATA_DF2_ATTN_TC");
         const bool tc = !env || env[0] != '0';
