@@ -10,6 +10,7 @@
 #include "q4_gdn.hpp"
 #include "q4_halo.hpp"
 #include "q4_mixers.hpp"
+#include "q4_qsa_bw.hpp"
 #include "q4_radix_arena.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
@@ -385,6 +386,7 @@ public:
             for (int k = 0; k < S_; ++k) radix_arena_.release_slot(k, own_);
         }
         cudaDeviceSynchronize();
+        gpu::bw_qsa_release();
         verify_mode_ = false;
         for (KvElastic* k : kes_) if (k) k->shrink_to_initial();   // a new context: the KV chunks above the first cells go back to the experts
     }

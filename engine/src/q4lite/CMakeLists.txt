@@ -228,6 +228,11 @@ add_executable(q4_qsa_env_math_test ${engine_root}/tests/q4lite/q4_qsa_env_math_
 target_include_directories(q4_qsa_env_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
 
+# Lazy NVIDIA BW/NV prefill and QSA workspace headroom gate math (header only, no GPU)
+add_executable(q4_bw_headroom_test ${engine_root}/tests/q4lite/q4_bw_headroom_test.cpp)
+target_include_directories(q4_bw_headroom_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_bw_headroom_test COMMAND q4_bw_headroom_test)
+
 # CUDA parity test for sealkv_attention and bw_qsa_two_pass_scores (skips with code 77 without a GPU)
 if(NOT Q4LITE_HIP)
   add_executable(q4_bw_parity_test ${engine_root}/tests/q4lite/q4_bw_parity_test.cu)
