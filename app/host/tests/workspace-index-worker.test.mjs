@@ -645,3 +645,120 @@ test('cold uncached vs warm cached searchWorkspace return identical results and 
     cleanup(root);
   }
 });
+
+test('close() bounds teardown during an active syncWorkspace scan, rejects concurrent calls without spawning a second worker, and preserves WAL recovery', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-close-bound-'));
+  const tinyWs = join(root, 'tiny');
+  const largeWs = join(root, 'large');
+  const dataDir = join(root, 'data');
+  mkdirSync(tinyWs, { recursive: true });
+  writeFileSync(join(tinyWs, 'boot.mjs'), 'export const workerWarmupToken = 1;\n');
+  // Large workspace so a cold sync blocks the worker event loop well past closeTimeoutMs
+  createSyntheticWorkspace(largeWs, 1200);
+
+  const closeTimeoutMs = 120;
+  const mgr = createWorkspaceIndexManager({ dataDir, closeTimeoutMs });
+  let freshMgr = null;
+
+  try {
+    // Warm up the worker so startup latency does not skew the close timing
+    const warmup = await mgr.searchWorkspace({ workspacePath: tinyWs, query: 'workerWarmupToken' });
+    assert.equal(warmup.results.length, 1);
+    const activeWorker = mgr._getWorker();
+    assert.ok(activeWorker, 'worker should be active after warmup');
+
+    // Start a blocking syncWorkspace (FIFO message before close)
+    const inFlightSync = mgr.syncWorkspace(largeWs, { force: true });
+    const inFlightRejection = assert.rejects(
+      () => inFlightSync,
+      /Workspace index worker exited unexpectedly/,
+    );
+
+    const start = performance.now();
+    const closeP1 = mgr.close();
+    const closeP2 = mgr.close();
+    assert.equal(mgr._getWorker(), null, 'worker reference must be cleared immediately when close starts');
+
+    // Concurrent external operations during close must reject immediately without spawning a replacement worker
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: tinyWs, query: 'workerWarmupToken' }),
+      /Workspace index manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.syncWorkspace(tinyWs),
+      /Workspace index manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.removeWorkspace(tinyWs),
+      /Workspace index manager is closed/,
+    );
+    assert.equal(mgr._getWorker(), null, 'concurrent requests during close must never spawn a second worker');
+
+    await Promise.all([closeP1, closeP2]);
+    const elapsedMs = performance.now() - start;
+    assert.ok(
+      elapsedMs < 1500,
+      `expected bounded close() to settle promptly after ${closeTimeoutMs}ms timeout, took ${elapsedMs.toFixed(1)}ms`,
+    );
+    await inFlightRejection;
+
+    // Subsequent close() calls remain idempotent and return immediately
+    await mgr.close();
+    assert.equal(mgr._getWorker(), null);
+
+    // Post-close external operations must still reject cleanly without spawning a worker
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: tinyWs, query: 'workerWarmupToken' }),
+      /Workspace index manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.syncWorkspace(tinyWs),
+      /Workspace index manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.removeWorkspace(tinyWs),
+      /Workspace index manager is closed/,
+    );
+    assert.equal(mgr._getWorker(), null, 'post-close requests must never spawn a worker');
+
+    // WAL crash consistency: a fresh manager can safely reopen the same dataDir after forced termination
+    freshMgr = createWorkspaceIndexManager({ dataDir });
+    const recovered = await freshMgr.searchWorkspace({ workspacePath: tinyWs, query: 'workerWarmupToken' });
+    assert.equal(recovered.results[0]?.file, 'boot.mjs');
+  } finally {
+    await mgr.close();
+    if (freshMgr) await freshMgr.close();
+    cleanup(root);
+  }
+});
+
+test('close() before any worker spawn marks manager closed and rejects subsequent calls', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-ws-close-idle-'));
+  const ws = join(root, 'repo');
+  mkdirSync(ws, { recursive: true });
+  writeFileSync(join(ws, 'index.mjs'), 'export const idleCloseToken = 1;\n');
+
+  const mgr = createWorkspaceIndexManager({ dataDir: join(root, 'data') });
+  try {
+    assert.equal(mgr._getWorker(), null);
+    await mgr.close();
+    await mgr.close();
+    assert.equal(mgr._getWorker(), null);
+
+    await assert.rejects(
+      () => mgr.searchWorkspace({ workspacePath: ws, query: 'idleCloseToken' }),
+      /Workspace index manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.syncWorkspace(ws),
+      /Workspace index manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.removeWorkspace(ws),
+      /Workspace index manager is closed/,
+    );
+    assert.equal(mgr._getWorker(), null);
+  } finally {
+    cleanup(root);
+  }
+});
