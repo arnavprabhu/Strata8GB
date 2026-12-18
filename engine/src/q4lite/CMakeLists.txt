@@ -228,6 +228,23 @@ add_executable(q4_qsa_env_math_test ${engine_root}/tests/q4lite/q4_qsa_env_math_
 target_include_directories(q4_qsa_env_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
 
+# PleHash parity against strata::kernels::ngram_rows (normal, EOS, negative sentinels; no GPU, no weights)
+add_executable(q4_ple_test ${engine_root}/tests/q4lite/q4_ple_test.cpp)
+target_link_libraries(q4_ple_test PRIVATE q4lite_core)
+add_test(NAME q4_ple_test COMMAND q4_ple_test)
+
+# top1_prob finite-check, normalization, clamping, and MTP gating safety (header only, no GPU)
+add_executable(q4_spec_math_test ${engine_root}/tests/q4lite/q4_spec_math_test.cpp)
+target_include_directories(q4_spec_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_spec_math_test COMMAND q4_spec_math_test)
+
+# Q4Dflash2 STRATA_DF2_MAX_DRAFTS clamping and tree draft-slot bounding invariants (header only, no GPU)
+add_executable(q4_dflash2_draft_limit_test ${engine_root}/tests/q4lite/q4_dflash2_draft_limit_test.cpp)
+target_include_directories(q4_dflash2_draft_limit_test PRIVATE ${engine_root}/include)
+add_test(NAME q4_dflash2_draft_limit_test COMMAND q4_dflash2_draft_limit_test)
+add_test(NAME q4_dflash2_draft_limit_env_test COMMAND q4_dflash2_draft_limit_test)
+set_tests_properties(q4_dflash2_draft_limit_env_test PROPERTIES ENVIRONMENT "STRATA_DF2_MAX_DRAFTS=4")
+
 # CUDA parity test for sealkv_attention and bw_qsa_two_pass_scores (skips with code 77 without a GPU)
 if(NOT Q4LITE_HIP)
   add_executable(q4_bw_parity_test ${engine_root}/tests/q4lite/q4_bw_parity_test.cu)

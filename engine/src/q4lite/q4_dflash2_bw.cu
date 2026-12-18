@@ -5,6 +5,7 @@
 #include "q4_dflash2_bw.hpp"
 #include "q4_bw.hpp"
 #include "ling32_kernels.hpp"
+#include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/kernels/dflash2.hpp"
 
 #if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
@@ -839,7 +840,7 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {
         chain_thresh_ = static_cast<float>(std::atof(ct));
     }
-    ndraft_ = kDrafts;
+    ndraft_ = strata::core::dflash2_effective_drafts(kDrafts, false, strata::core::dflash2_env_max_drafts());
 
     auto alloc = [&](auto** p, size_t n) -> bool {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
@@ -1293,7 +1294,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
                 df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
                 df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
                 df2.chain_enabled() ? df2.d_chain_active() : nullptr,
-                suffix_.d_out_toks, suffix_.d_out_len, s, adaptive, draft_conf, suffix_.d_out_ctx_len);
+                suffix_.d_out_toks, suffix_.d_out_len, s, adaptive, draft_conf, suffix_.d_out_ctx_len, df2.ndraft());
             if (!use_cond) {
                 k_q4_df2_pack_rb<<<1, 64, 0, s>>>(tree_.d_keep, tree_.d_next_anchor, tree_.d_accepted_toks,
                                                   tree_.d_tokens, tree_.d_parent, tree_.d_next_n,
@@ -1310,7 +1311,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
             df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
             df2.chain_enabled() ? df2.d_chain_active() : nullptr,
-            suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len);
+            suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len, df2.ndraft());
         stats.used_cond_loop = true;
         auto post_commit = make_post_commit(N_max);
         while (static_cast<int>(out.size()) < max_new && eng.pos() + N_max <= eng.opt.max_ctx) {
@@ -1411,7 +1412,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
                 df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
                 df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
                 df2.chain_enabled() ? df2.d_chain_active() : nullptr,
-                suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len);
+                suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len, df2.ndraft());
             int32_t h_cur_n = N_max;
             cudaMemcpyAsync(h_ids, tree_.d_tokens, static_cast<size_t>(N_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(h_par, tree_.d_parent, static_cast<size_t>(N_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);

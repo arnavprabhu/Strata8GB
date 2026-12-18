@@ -127,7 +127,8 @@ void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              cudaStream_t s,
                              bool adaptive = false,
                              float draft_conf = 0.35f,
-                             const int32_t* d_suf_ctx_len = nullptr);
+                             const int32_t* d_suf_ctx_len = nullptr,
+                             int ndraft = 7);
 
 // Build N-node (N in [2, 16]) MTP + GPU SuffixIndex hybrid tree on GPU!
 void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
