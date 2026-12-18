@@ -13,6 +13,7 @@
 //   - Kernel 1 (nvfp4_gu_tc_sm120_kernel): 4 warps = 32 gate rows + 32 up rows per CTA -> fused SwiGLU + Q8_1 quant.
 //   - Kernel 2 (nvfp4_down_tc_sm120_kernel): 4 warps = 64 output rows per CTA -> FP32 scatter to ent_dst.
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
@@ -64,7 +65,7 @@ __device__ __forceinline__ float ld_f32_u(const uint8_t* p) {
 
 // Convert UE4M3 byte to 0.5f * float (folding the 0.5 factor of kvalues_fp4 = 2 * E2M1!).
 __device__ __forceinline__ float ue4m3_half_to_f32(uint8_t v) {
-    if (v == 0u || v == 0x7Fu || v == 0xFFu) return 0.0f;
+    if (v == 0u || v == 0x7Fu) return 0.0f;
     const uint32_t exp = (uint32_t) (v >> 3) & 0x0Fu;
     const uint32_t man = (uint32_t) v & 0x07u;
     if (exp == 0u) return ldexpf((float) man, -10);
@@ -278,13 +279,11 @@ __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
             }
-            float d = amax / 127.0f;
-            if (!isfinite(d)) d = 0.0f;
-            int q = (d > 0.0f && isfinite(xi)) ? __float2int_rn(xi / d) : 0;
-            q = max(-127, min(127, q));
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
             Q81Block* y = hq + (size_t) (c0 + j) * hb + blockIdx.x;
-            y->qs[lane] = (int8_t) q;
-            if (lane == 0) y->ds = __floats2half2_rn(d, isfinite(sum) ? sum : 0.0f);
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
         }
     }
 #else
