@@ -144,7 +144,7 @@ macro(strata_quant_layer)
       target_compile_definitions(quant_parity PRIVATE STRATA_GGML_NATIVE=0)
     endif()
     add_test(NAME quant_parity COMMAND quant_parity)
-    set_tests_properties(quant_parity PROPERTIES TIMEOUT 600)
+    set_tests_properties(quant_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
     if(STRATA_CPU_X86 AND EXISTS ${_sq}/tests/quant/golden_x86.txt)
       # the golden lines regenerate byte for byte from this build's ggml-cpu: run on GCC 13.x (family gcc) and MSVC 19.4x (family msvc) with a pinned non-native contract (GGML_NATIVE=OFF), skipped (77) elsewhere
       add_test(NAME quant_golden_regen COMMAND quant_parity --regen-check)
