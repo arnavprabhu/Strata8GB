@@ -114,7 +114,7 @@ class TestCMakePresets(unittest.TestCase):
             self.assertNotIn("CMAKE_CXX_FLAGS", cv, release_name)
 
     def test_hy4_flash_cpu_tests_have_host_guard_label(self):
-        with open(os.path.join(ROOT, "engine", "cmake", "hy4_flash_gguf.cmake"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "engine", "cmake", "hy4_flash_cpu.cmake"), encoding="utf-8") as f:
             text = f.read()
         for test_name in (
             "hy4_flash_act_rule_accuracy_test",
