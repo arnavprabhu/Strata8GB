@@ -51,8 +51,8 @@ long host_available_mib();
 #define FNX_ZERO_DEV(p, bytes) cudaMemset((p), 0, (bytes))
 #endif
 
-// n zeroed values on the current card, released by ~Engine
-template <typename T> T* dalloc(size_t n) {
+// n zeroed values on the current card, released by owned
+template <typename T> T* dalloc(OwnedList& owned, size_t n) {
     void* p = nullptr;
     const cudaError_t e = cudaMalloc(&p, n * sizeof(T));
     if (e != cudaSuccess) {
@@ -64,13 +64,13 @@ template <typename T> T* dalloc(size_t n) {
         throw std::runtime_error("cudaMalloc of " + std::to_string((n * sizeof(T)) >> 20) + " MiB on card " + std::to_string(dev) + ": " +
                                  cudaGetErrorString(e) + " (" + std::to_string(free_b >> 20) + " MiB free)");
     }
+    owned.own_dev(p);
     ck(FNX_ZERO_DEV(p, n * sizeof(T)), "cudaMemset");
-    own_dev(p);
     return (T*) p;
 }
 
-// n page-locked values every card can reach, released by ~Engine
-template <typename T> T* halloc(size_t n) {
+// n page-locked values every card can reach, released by owned
+template <typename T> T* halloc(OwnedList& owned, size_t n) {
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable);
     if (e != cudaSuccess) {
@@ -78,13 +78,13 @@ template <typename T> T* halloc(size_t n) {
         throw std::runtime_error("cudaHostAlloc of " + std::to_string((n * sizeof(T)) >> 20) + " MiB: " + cudaGetErrorString(e) + " (" +
                                  std::to_string(host_available_mib()) + " MiB available)");
     }
-    own_pinned(p);
+    owned.own_pinned(p);
     return (T*) p;
 }
 
 // FNX_HOSTRING: n zeroed values in page-locked, mapped, portable host memory that every card loads from and stores to
-// (the exchange buffers between the cards); released by ~Engine
-template <typename T> T* hxalloc(size_t n) {
+// (the exchange buffers between the cards); released by owned
+template <typename T> T* hxalloc(OwnedList& owned, size_t n) {
     void* p = nullptr;
     const cudaError_t e = cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocPortable | cudaHostAllocMapped);
     if (e != cudaSuccess) {
@@ -92,8 +92,8 @@ template <typename T> T* hxalloc(size_t n) {
         throw std::runtime_error("cudaHostAlloc (exchange buffer) of " + std::to_string((n * sizeof(T)) >> 20) + " MiB: " +
                                  cudaGetErrorString(e) + " (" + std::to_string(host_available_mib()) + " MiB available)");
     }
+    owned.own_pinned(p);
     std::memset(p, 0, n * sizeof(T));
-    own_pinned(p);
     return (T*) p;
 }
 
