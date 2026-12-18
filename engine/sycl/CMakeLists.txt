@@ -744,7 +744,14 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   # --ple-gguf files are a table and not a model shard (ple_gguf_table_only), shared with generate.cpp here
   add_executable(ple_reader_test ${STRATA_ROOT}/src/ngram/ple_reader_test.cpp)
   target_link_libraries(ple_reader_test PRIVATE strata_kernels)
+  add_test(NAME ple_reader_selftest_fast COMMAND ple_reader_test --selftest-fast)
+  set_tests_properties(ple_reader_selftest_fast PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS "offload-sanitizer")
+  add_test(NAME ple_reader_selftest_rdna23 COMMAND ple_reader_test --selftest-fast)
+  set_tests_properties(ple_reader_selftest_rdna23 PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE ENVIRONMENT "STRATA_RDNA23=1" LABELS "offload-sanitizer")
+  add_test(NAME ple_reader_selftest_token_madvise COMMAND ple_reader_test --selftest-fast)
+  set_tests_properties(ple_reader_selftest_token_madvise PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE ENVIRONMENT "STRATA_PLE_TOKEN_MADVISE=1" LABELS "offload-sanitizer")
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  set_tests_properties(ple_reader_selftest PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE LABELS "offload-sanitizer")
   # 0.1.31: the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
   # (no --selftest flag: it runs its checks by default), and the rewritten per-hit/grouped expert kernels vs the
   # previous ones, bitwise
