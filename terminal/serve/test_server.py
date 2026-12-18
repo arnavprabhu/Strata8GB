@@ -6306,6 +6306,104 @@ class MacTelemetry(unittest.TestCase):
         finally:
             t.close()
 
+    def _fake_metal_cdll(self, responds=True, working_set=WORKING_SET):
+        import ctypes
+        calls = {"create": 0, "msg": []}
+        sel_map = {b"recommendedMaxWorkingSetSize": 0x2001, b"release": 0x2002}
+        state = {"responds": responds, "working_set": working_set}
+
+        def create_device():
+            calls["create"] += 1
+            return 0x1000 + calls["create"]
+
+        def msg_send(obj, sel):
+            o = obj.value if isinstance(obj, ctypes.c_void_p) else int(obj)
+            s = sel.value if isinstance(sel, ctypes.c_void_p) else int(sel)
+            calls["msg"].append((o, s))
+            if s == sel_map[b"recommendedMaxWorkingSetSize"]:
+                return state["working_set"]
+            return None
+
+        metal = SimpleNamespace(MTLCreateSystemDefaultDevice=create_device)
+        objc = SimpleNamespace(
+            sel_registerName=lambda name: sel_map[name],
+            object_getClass=lambda dev: 0x3001,
+            class_respondsToSelector=lambda cls, sel: 1 if state["responds"] else 0,
+            objc_msgSend=msg_send,
+        )
+
+        def cdll(path):
+            return metal if "Metal" in path else objc
+
+        return cdll, calls, state, sel_map
+
+    def test_metal_working_set_releases_and_caches(self):
+        from serve import telemetry
+        cdll, calls, _, sel_map = self._fake_metal_cdll()
+        with mock.patch.object(telemetry.sys, "platform", "darwin"), \
+                mock.patch.object(telemetry, "_METAL_WORKING_SET", None), \
+                mock.patch.object(telemetry.ctypes, "CDLL", side_effect=cdll):
+            self.assertEqual(telemetry.metal_working_set(), WORKING_SET)
+            self.assertEqual(telemetry.metal_working_set(), WORKING_SET)
+            self.assertEqual(calls["create"], 1)
+            self.assertEqual(calls["msg"], [
+                (0x1001, sel_map[b"recommendedMaxWorkingSetSize"]),
+                (0x1001, sel_map[b"release"]),
+            ])
+            with mock.patch.object(telemetry.sys, "platform", "linux"):
+                self.assertIsNone(telemetry.metal_working_set())
+
+    def test_metal_working_set_releases_on_unsupported_selector_without_caching(self):
+        from serve import telemetry
+        cdll, calls, state, sel_map = self._fake_metal_cdll(responds=False)
+        with mock.patch.object(telemetry.sys, "platform", "darwin"), \
+                mock.patch.object(telemetry, "_METAL_WORKING_SET", None), \
+                mock.patch.object(telemetry.ctypes, "CDLL", side_effect=cdll):
+            self.assertIsNone(telemetry.metal_working_set())
+            self.assertIsNone(telemetry._METAL_WORKING_SET)
+            self.assertEqual(calls["msg"], [(0x1001, sel_map[b"release"])])
+            state["responds"] = True
+            self.assertEqual(telemetry.metal_working_set(), WORKING_SET)
+            self.assertEqual(calls["create"], 2)
+            self.assertEqual(calls["msg"], [
+                (0x1001, sel_map[b"release"]),
+                (0x1002, sel_map[b"recommendedMaxWorkingSetSize"]),
+                (0x1002, sel_map[b"release"]),
+            ])
+
+    def test_metal_caches_split_blocks_on_fresh_hit(self):
+        from serve import telemetry
+        clock = [100.0]
+        ioreg_calls = []
+        split_calls = []
+        orig_split = telemetry._Metal._split_blocks
+
+        def run(argv, *a, **kw):
+            ioreg_calls.append(list(argv))
+            return mock.Mock(stdout=IOREG_FIXTURE, returncode=0)
+
+        def counting_split(text):
+            split_calls.append(text)
+            return orig_split(text)
+
+        with mock.patch.object(telemetry._Metal, "_first", [], create=True), \
+                mock.patch.object(telemetry._Metal, "_recent", [], create=True), \
+                mock.patch.object(telemetry.subprocess, "run", side_effect=run), \
+                mock.patch.object(telemetry.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(telemetry._Metal, "_split_blocks", staticmethod(counting_split)), \
+                mock.patch("serve.telemetry.metal_working_set", lambda: WORKING_SET):
+            g = telemetry._Metal(0)
+            self.assertEqual(len(ioreg_calls), 1)
+            self.assertEqual(len(split_calls), 1)
+            clock[0] += 1.0
+            self.assertEqual(g.read(), {"util": 76, "mem_used": 13384105984, "mem_total": WORKING_SET})
+            self.assertEqual(len(ioreg_calls), 1)
+            self.assertEqual(len(split_calls), 1)
+            clock[0] += 1.0
+            self.assertEqual(g.read(), {"util": 76, "mem_used": 13384105984, "mem_total": WORKING_SET})
+            self.assertEqual(len(ioreg_calls), 2)
+            self.assertEqual(len(split_calls), 2)
+
 
 class TelemetryNoDisks(unittest.TestCase):
     """psutil.disk_io_counters() returns None where it finds no disk (a gVisor container; Windows with its disk counters
