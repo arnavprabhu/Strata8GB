@@ -14,6 +14,7 @@
 #include "df2_bridge.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
+#include "owned.hpp"
 
 namespace fnx {
 
@@ -289,11 +290,6 @@ private:
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
     void release_pages();
-    std::vector<CardBuf*> cb_;
-    // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the
-    // caller's. A window's uploads and graph launch take the host ~1 ms a card: one after another, card 2 started
-    // ~2.3 ms after card 0, which waited at its first ring sum
-    std::shared_ptr<CardPool> pool_;
     void on_cards(const std::function<void(int)>& f);
     std::vector<int> history_;   // every token so far (the PLE n-grams read the two before)
     std::vector<int> pending_;   // the last verify's tokens, until its commit
@@ -426,6 +422,25 @@ private:
     using GdnFn = std::function<void(CardBuf&, const CardW&, const LayerW&, int)>;
     void enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps);
 #endif
+    // RAII teardown order (C++ destroys members in reverse declaration order, both in ~Engine() and on constructor
+    // stack unwinding):
+    //   1. pool_ joins per-card worker threads.
+    //   2. teardown_ synchronizes every card and destroys all cudaGraphExec_t handles (noexcept).
+    //   3. owned_ drains all registered GPU/pinned/stream/event/handle/Pf resources newest first (noexcept).
+    //   4. cb_ destroys all CardBuf instances.
+    std::vector<std::unique_ptr<CardBuf>> cb_;
+    OwnedList owned_;
+    struct CardTeardown {
+        std::vector<std::unique_ptr<CardBuf>>& cb;
+        explicit CardTeardown(std::vector<std::unique_ptr<CardBuf>>& cb) : cb(cb) {}
+        CardTeardown(const CardTeardown&) = delete;
+        CardTeardown& operator=(const CardTeardown&) = delete;
+        ~CardTeardown() noexcept;
+    } teardown_{cb_};
+    // f(c) for every card at once: cards after 0 on threads of their own (each with its device current), card 0 on the
+    // caller's. A window's uploads and graph launch take the host ~1 ms a card: one after another, card 2 started
+    // ~2.3 ms after card 0, which waited at its first ring sum
+    std::shared_ptr<CardPool> pool_;
 };
 
 }  // namespace fnx
