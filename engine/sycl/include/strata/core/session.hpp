@@ -89,6 +89,11 @@ struct SessionState {
 
     // Set by the engine for its selected unsplit, unbatched BMG queue before sizing the prompt loan.
     bool bmg_window_device = false;
+
+    /// Set when a queue drain fails or the GPU device is lost; rejects further launches and skips freeing
+    /// GPU-referenced buffers on teardown (intentionally leaking until process exit to prevent GPU page faults).
+    bool poisoned = false;
+    void mark_poisoned() noexcept { poisoned = true; }
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -382,6 +387,7 @@ struct SessionLoopScratch {
     dpct::event_ptr probe = nullptr;
     strata::kernels::cpu::ThreadAffinity pinned_core{};  ///< affinity to restore, or invalid if the host was not pinned
     bool pinned = false;
+    bool poisoned = false;  ///< set if a drain failed or device was lost while this scratch may be GPU-referenced
 
     /// Allocates the buffers and pins the host thread.  Call ONCE, at session setup.
     bool init(size_t parts_bytes_in, std::string& err);
@@ -421,6 +427,9 @@ struct TokenGraph {
     uint32_t* wrec = nullptr;
     uint32_t wepoch = 0;
     int64_t waits_expired = 0;
+    bool poisoned = false;           ///< set if a drain failed or device was lost; rejects launches and skips frees
+    int wait_timeout_ms = 20000;     ///< per-layer doorbell wait timeout (ms)
+    int drain_timeout_ms = 2000;     ///< bounded queue drain deadline after abort (ms)
 };
 
 /// Plan v0.3 P4: the VRAM expert tier inside the token graph.  Residency is STATIC during a token (a

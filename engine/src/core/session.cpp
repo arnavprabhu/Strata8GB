@@ -1,5 +1,6 @@
 // src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
+#include "strata/core/session_drain.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -44,6 +45,20 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
 }
 
+bool drain_cuda_stream_bounded(cudaStream_t cs, int timeout_ms = kDefaultDrainTimeoutMs) noexcept {
+    return bounded_drain(
+        [cs]() -> DrainPollResult {
+            const cudaError_t q = cudaStreamQuery(cs);
+            if (q == cudaSuccess) return DrainPollResult::Ready;
+            if (q == cudaErrorNotReady) return DrainPollResult::Busy;
+            return DrainPollResult::Fault;
+        },
+        []() {},
+        []() { return false; },
+        [](const std::exception&) {},
+        timeout_ms);
+}
+
 }  // namespace
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
@@ -84,8 +99,12 @@ namespace {
 // The session's QSA layer states, with the array's last holder releasing each layer (its pinned host KV and
 // staging, its registered RoPE table) before the array goes.  Copies of a SessionState share the array, so a
 // copy's session_release or destruction never pulls the layer state out from under the session it was copied from.
-std::shared_ptr<QsaState[]> make_qsa_states(size_t n) {
-    return std::shared_ptr<QsaState[]>(new QsaState[n](), [n](QsaState* a) {
+std::shared_ptr<QsaState[]> make_qsa_states(size_t n, std::shared_ptr<std::atomic<bool>> poison_flag) {
+    return std::shared_ptr<QsaState[]>(new QsaState[n](), [n, poison = std::move(poison_flag)](QsaState* a) {
+        if (poison && poison->load(std::memory_order_acquire)) {
+            // Intentionally leak GPU-referenced QSA buffers on a poisoned session to prevent GPU page faults.
+            return;
+        }
         for (size_t i = 0; i < n; ++i) qsa_state_release(a[i]);
         delete[] a;
     });
@@ -106,6 +125,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     s.max_cells = max_cells;
     s.k = k;
+    s.poisoned = false;
+    s.poison_flag = std::make_shared<std::atomic<bool>>(false);
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
@@ -139,9 +160,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
-    s.qsa_states_owner = make_qsa_states((size_t) qsa_arr_n);
+    s.qsa_states_owner = make_qsa_states((size_t) qsa_arr_n, s.poison_flag);
 #else
-    s.qsa_states_owner = make_qsa_states((size_t) g.n_qsa_layers());
+    s.qsa_states_owner = make_qsa_states((size_t) g.n_qsa_layers(), s.poison_flag);
 #endif
     s.qsa_states = s.qsa_states_owner.get();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
@@ -200,7 +221,9 @@ bool SessionState::init_gdn_deferred(const ModelGeometry& g, int device, std::st
         if (p) cudaFree(p);
         error = std::string("deferred GDN allocation: ") + cudaGetErrorString(e); return false;
     }
-    gdn_defer_owner = std::shared_ptr<void>(p, [device](void* x) {
+    if (!poison_flag) poison_flag = std::make_shared<std::atomic<bool>>(poisoned);
+    gdn_defer_owner = std::shared_ptr<void>(p, [device, poison = poison_flag](void* x) {
+        if (poison && poison->load(std::memory_order_acquire)) return;
         int previous = 0; (void)cudaGetDevice(&previous);
         if (previous != device) (void)cudaSetDevice(device);
         (void)cudaFree(x);
@@ -245,6 +268,7 @@ bool SessionState::reset_gdn_deferred(void* stream) const {
 
 
 void session_release(SessionState& s) {
+    if (s.poisoned) s.mark_poisoned();
     s.gdn_defer = nullptr;
     s.gdn_defer_owner.reset();
     s.gdn_defer_heads = 0;
@@ -678,6 +702,10 @@ void session_graphs_free(SessionGraphs& gr) {
 }
 
 bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
+    if (poisoned) {
+        err = "SessionLoopScratch::init: scratch is poisoned";
+        return false;
+    }
     if (y_miss != nullptr || probe != nullptr) {
         err = "SessionLoopScratch::init: already initialised";
         return false;
@@ -726,6 +754,13 @@ void SessionLoopScratch::free() {
         pinned = false;
         pinned_core = {};
     }
+    if (poisoned) {
+        // Intentionally leak GPU-referenced probe and y_miss until process exit to prevent GPU page faults.
+        probe = nullptr;
+        y_miss = nullptr;
+        parts_bytes = 0;
+        return;
+    }
     if (probe != nullptr) { cudaEventDestroy(probe); probe = nullptr; }
     if (y_miss != nullptr) { cudaFreeHost(y_miss); y_miss = nullptr; }
     parts_bytes = 0;
@@ -734,6 +769,12 @@ void SessionLoopScratch::free() {
 bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
+    if (s.poisoned || (scratch != nullptr && scratch->poisoned)) {
+        s.mark_poisoned();
+        if (scratch != nullptr) scratch->poisoned = true;
+        err = "session_loop: session is poisoned";
+        return false;
+    }
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
@@ -781,6 +822,10 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         err = "session_loop: the scratch was sized for a different k or n_embd";
         return false;
     }
+    // Constructed AFTER local_free so its destructor drains `cs` BEFORE LocalFree destroys `probe` or
+    // frees `y_miss`. Armed right before the first async submission and disarmed after final sync succeeds.
+    auto drain_guard = make_session_loop_drain_guard(
+        s, *scratch, [cs]() noexcept { return drain_cuda_stream_bounded(cs); });
 
     // HOST-side staging for the pool's answer.  It is copied to `gr.parts_dev` before the next launch, on the
     // same stream, so the ordering is the stream's and no captured node is needed for it.
@@ -797,6 +842,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 
     // the first layer has no previous layer's experts: `y_miss` starts at zero, which is what "hits are empty
     // in this phase" means once every miss has been computed
+    drain_guard.arm();
     cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
     doorbell_reset(*s.db);
     uint32_t expected = 0;
@@ -916,6 +962,9 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             // THE COMPARISON ARM.  The same sequence with the pipeline removed: the CPU does not start until the
             // layer is over, so nothing overlaps and the difference is attributable to the doorbell alone.
             if (cudaStreamSynchronize(cs) != cudaSuccess) {
+                s.mark_poisoned();
+                scratch->poisoned = true;
+                drain_guard.disarm();
                 err = "session_loop: sync at layer " + std::to_string(l);
                 return false;
             }
@@ -942,7 +991,13 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         // exists to show what the pipeline is worth, and hiding its cost here would defeat the comparison.
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
-    if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
+    if (cudaStreamSynchronize(cs) != cudaSuccess) {
+        s.mark_poisoned();
+        scratch->poisoned = true;
+        drain_guard.disarm();
+        err = "session_loop: final sync"; return false;
+    }
+    drain_guard.disarm();
     return true;
 }
 
@@ -1071,6 +1126,12 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
+    if (s.poisoned || tg.poisoned) {
+        s.mark_poisoned();
+        tg.poisoned = true;
+        err = "session_run_token: session or token graph is poisoned";
+        return false;
+    }
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -1087,6 +1148,13 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     }();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
+    auto abort_and_drain = [&]() noexcept {
+        abort_and_drain_token_graph(
+            flag,
+            []() { strata_store_fence(); },
+            [cs, &tg]() noexcept { return drain_cuda_stream_bounded(cs, tg.drain_timeout_ms); },
+            s, tg);
+    };
     using Clock = std::chrono::steady_clock;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
@@ -1104,12 +1172,14 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                 ++tg.flushes;
                 const cudaError_t q = cudaStreamQuery(cs);
                 if (q != cudaErrorNotReady && *seq < want) {
+                    if (q != cudaSuccess) abort_and_drain();
                     err = "session_run_token: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;
                 }
             }
-            if (now - t0 > std::chrono::seconds(20)) {
+            if (now - t0 > std::chrono::milliseconds(tg.wait_timeout_ms)) {
+                abort_and_drain();
                 err = "session_run_token: timed out waiting for layer " + std::to_string(l);
                 return false;
             }
@@ -1127,13 +1197,28 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     }
     progress_at("token: waiting for the GPU to finish the token");
     const cudaError_t se = cudaStreamSynchronize(cs);
-    if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+    if (se != cudaSuccess) {
+        s.mark_poisoned();
+        tg.poisoned = true;
+        err = std::string("session_run_token: ") + cudaGetErrorString(se);
+        return false;
+    }
     progress_at("decode");
     progress_beat();
     return true;
 }
 
 void token_graph_free(TokenGraph& tg) {
+    if (tg.poisoned) {
+        // Intentionally leak exec until process exit so a wedged graph cannot fault on teardown.
+        tg.exec = nullptr;
+        tg.captured = false;
+        tg.n_layers = 0;
+        tg.y_src = nullptr;
+        tg.parts_bytes = 0;
+        tg.poisoned = true;
+        return;
+    }
     if (tg.exec) cudaGraphExecDestroy(tg.exec);
     tg = TokenGraph{};
 }

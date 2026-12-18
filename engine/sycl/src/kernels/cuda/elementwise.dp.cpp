@@ -392,7 +392,9 @@ __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
     const uint32_t want = strata::sys_load(seq);
     // a wait that runs out writes the session's record (strata/core/window_wait.hpp): the host then fails the token
     strata::core::bounded_wait(flag, spin_max, rec, strata::core::kWaitDoorbell, want, DoorbellLoad{}, DoorbellStore{},
-                               DoorbellPause{}, [want](uint32_t v) { return v == want; });
+                               DoorbellPause{}, [want](uint32_t v) {
+                                   return v == want || v == strata::kernels::kDoorbellAbort;
+                               });
     /*
     DPCT1078: Consider replacing memory_order::acq_rel with
     memory_order::seq_cst for correctness if strong memory order restrictions

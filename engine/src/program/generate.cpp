@@ -26246,6 +26246,7 @@ int main(int argc, char** argv) {
             if (tgraph.captured) {
                 if (!strata::core::session_run_token(g, pos, /*pos_base=*/0, ss, tgraph, pool_fn, pool_user,
                                                      loop_scratch.y_miss, main_cs, err)) {
+                    if (ss.poisoned || tgraph.poisoned) loop_scratch.poisoned = true;
                     std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                     return 1;
                 }

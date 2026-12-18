@@ -20,6 +20,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -103,6 +104,15 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+
+    /// Set when a stream drain fails; rejects further launches and skips freeing GPU-referenced buffers
+    /// on teardown (intentionally leaking until process exit to prevent GPU page faults).
+    bool poisoned = false;
+    std::shared_ptr<std::atomic<bool>> poison_flag;
+    void mark_poisoned() noexcept {
+        poisoned = true;
+        if (poison_flag) poison_flag->store(true, std::memory_order_release);
+    }
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10
@@ -394,6 +404,7 @@ struct SessionLoopScratch {
     cudaEvent_t probe = nullptr;
     strata::kernels::cpu::ThreadAffinity pinned_core{};  ///< affinity to restore, or invalid if the host was not pinned
     bool pinned = false;
+    bool poisoned = false;  ///< set if a drain failed while this scratch may still be referenced by the GPU
 
     /// Allocates the buffers and pins the host thread.  Call ONCE, at session setup.
     bool init(size_t parts_bytes_in, std::string& err);
@@ -428,6 +439,9 @@ struct TokenGraph {
     double ms_wait = 0;              ///< host waiting for rings (the GPU is running)
     double ms_pool = 0;              ///< host inside the pool
     int64_t flushes = 0;             ///< cudaStreamQuery calls made because a ring was slow to appear
+    bool poisoned = false;           ///< set if a drain failed; rejects further launches and skips exec destroy
+    int wait_timeout_ms = 20000;     ///< per-layer doorbell wait timeout (ms)
+    int drain_timeout_ms = 2000;     ///< bounded stream drain deadline after abort (ms)
 };
 
 /// Plan v0.3 P4: the VRAM expert tier inside the token graph.  Residency is STATIC during a token (a
