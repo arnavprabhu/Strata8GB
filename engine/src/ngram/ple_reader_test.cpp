@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -1704,12 +1705,264 @@ void saturated_batch_and_unlocked_issue_tests(const std::string& dir, bool fast 
     if (g_fail == 0) std::printf("ple saturated batch pump and unlocked large issue: OK\n");
 }
 
+void concurrent_close_synchronization_tests(const std::string& dir, bool fast) {
+    const uint32_t rb = ng::ROW_BYTES;
+    const uint32_t N = 16384u;
+    const std::string path = dir + "/ple_concurrent_close.bin";
+    CHECK(make_table(path, N, rb), "cannot write concurrent-close table");
+    if (g_fail != 0) return;
+
+    auto verify_buf = [&](const std::vector<uint32_t>& rows, const uint8_t* out) -> bool {
+        std::vector<uint8_t> want(rb);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i] >= N) std::memset(want.data(), 0, rb);
+            else expected_row(rows[i], rb, want.data());
+            if (std::memcmp(want.data(), out + i * rb, rb) != 0) return false;
+        }
+        return true;
+    };
+
+    // 1. A thread blocked in collect() wakes promptly on close(), receives "PleReader: closed",
+    //    and can immediately free its output buffer while delayed in-flight OS reads drain.
+    //    Queued jobs are cancelled and never submitted to DirectFile after m.stop is set.
+    {
+        auto go = std::async(std::launch::async, [&] {
+            ng::PleReader rd;
+            std::string err;
+            if (!rd.open(path, HEADER, N, 4, 0, err, true, rb)) return false;
+            rd.set_injected_delay_us(400e3);
+
+            // 16 distinct pages (46 * 90 = 4140 > 4096): 4 in-flight, 12 queued.
+            std::vector<uint32_t> rows(16);
+            for (size_t i = 0; i < rows.size(); ++i) rows[i] = (uint32_t) (i * 46u);
+            auto out = std::make_unique<uint8_t[]>(rows.size() * rb);
+            std::memset(out.get(), 0xA5, rows.size() * rb);
+            const auto tk = rd.issue(rows.data(), rows.size(), out.get());
+
+            std::atomic<bool> collecting{false};
+            bool collect_ok = true;
+            std::string collect_err;
+            double wake_us = 0.0;
+            std::thread collector([&] {
+                collecting.store(true, std::memory_order_release);
+                collect_ok = rd.collect(tk, collect_err);
+                wake_us = now_us();
+                // Release output buffer immediately after collect() returns while in-flight reads still drain.
+                out.reset();
+            });
+
+            const double t0 = now_us();
+            while ((!collecting.load(std::memory_order_acquire) || rd.snapshot().reads == 0) &&
+                   now_us() - t0 < 2e6) {
+                std::this_thread::yield();
+            }
+            if (rd.snapshot().reads == 0) {
+                rd.close();
+                collector.join();
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const double close_start_us = now_us();
+            rd.close();
+            collector.join();
+            const uint64_t total_reads = rd.snapshot().reads;
+            const double wake_delay_ms = (wake_us - close_start_us) / 1000.0;
+            return !collect_ok && collect_err == "PleReader: closed" &&
+                   total_reads < rows.size() && wake_delay_ms < 250.0;
+        });
+        if (go.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: blocked collect() wakeup on close() test hung\n");
+            std::_Exit(3);
+        }
+        CHECK(go.get(), "blocked collect() did not wake promptly with closed error or submitted queued reads after stop");
+    }
+
+    // 2. Small-batch (n <= 64) and large-batch (n > 64) issue() after close() sets m.stop
+    //    must enqueue zero jobs and fail collect() with "PleReader: closed".
+    {
+        auto go = std::async(std::launch::async, [&] {
+            ng::PleReader rd;
+            std::string err;
+            if (!rd.open(path, HEADER, N, 8, 0, err, true, rb)) return false;
+            rd.set_injected_delay_us(400e3);
+
+            std::vector<uint32_t> probe(8);
+            for (size_t i = 0; i < probe.size(); ++i) probe[i] = (uint32_t) (i * 46u);
+            std::vector<uint8_t> probe_out(probe.size() * rb);
+            (void) rd.issue(probe.data(), probe.size(), probe_out.data(), ng::PleReader::Priority::Prefetch);
+
+            const double t0 = now_us();
+            while (rd.snapshot().reads == 0 && now_us() - t0 < 2e6) std::this_thread::yield();
+            if (rd.snapshot().reads == 0) { rd.close(); return false; }
+
+            auto closer = std::async(std::launch::async, [&] { rd.close(); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const uint64_t reads_after_stop = rd.snapshot().reads;
+
+            std::vector<uint32_t> small_rows(16);
+            for (size_t i = 0; i < small_rows.size(); ++i) small_rows[i] = (uint32_t) ((20u + i) * 46u);
+            std::vector<uint8_t> small_out(small_rows.size() * rb, 0xCC);
+            const auto t_small = rd.issue(small_rows.data(), small_rows.size(), small_out.data());
+
+            std::vector<uint32_t> large_rows(128);
+            for (size_t i = 0; i < large_rows.size(); ++i) large_rows[i] = (uint32_t) ((40u + i) * 46u);
+            std::vector<uint8_t> large_out(large_rows.size() * rb, 0xDD);
+            const auto t_large = rd.issue(large_rows.data(), large_rows.size(), large_out.data());
+
+            std::string e_small, e_large;
+            const bool ok_small = rd.collect(t_small, e_small);
+            const bool ok_large = rd.collect(t_large, e_large);
+            closer.wait();
+            const uint64_t reads_final = rd.snapshot().reads;
+            return !ok_small && e_small == "PleReader: closed" &&
+                   !ok_large && e_large == "PleReader: closed" &&
+                   reads_final == reads_after_stop;
+        });
+        if (go.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: small/large issue() during stop test hung\n");
+            std::_Exit(3);
+        }
+        CHECK(go.get(), "small/large issue() during stop did not reject cleanly with 'PleReader: closed'");
+    }
+
+    // 3. Concurrent small-batch/large-batch issue(), collect(), cancel(), and stats/cache getters
+    //    racing with close() under injected read delay (repeated rounds for TSan/ASan coverage).
+    const int rounds = fast ? 4 : 8;
+    for (int round = 0; round < rounds; ++round) {
+        auto go = std::async(std::launch::async, [&] {
+            ng::PleReader rd;
+            std::string err;
+            if (!rd.open(path, HEADER, N, 8, 256, err, true, rb)) return false;
+            rd.set_injected_delay_us(25000.0);
+
+            std::atomic<bool> stop_threads{false};
+            std::atomic<int> failures{0};
+            std::vector<std::thread> workers;
+
+            // Small-batch (n <= 64) issuer + collector with per-iteration heap buffer freed immediately.
+            workers.emplace_back([&] {
+                std::mt19937 rng((uint32_t) (1000 + round));
+                const size_t batch_n = 16;
+                std::vector<uint32_t> rows(batch_n);
+                for (int it = 0; it < 200; ++it) {
+                    for (size_t i = 0; i < batch_n; ++i) rows[i] = rng() % N;
+                    auto out = std::make_unique<uint8_t[]>(batch_n * rb);
+                    const auto tk = rd.issue(rows.data(), rows.size(), out.get());
+                    std::string e;
+                    const bool ok = rd.collect(tk, e);
+                    if (ok) {
+                        if (!verify_buf(rows, out.get())) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    } else {
+                        if (e != "PleReader: closed") {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (stop_threads.load(std::memory_order_acquire)) break;
+                    }
+                }
+            });
+
+            // Large-batch (n > 64) issuer + collector with per-iteration heap buffer freed immediately.
+            workers.emplace_back([&] {
+                std::mt19937 rng((uint32_t) (2000 + round));
+                const size_t batch_n = 128;
+                std::vector<uint32_t> rows(batch_n);
+                for (int it = 0; it < 200; ++it) {
+                    for (size_t i = 0; i < batch_n; ++i) {
+                        rows[i] = (i % 17 == 0) ? (N + (uint32_t) i) : (rng() % N);
+                    }
+                    auto out = std::make_unique<uint8_t[]>(batch_n * rb);
+                    const auto tk = rd.issue(rows.data(), rows.size(), out.get());
+                    std::string e;
+                    const bool ok = rd.collect(tk, e);
+                    if (ok) {
+                        if (!verify_buf(rows, out.get())) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    } else {
+                        if (e != "PleReader: closed") {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (stop_threads.load(std::memory_order_acquire)) break;
+                    }
+                }
+            });
+
+            // Mixed small/large prefetch + cancel/collect racer.
+            workers.emplace_back([&] {
+                std::mt19937 rng((uint32_t) (3000 + round));
+                for (int it = 0; it < 200; ++it) {
+                    const size_t batch_n = (it % 2 == 0) ? 24 : 96;
+                    std::vector<uint32_t> rows(batch_n);
+                    for (size_t i = 0; i < batch_n; ++i) rows[i] = rng() % N;
+                    auto out = std::make_unique<uint8_t[]>(batch_n * rb);
+                    const auto tk = rd.issue(rows.data(), rows.size(), out.get(), ng::PleReader::Priority::Prefetch);
+                    if (it % 2 == 0) {
+                        rd.cancel(tk);
+                        if (stop_threads.load(std::memory_order_acquire)) break;
+                    } else {
+                        std::string e;
+                        const bool ok = rd.collect(tk, e);
+                        if (ok) {
+                            if (!verify_buf(rows, out.get())) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                        } else {
+                            if (e != "PleReader: closed") {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                                return;
+                            }
+                            if (stop_threads.load(std::memory_order_acquire)) break;
+                        }
+                    }
+                }
+            });
+
+            // Concurrent metadata/stats observer racing with teardown.
+            workers.emplace_back([&] {
+                while (!stop_threads.load(std::memory_order_acquire)) {
+                    (void) rd.snapshot();
+                    (void) rd.cache_size();
+                    (void) rd.cache_capacity();
+                    (void) rd.row_bytes();
+                    (void) rd.page_bytes();
+                    std::this_thread::yield();
+                }
+            });
+
+            const double t0 = now_us();
+            while (rd.snapshot().reads == 0 && now_us() - t0 < 2e6) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5 + (round % 4) * 5));
+            rd.close();
+            stop_threads.store(true, std::memory_order_release);
+            for (auto& w : workers) w.join();
+            return failures.load(std::memory_order_relaxed) == 0;
+        });
+        if (go.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+            std::fprintf(stderr, "FAIL: concurrent close stress test (round %d) hung\n", round);
+            std::_Exit(3);
+        }
+        CHECK(go.get(), "concurrent close stress test (round %d) failed", round);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (g_fail == 0) std::printf("ple concurrent close synchronization: OK\n");
+}
+
 void all_formats_round_trip(const std::string& dir, bool fast = false) {
     ram_decode_batch_matches_mmap(dir);
     rdna23_direct_dedup_and_parallel_matches_mmap(dir);
     priority_and_cancel_tests(dir);
     cancelled_inflight_then_close_does_not_hang(dir);
     saturated_batch_and_unlocked_issue_tests(dir, fast);
+    concurrent_close_synchronization_tests(dir, fast);
     ple_files_are_told_from_model_shards(dir);     // #6026: which --ple-gguf files stay out of the dense shard list
     bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
     bad_sizes_are_refused(dir);
