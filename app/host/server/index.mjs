@@ -3209,13 +3209,16 @@ const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
     await step('services', () => Promise.allSettled([
       () => localShare.stop(), () => cloudflare.stop(), () => native.close(), () => agent.close(), () => visualBrowser.close(),
     ].map(stop => Promise.resolve().then(stop))));
-    await step('cognitiveMemoryStore.close', async () => {
-      try { await cognitiveMemoryStore.close(); } catch (err) { console.error('[strata] cognitive memory close failed during shutdown:', err?.message ?? err); }
-    });
-    // A workspace index that cannot close is logged and, as before, does not change the exit status.
-    await step('workspaceIndexManager.close', async () => {
-      try { await workspaceIndexManager.close(); } catch (err) { console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err); }
-    });
+    // Close cognitive memory and workspace index workers in parallel so their close timeouts do not stack against the shutdown deadline.
+    // A store that cannot close is logged and, as before, does not change the exit status.
+    await step('stores.close', () => Promise.allSettled([
+      Promise.resolve().then(() => cognitiveMemoryStore.close()).catch(err => {
+        console.error('[strata] cognitive memory close failed during shutdown:', err?.message ?? err);
+      }),
+      Promise.resolve().then(() => workspaceIndexManager.close()).catch(err => {
+        console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err);
+      }),
+    ]));
     await step('chat drain (final)', () => drainChatStore(chatStore, { timeoutMs: 1000 }));
   },
 });
