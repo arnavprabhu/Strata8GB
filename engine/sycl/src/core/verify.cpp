@@ -3923,10 +3923,33 @@ catch (sycl::exception const &exc) {
 bool Verifier::sample_rows(int S, std::string &err) try {
     bool any = false;
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
+    int max_hlen = 0;
+    for (int t = 0; t < S; ++t) {
+        const auto& sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (pen) max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
+    }
     std::vector<int32_t> hrows;
-    std::vector<const int32_t*> tails(slots_.size(), nullptr);
-    std::vector<int64_t> n_tails(slots_.size(), 0);
-    for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
+    if (max_hlen > 0) {
+        std::vector<const int32_t*> tails(slots_.size(), nullptr);
+        std::vector<int64_t> n_tails(slots_.size(), 0);
+        for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
+        // the slots' reply tails plus their tokens in this window up to each row (slot_penalty_rows), staged once per batch step
+        const size_t need = (size_t) S * (size_t) max_hlen;
+        hrows.assign(need, -1);
+        strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, hrows.data());
+        const OnDevice on_hist(device_);
+        if (slot_hist_cap_ < need) {
+            owned_.slot_hist_d.reset();
+            slot_hist_d_ = nullptr;
+            slot_hist_cap_ = 0;
+            slot_hist_d_ = sycl::malloc_device<int32_t>(need, *cs_);
+            if (slot_hist_d_ == nullptr) { err = "verify batch: the penalty-history allocation failed"; return false; }
+            owned_.slot_hist_d.adopt(slot_hist_d_, device_, cs_);
+            slot_hist_cap_ = need;
+        }
+        cs_->memcpy(slot_hist_d_, hrows.data(), need * sizeof(int32_t));
+    }
     for (int t = 0; t < S; ++t) {
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
@@ -3935,21 +3958,8 @@ bool Verifier::sample_rows(int S, std::string &err) try {
         const int32_t* hist = nullptr;
         int hlen = 0;
         if (pen) {
-            // the slot's reply tail plus its tokens in this window up to row t (slot_penalty_rows), staged on the device like a solo window's
-            hlen = std::min(sp.penalty_last_n, kSlotHistMax);
-            const size_t need = (size_t) S * (size_t) hlen;
-            hrows.assign(need, -1);
-            strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
-            const OnDevice on_hist(device_);
-            if (slot_hist_cap_ < need) {
-                owned_.slot_hist_d.reset();
-                slot_hist_d_ = sycl::malloc_device<int32_t>(need, *cs_);
-                owned_.slot_hist_d.adopt(slot_hist_d_, device_, cs_);
-                if (slot_hist_d_ == nullptr) { slot_hist_cap_ = 0; err = "verify batch: the penalty-history allocation failed"; return false; }
-                slot_hist_cap_ = need;
-            }
-            cs_->memcpy(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t)).wait();   // (waited: the host rows are rebuilt for the next row)
-            hist = slot_hist_d_ + (size_t) t * (size_t) hlen;
+            hist = slot_hist_d_ + (size_t) t * (size_t) max_hlen;
+            hlen = max_hlen;
         } else {
             sp.penalty_last_n = 0;
         }
