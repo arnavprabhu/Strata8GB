@@ -17,6 +17,7 @@
 #pragma once
 
 #include "q4_batch.hpp"
+#include "q4_selective_logits.hpp"
 #include "q4_serve.hpp"
 
 #include <functional>
@@ -309,6 +310,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     };
 
     std::vector<int> rows, ids, am, jk, jn, jw, jids;
+    std::vector<uint8_t> lg_mask;
     std::vector<float> lgall, jl;
     for (;;) {
         // ---- lines: block when there is nothing to run, otherwise take what has arrived
@@ -395,27 +397,31 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         // ---- one decode step for every decoding slot
         rows.clear();
         ids.clear();
-        bool need_lg = false;
+        lg_mask.clear();
+        int n_need_lg = 0;
         for (int k = 0; k < S; ++k) {
             Sl& s = sl[k];
             if (s.st != St::Decode) continue;
             if (s.stop_req) { end_slot(k, "cancel"); continue; }
             rows.push_back(k);
             ids.push_back(s.pending);
-            need_lg = need_lg || s.q.temperature > 0.0f || s.q.has_penalty();
+            const uint8_t need = q4_slot_needs_logits(s.q.temperature, s.q.has_penalty());
+            lg_mask.push_back(need);
+            n_need_lg += need;
         }
         if (rows.empty()) continue;
         const int B = static_cast<int>(rows.size());
         am.assign(B, -1);
-        if (!E.forward_batch(rows.data(), ids.data(), B, need_lg ? &lgall : nullptr, err, am.data())) { proto("ERR forward: %s", err.c_str()); return 1; }
+        if (!E.forward_batch(rows.data(), ids.data(), B, n_need_lg > 0 ? &lgall : nullptr, err, am.data(), n_need_lg > 0 ? lg_mask.data() : nullptr)) { proto("ERR forward: %s", err.c_str()); return 1; }
         if (rows.front() == 0 && spec) spec->reset();
+        int lg_idx = 0;
         for (int r = 0; r < B; ++r) {
             const int k = rows[r];
             Sl& s = sl[k];
             s.fed = E.slot_pos(k);
             int next = am[r];
-            if (need_lg && (s.q.temperature > 0.0f || s.q.has_penalty())) {
-                float* row = lgall.data() + static_cast<size_t>(r) * V;
+            if (lg_mask[r]) {
+                float* row = lgall.data() + static_cast<size_t>(lg_idx++) * V;
                 if (!finite_row(row, V)) { end_slot(k, "nonfinite"); continue; }
                 apply_penalties(row, V, s.q, s.tok, cnt);
                 next = pick(row, V, s.q, s.rng);

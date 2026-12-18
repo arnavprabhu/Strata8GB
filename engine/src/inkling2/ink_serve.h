@@ -1481,7 +1481,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     finish_req(rq, "length");
                     continue;
                 }
-                batch.push(s, rq.cur_pos, rq.next_tok, true);
+                batch.push(s, rq.cur_pos, rq.next_tok, true, -1, rq.s.penalties());
                 logit_slots.push_back(s);
                 --token_budget;
             }
@@ -1517,7 +1517,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         const int p_i = rq.prefill_pos + k;
                         const bool is_last = (p_i == rq.prompt_len - 1);
                         int img_idx = (rq.prompt_img_idx[p_i] >= 0) ? (img_base + rq.prompt_img_idx[p_i]) : -1;
-                        batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx);
+                        batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx, is_last && rq.s.penalties());
                         if (is_last) logit_slots.push_back(s);
                     }
                     prefill_fed[s] = take;
@@ -1552,7 +1552,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             const int p_i = rq.prefill_pos + k;
                             const bool is_last = (p_i == rq.prompt_len - 1);
                             int img_idx = (rq.prompt_img_idx[p_i] >= 0) ? (img_base + rq.prompt_img_idx[p_i]) : -1;
-                            batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx);
+                            batch.push(s, p_i, rq.prompt_ids[p_i], is_last, img_idx, is_last && rq.s.penalties());
                             if (is_last) logit_slots.push_back(s);
                         }
                         prefill_fed[s] = take;
@@ -1563,25 +1563,32 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (!merged_img_embeds.empty()) batch.img_embeds = merged_img_embeds.data();
 
         const int n_want = batch.count_logits();
-        // Candidate rows (the 128 best logits of each wanted row, exact) instead of the full 200058-float rows, when the backend can and
-        // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
-        bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
-        for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        const int n_full = batch.count_full_logits();
+        const int n_cand = n_want - n_full;
+        // Per-row output selection: unpenalized slots take compact top-128 GPU candidates (exact), while penalized slots
+        // (rq.s.penalties() == true) take packed full-vocabulary logits [n_full, V]. Non-mixed backends fall back cleanly
+        // via InkBackend::forward_batch_mixed (candidate rows when n_full == 0, full rows otherwise).
+        const bool can_use_mixed = cand_ok && n_want > 0 && n_cand > 0 &&
+                                   (n_full == 0 ? backend.supports_candidates() : backend.supports_mixed_logits());
         // A backend whose candidate rows come from an approximate screen (HIP R9700 FAST) must take the exact full-vocabulary rows when any wanted row samples.
         batch.sampled_rows = false;
         for (int wi = 0; wi < n_want; ++wi) if (!reqs[logit_slots[wi]].s.greedy()) { batch.sampled_rows = true; break; }
         std::string ferr;
         CandRows cand;
+        bool all_full = true;
         bool fwd_ok = true;
-        if (use_cand) {
-            fwd_ok = backend.forward_batch_cand(batch, cand, ferr);
-            if (!fwd_ok && cand.rows == 0) {   // nothing ran (no room for the candidate scratch): this and every later step takes the full-row path
+        if (can_use_mixed) {
+            if (n_full > 0) logits_buf.resize(static_cast<size_t>(n_full) * V);
+            all_full = false;
+            fwd_ok = backend.forward_batch_mixed(batch, cand, n_full > 0 ? logits_buf.data() : nullptr, all_full, ferr);
+            if (!fwd_ok && cand.rows == 0 && !all_full) {   // nothing ran (no room for the candidate scratch): this and every later step takes the full-row path
                 cand_ok = false;
-                use_cand = false;
+                all_full = true;
                 fwd_ok = true;
             }
         }
-        if (!use_cand) {
+        if (!can_use_mixed || (!cand_ok && all_full)) {
+            all_full = (n_want > 0);
             logits_buf.resize(static_cast<size_t>(std::max(1, n_want)) * V);
             fwd_ok = backend.forward_batch(batch, n_want > 0 ? logits_buf.data() : nullptr, nullptr, ferr);
         }
@@ -1650,11 +1657,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         } smp_prof{std::getenv("STRATA_INK_PROF") != nullptr, now_s(), step_ms, n_want};
 
         // Sample next token for every slot that produced logits in this batch!
+        int full_row_idx = 0;
         for (int wi = 0; wi < n_want; ++wi) {
             const int s = logit_slots[wi];
             auto& rq = reqs[s];
-            float* lg = use_cand ? nullptr : logits_buf.data() + static_cast<size_t>(wi) * V;
-            if (use_cand ? cand.finite[static_cast<size_t>(wi)] == 0 : !finite_logits(lg, V)) {
+            const bool row_full = all_full || rq.s.penalties();
+            float* lg = row_full ? (logits_buf.data() + static_cast<size_t>(all_full ? wi : full_row_idx++) * V) : nullptr;
+            if (!row_full ? cand.finite[static_cast<size_t>(wi)] == 0 : !finite_logits(lg, V)) {
                 // Purge poisoned KV/ShortConv state so subsequent retries start clean (#879)!
                 rq.cached_prefix.clear();
                 rq.prompt_ckpt_prefix.clear();
@@ -1672,7 +1681,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 finish_req(rq, "length");
                 continue;
             }
-            int32_t tok = use_cand
+            int32_t tok = !row_full
                 ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
                                     cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
                 : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
