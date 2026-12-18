@@ -169,6 +169,7 @@ struct PleReader::Impl {
     }
 
     bool pump() {
+        if (stop) return true;
         while (has_queued() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
@@ -207,7 +208,7 @@ struct PleReader::Impl {
     /// When the next keep-alive read is due, or < 0 when none is: it is off, the reader failed, or no rows
     /// were asked for within the window (then the SSD may sleep; the next `issue` re-arms it).
     double keepalive_due(double now) const {
-        if (keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;
+        if (stop || keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;
         return last_read_us + keep_us;
     }
 
@@ -241,7 +242,7 @@ struct PleReader::Impl {
             }
             j.keepalive = false;
             free_slots.push_back(s);
-            return error.empty() ? pump() : true;
+            return (!stop && error.empty()) ? pump() : true;
         }
         if (!c.ok) {
             error = "PleReader: a table read failed";
@@ -266,7 +267,7 @@ struct PleReader::Impl {
             }
         }
         auto it = tickets.find(j.ticket);
-        const bool cancelled = (it == tickets.end() || it->second.cancelled);
+        const bool cancelled = stop || it == tickets.end() || it->second.cancelled;
         for (const Use& u : j.uses) {
             if (!cancelled) std::memcpy(u.dst, buf + u.in_page, row_bytes);
             cache.insert(u.row, buf + u.in_page);
@@ -278,7 +279,7 @@ struct PleReader::Impl {
         }
         j.uses.clear();
         free_slots.push_back(s);
-        return error.empty() ? pump() : true;
+        return (!stop && error.empty()) ? pump() : true;
     }
 
     /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
@@ -339,7 +340,7 @@ struct PleReader::Impl {
                 else cv_work.wait_for(lk, std::chrono::microseconds(std::max<int64_t>(1000, (int64_t) (due - now))));
             }
             if (stop && !busy()) break;
-            if (error.empty() && !pump() && error.empty()) error = "PleReader: submit failed";
+            if (!stop && error.empty() && !pump() && error.empty()) error = "PleReader: submit failed";
             if (!delayed.empty() && !release_delayed() && error.empty()) error = "PleReader: read failed";
             if (!error.empty()) {
                 cv_done.notify_all();
@@ -412,14 +413,16 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
 
 void PleReader::close() {
     Impl& m = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        m.stop = true;
+        if (m.error.empty()) m.error = "PleReader: closed";
+        for (auto& kv : m.tickets) kv.second.cancelled = true;
+        m.cancel_queued();                         // unsubmitted work is cancelled; in-flight reads still drain
+    }
+    m.cv_done.notify_all();
+    m.cv_work.notify_all();
     if (m.worker.joinable()) {
-        {
-            std::lock_guard<std::mutex> lk(m.mu);
-            m.stop = true;
-            m.urgent_queue.clear();                // unsubmitted work is dropped; in-flight reads still drain
-            m.prefetch_queue.clear();
-        }
-        m.cv_work.notify_all();
         m.file.wake();
         m.worker.join();
     }
@@ -429,52 +432,69 @@ void PleReader::close() {
         // A completion held back by fault injection (`delayed`) was already reaped from the OS: its slot will never
         // complete again, so it is free now (its rows are dropped, as nothing will collect them). Waiting for it would
         // block for ever - a cancelled ticket's in-flight read leaves exactly that behind in caller-thread mode.
-        for (const Completion& c : m.delayed)
-            if (c.tag < m.inflight.size()) m.free_slots.push_back((uint32_t) c.tag);
-        m.delayed.clear();
-        while (m.free_slots.size() < m.max_inflight) {
+        size_t outstanding = 0;
+        {
+            std::lock_guard<std::mutex> lk(m.mu);
+            for (const Completion& c : m.delayed)
+                if (c.tag < m.inflight.size()) m.free_slots.push_back((uint32_t) c.tag);
+            m.delayed.clear();
+            outstanding = m.free_slots.size() < m.max_inflight ? m.max_inflight - m.free_slots.size() : 0;
+        }
+        while (outstanding > 0) {
             Completion c[64];
             const int n = m.file.wait(c, 64, -1);
             if (n == 0) break;
+            std::lock_guard<std::mutex> lk(m.mu);
             for (int i = 0; i < n; ++i)
                 if (c[i].tag != DirectFile::WAKE_TAG) m.free_slots.push_back((uint32_t) c[i].tag);
+            outstanding = m.free_slots.size() < m.max_inflight ? m.max_inflight - m.free_slots.size() : 0;
         }
     }
     m.file.close();
-    DirectFile::free_aligned(m.slab);
-    m.slab = nullptr;
-    m.urgent_queue.clear();
-    m.prefetch_queue.clear();
-    m.tickets.clear();
-    m.delayed.clear();
-    m.inflight.clear();
-    m.free_slots.clear();
-    m.cache.init(0);
-    m.page_bytes = PAGE;
-    m.threaded = false;
-    m.stop = false;
-    m.keep_us = 0;
-    m.last_issue_us = m.last_read_us = 0;
+    {
+        std::lock_guard<std::mutex> lk(m.mu);
+        DirectFile::free_aligned(m.slab);
+        m.slab = nullptr;
+        m.urgent_queue.clear();
+        m.prefetch_queue.clear();
+        m.tickets.clear();
+        m.delayed.clear();
+        m.inflight.clear();
+        m.free_slots.clear();
+        m.cache.init(0);
+        m.page_bytes = PAGE;
+        m.threaded = false;
+        m.stop = false;
+        m.keep_us = 0;
+        m.last_issue_us = m.last_read_us = 0;
+    }
+    m.cv_done.notify_all();
 }
 
 bool PleReader::is_open() const { return impl_->file.is_open(); }
-uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
-uint32_t PleReader::page_bytes() const { return impl_->page_bytes; }
+uint32_t PleReader::row_bytes() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->row_bytes;
+}
+uint32_t PleReader::page_bytes() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->page_bytes;
+}
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio) {
     Impl& m = *impl_;
-    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    std::unique_lock<std::mutex> lk(m.mu);
     const uint32_t id = m.next_ticket++;
     if (m.next_ticket == 0) m.next_ticket = 1;
     const double now = now_us();
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     TicketState& ts = m.tickets[id];
-    // After a failed read the reader stays failed (`collect` reports `error` until the next `open`) and its worker has
-    // parked (worker_loop). A ticket queued now would never be read and `collect` would wait for it for ever, so it
-    // is not queued: it has no jobs, and `collect` returns the error at once.
-    if (!m.error.empty()) {
+    // After a failed read or shutdown the reader stays failed (`collect` reports `error` until the next `open`) and
+    // its worker has parked or stopped (worker_loop). A ticket queued now would never be read and `collect` would
+    // wait for it for ever, so it is not queued: it has no jobs, and `collect` returns the error at once.
+    if (!m.error.empty() || m.stop) {
+        if (m.stop && m.error.empty()) m.error = "PleReader: closed";
         ts.pending = 0;
         return Ticket{id};
     }
@@ -528,7 +548,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         } else if (rearm) {
             m.cv_work.notify_one();                // the keep-alive had lapsed: start it again
         }
-    } else if (!m.pump() && m.error.empty()) {
+    } else if (!m.stop && !m.pump() && m.error.empty()) {
         m.error = "PleReader: submit failed";
     }
     return Ticket{id};
@@ -536,8 +556,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
 
 void PleReader::cancel(Ticket t) {
     Impl& m = *impl_;
-    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    std::lock_guard<std::mutex> lk(m.mu);
     auto it = m.tickets.find(t.id);
     if (it == m.tickets.end() || it->second.cancelled) return;
     it->second.cancelled = true;
@@ -561,19 +580,36 @@ void PleReader::cancel(Ticket t) {
 bool PleReader::collect(Ticket t, std::string& err) {
     Impl& m = *impl_;
     const double start = now_us();
+    std::unique_lock<std::mutex> lk(m.mu);
     if (m.threaded) {
-        std::unique_lock<std::mutex> lk(m.mu);
         auto it = m.tickets.find(t.id);
-        if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-        if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
+        if (it == m.tickets.end()) {
+            err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: unknown ticket");
+            return false;
+        }
+        if (it->second.cancelled) {
+            err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: cancelled ticket");
+            return false;
+        }
         m.cv_done.wait(lk, [&] {
+            if (m.stop) return true;
             const auto current = m.tickets.find(t.id);
             return current == m.tickets.end() || current->second.cancelled || current->second.pending == 0;
         });
         it = m.tickets.find(t.id);
-        if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-        if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
-        if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
+        if (it == m.tickets.end()) {
+            err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: unknown ticket");
+            return false;
+        }
+        if (it->second.cancelled) {
+            err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: cancelled ticket");
+            return false;
+        }
+        if (!m.error.empty() || m.stop) {
+            err = !m.error.empty() ? m.error : "PleReader: closed";
+            m.tickets.erase(it);
+            return false;
+        }
         m.stats.wait_us += now_us() - start;
         if (ple_trace() && it->second.jobs > 0 && it->second.jobs < 200) {
             const TicketState& ts = it->second;
@@ -586,16 +622,36 @@ bool PleReader::collect(Ticket t, std::string& err) {
         return true;
     }
     auto it = m.tickets.find(t.id);
-    if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-    if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
+    if (it == m.tickets.end()) {
+        err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: unknown ticket");
+        return false;
+    }
+    if (it->second.cancelled) {
+        err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: cancelled ticket");
+        return false;
+    }
     while (it->second.pending > 0) {
+        if (m.stop) {
+            err = !m.error.empty() ? m.error : "PleReader: closed";
+            return false;
+        }
         const bool drained = m.drain(-1);
         if (!drained && m.error.empty()) m.error = "PleReader: read failed";
         it = m.tickets.find(t.id);
-        if (it == m.tickets.end()) { err = "PleReader: unknown ticket"; return false; }
-        if (it->second.cancelled) { err = "PleReader: cancelled ticket"; return false; }
+        if (it == m.tickets.end()) {
+            err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: unknown ticket");
+            return false;
+        }
+        if (it->second.cancelled) {
+            err = !m.error.empty() ? m.error : (m.stop ? "PleReader: closed" : "PleReader: cancelled ticket");
+            return false;
+        }
     }
-    if (!m.error.empty()) { err = m.error; m.tickets.erase(it); return false; }
+    if (!m.error.empty() || m.stop) {
+        err = !m.error.empty() ? m.error : "PleReader: closed";
+        m.tickets.erase(it);
+        return false;
+    }
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
@@ -618,14 +674,12 @@ void PleReader::set_injected_delay_us(double delay_us) {
 const ReaderStats& PleReader::stats() const { return impl_->stats; }
 ReaderStats PleReader::snapshot() const {
     Impl& m = *impl_;
-    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    std::lock_guard<std::mutex> lk(m.mu);
     return m.stats;
 }
 void PleReader::reset_stats() {
     Impl& m = *impl_;
-    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();                     // the worker may be counting a keep-alive read
+    std::lock_guard<std::mutex> lk(m.mu);          // the worker may be counting a keep-alive read
     m.stats = ReaderStats{};
     m.ring_pos = 0;
 }
@@ -634,14 +688,12 @@ void PleReader::reset_stats() {
 // takes the table's.
 uint64_t PleReader::cache_capacity() const {
     Impl& m = *impl_;
-    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    std::lock_guard<std::mutex> lk(m.mu);
     return m.cache.sets * WAYS;
 }
 uint64_t PleReader::cache_size() const {
     Impl& m = *impl_;
-    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();
+    std::lock_guard<std::mutex> lk(m.mu);
     return m.cache.used;
 }
 
