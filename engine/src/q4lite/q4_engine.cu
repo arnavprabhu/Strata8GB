@@ -780,6 +780,9 @@ void Q4Engine::reset() {
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
     if (I.mix) { if (I.nslots > 1) I.mix->reset_slot(I.cur); else I.mix->reset(); }   // with batch slots: the current slot only
     cudaStreamSynchronize(I.s);
+#if !defined(STRATA_USE_HIP)
+    if (I.nslots <= 1) gpu::bw_prefill_release_scratch(opt.device, I.s);
+#endif
 }
 
 bool Q4Engine::mm_enabled() const { return p_ && p_->d_mrope != nullptr; }
@@ -846,6 +849,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (!I.batch && opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up); a batched step does it per slot
     if (m_->tracker && !m_->tracker->tick(N, I.s, err)) return false;   // Q4-ELASTIC: the usage counts are read, hot experts swapped in between two forward() calls (also in batched steps: the counts cover the rows of every slot)
 #if !defined(STRATA_USE_HIP)
+    // Release transient prefill scratch (part/w_f16/x_f16/sw/sx) before decode / verify graph capture or LRU init.
+    if ((N < 16 || I.win_req) && I.nslots <= 1 && gpu::bw_prefill_has_scratch()) {
+        gpu::bw_prefill_release_scratch(opt.device, I.s);
+    }
     // Only lazily initialize decode LRU during decode (N <= 4) so it NEVER steals VRAM from prefill DMA staging on 16 GB cards!
     if (!I.lru_tried && N <= 4 && m_->experts_host >= 128 && bw::lru_on(opt.device) && !m_->stager) {
         I.lru_tried = true;
@@ -2204,6 +2211,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+#if !defined(STRATA_USE_HIP)
+    if (N >= 16 && !I.win_req && n_logits > 0 && I.hint.empty() && I.nslots <= 1 && gpu::bw_prefill_has_scratch()) {
+        gpu::bw_prefill_release_scratch(opt.device, s);
+    }
+#endif
     sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
     if (I.seg) {   // n consecutive tokens of each segment's slot
