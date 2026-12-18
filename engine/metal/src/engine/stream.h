@@ -70,6 +70,7 @@ public:
                     const std::function<uint64_t()>& recheck = {},
                     const std::function<bool(uint64_t)>& grow = {});
     uint64_t shrink_to() const { return shrink_to_; }
+    uint64_t arena_bytes() const { return arena_bytes_; }
     uint64_t arena_used_bytes() const { return arena_live_; }   // the arena's bytes in use (its retired slots left out)
     // the bytes of the arena's wrapped chunk buffers the fill has not reached yet (arena_grow: macOS has already given them up, they are not external pressure)
     uint64_t arena_unfilled() const { return arena_bytes_ > fill_progress_ ? arena_bytes_ - fill_progress_ : 0; }
@@ -130,9 +131,9 @@ public:
     // leak into it.
     double byte_hit_rate() const { return d_bytes_ ? 1.0 - (double) m_bytes_ / (double) d_bytes_ : 0.0; }
     double arena_byte_hit_rate() const {
-        return d_bytes_ ? 1.0 - (double) dr_bytes_ / (double) d_bytes_ : 0.0;
+        return d_bytes_ ? 1.0 - (double) dr_bytes_.load(std::memory_order_relaxed) / (double) d_bytes_ : 0.0;
     }
-    uint64_t decode_read_bytes() const { return dr_bytes_; }   // what the SSD delivered for decode windows
+    uint64_t decode_read_bytes() const { return dr_bytes_.load(std::memory_order_relaxed); }   // what the SSD delivered for decode windows
     uint64_t demand_bytes() const { return d_bytes_; }
     uint64_t miss_bytes() const { return m_bytes_; }
     uint64_t hits() const { return hits_; }        // resident when the demand path asked
@@ -183,6 +184,8 @@ public:
     void hold_region(bool hold);
     void report(FILE* f) const;
     void reset_stats();
+    // Test hook for simulating anonymous mmap allocation failures in make_arena().
+    void set_mmap_hook_for_test(std::function<void*(size_t)> fn) { mmap_hook_ = std::move(fn); }
 
 private:
     uint64_t shrink_to_ = 0;
@@ -205,7 +208,10 @@ private:
     void submit(int slot, int l, int e, bool urgent);
     void wait_slot(int s);
     uint8_t* standalone_region(uint64_t bytes);   // the prompt's buffers as their own allocation, when no region of the arena's slots takes them
+    void release_standalone_region();
 
+    mtl::Context* cx_ = nullptr;
+    std::function<void*(size_t)> mmap_hook_;
     int fd_ = -1;
     // <gguf>.experts (metal/tools/stream_experts.py): each expert's gate, up and down rows together, read with one
     // request (cfd_ >= 0); else the GGUF's three slices.  STRATA_METAL_CONTIG=0: the GGUF always.
@@ -220,6 +226,8 @@ private:
     std::vector<int> region_slots_;
     uint8_t* region_ = nullptr;
     uint64_t region_bytes_ = 0;
+    uint64_t standalone_region_bytes_ = 0;
+    mtl::Buffer standalone_region_buf_;
     std::vector<uint32_t> code_;      // slot -> its smap value (chunk << 28 | page)
     std::vector<uint8_t*> host_;      // slot -> its CPU address
     mtl::Buffer smap_;
@@ -250,7 +258,7 @@ private:
     double p_wait_ms_ = 0, p_host_ms_ = 0;
     uint64_t lookups_ = 0, hits_ = 0, pre_hits_ = 0, late_ = 0, misses_ = 0, pre_issued_ = 0, pre_cancel_ = 0, windows_ = 0;
     uint64_t d_bytes_ = 0, m_bytes_ = 0;   // decode: the bytes looked up and the bytes the demand path missed
-    uint64_t dr_bytes_ = 0;                // decode: the bytes the SSD actually delivered (demand + read-ahead)
+    std::atomic<uint64_t> dr_bytes_{0};    // decode: the bytes the SSD actually delivered (demand + read-ahead)
     int mode_ = 0;                         // Slot::mode for the reads submitted now
     std::atomic<uint64_t> bytes_read_{0}, reads_{0};
     double wait_ms_ = 0, host_ms_ = 0, fill_s_ = 0;

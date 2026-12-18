@@ -56,11 +56,33 @@ ExpertStream::~ExpertStream() {
         stop_ = true;
     }
     cv_.notify_all();
-    for (auto& t : io_) t.join();
-    if (fd_ >= 0) ::close(fd_);
+    for (auto& t : io_)
+        if (t.joinable()) t.join();
+    io_.clear();
+    if (cx_) {
+        for (auto& c : chunks_) cx_->free(c);
+        cx_->free(smap_);
+    }
+    chunks_.clear();
+    arena_bytes_ = 0;
+    release_standalone_region();
+    region_ = nullptr;
+    region_bytes_ = 0;
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+    if (cfd_ >= 0) {
+        ::close(cfd_);
+        cfd_ = -1;
+    }
 }
 
 bool ExpertStream::open_file(const std::string& path, std::string& err) {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) { err = "metal stream: cannot open " + path; return false; }
     fcntl(fd_, F_NOCACHE, 1);
@@ -76,6 +98,11 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
 
 bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& block_prefix, std::string& err) {
     if (block_prefix.empty()) { err = "metal stream: open() was given no expert layers"; return false; }
+    if (cfd_ >= 0) {
+        ::close(cfd_);
+        cfd_ = -1;
+    }
+    coff_.clear();
     nl_ = (int) block_prefix.size();
     if (!open_file(f.path, err)) return false;
     lay_.resize((size_t) nl_);
@@ -367,7 +394,7 @@ void ExpertStream::io_main() {
                 // Attributed here, not in read_part, because only here is the expert whole and only the slot
                 // knows which mode asked for it.  A read-ahead cancelled before it started never gets here and
                 // never read a byte, so the two agree.
-                if (x.mode == 1) dr_bytes_ += expert_bytes(j.layer);
+                if (x.mode == 1) dr_bytes_.fetch_add(expert_bytes(j.layer), std::memory_order_relaxed);
                 done = true;
             }
         }
@@ -498,10 +525,18 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             return false;
         }
     }
+    cx_ = &cx;
     for (uint64_t b : csize) {   // anonymous memory wrapped no-copy: a prompt's buffers can alias a region of it
-        void* m = mmap(nullptr, (size_t) b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        if (m == MAP_FAILED) { err = "metal stream: cannot map the arena"; return false; }
-        chunks_.push_back(cx.wrap(m, (size_t) b));
+        void* m = mmap_hook_ ? mmap_hook_((size_t) b)
+                             : mmap(nullptr, (size_t) b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (m == MAP_FAILED) {
+            for (auto& c : chunks_) cx.free(c);
+            chunks_.clear();
+            arena_bytes_ = 0;
+            err = "metal stream: cannot map the arena";
+            return false;
+        }
+        chunks_.push_back(cx.wrap_munmap(m, (size_t) b));
         arena_bytes_ += b;
     }
     for (int s = 0; s < base; ++s) {
@@ -888,6 +923,7 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
             for (size_t i = 0; i < cls_.size(); ++i) tight = tight || (cls_[i].n > 0 && cls_[i].n - stolen[i] < ne_);
             if (tight) return standalone_region(bytes);
         }
+        release_standalone_region();
         region_ = lo;
         region_bytes_ = (uint64_t) (end - lo);
         std::fprintf(stderr, "strata metal stream: %.2f GB of the arena (%zu slots) hold a prompt's buffers while it runs\n",
@@ -899,15 +935,27 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
     return standalone_region(bytes);
 }
 
+void ExpertStream::release_standalone_region() {
+    if (standalone_region_buf_.handle && cx_) {
+        cx_->free(standalone_region_buf_);
+    } else if (region_ && standalone_region_bytes_ > 0) {
+        ::munmap(region_, (size_t) standalone_region_bytes_);
+    }
+    standalone_region_bytes_ = 0;
+}
+
 // The prompt's buffers as their own anonymous allocation (fresh zero pages), when no region of the arena's slots
 // takes them: no slots are held while a prompt runs, and the arena keeps decoding with all of its slots.
 uint8_t* ExpertStream::standalone_region(uint64_t bytes) {
     const uint64_t sz = (bytes + PAGE - 1) / PAGE * PAGE;
     void* m = mmap(nullptr, (size_t) sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     if (m == MAP_FAILED) return nullptr;
+    release_standalone_region();
     region_slots_.clear();
     region_ = (uint8_t*) m;
     region_bytes_ = 0;   // fresh zero pages; nothing in the arena to empty
+    standalone_region_bytes_ = sz;
+    if (cx_) standalone_region_buf_ = cx_->wrap_munmap(m, (size_t) sz);
     std::fprintf(stderr, "strata metal stream: the arena is small: the prompt's %.2f GB of buffers are their own "
                          "allocation, not a region of its slots\n", bytes / 1e9);
     return region_;
@@ -945,7 +993,8 @@ void ExpertStream::hold_region(bool hold) {
 
 void ExpertStream::reset_stats() {
     lookups_ = hits_ = pre_hits_ = late_ = misses_ = pre_issued_ = pre_cancel_ = windows_ = 0;
-    d_bytes_ = m_bytes_ = dr_bytes_ = 0;
+    d_bytes_ = m_bytes_ = 0;
+    dr_bytes_.store(0, std::memory_order_relaxed);
     p_lookups_ = p_hits_ = p_pre_ = p_misses_ = p_streamed_ = p_chunks_ = 0;
     p_wait_ms_ = p_host_ms_ = 0;
     bytes_read_ = 0;
@@ -1027,16 +1076,18 @@ void ExpertStream::report(FILE* f) const {
                      miss_wait_ms_ / w, miss_cuts_ / w, late_wait_ms_ / w, late_cuts_ / w, (host_ms_ - wait_ms_) / w);
     // The two numbers the arena is judged by: the BYTE hit rate, and the read-ahead's yield - how many of the
     // experts it fetched a window then asked for.  Both are 0 until a decode window has run.
-    if (windows_)
+    if (windows_) {
+        const uint64_t dr = dr_bytes_.load(std::memory_order_relaxed);
         std::fprintf(f, "expert stream arena      byte hit rate %.4f with the read-ahead, %.4f for the arena alone "
                         "(%.2f GB demanded, %.2f GB the demand path missed, %.2f GB the SSD delivered FOR DECODE "
                         "= %.1f MB a window - THAT is the number a tok/s budget divides by the bandwidth; the SSD "
                         "moved %.2f GB in all, the arena's fill and any prompt included); read-ahead yield "
                         "%.4f (%llu issued, %llu hit, %llu of those still in flight, %llu dropped before any read)\n",
-                     byte_hit_rate(), arena_byte_hit_rate(), d_bytes_ / 1e9, m_bytes_ / 1e9, dr_bytes_ / 1e9,
-                     dr_bytes_ / 1e6 / w, bytes_read_.load() / 1e9,
+                     byte_hit_rate(), arena_byte_hit_rate(), d_bytes_ / 1e9, m_bytes_ / 1e9, dr / 1e9,
+                     dr / 1e6 / w, bytes_read_.load() / 1e9,
                      pre_issued_ ? (double) pre_hits_ / (double) pre_issued_ : 0.0, (unsigned long long) pre_issued_,
                      (unsigned long long) pre_hits_, (unsigned long long) late_, (unsigned long long) pre_cancel_);
+    }
 }
 
 }  // namespace strata::metal_engine

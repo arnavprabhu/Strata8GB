@@ -170,6 +170,9 @@ public:
 
     Buffer alloc(size_t bytes);                  // shared storage, zeroed
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
+    // no-copy wrap of an anonymous mmap allocation: Metal's deallocator runs munmap(ptr, length) when the last
+    // id<MTLBuffer> reference drops (safe while GPU keep-alive or command buffers still retain the buffer)
+    Buffer wrap_munmap(void* page_aligned, size_t bytes);
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)
     Buffer wrap(void* page_aligned, size_t bytes, size_t max_span);
