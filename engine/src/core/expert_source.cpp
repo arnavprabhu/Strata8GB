@@ -1249,6 +1249,7 @@ void FileExpertSource::io_enqueue(int64_t layer, int64_t expert, bool ahead) {
 // staged, and otherwise reads the whole blob into a staging buffer (copy_from_files preads what is not cached).
 void FileExpertSource::io_worker() {
     strata::platform::name_this_thread("strata-io");
+    strata::aux_cpus::place_background_thread();
     for (;;) {
         int32_t layer, expert;
         bool ahead = true;   // a prediction (marked for the used / unused count), not a layer's own demand read
@@ -2569,6 +2570,7 @@ void FileExpertSource::fetch_run_batch(const Fill* todo, size_t n, bool direct, 
 
 void FileExpertSource::fetch_worker() {
     strata::platform::name_this_thread("strata-fetch");
+    strata::aux_cpus::place_background_thread();
     uint64_t seen = 0;
     for (;;) {
         const Fill* todo = nullptr;
@@ -3534,7 +3536,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     x_.assign((size_t) (8 * n_embd), 0.f);
     thread_ = std::thread([this] {
         strata::platform::name_this_thread("strata-lookahead");
-        strata::aux_cpus::pin_current_thread();
+        strata::aux_cpus::place_background_thread();
         run();
     });
     return true;
@@ -5162,6 +5164,7 @@ bool FileExpertSource::ram_queued(int64_t layer, int64_t expert) const {
 
 void FileExpertSource::ram_worker() {
     strata::platform::name_this_thread("strata-ram");
+    strata::aux_cpus::place_background_thread();
     for (;;) {
         RamJob* job = nullptr;
         {
@@ -7315,6 +7318,7 @@ ForesightSwap::~ForesightSwap() {
 
 void ForesightSwap::fill_loop() {
     strata::platform::name_this_thread("strata-fill");
+    strata::aux_cpus::place_background_thread();
     int cur_dev = -1;
     for (;;) {
         int64_t idx;

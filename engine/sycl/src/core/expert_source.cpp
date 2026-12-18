@@ -11,6 +11,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 
 #include "strata/core/pinned.hpp"
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -1000,6 +1001,8 @@ void FileExpertSource::fetch_run_batch(const Fill* todo, size_t n, bool direct) 
 }
 
 void FileExpertSource::fetch_worker() {
+    strata::platform::name_this_thread("strata-fetch");
+    strata::aux_cpus::place_background_thread();
     uint64_t seen = 0;
     for (;;) {
         const Fill* todo = nullptr;
@@ -1545,7 +1548,11 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     k_ = k < 1 ? 1 : k > (int) n_expert ? (int) n_expert : k;
     src_ = src;
     x_.assign((size_t) (8 * n_embd), 0.f);
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([this] {
+        strata::platform::name_this_thread("strata-lookahead");
+        strata::aux_cpus::place_background_thread();
+        run();
+    });
     return true;
 }
 
