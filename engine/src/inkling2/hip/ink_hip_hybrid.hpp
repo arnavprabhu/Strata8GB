@@ -9,8 +9,11 @@
 // MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 #pragma once
 
+#ifndef STRATA_INK_HIP_CPU_POOL_ONLY
 #include "ink_hip_common.hip.h"
 #include "ink_hip_promote_policy.h"
+#endif
+#include "strata/inkling2/hybrid_wake_gate.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
@@ -72,9 +75,9 @@ public:
         const int hw = static_cast<int>(std::thread::hardware_concurrency());
         int nt = (num_threads > 0) ? num_threads : std::max(2, std::min(24, hw > 4 ? (hw / 2) : hw));
         n_threads_ = std::max(1, nt);
-        stop_.store(false, std::memory_order_release);
-        gen_.store(0, std::memory_order_release);
+        wake_gate_.reset();
         done_count_.store(0, std::memory_order_release);
+        thread_touched_.assign(static_cast<size_t>(n_threads_), 0);
         workers_.reserve(n_threads_);
         for (int t = 0; t < n_threads_; ++t) {
             workers_.emplace_back([this, t]() { worker_loop(t); });
@@ -83,15 +86,12 @@ public:
 
     void shutdown() {
         if (workers_.empty()) return;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_.store(true, std::memory_order_release);
-        }
-        cv_.notify_all();
+        wake_gate_.request_stop();
         for (auto& w : workers_) {
             if (w.joinable()) w.join();
         }
         workers_.clear();
+        thread_touched_.clear();
         n_threads_ = 0;
     }
 
@@ -149,12 +149,7 @@ public:
         done_count_.store(0, std::memory_order_relaxed);
         in_flight_ = true;
 
-        const uint64_t next_g = gen_.load(std::memory_order_relaxed) + 1;
-        gen_.store(next_g, std::memory_order_release);
-        if (sleeping_.load(std::memory_order_acquire) > 0) {
-            std::lock_guard<std::mutex> lk(mu_);
-            cv_.notify_all();
-        }
+        wake_gate_.publish_and_wake();
     }
 
     // Waits for all CPU jobs to finish and reduces per-thread accumulators deterministically into y_accum[B, D]!
@@ -237,26 +232,20 @@ private:
         std::vector<float> y_local;
         while (true) {
             // Brief spin-wait (~200us) for ultra-low decode doorbell latency, then sleep on CV if idle
-            uint64_t cur_g = gen_.load(std::memory_order_acquire);
+            uint64_t cur_g = wake_gate_.generation();
             if (cur_g == seen) {
                 for (int sp = 0; sp < 4000; ++sp) {
-                    cur_g = gen_.load(std::memory_order_acquire);
-                    if (cur_g != seen || stop_.load(std::memory_order_acquire)) break;
+                    cur_g = wake_gate_.generation();
+                    if (cur_g != seen || wake_gate_.stop_requested()) break;
 #if defined(__x86_64__) || defined(_M_X64)
                     __builtin_ia32_pause();
 #endif
                 }
             }
-            if (cur_g == seen && !stop_.load(std::memory_order_acquire)) {
-                sleeping_.fetch_add(1, std::memory_order_acq_rel);
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() {
-                    return gen_.load(std::memory_order_acquire) != seen || stop_.load(std::memory_order_acquire);
-                });
-                sleeping_.fetch_sub(1, std::memory_order_acq_rel);
-                cur_g = gen_.load(std::memory_order_acquire);
+            if (cur_g == seen && !wake_gate_.stop_requested()) {
+                cur_g = wake_gate_.wait_for_generation(seen);
             }
-            if (stop_.load(std::memory_order_acquire)) return;
+            if (wake_gate_.stop_requested()) return;
             seen = cur_g;
 
             if (split_) {
@@ -319,13 +308,9 @@ private:
 
     int n_threads_ = 0;
     std::vector<std::thread> workers_;
-    std::atomic<bool> stop_{false};
-    std::atomic<uint64_t> gen_{0};
+    strata::inkling2::HybridWakeGate wake_gate_;
     std::atomic<int> next_job_{0};
     std::atomic<int> done_count_{0};
-    std::atomic<int> sleeping_{0};
-    std::mutex mu_;
-    std::condition_variable cv_;
 
     bool in_flight_ = false;
     bool split_enabled_ = [] { const char* e = std::getenv("STRATA_HIP_CPU_SPLIT"); return !(e && e[0] == '0'); }();
@@ -340,9 +325,10 @@ private:
     float* y_accum_ = nullptr;
     int B_ = 0, D_ = 0, inter_ = 0;
     std::vector<std::vector<float>> thread_bufs_;
-    uint8_t thread_touched_[64]{};
+    std::vector<uint8_t> thread_touched_;
 };
 
+#ifndef STRATA_INK_HIP_CPU_POOL_ONLY
 // Elastic VRAM Cache Ring + 3x-Loop Predictive Async DMA Prefetcher + Double-Buffered Prefill Streamer!
 class HipHybridController {
 public:
@@ -594,5 +580,6 @@ private:
     strata::hip_uma::GpuBuffer d_cpu_y_;
     HybridCpuExpertPool cpu_pool_;
 };
+#endif  // STRATA_INK_HIP_CPU_POOL_ONLY
 
 }  // namespace strata::inkling2::hip

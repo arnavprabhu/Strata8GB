@@ -92,6 +92,7 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_moe_topup.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_blaslt.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_hybrid.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/inkling2/hybrid_wake_gate.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_cfg.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_attn.hip.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_r9700_fp8.hip.h"
