@@ -2787,6 +2787,29 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
+    bool peer_started = false;
+    int remotes_started = 0;
+    int remotes_finished = 0;
+    struct RemotePeerDrain {
+        ExpertDispatch& d;
+        float* out;
+        bool& peer_started;
+        int& remotes_started;
+        int& remotes_finished;
+        ~RemotePeerDrain() {
+            if (remotes_finished < remotes_started || peer_started) {
+                std::string drain_err;
+                for (int r = remotes_finished; r < remotes_started; ++r) {
+                    (void) d.remote[r]->finish(out, drain_err);
+                }
+                remotes_finished = remotes_started;
+                if (peer_started) {
+                    (void) d.peer->finish(out, drain_err);
+                    peer_started = false;
+                }
+            }
+        }
+    } drain{d, out, peer_started, remotes_started, remotes_finished};
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
@@ -2796,6 +2819,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             d.fail_layer = d.layers;
             return;
         }
+        peer_started = true;
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
@@ -2803,6 +2827,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+            remotes_started = r + 1;
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
@@ -2879,14 +2904,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
-        for (int r = 0; r < d.remote_count; ++r)
-            if (!d.remote[r]->finish(out, remote_error)) {
+        for (int r = 0; r < d.remote_count; ++r) {
+            const bool ok = d.remote[r]->finish(out, remote_error);
+            remotes_finished = r + 1;
+            if (!ok) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
-        if (!d.peer->finish(out, perr)) {
+        const bool ok = d.peer->finish(out, perr);
+        peer_started = false;
+        if (!ok) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts failed";
