@@ -25,6 +25,7 @@
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ink_expert_policy.hpp"
 #include "strata/core/ink_pin_rule.hpp"
+#include "strata/inkling2/hybrid_wake_gate.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
@@ -1845,13 +1846,9 @@ struct InkHybridEngine {
         int pids[16] = {};
         int out_slots[16] = {};
     };
-    std::atomic<bool> stop_flag{false};
-    std::atomic<uint32_t> work_gen{0};
+    strata::inkling2::HybridWakeGate wake_gate;
     std::atomic<int> work_done{0};
     std::atomic<int> verify_next{0};
-    std::atomic<int> workers_sleeping{0};
-    std::mutex wake_mu;
-    std::condition_variable wake_cv;
     int work_mode = 0;  // 0 = M=1 doorbell jobs (one expert per thread), 1 = M=2..16 expert-grouped verify jobs, 2 = M=1 doorbell with the experts' rows shared
     // Row tasks of mode 2: phase 1 = gate/up rows [begin, end) of expert `job`, phase 2 = down rows; all phase-1 tasks come first in the list,
     // so a thread that takes a phase-2 task only waits for chunks that are already running.
@@ -2082,11 +2079,7 @@ struct InkHybridEngine {
             work_mode = 3;
             work_done.store(0, std::memory_order_relaxed);
             if (n_threads > 1 && n_v_tasks > 1) {
-                work_gen.fetch_add(1, std::memory_order_release);
-                if (workers_sleeping.load(std::memory_order_acquire) > 0) {
-                    std::lock_guard<std::mutex> lk(wake_mu);
-                    wake_cv.notify_all();
-                }
+                wake_gate.publish_and_wake();
             }
             run_verify_row_tasks();
             if (n_threads > 1 && n_v_tasks > 1) {
@@ -2099,11 +2092,7 @@ struct InkHybridEngine {
         verify_next.store(0, std::memory_order_relaxed);
         work_done.store(0, std::memory_order_relaxed);
         if (n_threads > 1 && ng > 1) {
-            work_gen.fetch_add(1, std::memory_order_release);
-            if (workers_sleeping.load(std::memory_order_acquire) > 0) {
-                std::lock_guard<std::mutex> lk(wake_mu);
-                wake_cv.notify_all();
-            }
+            wake_gate.publish_and_wake();
         }
         while (true) {
             const int gi = verify_next.fetch_add(1, std::memory_order_relaxed);
@@ -2199,13 +2188,14 @@ struct InkHybridEngine {
             verify_act_sh.resize((size_t)(16 * kInkTopK) * kInkInter);
             v_tasks.resize(4096);
         }
-        stop_flag.store(false, std::memory_order_relaxed);
+        wake_gate.reset();
         for (int t = 1; t < n_threads; ++t) {
             workers.emplace_back([this, t]() {
-                uint32_t seen = 0, pf_seen = 0;
+                uint64_t seen = 0;
+                uint32_t pf_seen = 0;
                 auto last_t = std::chrono::steady_clock::now();
-                while (!stop_flag.load(std::memory_order_relaxed)) {
-                    uint32_t g = work_gen.load(std::memory_order_acquire);
+                while (!wake_gate.stop_requested()) {
+                    uint64_t g = wake_gate.generation();
                     if (g == seen) {
                         if (l3_pf_enabled) {
                             const uint32_t pg = pf_gen.load(std::memory_order_acquire);
@@ -2217,8 +2207,8 @@ struct InkHybridEngine {
                                     pf_seen = pf_gen.load(std::memory_order_acquire);
                                     const int pl = pf_layer, pn = pf_n;
                                     for (int i = t - 1; i < pn; i += std::max(1, n_threads - 1)) {
-                                        if (work_gen.load(std::memory_order_acquire) != seen ||
-                                            stop_flag.load(std::memory_order_relaxed) ||
+                                        if (wake_gate.generation() != seen ||
+                                            wake_gate.stop_requested() ||
                                             pf_abort.load(std::memory_order_acquire)) break;
                                         const int key = pl * n_experts + pf_eids[i];
                                         if (key >= 0 && key < (int)host_meta.size() && host_meta[key].body) {
@@ -2226,8 +2216,8 @@ struct InkHybridEngine {
                                             const size_t len = host_meta[key].body_bytes;
                                             for (size_t o = 0; o < len; o += 64) {
                                                 if ((o & 16383u) == 0 &&
-                                                    (work_gen.load(std::memory_order_acquire) != seen ||
-                                                     stop_flag.load(std::memory_order_relaxed) ||
+                                                    (wake_gate.generation() != seen ||
+                                                     wake_gate.stop_requested() ||
                                                      pf_abort.load(std::memory_order_acquire))) break;
 #if defined(__GNUC__) || defined(__clang__)
                                                 __builtin_prefetch(ptr + o, 0, 2);
@@ -2242,13 +2232,7 @@ struct InkHybridEngine {
                         }
                         auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_t).count();
                         if (dt > 80) {
-                            std::unique_lock<std::mutex> lk(wake_mu);
-                            workers_sleeping.fetch_add(1, std::memory_order_release);
-                            wake_cv.wait(lk, [&]() {
-                                return stop_flag.load(std::memory_order_acquire) ||
-                                       work_gen.load(std::memory_order_acquire) != seen;
-                            });
-                            workers_sleeping.fetch_sub(1, std::memory_order_release);
+                            wake_gate.wait_for_generation(seen);
                             last_t = std::chrono::steady_clock::now();
                         } else {
                             std::this_thread::yield();
@@ -2285,7 +2269,7 @@ struct InkHybridEngine {
         master_thr = std::thread([this]() {
             uint32_t seen = 0;
             auto last_t = std::chrono::steady_clock::now();
-            while (!stop_flag.load(std::memory_order_relaxed)) {
+            while (!wake_gate.stop_requested()) {
                 const uint32_t seq = h_bell->ring;
                 if (seq == seen) {
                     auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - last_t).count();
@@ -2314,11 +2298,7 @@ struct InkHybridEngine {
                 if (plan_row_tasks()) {   // the experts' rows are shared by all the threads (the latency of a visit is its slowest chunk, not its slowest expert)
                     const auto tq1 = std::chrono::steady_clock::now();
                     work_mode = 2;
-                    work_gen.fetch_add(1, std::memory_order_release);
-                    if (workers_sleeping.load(std::memory_order_acquire) > 0) {
-                        std::lock_guard<std::mutex> lk(wake_mu);
-                        wake_cv.notify_all();
-                    }
+                    wake_gate.publish_and_wake();
                     run_row_tasks();
                     const auto tq2 = std::chrono::steady_clock::now();
                     while (work_done.load(std::memory_order_acquire) < n_threads - 1) std::this_thread::yield();
@@ -2331,11 +2311,7 @@ struct InkHybridEngine {
                     }
                 } else {
                 if (n_threads > 1 && cur_nj > 1) {
-                    work_gen.fetch_add(1, std::memory_order_release);
-                    if (workers_sleeping.load(std::memory_order_acquire) > 0) {
-                        std::lock_guard<std::mutex> lk(wake_mu);
-                        wake_cv.notify_all();
-                    }
+                    wake_gate.publish_and_wake();
                 }
                 for (int j = 0; j < cur_nj; j += (cur_nj > 1 ? n_threads : 1)) {
                     eval_doorbell_job(j);
@@ -2856,12 +2832,7 @@ struct InkHybridEngine {
             trace_fp = nullptr;
         }
         if (active) {
-            stop_flag.store(true, std::memory_order_release);
-            work_gen.fetch_add(1, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> lk(wake_mu);
-            }
-            wake_cv.notify_all();
+            wake_gate.request_stop();
             if (master_thr.joinable()) master_thr.join();
             for (auto& w : workers) if (w.joinable()) w.join();
             workers.clear();
