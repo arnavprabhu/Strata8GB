@@ -29,7 +29,11 @@ inline void row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, flo
             const __m256i s1 = dot4(hi, _mm256_loadu_si256((const __m256i*) (q + 32)));
             acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b]), _mm256_cvtepi32_ps(s0), acc[t]);
             acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * a[t]->scale[2 * b + 1]), _mm256_cvtepi32_ps(s1), acc[t]);
+#if defined(__FMA__) && !defined(_MSC_VER)
+            corr[t] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(d), _mm_set_ss(a[t]->hx[2 * b] + a[t]->hx[2 * b + 1]), _mm_set_ss(corr[t])));
+#else
             corr[t] += d * (a[t]->hx[2 * b] + a[t]->hx[2 * b + 1]);
+#endif
         }
     }
     for (int t = 0; t < NT; ++t) {
