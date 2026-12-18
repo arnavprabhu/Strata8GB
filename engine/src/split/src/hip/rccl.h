@@ -58,23 +58,44 @@ inline bool rccl_open(const std::vector<int>& devs, std::shared_ptr<RcclState>& 
     std::vector<__half*> buf((size_t) n, nullptr);
     std::vector<unsigned*> bad((size_t) n, nullptr);
     std::vector<hipStream_t> str((size_t) n, nullptr);
-    auto cleanup = [&] {
-        for (int i = 0; i < n; ++i) {
-            hipSetDevice(devs[(size_t) i]);
-            if (buf[(size_t) i]) hipFree(buf[(size_t) i]);
-            if (bad[(size_t) i]) hipFree(bad[(size_t) i]);
-            if (str[(size_t) i]) hipStreamDestroy(str[(size_t) i]);
-        }
+    auto free_card = [&](int i) {
+        hipSetDevice(devs[(size_t) i]);
+        if (buf[(size_t) i]) { hipFree(buf[(size_t) i]); buf[(size_t) i] = nullptr; }
+        if (bad[(size_t) i]) { hipFree(bad[(size_t) i]); bad[(size_t) i] = nullptr; }
+        if (str[(size_t) i]) { hipStreamDestroy(str[(size_t) i]); str[(size_t) i] = nullptr; }
+    };
+    auto cleanup_all = [&] {
+        for (int i = 0; i < n; ++i) free_card(i);
+    };
+    bool query_err = false;
+    auto wait_streams = [&] {
+        return rccl_wait_streams(n, std::chrono::seconds(30), [&](int i) {
+            if (!str[(size_t) i]) return false;
+            if (hipSetDevice(devs[(size_t) i]) != hipSuccess) {
+                query_err = true;
+                hipGetLastError();
+                return false;
+            }
+            const hipError_t q = hipStreamQuery(str[(size_t) i]);
+            if (q == hipErrorNotReady) return true;
+            if (q != hipSuccess) {
+                query_err = true;
+                hipGetLastError();
+            }
+            return false;
+        });
     };
     for (int i = 0; i < n; ++i) {
-        hipSetDevice(devs[(size_t) i]);
-        if (hipMalloc((void**) &buf[(size_t) i], (size_t) cnt * 2) != hipSuccess || hipMalloc((void**) &bad[(size_t) i], 4) != hipSuccess ||
-            hipStreamCreateWithFlags(&str[(size_t) i], hipStreamNonBlocking) != hipSuccess) {
+        if (hipSetDevice(devs[(size_t) i]) != hipSuccess || hipMalloc((void**) &buf[(size_t) i], (size_t) cnt * 2) != hipSuccess ||
+            hipMalloc((void**) &bad[(size_t) i], 4) != hipSuccess || hipStreamCreateWithFlags(&str[(size_t) i], hipStreamNonBlocking) != hipSuccess) {
+            cleanup_all();
             hipGetLastError();
-            cleanup();
             why = "the self-test buffers could not be allocated";
             return false;
         }
+    }
+    for (int i = 0; i < n; ++i) {
+        hipSetDevice(devs[(size_t) i]);
         hipMemset(bad[(size_t) i], 0, 4);
         rccl_detail::k_fill16<<<256, 256, 0, str[(size_t) i]>>>(buf[(size_t) i], cnt, (float) (i + 1));
     }
@@ -86,7 +107,8 @@ inline bool rccl_open(const std::vector<int>& devs, std::shared_ptr<RcclState>& 
     const int r2 = s->api.GroupEnd();
     if (r == RCCL_SUCCESS) r = r2;
     if (r != RCCL_SUCCESS) {
-        cleanup();
+        rccl_cleanup_idle(wait_streams(), free_card);
+        hipGetLastError();
         return fail("ncclAllReduce", r);
     }
     for (int i = 0; i < n; ++i) {
@@ -94,14 +116,15 @@ inline bool rccl_open(const std::vector<int>& devs, std::shared_ptr<RcclState>& 
         rccl_detail::k_check16<<<256, 256, 0, str[(size_t) i]>>>(buf[(size_t) i], cnt, scale_sum, bad[(size_t) i]);
     }
     // a bounded wait (30 s): a collective that never completes must not hang the start
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < n; ++i) {
-        hipSetDevice(devs[(size_t) i]);
-        while (hipStreamQuery(str[(size_t) i]) == hipErrorNotReady)
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
-                why = "the self-test all-reduce did not finish in 30 s";
-                return false;   // (buffers stay: the kernels may still be running)
-            }
+    const std::vector<bool> idle = wait_streams();
+    bool all_idle = true;
+    for (bool ok : idle)
+        if (!ok) all_idle = false;
+    if (!all_idle) {
+        rccl_cleanup_idle(idle, free_card);
+        hipGetLastError();
+        why = "the self-test all-reduce did not finish in 30 s";
+        return false;   // (still-busy cards' buffers stay: their kernels may still be running)
     }
     unsigned total = 0;
     for (int i = 0; i < n; ++i) {
@@ -110,8 +133,9 @@ inline bool rccl_open(const std::vector<int>& devs, std::shared_ptr<RcclState>& 
         hipMemcpy(&b, bad[(size_t) i], 4, hipMemcpyDeviceToHost);
         total += b;
     }
-    cleanup();
-    if (hipGetLastError() != hipSuccess) {
+    cleanup_all();
+    const hipError_t last_err = hipGetLastError();
+    if (query_err || last_err != hipSuccess) {
         why = "a HIP error during the self-test";
         return false;
     }

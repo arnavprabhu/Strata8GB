@@ -59,6 +59,62 @@ int main() {
     d = rccl_decide("1", true, false, missing);
     CHECK(!d.use && d.line == "RCCL is not available here (libm.so.6 has no ncclCommInitAll): the prompt sums use the host exchange.");
     unsetenv("FNX_RCCL_LIB");
+
+    // bounded stream wait & cleanup: all cards already idle -> all freed immediately
+    {
+        std::vector<int> freed;
+        auto idle = rccl_wait_streams(4, std::chrono::milliseconds(50), [](int) { return false; });
+        CHECK(idle.size() == 4 && idle[0] && idle[1] && idle[2] && idle[3]);
+        CHECK(rccl_cleanup_idle(idle, [&](int i) { freed.push_back(i); }));
+        CHECK((freed == std::vector<int>{0, 1, 2, 3}));
+    }
+    // delayed completion before deadline: busy streams finish after a few polls and are all freed
+    {
+        std::vector<int> remaining = {0, 3, 1, 5};
+        std::vector<int> queries(4, 0);
+        auto idle = rccl_wait_streams(4, std::chrono::milliseconds(200), [&](int i) {
+            ++queries[(size_t) i];
+            return remaining[(size_t) i]-- > 0;
+        });
+        CHECK(idle == std::vector<bool>({true, true, true, true}));
+        // once a card becomes idle it is not polled again
+        CHECK(queries[0] == 1 && queries[1] == 4 && queries[2] == 2 && queries[3] == 6);
+        std::vector<int> freed;
+        CHECK(rccl_cleanup_idle(idle, [&](int i) { freed.push_back(i); }));
+        CHECK((freed == std::vector<int>{0, 1, 2, 3}));
+    }
+    // partial hang: cards 0 and 2 stay busy past the deadline while cards 1 and 3 finish -> only idle cards freed, timed-out cards skipped
+    {
+        std::vector<int> remaining = {-1, 0, -1, 2};   // -1 = stays busy forever
+        const auto t0 = std::chrono::steady_clock::now();
+        auto idle = rccl_wait_streams(4, std::chrono::milliseconds(20), [&](int i) {
+            if (remaining[(size_t) i] < 0) return true;
+            return remaining[(size_t) i]-- > 0;
+        });
+        const auto elapsed = std::chrono::steady_clock::now() - t0;
+        CHECK(elapsed >= std::chrono::milliseconds(15));
+        CHECK(idle == std::vector<bool>({false, true, false, true}));
+        std::vector<int> freed;
+        CHECK(!rccl_cleanup_idle(idle, [&](int i) { freed.push_back(i); }));
+        CHECK((freed == std::vector<int>{1, 3}));
+    }
+    // zero timeout still queries every card once and frees idle cards while skipping busy ones
+    {
+        auto idle = rccl_wait_streams(3, std::chrono::milliseconds(0), [](int i) { return i == 1; });
+        CHECK(idle == std::vector<bool>({true, false, true}));
+        std::vector<int> freed;
+        CHECK(!rccl_cleanup_idle(idle, [&](int i) { freed.push_back(i); }));
+        CHECK((freed == std::vector<int>{0, 2}));
+    }
+    // zero cards edge case
+    {
+        auto idle = rccl_wait_streams(0, std::chrono::milliseconds(10), [](int) { return true; });
+        CHECK(idle.empty());
+        int freed_count = 0;
+        CHECK(rccl_cleanup_idle(idle, [&](int) { ++freed_count; }));
+        CHECK(freed_count == 0);
+    }
+
     std::printf(bad ? "rccl_policy_test: %d FAILED\n" : "rccl_policy_test: ok\n", bad);
     return bad ? 1 : 0;
 }
