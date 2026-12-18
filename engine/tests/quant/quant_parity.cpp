@@ -505,43 +505,85 @@ void test_act(sq::Type act, int rows) {
         }
         close_group(g, {{k->name, h}});
     }
-    if (act == sq::Type::Q8_K) {
+    {
         // Dedicated non-golden edge-case pass with 0xAB-prefilled buffers so golden_x86.txt digests stay unchanged.
+        auto oracle_q8_0_1_neon = [](const float* x, void* vy, int64_t n, bool q81) {
+            uint8_t* y = (uint8_t*) vy;
+            const size_t stride = q81 ? 36 : 34;
+            const size_t qoff = q81 ? 4 : 2;
+            for (int64_t b = 0; b < n / 32; ++b) {
+                const float* xb = x + 32 * b;
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(xb[j]));
+                const float d = amax / 127.0f;
+                const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                uint8_t* yb = y + (size_t) b * stride;
+                const uint16_t dh = sq::fp32_to_fp16(d);
+                std::memcpy(yb, &dh, 2);
+                uint32_t usum = 0;
+                for (int j = 0; j < 32; ++j) {
+                    const float v = xb[j] * id;
+                    int32_t q;
+                    if (std::isnan(v)) q = 0;
+                    else if (v >= 2147483648.0f) q = INT32_MAX;
+                    else if (v <= -2147483648.0f) q = INT32_MIN;
+                    else q = (int32_t) std::nearbyintf(v);
+                    const int8_t q8 = (int8_t) (q > 127 ? 127 : (q < -128 ? -128 : q));
+                    yb[qoff + (size_t) j] = (uint8_t) q8;
+                    usum += (uint32_t) q;
+                }
+                if (q81) {
+                    const uint16_t sh = sq::fp32_to_fp16(d * (float) (int32_t) usum);
+                    std::memcpy(yb + 2, &sh, 2);
+                }
+            }
+        };
         const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const bool is_q8k = act == sq::Type::Q8_K;
+        const bool is_generic_q8 = !is_q8k && ar == sq::Arith::Generic;
+        const int same_lane = ti->blck == 32 ? 21 : 37;
         for (int nbk : {1, 2}) {
             const int n = ti->blck * nbk;
             const size_t bytes = (size_t) nbk * ti->bytes;
             std::vector<std::vector<float>> edge_cases;
             edge_cases.emplace_back((size_t) n, 0.0f);   // all-zero
-            {
-                std::vector<float> x((size_t) n);
-                for (int j = 0; j < n; ++j) x[(size_t) j] = (float) ((j % 7) - 3) * 1e-40f;   // denormals
-                edge_cases.push_back(std::move(x));
-            }
-            edge_cases.emplace_back((size_t) n, qnan);   // all-NaN
-            {
-                std::vector<float> x((size_t) n);
-                for (int j = 0; j < n; ++j) x[(size_t) j] = r.gauss();
-                for (int bI = 0; bI < nbk; ++bI) {
-                    x[(size_t) (bI * ti->blck + 5)] = 10.0f;
-                    x[(size_t) (bI * ti->blck + 255)] = qnan;   // final-lane NaN
+            if (!is_generic_q8) {
+                {
+                    std::vector<float> x((size_t) n);
+                    for (int j = 0; j < n; ++j) x[(size_t) j] = (float) ((j % 7) - 3) * 1e-40f;   // denormals
+                    edge_cases.push_back(std::move(x));
                 }
-                edge_cases.push_back(std::move(x));
-            }
-            {
-                std::vector<float> x((size_t) n);
-                for (int j = 0; j < n; ++j) x[(size_t) j] = r.gauss();
-                for (int bI = 0; bI < nbk; ++bI) {
-                    x[(size_t) (bI * ti->blck + 5)] = -10.0f;
-                    x[(size_t) (bI * ti->blck + 37)] = qnan;    // same-lane NaN
+                edge_cases.emplace_back((size_t) n, qnan);   // all-NaN
+                {
+                    std::vector<float> x((size_t) n);
+                    for (int j = 0; j < n; ++j) x[(size_t) j] = r.gauss();
+                    for (int bI = 0; bI < nbk; ++bI) {
+                        x[(size_t) (bI * ti->blck + 5)] = 10.0f;
+                        x[(size_t) (bI * ti->blck + ti->blck - 1)] = qnan;   // final-lane NaN
+                    }
+                    edge_cases.push_back(std::move(x));
                 }
-                edge_cases.push_back(std::move(x));
+                {
+                    std::vector<float> x((size_t) n);
+                    for (int j = 0; j < n; ++j) x[(size_t) j] = r.gauss();
+                    for (int bI = 0; bI < nbk; ++bI) {
+                        x[(size_t) (bI * ti->blck + 5)] = -10.0f;
+                        x[(size_t) (bI * ti->blck + same_lane)] = qnan;    // same-lane NaN
+                    }
+                    edge_cases.push_back(std::move(x));
+                }
             }
             std::vector<uint8_t> a(bytes), b(bytes);
             for (int ci = 0; ci < (int) edge_cases.size(); ++ci) {
                 std::memset(a.data(), 0xAB, bytes);
                 std::memset(b.data(), 0xAB, bytes);
-                sq::quantize_q8_K_ref(edge_cases[(size_t) ci].data(), a.data(), n);
+                if (is_q8k) {
+                    sq::quantize_q8_K_ref(edge_cases[(size_t) ci].data(), a.data(), n);
+                } else if (ar == sq::Arith::Neon) {
+                    oracle_q8_0_1_neon(edge_cases[(size_t) ci].data(), a.data(), n, act == sq::Type::Q8_1);
+                } else {
+                    tr->from_float(edge_cases[(size_t) ci].data(), a.data(), n);
+                }
                 k->fn(edge_cases[(size_t) ci].data(), b.data(), n);
                 ++g_checked;
                 if (std::memcmp(a.data(), b.data(), bytes) != 0) {
