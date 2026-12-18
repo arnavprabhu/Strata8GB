@@ -629,13 +629,19 @@ def _dm_link_query():
     _DM_LINK = m
 
 
+_METAL_WORKING_SET = None
+
+
 def metal_working_set():
     """The Apple GPU's memory budget in bytes: MTLCreateSystemDefaultDevice's recommendedMaxWorkingSetSize, through
     the Metal framework and objc_msgSend (no PyObjC) - the same property metal/src/mtl_rt.mm reads for the engine
     (its "GPU working set" log line).  None off macOS, or when it cannot be read: a selector the device does not
     answer would raise an Objective-C exception no ctypes call can catch, so the class is asked first."""
+    global _METAL_WORKING_SET
     if sys.platform != "darwin":
         return None
+    if _METAL_WORKING_SET is not None:
+        return _METAL_WORKING_SET
     try:
         metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
         objc = ctypes.CDLL("/usr/lib/libobjc.dylib")
@@ -647,13 +653,25 @@ def metal_working_set():
         objc.class_respondsToSelector.restype = ctypes.c_ubyte
         objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         objc.objc_msgSend.restype = ctypes.c_ulonglong
+        void_sig = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+        objc_release = (ctypes.cast(objc.objc_msgSend, void_sig)
+                        if isinstance(objc.objc_msgSend, ctypes._CFuncPtr)
+                        else void_sig(objc.objc_msgSend))
         dev = metal.MTLCreateSystemDefaultDevice()
         if not dev:
             return None
-        sel = objc.sel_registerName(b"recommendedMaxWorkingSetSize")
-        if not objc.class_respondsToSelector(objc.object_getClass(dev), sel):
-            return None
-        return int(objc.objc_msgSend(ctypes.c_void_p(dev), ctypes.c_void_p(sel))) or None
+        try:
+            sel = objc.sel_registerName(b"recommendedMaxWorkingSetSize")
+            if not objc.class_respondsToSelector(objc.object_getClass(dev), sel):
+                return None
+            val = int(objc.objc_msgSend(ctypes.c_void_p(dev), ctypes.c_void_p(sel))) or None
+            if val is not None and val > 0:
+                _METAL_WORKING_SET = val
+            return val
+        finally:
+            rel_sel = objc.sel_registerName(b"release")
+            if rel_sel:
+                objc_release(ctypes.c_void_p(dev), ctypes.c_void_p(rel_sel))
     except (OSError, AttributeError, ValueError):
         return None
 
@@ -975,6 +993,13 @@ class _Metal:
             "die, so there is no PCIe link to show; the engine's own figures are in its log")
     cmd = ("ioreg", "-l", "-w0", "-r", "-c", "IOAccelerator")
 
+    _NODE_SPLIT_RE = re.compile(r"^\s*\+-o ", re.M)
+    _MODEL_RE = re.compile(r'"model" = "([^"]+)"')
+    _DEV_UTIL_RE = re.compile(r'"Device Utilization %"=([0-9.]+)')
+    _REN_UTIL_RE = re.compile(r'"Renderer Utilization %"=([0-9.]+)')
+    _TIL_UTIL_RE = re.compile(r'"Tiler Utilization %"=([0-9.]+)')
+    _MEM_USED_RE = re.compile(r'"In use system memory"=([0-9.]+)')
+
     _first: list = []                       # (M2 11-16) the registry as the first reader of this process saw it: the nodes and the name do not change
 
     def __init__(self, index=0, run=None, sensors=None):
@@ -994,11 +1019,15 @@ class _Metal:
         self._name = None
         b = blocks[index] if 0 <= index < len(blocks) else None
         if b:
-            m = re.search(r'"model" = "([^"]+)"', b)
+            m = self._MODEL_RE.search(b)
             self._name = m.group(1) if m else None
 
-    _recent: list = []                      # (M2) [monotonic time, text]: one registry read serves the questions of the same moment
-    FRESH_S = 1.0                           # the server's telemetry polls every few seconds, so its readings stay live
+    _recent: list = []                      # (M2) [(monotonic time, text, blocks)]: one registry read serves the questions of the same moment
+    FRESH_S = 2.0                           # cached across adjacent 1 s active ticks while keeping 2 s live registry refreshes
+
+    @staticmethod
+    def _split_blocks(text):
+        return [b for b in _Metal._NODE_SPLIT_RE.split(text) if '"PerformanceStatistics"' in b]
 
     @staticmethod
     def _ioreg():
@@ -1009,7 +1038,7 @@ class _Metal:
             text = subprocess.run(list(_Metal.cmd), capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=10).stdout or ""
         except (OSError, subprocess.SubprocessError):
             text = ""
-        _Metal._recent[:] = [(time.monotonic(), text)]
+        _Metal._recent[:] = [(time.monotonic(), text, _Metal._split_blocks(text))]
         return text
 
     def attach_sensors(self, sensors):
@@ -1025,7 +1054,11 @@ class _Metal:
             out = (self._run() if text is None else text) or ""
         except OSError:                     # ioreg missing, or a caller's runner that raises
             return []
-        return [b for b in re.split(r"^\s*\+-o ", out, flags=re.M) if '"PerformanceStatistics"' in b]
+        if not out:
+            return []
+        if _Metal._recent and _Metal._recent[0][1] is out:
+            return _Metal._recent[0][2]
+        return self._split_blocks(out)
 
     def _block(self):
         b = self._blocks()
@@ -1042,17 +1075,17 @@ class _Metal:
         if b is None:
             return {}
 
-        def num(key):
-            m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), b)
+        def num(pat):
+            m = pat.search(b)
             return float(m.group(1)) if m else None
 
         out = {}
-        u = num("Device Utilization %")
+        u = num(self._DEV_UTIL_RE)
         if u is None:                      # older chips report only the renderer and the tiler
-            r, t = num("Renderer Utilization %"), num("Tiler Utilization %")
+            r, t = num(self._REN_UTIL_RE), num(self._TIL_UTIL_RE)
             u = max(v for v in (r, t) if v is not None) if (r is not None or t is not None) else None
         out["util"] = int(u) if u is not None else None
-        used = num("In use system memory")
+        used = num(self._MEM_USED_RE)
         out["mem_used"] = int(used) if used is not None else None
         out["mem_total"] = metal_working_set()
         if self.sensors is not None:
