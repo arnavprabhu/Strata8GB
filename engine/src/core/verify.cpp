@@ -6868,14 +6868,24 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // a slot with its own sampling, penalties or logit bias (set_slot_sampling / set_slot_history / set_slot_logit_bias): its row is drawn again from the
     // window's logits with Philox(seed, position), as a solo window draws it; a plain greedy slot keeps the window's argmax token
     {
+        constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
         std::vector<int32_t> hrows;
+        int max_hlen = 0;
+        if (!stage_slot_history(S, max_hlen, hrows, err)) return false;
         for (int t = 0; t < S; ++t) {
-            strata::kernels::SamplerParams sp;
+            strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+            const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+            const bool bias = sp.logit_bias != nullptr;
+            if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) continue;
+            sp.counter = (uint64_t) last_pos_b_[t];
             const int32_t* hist = nullptr;
             int hlen = 0;
-            const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
-            if (r < 0) return false;
-            if (r == 0) continue;
+            if (pen) {
+                hlen = std::min(sp.penalty_last_n, kSlotHistMax);
+                hist = slot_hist_d_ + (size_t) t * (size_t) max_hlen + (size_t) (max_hlen - hlen);
+            } else {
+                sp.penalty_last_n = 0;
+            }
             if (!strata::metal_engine::window_sample_slot_row(metal_, t, sp, hist, hlen, &out[t], err)) return false;
         }
     }
@@ -7122,44 +7132,49 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     return true;
 }
 
-// One batch row's draw inputs: 0 = the row keeps the window's argmax token (a plain greedy slot), 1 = draw it with `sp` (+ `hist` / `hlen`), -1 = error.
-// Row t of the last window feeds last_tokens_[t] into slot last_rows_[t]; the penalty-history row is the slot's reply tail plus its tokens in this window up to t
-// (slot_penalty_rows), staged on the device like a solo window's.
-int Verifier::slot_row_draw(int S, int t, strata::kernels::SamplerParams& sp, const int32_t*& hist, int& hlen, std::vector<int32_t>& hrows,
-                            std::string& err) {
+// Stage all S rows of the last batch window's penalty history once (O(S * max_hlen) instead of rebuilding per slot).
+// `max_hlen` is 0 when no row in 0..S-1 has active penalties; otherwise `slot_hist_d_` holds S rows of width `max_hlen`
+// (and `hrows` stays alive in the caller until any async host-to-device copy completes).
+bool Verifier::stage_slot_history(int S, int& max_hlen, std::vector<int32_t>& hrows, std::string& err) {
     constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
-    sp = slot_sp_[(size_t) last_rows_[t]];
-    const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
-    const bool bias = sp.logit_bias != nullptr;
-    hist = nullptr;
-    hlen = 0;
-    if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) return 0;   // a plain greedy slot keeps the window's argmax token untouched
-    sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-    if (!pen) { sp.penalty_last_n = 0; return 1; }
+    max_hlen = 0;
+    for (int t = 0; t < S; ++t) {
+        const auto& sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        if (pen) max_hlen = std::max(max_hlen, std::min(sp.penalty_last_n, kSlotHistMax));
+    }
+    if (max_hlen == 0) return true;
     std::vector<const int32_t*> tails(slots_.size(), nullptr);
     std::vector<int64_t> n_tails(slots_.size(), 0);
-    for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) { tails[b] = slot_tail_[b].data(); n_tails[b] = (int64_t) slot_tail_[b].size(); }
-    hlen = std::min(sp.penalty_last_n, kSlotHistMax);
-    const size_t need = (size_t) S * (size_t) hlen;
+    for (size_t b = 0; b < slots_.size() && b < slot_tail_.size(); ++b) {
+        tails[b] = slot_tail_[b].data();
+        n_tails[b] = (int64_t) slot_tail_[b].size();
+    }
+    const size_t need = (size_t) S * (size_t) max_hlen;
     hrows.assign(need, -1);
-    strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), hlen, hrows.data());
+    strata::kernels::slot_penalty_rows(last_rows_, last_tokens_, S, tails.data(), n_tails.data(), max_hlen, hrows.data());
     const OnDevice on_hist(device_);
     if (slot_hist_cap_ < need) {
         owned_.slot_hist_d.reset();
         slot_hist_d_ = nullptr;
-        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) { err = "verify batch: the penalty-history allocation failed"; return -1; }
+        slot_hist_cap_ = 0;
+        if (cudaMalloc((void**) &slot_hist_d_, need * sizeof(int32_t)) != cudaSuccess) {
+            err = "verify batch: the penalty-history allocation failed";
+            return false;
+        }
         owned_.slot_hist_d.adopt(slot_hist_d_, device_);
         slot_hist_cap_ = need;
     }
 #if defined(STRATA_GPU_METAL)
-    if (cudaMemcpy(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+    if (cudaMemcpy(slot_hist_d_, hrows.data(), need * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
 #else
-    if (cudaMemcpyAsync(slot_hist_d_ + (size_t) t * (size_t) hlen, hrows.data() + (size_t) t * (size_t) hlen, (size_t) hlen * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, cs_) != cudaSuccess)
+    if (cudaMemcpyAsync(slot_hist_d_, hrows.data(), need * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess)
 #endif
-    { err = "verify batch: the penalty-history copy failed"; return -1; }
-    hist = slot_hist_d_ + (size_t) t * (size_t) hlen;
-    return 1;
+    {
+        err = "verify batch: the penalty-history copy failed";
+        return false;
+    }
+    return true;
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {
@@ -7229,18 +7244,30 @@ bool Verifier::sample_rows(int S, std::string& err) {
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 #else
+    constexpr int kSlotHistMax = 4096;   // serve's kPenaltyWindowCap
     bool any = false;
     std::vector<int32_t> hrows;
+    int max_hlen = 0;
+    if (!stage_slot_history(S, max_hlen, hrows, err)) return false;
     for (int t = 0; t < S; ++t) {
-        strata::kernels::SamplerParams sp;
+        strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+        const bool pen = sp.penalty_last_n > 0 && (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+        const bool bias = sp.logit_bias != nullptr;
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && !bias) continue;
+        sp.counter = (uint64_t) last_pos_b_[t];
         const int32_t* hist = nullptr;
         int hlen = 0;
-        const int r = slot_row_draw(S, t, sp, hist, hlen, hrows, err);
-        if (r < 0) return false;
-        if (r == 0) continue;
-        ensure_full_logits(S, false);
+        if (pen) {
+            hlen = std::min(sp.penalty_last_n, kSlotHistMax);
+            hist = slot_hist_d_ + (size_t) t * (size_t) max_hlen + (size_t) (max_hlen - hlen);
+        } else {
+            sp.penalty_last_n = 0;
+        }
+        if (!any) {
+            ensure_full_logits(S, false);
+            any = true;
+        }
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hlen, sp, m_out_ + t, cs_);
-        any = true;
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;

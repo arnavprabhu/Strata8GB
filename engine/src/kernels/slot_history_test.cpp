@@ -84,6 +84,27 @@ int main() {
         slot_penalty_rows(rows, toks, 1, tails, n_tails, 4, out);
         check(out[0] == -1 && out[1] == -1 && out[2] == -1 && out[3] == 42, "empty tail");
     }
+    // ---- mixed-width tail slicing: row t of a max_hlen matrix ends with the exact entries of a per-slot h matrix
+    {
+        const int rows[6] = {0, 1, 0, 2, 1, 0};
+        const int32_t toks[6] = {4, 5, 6, 7, 8, 9};
+        const int32_t a[5] = {21, 22, 23, 24, 25};
+        const int32_t b[2] = {31, 32};
+        const int32_t c[3] = {41, 42, 43};
+        const int32_t* tails[3] = {a, b, c};
+        const int64_t n_tails[3] = {5, 2, 3};
+        constexpr int kMaxH = 12;
+        std::vector<int32_t> full(6 * kMaxH, -99);
+        slot_penalty_rows(rows, toks, 6, tails, n_tails, kMaxH, full.data());
+        for (int h = 1; h <= kMaxH; ++h) {
+            std::vector<int32_t> narrow((size_t) 6 * h, -77);
+            slot_penalty_rows(rows, toks, 6, tails, n_tails, h, narrow.data());
+            for (int t = 0; t < 6; ++t)
+                for (int j = 0; j < h; ++j)
+                    check(full[(size_t) t * kMaxH + (kMaxH - h) + j] == narrow[(size_t) t * h + j],
+                          "mixed-width tail slice matches per-slot width");
+        }
+    }
     std::printf("slot_history_test: %d checks passed\n", checks);
     return 0;
 }
