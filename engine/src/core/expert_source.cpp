@@ -5866,6 +5866,49 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const bool can_peer_signal = (!any_cpu && !any_tail && gpu_zeroes_hits && d.remote_count == 0 && d.plan != nullptr && d.plan->want_flag > 0);
     const uint32_t peer_want = can_peer_signal ? d.plan->want_flag : 0;
+    bool peer_started = false;
+    int remotes_started = 0;
+    int remotes_finished = 0;
+    bool prefetch_active = false;
+    int njobs = 0;
+    int32_t opened_experts[kMaxWindowEntries];
+    int n_opened = 0;
+    struct DispatchCleanup {
+        ExpertDispatch& d;
+        float* out;
+        bool& peer_started;
+        int& remotes_started;
+        int& remotes_finished;
+        bool& prefetch_active;
+        int& njobs;
+        int32_t* opened_experts;
+        int& n_opened;
+        ~DispatchCleanup() {
+            if (prefetch_active) {
+                d.src->prefetch_end();
+                prefetch_active = false;
+            }
+            if (remotes_finished < remotes_started || peer_started) {
+                std::string drain_err;
+                for (int r = remotes_finished; r < remotes_started; ++r) {
+                    (void) d.remote[r]->finish(out, drain_err);
+                }
+                remotes_finished = remotes_started;
+                if (peer_started) {
+                    (void) d.peer->finish(out, drain_err);
+                    peer_started = false;
+                }
+            }
+            for (int q = 0; q < n_opened; ++q) {
+                d.job_of[(size_t) opened_experts[q]] = -1;
+            }
+            n_opened = 0;
+            const int nclear = std::min<int>(njobs, (int) d.jobs_multi.size());
+            for (int jx = 0; jx < nclear; ++jx) {
+                d.jobs_multi[(size_t) jx].nt = 0;
+            }
+        }
+    } cleanup{d, out, peer_started, remotes_started, remotes_finished, prefetch_active, njobs, opened_experts, n_opened};
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         float* peer_out = (d.plan != nullptr && d.peer->p2p() && d.plan->hit_out_dev != nullptr && d.peer->direct_mode())
@@ -5878,6 +5921,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             d.fail_layer = d.layers;
             return;
         }
+        peer_started = true;
         if (d.plan != nullptr && d.peer->signaled_target_flag()) {
             d.plan->peer_signals_flag = true;
         }
@@ -5888,6 +5932,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+            remotes_started = r + 1;
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
     }
@@ -5934,8 +5979,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             mstate.assign(miss.size(), 0);
             const auto r0 = std::chrono::steady_clock::now();
             npend = d.src->prefetch_begin(d.layers, miss.data(), (int64_t) miss.size(), mstate.data());
+            prefetch_active = (npend > 0);
             if (npend > 0 && d.cold_mode == 2) {   // measure: every read first, as mode 0 does
                 d.src->prefetch_end();
+                prefetch_active = false;
                 for (uint8_t& s : mstate) if (s == 1) s = 2;
                 cold_r_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
                 d.ms_cold_wait += cold_r_ms;
@@ -5950,7 +5997,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (miss[q] == e) return mstate[q] == want;
         return want == 0;
     };
-    int njobs = 0, njobs_all = 0;
+    int njobs_all = 0;
     bool first_pass = true;
     uint8_t want = 0;
     double run_ms_extra = 0, cr_ms = 0;
@@ -6004,6 +6051,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     ++d.missing;
                     return;
                 }
+                opened_experts[n_opened++] = (int32_t) e;
                 jo = (int16_t) njobs++;
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
@@ -6054,8 +6102,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (first_pass) d.cold_ready += njobs;
         // the computed ones' job slots are free again (an expert is in one batch only)
         for (int jx = 0; jx < njobs; ++jx) d.jobs_multi[(size_t) jx].nt = 0;
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.job_of[(size_t) ids[i]] = -1;
+        for (int q = 0; q < n_opened; ++q) d.job_of[(size_t) opened_experts[q]] = -1;
+        n_opened = 0;
         if (!first_pass) for (uint8_t& s : mstate) if (s == 2) s = 3;
         njobs_all += njobs;
         njobs = 0;
@@ -6072,7 +6120,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     }
     if (npend > 0) {
-        d.src->prefetch_end();
+        if (prefetch_active) {
+            d.src->prefetch_end();
+            prefetch_active = false;
+        }
         const FileExpertSource* fs = dynamic_cast<const FileExpertSource*>(d.src);
         const double r_ms = d.cold_mode == 2 ? cold_r_ms : (fs != nullptr ? fs->async_fill_us() / 1e3 : 0.0);
         ++d.cold_layers;
@@ -6092,14 +6143,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
-        for (int r = 0; r < d.remote_count; ++r)
-            if (!d.remote[r]->finish(out, remote_error)) {
+        for (int r = 0; r < d.remote_count; ++r) {
+            const bool ok = d.remote[r]->finish(out, remote_error);
+            remotes_finished = r + 1;
+            if (!ok) {
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
+        }
     }
     if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
-        if (!d.peer->finish(out, perr)) {
+        const bool ok = d.peer->finish(out, perr);
+        peer_started = false;
+        if (!ok) {
             std::fprintf(stderr, "strata: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts failed";
@@ -6114,10 +6170,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-    for (int64_t i = 0; i < n_tok * k; ++i) {
-        const int64_t e = ids[i];
-        if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
-    }
     d.multi_misses += njobs;
     ++d.layers;
     d.experts += n_tok * k;
