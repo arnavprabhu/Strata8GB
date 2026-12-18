@@ -100,6 +100,11 @@ struct Counters {
     std::function<cudaError_t(int)> on_set_device;
     std::function<cudaError_t(cudaStream_t)> on_stream_query;
     std::function<cudaError_t(cudaGraphExec_t, cudaStream_t)> on_graph_launch;
+    size_t mem_free_bytes = 0;
+    size_t mem_total_bytes = 0;
+    cudaError_t mem_get_info_err = cudaSuccess;
+    int mem_get_info_calls = 0;
+    int memset_calls = 0;
 };
 inline Counters& counters() {
     static Counters c;
@@ -195,7 +200,19 @@ inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t s
     for (size_t r = 0; r < h; ++r) std::memmove((char*) d + r * dp, (const char*) s + r * sp, w);
     return cudaSuccess;
 }
-inline cudaError_t cudaMemset(void* d, int v, size_t n) { if (n) std::memset(d, v, n); return cudaSuccess; }
+inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
+    auto& c = strata_mock_cuda::counters();
+    ++c.mem_get_info_calls;
+    if (c.mem_get_info_err != cudaSuccess) return c.mem_get_info_err;
+    if (free_b) *free_b = c.mem_free_bytes;
+    if (total_b) *total_b = c.mem_total_bytes;
+    return cudaSuccess;
+}
+inline cudaError_t cudaMemset(void* d, int v, size_t n) {
+    ++strata_mock_cuda::counters().memset_calls;
+    if (n) std::memset(d, v, n);
+    return cudaSuccess;
+}
 inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return cudaMemset(d, v, n); }
 inline cudaError_t cudaMemset2DAsync(void* d, size_t p, int v, size_t w, size_t h, cudaStream_t = nullptr) {
     for (size_t r = 0; r < h; ++r) std::memset((char*) d + r * p, v, w);
