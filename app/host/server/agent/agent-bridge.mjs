@@ -206,6 +206,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   let generation = 0;
   let lastError = null;
   let starting = null;
+  let startingAbort = null;
+  let closeEpoch = 0;
+  const closedError = () => new AgentUnavailable('The coding assistant was stopped.', 'agent-closed');
   const chats = new Map();         // chatId -> { turn, route, routeGeneration }
   const plans = new PlanStore(join(root, 'plans.json'));
   /** chatId -> messages the person typed while a goal ran: [{ id, text, at, deliverAt }]; delivered between steps or when the goal ends */
@@ -302,10 +305,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   };
   const waitIdle = (signal, ms, why = 'models') => new Promise((resolve, reject) => {
     if (busyChats() === 0) return resolve();
-    const timer = setTimeout(() => { idleWaiters.delete(done); reject(new AgentUnavailable(BUSY_WORDS[why] ?? BUSY_WORDS.models, 'agent-busy')); }, ms);
-    const done = () => { clearTimeout(timer); resolve(); };
+    if (signal?.aborted) return reject(signal.reason ?? new Error('aborted'));
+    const onAbort = () => { clearTimeout(timer); idleWaiters.delete(done); reject(signal.reason ?? new Error('aborted')); };
+    const timer = setTimeout(() => { idleWaiters.delete(done); signal?.removeEventListener('abort', onAbort); reject(new AgentUnavailable(BUSY_WORDS[why] ?? BUSY_WORDS.models, 'agent-busy')); }, ms);
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(); };
     idleWaiters.add(done);
-    signal?.addEventListener('abort', () => { clearTimeout(timer); idleWaiters.delete(done); reject(signal.reason ?? new Error('aborted')); }, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 
   /** The agent's profile now, plus where its shaped routes really lead (read by the forwarding endpoint). */
@@ -358,7 +363,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     };
   }
 
-  async function startRuntime(profile) {
+  async function startRuntime(profile, { signal = null, epoch = closeEpoch } = {}) {
+    if (epoch !== closeEpoch) throw closedError();
+    signal?.throwIfAborted();
     const h = harnessInfo();
     if (!h.ok) throw new AgentUnavailable('The coding assistant isn’t installed on this computer yet. Chat works without it.', 'component-missing', h.reason);
     mkdirSync(home, { recursive: true });
@@ -375,15 +382,20 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         for (const c of chats.values()) if (c.turn?.runtime.hp === hp) c.turn.abortFromRuntime('The agent process stopped before this turn finished.');
       },
     });
-    const info = await hp.start({ timeoutMs: startTimeoutMs });
+    const info = await hp.start({ timeoutMs: startTimeoutMs, signal });
+    if (epoch !== closeEpoch) { await hp.stop(); throw closedError(); }
     const gw = new GatewayClient({ baseUrl: info.baseUrl, token: info.token });
-    try { await gw.connect({ signal: AbortSignal.timeout(controlRpcMs) }); }
+    const connectDeadline = AbortSignal.timeout(controlRpcMs);
+    const connectSignal = signal ? AbortSignal.any([signal, connectDeadline]) : connectDeadline;
+    try { await gw.connect({ signal: connectSignal }); }
     catch (e) { gw.close(); await hp.stop(); throw e; }
+    if (epoch !== closeEpoch) { gw.close(); await hp.stop(); throw closedError(); }
     const next = { hp, gw, profile, clientId: null, generation: ++generation, events: null };
     next.events = gw.openStream('$events', {}, {
       onItem: value => onHostEvent(next, value),
       onError: e => log(`agent · event stream: ${redact(e.message, Object.values(profile.env))}`),
     });
+    if (epoch !== closeEpoch) { next.events?.close(); gw.close(); await hp.stop(); throw closedError(); }
     rt = next;
     lastError = null;
     scheduleIdleReap();
@@ -400,10 +412,16 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
   /** Make sure a runtime exists that knows the route this turn needs. */
   async function ensureRuntime(choice, signal) {
+    const entryEpoch = closeEpoch;
     for (;;) {
+      if (entryEpoch !== closeEpoch) throw closedError();
       allowWork();
       signal?.throwIfAborted();
-      if (starting) { await starting.catch(() => {}); continue; }
+      if (starting) {
+        await starting.catch(() => {});
+        if (entryEpoch !== closeEpoch) throw closedError();
+        continue;
+      }
       const profile = buildProfileNow();
       const route = routeFor(profile, choice);
       if (!route) {
@@ -413,26 +431,45 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       const known = rt?.hp.running && rt.profile.toolsSignature === profile.toolsSignature && rt.profile.routes.some(r => r.route === route.route && r.modelId === route.modelId && r.fp === route.fp);
       if (known) return { rt, route };
-      starting = (async () => {
+      const startAbort = new AbortController();
+      const startEpoch = entryEpoch;
+      startingAbort = startAbort;
+      const startPromise = (async () => {
         if (rt?.hp.running) {
           const why = rt.profile.optimizerKey !== profile.optimizerKey ? 'optimizer' : rt.profile.toolsKey !== profile.toolsKey ? 'tools' : 'models';
-          await waitIdle(signal, restartWaitMs, why);
+          const idleSignal = signal ? AbortSignal.any([signal, startAbort.signal]) : startAbort.signal;
+          await waitIdle(idleSignal, restartWaitMs, why);
+          if (startEpoch !== closeEpoch) throw closedError();
           const old = rt; rt = null;
-          old.events?.close(); old.gw.close(); await old.hp.stop();
+          if (old) { old.events?.close(); old.gw.close(); await old.hp.stop(); }
+          if (startEpoch !== closeEpoch) throw closedError();
         }
         try {
-          if (!startRuntimeImpl) return await startRuntime(profile);
+          if (!startRuntimeImpl) return await startRuntime(profile, { signal: startAbort.signal, epoch: startEpoch });
           // (tests) a runtime made by the caller, installed the way startRuntime installs its own
-          const made = await startRuntimeImpl(profile);
+          const made = await startRuntimeImpl(profile, { signal: startAbort.signal });
+          if (startEpoch !== closeEpoch) {
+            made?.events?.close?.();
+            made?.gw?.close?.();
+            await made?.hp?.stop?.();
+            throw closedError();
+          }
           made.generation ??= ++generation; rt = made; lastError = null;
           scheduleIdleReap();
           return made;
         } catch (e) {
+          if (startEpoch !== closeEpoch) throw e instanceof AgentUnavailable ? e : closedError();
           lastError = redact(String(e.message ?? e), Object.values(profile.env));
           throw e instanceof AgentUnavailable ? e : new AgentUnavailable(plainAgentFailure(lastError) === lastError ? 'The coding assistant could not start. Try again. If it keeps happening, close and reopen Strata.' : plainAgentFailure(lastError), 'agent-start-failed', lastError);
         }
       })();
-      try { await starting; } finally { starting = null; }
+      starting = startPromise;
+      try { await startPromise; }
+      finally {
+        if (starting === startPromise) starting = null;
+        if (startingAbort === startAbort) startingAbort = null;
+      }
+      if (entryEpoch !== closeEpoch) throw closedError();
     }
   }
 
@@ -2289,8 +2326,13 @@ ${note.text}
   }
 
   async function close() {
+    closeEpoch += 1;
     clearIdleReap();
     for (const c of chats.values()) { c.wake?.close(); c.wake = null; }
+    const abort = startingAbort;
+    const pendingStart = starting;
+    if (abort && !abort.signal.aborted) abort.abort(closedError());
+    if (pendingStart) await pendingStart.catch(() => {});
     const r = rt; rt = null;
     if (r) { r.events?.close(); r.gw.close(); await r.hp.stop(); }
   }
