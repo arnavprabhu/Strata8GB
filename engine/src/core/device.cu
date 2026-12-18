@@ -1,5 +1,6 @@
 // src/core/device.cu - P2.S1: the CUDA side of the runtime core.
 #include "strata/core/device.hpp"
+#include "strata/core/on_device.hpp"
 
 #include <cuda_runtime.h>
 
@@ -20,10 +21,18 @@ void check(cudaError_t e, const char* what) {
 // dequantized weight or a masked attention score, which is exactly the kind of wrong-but-plausible value the
 // Phase 1 harnesses kept catching.
 #if !defined(STRATA_GPU_METAL)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __global__ void poison_kernel(float* p, uint64_t n_floats) {
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
 }
+inline void launch_poison_kernel(unsigned blocks, int threads, float* p, uint64_t n_floats) {
+    poison_kernel<<<blocks, threads>>>(p, n_floats);
+}
+#else
+void poison_kernel(float*, uint64_t) {}
+void launch_poison_kernel(unsigned blocks, int threads, float* p, uint64_t n_floats);
+#endif
 #endif
 
 #if defined(STRATA_USE_HIP)
@@ -333,29 +342,50 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
 #if defined(STRATA_GPU_METAL)   // unified memory: the CPU writes the pattern through the allocation's CPU view
     if (poison_) {
-        uint32_t* h = (uint32_t*) strata::gpu::host_view(base_);
-        for (uint64_t i = 0; i < bytes / sizeof(float); ++i) h[i] = 0x7fc00000u;
+        try {
+            uint32_t* h = (uint32_t*) strata::gpu::host_view(base_);
+            for (uint64_t i = 0; i < bytes / sizeof(float); ++i) h[i] = 0x7fc00000u;
+        } catch (...) {
+            if (base_) {
+                const OnDevice on_dev(ordinal_);
+                cudaFree(base_);
+                base_ = nullptr;
+            }
+            throw;
+        }
     }
 #else
     if (poison_) {
-        const int threads = 256;
-        const uint64_t n = bytes / sizeof(float);
-        const uint64_t blocks = (n + threads - 1) / threads;
-        // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
-        // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
-        const uint64_t max_blocks = 0x7FFFFFFFull;
-        for (uint64_t b = 0; b < blocks; b += max_blocks) {
-            const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
-            poison_kernel<<<(unsigned) chunk, threads>>>((float*) base_ + b * threads, n - b * threads);
-            check(cudaGetLastError(), "poison_kernel");
+        try {
+            const int threads = 256;
+            const uint64_t n = bytes / sizeof(float);
+            const uint64_t blocks = (n + threads - 1) / threads;
+            // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
+            // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
+            const uint64_t max_blocks = 0x7FFFFFFFull;
+            for (uint64_t b = 0; b < blocks; b += max_blocks) {
+                const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
+                launch_poison_kernel((unsigned) chunk, threads, (float*) base_ + b * threads, n - b * threads);
+                check(cudaGetLastError(), "poison_kernel");
+            }
+            check(cudaDeviceSynchronize(), "poison sync");
+        } catch (...) {
+            if (base_) {
+                const OnDevice on_dev(ordinal_);
+                cudaFree(base_);
+                base_ = nullptr;
+            }
+            throw;
         }
-        check(cudaDeviceSynchronize(), "poison sync");
     }
 #endif
 }
 
 DeviceArena::~DeviceArena() {
-    if (base_) cudaFree(base_);          // best effort: a destructor must not throw
+    if (!base_) return;
+    const OnDevice on_dev(ordinal_);
+    cudaFree(base_);                     // best effort: a destructor must not throw
+    base_ = nullptr;
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
