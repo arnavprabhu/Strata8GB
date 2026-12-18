@@ -1253,6 +1253,25 @@ if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET file
   set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 120)
 endif()
 
+# GPU-free expert_pool_dispatch_multi error-path cleanup tests (prefetch_end, peer/remote drain, job_of/jobs_multi reset).
+if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET expert_dispatch_multi_cleanup_test AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_dispatch_multi_cleanup_test.cpp")
+  add_executable(expert_dispatch_multi_cleanup_test
+    tests/core/expert_dispatch_multi_cleanup_test.cpp
+    src/core/expert_source.cpp
+    src/core/conversation_memory.cpp
+    src/platform/memory.cpp
+    src/kernels/cpu/expert_layout.cpp)
+  target_include_directories(expert_dispatch_multi_cleanup_test PRIVATE tests/core/mock_cuda include)
+  target_link_libraries(expert_dispatch_multi_cleanup_test PRIVATE Threads::Threads)
+  target_link_options(expert_dispatch_multi_cleanup_test PRIVATE "LINKER:--unresolved-symbols=ignore-all")
+  add_test(NAME expert_dispatch_multi_cleanup_cold1
+           COMMAND ${CMAKE_COMMAND} -E env STRATA_COLD_OVERLAP=1 $<TARGET_FILE:expert_dispatch_multi_cleanup_test>)
+  add_test(NAME expert_dispatch_multi_cleanup_cold2
+           COMMAND ${CMAKE_COMMAND} -E env STRATA_COLD_OVERLAP=2 $<TARGET_FILE:expert_dispatch_multi_cleanup_test> --cold-mode-2)
+  set_tests_properties(expert_dispatch_multi_cleanup_cold1 expert_dispatch_multi_cleanup_cold2 PROPERTIES TIMEOUT 60)
+endif()
+
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 
