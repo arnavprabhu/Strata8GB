@@ -35,9 +35,9 @@ static inline float an_amax32(const float* x, float32x4_t* v) {
     float32x4_t m = vdupq_n_f32(0.0f);
     for (int i = 0; i < 8; ++i) {
         v[i] = vld1q_f32(x + 4 * i);
-        m = vmaxq_f32(m, vabsq_f32(v[i]));
+        m = vmaxnmq_f32(m, vabsq_f32(v[i]));
     }
-    return vmaxvq_f32(m);
+    return vmaxnmvq_f32(m);
 }
 
 // quantize 32 floats with the scale factor id into q (int8), returns the sum of the codes
@@ -47,8 +47,8 @@ static inline int an_quant32(const float32x4_t* v, float id, int8_t* q) {
         const int32x4_t a = vcvtnq_s32_f32(vmulq_n_f32(v[2 * i], id));
         const int32x4_t b = vcvtnq_s32_f32(vmulq_n_f32(v[2 * i + 1], id));
         acc = vaddq_s32(acc, vaddq_s32(a, b));
-        const int16x8_t h = vcombine_s16(vmovn_s32(a), vmovn_s32(b));
-        vst1_s8(q + 8 * i, vmovn_s16(h));
+        const int16x8_t h = vcombine_s16(vqmovn_s32(a), vqmovn_s32(b));
+        vst1_s8(q + 8 * i, vqmovn_s16(h));
     }
     return vaddvq_s32(acc);
 }
@@ -150,6 +150,13 @@ static inline float an_h2f(uint16_t h) { return fp16_to_fp32(h); }
 static inline uint16_t an_f2h(float f) { return fp32_to_fp16(f); }
 
 static inline int an_rne(float v) { return (int) std::nearbyintf(v); }
+static inline int32_t an_rne_s32(float v) {
+    if (std::isnan(v)) return 0;
+    if (v >= 2147483648.0f) return INT32_MAX;
+    if (v <= -2147483648.0f) return INT32_MIN;
+    return (int32_t) std::nearbyintf(v);
+}
+static inline int8_t an_sat_s8(int32_t v) { return (int8_t) (v > 127 ? 127 : (v < -128 ? -128 : v)); }
 
 void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int64_t k) {
     uint8_t* y = (uint8_t*) vy;
@@ -161,7 +168,7 @@ void quantize_q8_0(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
         const uint16_t dh = an_f2h(d);
         std::memcpy(y + 34 * b, &dh, 2);
-        for (int i = 0; i < 32; ++i) y[34 * b + 2 + i] = (uint8_t) (int8_t) an_rne(xb[i] * id);
+        for (int i = 0; i < 32; ++i) y[34 * b + 2 + i] = (uint8_t) an_sat_s8(an_rne_s32(xb[i] * id));
     }
 }
 
@@ -173,12 +180,13 @@ void quantize_q8_1(const float* STRATA_RESTRICT x, void* STRATA_RESTRICT vy, int
         for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(xb[i]));
         const float d = amax / 127.0f;
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        int sum = 0;
+        uint32_t usum = 0;
         for (int i = 0; i < 32; ++i) {
-            const int q = an_rne(xb[i] * id);
-            y[36 * b + 4 + i] = (uint8_t) (int8_t) q;
-            sum += q;
+            const int32_t q = an_rne_s32(xb[i] * id);
+            y[36 * b + 4 + i] = (uint8_t) an_sat_s8(q);
+            usum += (uint32_t) q;
         }
+        const int sum = (int) (int32_t) usum;
         const uint16_t dh = an_f2h(d), sh = an_f2h(d * (float) sum);
         std::memcpy(y + 36 * b, &dh, 2);
         std::memcpy(y + 36 * b + 2, &sh, 2);

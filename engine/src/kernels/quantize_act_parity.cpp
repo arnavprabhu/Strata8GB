@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -45,14 +46,17 @@ inline uint16_t f32_to_f16_bits(float f) { return f16_from_f32(f); }
 inline float f16_bits_to_f32(uint16_t h) { return f32_from_f16(h); }
 
 void reference_q8_0(const float* x, long long n, std::vector<uint8_t>& blocks, std::vector<float>& back) {
-    blocks.assign((size_t) (n / 32) * 34, 0);
+    blocks.assign((size_t) (n / 32) * 34, 0xAB);
     back.assign((size_t) n, 0.0f);
     for (long long b = 0; b < n / 32; ++b) {
         const float* xb = x + b * 32;
         float amax = 0.0f;
         for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(xb[i]));
         uint8_t* out = &blocks[(size_t) b * 34];
-        if (amax == 0.0f) continue;
+        if (amax == 0.0f) {
+            std::memset(out, 0, 34);
+            continue;
+        }
         const float d32 = amax / 127.0f;
         const uint16_t dbits = f32_to_f16_bits(d32);
         out[0] = (uint8_t) (dbits & 0xFF);
@@ -60,8 +64,9 @@ void reference_q8_0(const float* x, long long n, std::vector<uint8_t>& blocks, s
         const float d16 = f16_bits_to_f32(dbits);
         for (int i = 0; i < 32; ++i) {
             double q = std::rint((double) xb[i] / (double) d32);
-            if (q > 127.0) q = 127.0;
-            if (q < -128.0) q = -128.0;
+            if (std::isnan(q)) q = 0.0;
+            else if (q > 127.0) q = 127.0;
+            else if (q < -128.0) q = -128.0;
             out[2 + i] = (uint8_t) (int8_t) q;
             back[(size_t) (b * 32 + i)] = (float) (int8_t) out[2 + i] * d16;
         }
@@ -80,6 +85,7 @@ int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
     check(cudaMalloc(&d_x, (size_t) n * sizeof(float)), "malloc x");
     check(cudaMalloc(&d_b, g_blocks.size()), "malloc blocks");
     check(cudaMalloc(&d_back, (size_t) n * sizeof(float)), "malloc back");
+    check(cudaMemset(d_b, 0xAB, g_blocks.size()), "memset blocks");
     check(cudaMemcpy(d_x, x.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "copy x");
     // PROBE: does the DEVICE hold what the host thinks it sent?  The scale byte differs with the SAME
     // exponent and a zeroed mantissa, which says the kernel's amax differs from the host's on identical
@@ -103,7 +109,7 @@ int run_case(const char* name, const std::vector<float>& x, bool check_bytes) {
     for (long long i = 0; i < n; ++i) {
         const float a = r_back[(size_t) i], b = g_back[(size_t) i];
         // the round trip is `q * d16`: both sides use the SAME fp16 d, so this is exact when q agrees
-        if (std::memcmp(&a, &b, sizeof(float)) != 0) ++val_bad;
+        if (std::memcmp(&a, &b, sizeof(float)) != 0 && !(std::isnan(a) && std::isnan(b))) ++val_bad;
     }
     if (byte_bad && check_bytes) {
         for (size_t i = 0; i < g_blocks.size(); ++i) {
@@ -146,7 +152,7 @@ int nearest_int_host(float fval) {
 void reference_q8_K(const float* x, long long n, std::vector<uint8_t>& blocks, std::vector<float>& back,
                     float scale_num) {
     const int QK = 256;
-    blocks.assign((size_t) (n / QK) * 292, 0);
+    blocks.assign((size_t) (n / QK) * 292, 0xAB);
     back.assign((size_t) n, 0.0f);
     for (long long b = 0; b < n / QK; ++b) {
         const float* xb = x + b * QK;
@@ -156,7 +162,10 @@ void reference_q8_K(const float* x, long long n, std::vector<uint8_t>& blocks, s
             const float ax = std::fabs(xb[j]);
             if (ax > amax) { amax = ax; max = xb[j]; }     // STRICTLY greater: ties keep the FIRST maximum
         }
-        if (amax == 0.0f) continue;                        // d = 0, qs = 0, bsums = 0 (see the kernel note)
+        if (amax == 0.0f) {                                // d = 0, qs = 0, bsums left untouched (matches CPU q8_K_ref)
+            std::memset(out, 0, 4 + QK);
+            continue;
+        }
         const float iscale = scale_num / max;              // -127 by default; -128 is the rival reading
         int8_t* qs = (int8_t*) (out + 4);
         for (int j = 0; j < QK; ++j) {
@@ -187,6 +196,7 @@ int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, 
     check(cudaMalloc(&d_x, (size_t) n * sizeof(float)), "malloc x");
     check(cudaMalloc(&d_b, g_blocks.size()), "malloc blocks");
     check(cudaMalloc(&d_back, (size_t) n * sizeof(float)), "malloc back");
+    check(cudaMemset(d_b, 0xAB, g_blocks.size()), "memset blocks");
     check(cudaMemcpy(d_x, x.data(), (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "copy x");
     strata::kernels::quantize_q8_K(d_x, d_b, n, nullptr);
     strata::kernels::dequant_q8_K(d_b, d_back, n, nullptr);
@@ -198,7 +208,8 @@ int run_case_k(const char* name, const std::vector<float>& x, bool check_bytes, 
         for (size_t i = 0; i < g_blocks.size(); ++i)
             if (g_blocks[i] != r_blocks[i]) { if (first_bad < 0) first_bad = (long long) i; ++byte_bad; }
     for (long long i = 0; i < n; ++i)
-        if (std::memcmp(&r_back[(size_t) i], &g_back[(size_t) i], 4) != 0) ++val_bad;
+        if (std::memcmp(&r_back[(size_t) i], &g_back[(size_t) i], 4) != 0 &&
+            !(std::isnan(r_back[(size_t) i]) && std::isnan(g_back[(size_t) i]))) ++val_bad;
     std::printf("  %-26s blocks %s (%lld bad bytes)   round trip %s (%lld differ)\n", name,
                 !check_bytes ? "not compared" : (byte_bad ? "*** WRONG ***" : "byte-exact"), byte_bad,
                 val_bad ? "*** WRONG ***" : "bit-exact", val_bad);
@@ -275,7 +286,30 @@ int main(int argc, char** argv) {
     for (long long blk = 0; blk < N / 32; ++blk) e[(size_t) (blk * 32)] = 1000.0f + (float) (blk % 7);
     bad += run_case("one extreme per block", e, true);
 
-    std::printf("\nquantize_q8_0: %d failures over 5 distributions x %lld elements\n", bad, N);
+    // ---- non-finite and subnormal edge cases (NaN, Inf, subnormal-max)
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    std::vector<float> f_nan((size_t) N, qnan);
+    for (long long blk = 0; blk < N / 32; ++blk) {
+        if (blk % 2 == 1) {
+            for (int j = 0; j < 32; ++j) f_nan[(size_t) (blk * 32 + j)] = gauss(rng);
+            f_nan[(size_t) (blk * 32 + (blk % 32))] = qnan;
+        }
+    }
+    bad += run_case("all-NaN + mixed-NaN", f_nan, true);
+
+    std::vector<float> f_inf((size_t) N);
+    for (long long blk = 0; blk < N / 32; ++blk) {
+        for (int j = 0; j < 32; ++j) f_inf[(size_t) (blk * 32 + j)] = gauss(rng);
+        f_inf[(size_t) (blk * 32 + (blk % 32))] = (blk % 2 == 0) ? pinf : -pinf;
+    }
+    bad += run_case("Inf / -Inf", f_inf, true);
+
+    std::vector<float> f_sub((size_t) N);
+    for (long long i = 0; i < N; ++i) f_sub[(size_t) i] = (float) ((i % 7) - 3) * 1e-44f;
+    bad += run_case("subnormal max (1e-44)", f_sub, true);
+
+    std::printf("\nquantize_q8_0: %d failures over 8 distributions x %lld elements\n", bad, N);
 
     // ============================== Q8_K ==============================
     //
@@ -349,7 +383,28 @@ int main(int argc, char** argv) {
     bad_k += run_case_k("small magnitude (1e-7)", kb, true);
 
     std::vector<float> kc((size_t) NK, 0.0f);
-    bad_k += run_case_k("all zero", kc, true);
+    bad_k += run_case_k("all zero (0xAB bsums)", kc, true);
+
+    std::vector<float> knan((size_t) NK, qnan);
+    for (long long blk = 0; blk < NK / 256; ++blk) {
+        if (blk % 2 == 1) {
+            for (int j = 0; j < 256; ++j) knan[(size_t) (blk * 256 + j)] = gauss(rng);
+            knan[(size_t) (blk * 256 + 5)] = (blk % 4 == 1) ? 10.0f : -10.0f;
+            knan[(size_t) (blk * 256 + ((blk % 4 == 1) ? 255 : 37))] = qnan;
+        }
+    }
+    bad_k += run_case_k("all-NaN + mixed-NaN", knan, true);
+
+    std::vector<float> kinf((size_t) NK);
+    for (long long blk = 0; blk < NK / 256; ++blk) {
+        for (int j = 0; j < 256; ++j) kinf[(size_t) (blk * 256 + j)] = gauss(rng);
+        kinf[(size_t) (blk * 256 + (blk % 256))] = (blk % 2 == 0) ? pinf : -pinf;
+    }
+    bad_k += run_case_k("Inf / -Inf", kinf, true);
+
+    std::vector<float> ksub((size_t) NK);
+    for (long long i = 0; i < NK; ++i) ksub[(size_t) i] = (float) ((i % 7) - 3) * 1e-40f;
+    bad_k += run_case_k("subnormal max (1e-40)", ksub, true);
 
     // EXACT TIES.  `nearest_int` is round-half-to-EVEN (the 12582912.0f magic number); `roundf` is
     // half-AWAY-FROM-ZERO.  They differ only when `iscale*x` is exactly k+0.5, which never happens on real
@@ -400,7 +455,7 @@ int main(int argc, char** argv) {
         if (!(d / m > 0.005)) ++bad_k;
     }
 
-    std::printf("\nquantize_act: %d failures over 5 Q8_0 + 4 Q8_K distributions\n", bad + bad_k);
+    std::printf("\nquantize_act: %d failures over 8 Q8_0 + 7 Q8_K distributions\n", bad + bad_k);
     if (bad + bad_k) return 1;
     if (selftest) std::printf("quantize_act_parity OK\n");
     return 0;

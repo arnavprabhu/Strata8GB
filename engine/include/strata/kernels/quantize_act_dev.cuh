@@ -50,8 +50,9 @@ __device__ __forceinline__ void quantize_q8_0_block(const float* __restrict__ xb
     out[1] = (uint8_t) (d16bits >> 8);
     for (int i = 0; i < Q8_0_BLOCK; ++i) {
         double q = rint((double) xb[i] / (double) d32);
-        if (q > 127.0) q = 127.0;
-        if (q < -128.0) q = -128.0;
+        if (isnan(q)) q = 0.0;
+        else if (q > 127.0) q = 127.0;
+        else if (q < -128.0) q = -128.0;
         out[2 + i] = (uint8_t) (int8_t) q;
     }
 }
@@ -77,8 +78,8 @@ __device__ __forceinline__ void quantize_q8_0_scaled_block(const float* __restri
     }
 }
 
-/// `block_q8_K` for one 256-element block - the `quantize_q8_K_kernel` body, verbatim (including the
-/// zero-block divergence note: bsums are zeroed where ggml leaves them unwritten).
+/// `block_q8_K` for one 256-element block - the `quantize_q8_K_kernel` body, verbatim (zero-blocks leave
+/// bsums untouched, matching CPU `q8_K_ref`, AVX-512, and NEON).
 __device__ __forceinline__ void quantize_q8_K_block(const float* __restrict__ xb, uint8_t* __restrict__ out) {
     float* d = (float*) out;
     int8_t* qs = (int8_t*) (out + 4);
@@ -94,7 +95,6 @@ __device__ __forceinline__ void quantize_q8_K_block(const float* __restrict__ xb
     if (amax == 0.0f) {
         *d = 0.0f;
         for (int j = 0; j < Q8_K_BLOCK; ++j) qs[j] = 0;
-        for (int j = 0; j < Q8_K_BLOCK / 16; ++j) bsums[j] = 0;
         return;
     }
     const float iscale = -127.0f / max;

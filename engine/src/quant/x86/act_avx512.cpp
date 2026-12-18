@@ -52,8 +52,21 @@ struct Q8Block {
 inline Q8Block quantize32(const float* x) {
     const __m512 a = _mm512_loadu_ps(x);
     const __m512 b = _mm512_loadu_ps(x + 16);
+    const __m512 abs_a = abs512(a);
+    const __m512 abs_b = abs512(b);
+    // Match x86_act.inc's exact 8-lane vmaxps reduction order so mixed-NaN and all-NaN blocks agree byte for byte with AVX2.
+    const __m256 a0 = _mm512_castps512_ps256(abs_a);
+    const __m256 a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(abs_a), 1));
+    const __m256 a2 = _mm512_castps512_ps256(abs_b);
+    const __m256 a3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(abs_b), 1));
+    __m256 max_abs = _mm256_max_ps(a0, a1);
+    max_abs = _mm256_max_ps(max_abs, a2);
+    max_abs = _mm256_max_ps(max_abs, a3);
+    __m128 max4 = _mm_max_ps(_mm256_extractf128_ps(max_abs, 1), _mm256_castps256_ps128(max_abs));
+    max4 = _mm_max_ps(max4, _mm_movehl_ps(max4, max4));
+    max4 = _mm_max_ss(max4, _mm_movehdup_ps(max4));
     Q8Block r;
-    r.amax = _mm512_reduce_max_ps(_mm512_max_ps(abs512(a), abs512(b)));
+    r.amax = _mm_cvtss_f32(max4);
     r.d = r.amax / 127.0f;
     const float id = r.amax != 0.0f ? 127.0f / r.amax : 0.0f;
     const __m512 vid = _mm512_set1_ps(id);
