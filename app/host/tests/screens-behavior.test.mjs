@@ -42,6 +42,7 @@ const ssrStubs = {
   }),
   store: stubFor('store.ts', {
     useStore: 'sel => sel(globalThis.__store)',
+    useMonitor: 'sel => sel ? sel(globalThis.__store?.monitor ?? null) : (globalThis.__store?.monitor ?? null)',
     getState: '() => globalThis.__store',
     useLifecycle: '() => globalThis.__lifecycle ?? { allowed: true, reason: "" }',
     lifecycleAvailable: '() => (globalThis.__lifecycle?.allowed ?? true)',
@@ -941,6 +942,7 @@ test('ModelsScreen mounts in headless Chromium, selects another version, and ope
     }),
     store: stubFor('store.ts', {
       useStore: `sel => sel({ library: ${JSON.stringify(libData)}, hardware: ${JSON.stringify(hwData)}, engine: ${JSON.stringify(engineData)}, actionError: null })`,
+      useMonitor: 'sel => sel ? sel(null) : null',
       useLifecycle: '() => ({ allowed: true, reason: "" })',
       loadVariant: '() => Promise.resolve(true)',
       removeVariant: '() => Promise.resolve(true)',

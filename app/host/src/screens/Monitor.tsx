@@ -14,7 +14,7 @@ import { Bar, Btn, Icon, Seg, Select, type IconName } from '../components/ui';
 import { Screen } from '../components/layout';
 import { contextLabel, duration, tokens, tps } from '../lib/format';
 import { defaultGpuSet, gpuCapacity, gpuId, gpuMetric, gpuReported, gpuTotalShown, hasReading, shortGpuName } from '../lib/monitor-hardware';
-import { setMonitorSnapshot, useStore } from '../lib/store';
+import { setMonitorSnapshot, useMonitor, useStore } from '../lib/store';
 import { api } from '../lib/client';
 import { useMoney } from '../lib/money';
 import { useKept } from '../lib/kept-state';
@@ -62,7 +62,7 @@ function requestStatus(request: ServeRequest) {
 }
 export function MonitorScreen() {
     const native = useNative();
-    const requestsVersion = useStore(s => s.monitor?.requestsVersion);
+    const requestsVersion = useMonitor(m => m?.requestsVersion);
     const lastRequestsVersion = useRef<string | undefined>(requestsVersion);
     // While this screen is open and visible the host reads the graphics card every 3 s; otherwise it asks only every 30 s (#4066).
     useEffect(() => {
@@ -95,7 +95,7 @@ export function MonitorScreen() {
 function LegacyMonitorScreen({ native }: {
     native: NativeState | null;
 }) {
-    const storedLive = useStore(s => s.monitor), inventory = useStore(s => s.hardware);
+    const storedLive = useMonitor(), inventory = useStore(s => s.hardware);
     const electricityPrice = useStore(s => s.electricityPrice), money = useMoney();
     const storedRuntime = useStore(s => s.runtime), serving = useStore(s => s.serving);
     const [instanceSelection, setInstanceSelection] = useState('all');
