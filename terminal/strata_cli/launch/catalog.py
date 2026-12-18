@@ -397,6 +397,7 @@ class Catalog:
         self._mcp_data_dir = self.strata.data_dir
         self.strata.data_dir = self.data_dir          # one answer to "where is the data folder" for every caller, the app's included
         self._hardware_override = hardware
+        self._installed_backend_cache: tuple | None = None
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -444,27 +445,67 @@ class Catalog:
                         os=str(hw.get("os") or ""), avx2=(hw.get("cpu") or {}).get("avx2"), raw=hw,
                         engine_vendor=self.engine_vendor(hw))
 
-    def installed_backend(self) -> str | None:
-        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+    @staticmethod
+    def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    @classmethod
+    def _installed_backend_fingerprint(cls, ec, base: Path) -> tuple:
+        folder = ec.engine_dir(base)
+        entries: list[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]] = []
+        try:
+            with os.scandir(folder) as it:
+                dirs = sorted((e for e in it if e.is_dir() and not e.name.startswith(".")), key=lambda e: e.name)
+            for entry in dirs[:64]:
+                sub = Path(entry.path)
+                entries.append((entry.name, cls._stat_sig(sub), cls._stat_sig(sub / ec.MANIFEST)))
+        except OSError:
+            pass
+        try:
+            from strata_control import discovery
+            settings_sig = cls._stat_sig(discovery.own_settings_file())
+        except Exception:                                    # noqa: BLE001
+            settings_sig = None
+        return (str(base), os.environ.get(ec.ENV_BACKEND, ""), cls._stat_sig(base / ec.UPDATE_STATE),
+                settings_sig, cls._stat_sig(folder), tuple(entries))
+
+    def invalidate_installed_backend(self) -> None:
+        """Drop the cached installed engine backend so the next lookup re-checks disk."""
+        self._installed_backend_cache = None
+
+    def _installed_engine(self):
+        """The resolved usable EngineComponent, or None. Cached by stat fingerprint of the engine folder, pin file, settings, and env."""
         try:
             from strata_control import engine_component as ec
-            rep = ec.status()
-            if rep.get("usable"):
-                return (rep.get("engine") or {}).get("backend")
+            base = ec.components_dir()
+            fp = self._installed_backend_fingerprint(ec, base)
+            cached = getattr(self, "_installed_backend_cache", None)
+            if cached is not None and cached[0] == fp:
+                if cached[1] is None or self._stat_sig(cached[1]) == cached[2]:
+                    return cached[3]
+            try:
+                chosen = ec.resolve(base)
+            except ec.EngineMissing:
+                self._installed_backend_cache = (fp, None, None, None)
+                return None
+            self._installed_backend_cache = (fp, chosen.exe, self._stat_sig(chosen.exe), chosen)
+            return chosen
         except Exception:                                    # noqa: BLE001
-            pass
-        return None
+            return None
+
+    def installed_backend(self) -> str | None:
+        """The installed engine's backend (cuda, hip, sycl, cpu, metal), None when there is no usable engine yet."""
+        chosen = self._installed_engine()
+        return chosen.backend if chosen is not None else None
 
     def installed_engine_root(self) -> str | None:
         """The folder of the installed engine (where its BUILD.json is), None when there is no usable engine yet."""
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            if rep.get("usable"):
-                return (rep.get("engine") or {}).get("root")
-        except Exception:                                    # noqa: BLE001
-            pass
-        return None
+        chosen = self._installed_engine()
+        return str(chosen.root) if chosen is not None else None
 
     def engine_vendor(self, hw: dict | None = None) -> str | None:
         """The make of card the engine drives: the installed engine's; with none installed, the engine setup would fetch (NVIDIA first when the
@@ -793,12 +834,8 @@ class Catalog:
         "unknown" before any engine is installed (the first launch fetches one that has it)."""
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             return "present"
-        try:
-            from strata_control import engine_component as ec
-            rep = ec.status()
-            exe = (rep.get("engine") or {}).get("exe") if rep.get("usable") else None
-        except Exception:                                    # noqa: BLE001
-            exe = None
+        chosen = self._installed_engine()
+        exe = chosen.exe if chosen is not None else None
         if not exe:
             return "unknown"
         from strata_control import vision_reader as VR
