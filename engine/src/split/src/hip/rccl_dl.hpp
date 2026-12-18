@@ -9,12 +9,15 @@
 #include <dlfcn.h>
 #endif
 
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 namespace fnx {
 
@@ -89,6 +92,44 @@ inline RcclDecision rccl_decide(const char* env, bool peer_on, bool default_on, 
     d.use = true;
     d.line = "The prompt sums use RCCL (" + why + ").";
     return d;
+}
+
+// Bounded poll over n streams: calls is_busy(i) for each card i not yet idle until all cards are idle or timeout elapses.
+// Returns idle[i] == true for cards that are safe to free, false for cards still busy at timeout.
+template <typename BusyFn>
+inline std::vector<bool> rccl_wait_streams(int n, std::chrono::steady_clock::duration timeout, BusyFn&& is_busy) {
+    std::vector<bool> idle((size_t) (n > 0 ? n : 0), false);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        bool any_busy = false;
+        for (int i = 0; i < n; ++i) {
+            if (idle[(size_t) i]) continue;
+            if (is_busy(i)) {
+                any_busy = true;
+            } else {
+                idle[(size_t) i] = true;
+            }
+        }
+        if (!any_busy) break;
+        if (std::chrono::steady_clock::now() - t0 >= timeout) break;
+        std::this_thread::yield();
+    }
+    return idle;
+}
+
+// Free resources only for cards with idle[i] == true; leaves still-busy cards untouched so active GPU work is not freed underneath.
+// Returns true iff every card was idle.
+template <typename FreeFn>
+inline bool rccl_cleanup_idle(const std::vector<bool>& idle, FreeFn&& free_card) {
+    bool all_idle = true;
+    for (size_t i = 0; i < idle.size(); ++i) {
+        if (idle[i]) {
+            free_card((int) i);
+        } else {
+            all_idle = false;
+        }
+    }
+    return all_idle;
 }
 
 }  // namespace fnx
