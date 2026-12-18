@@ -576,6 +576,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(dflash2_q4lite_test tests/core/dflash2_q4lite_test.cpp)
     target_include_directories(dflash2_q4lite_test PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dflash2_q4lite_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME dflash2_q4lite_test_tc0 COMMAND dflash2_q4lite_test ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(dflash2_q4lite_test_tc0 PROPERTIES
+      ENVIRONMENT "STRATA_DF2_ATTN_TC=0" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    add_test(NAME dflash2_q4lite_test_tc1 COMMAND dflash2_q4lite_test ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(dflash2_q4lite_test_tc1 PROPERTIES
+      ENVIRONMENT "STRATA_DF2_ATTN_TC=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
