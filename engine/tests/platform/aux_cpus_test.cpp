@@ -130,10 +130,22 @@ std::vector<int> mask_of(int tid) {
 void test_live() {
     const std::vector<int> allowed = mask_of(0);
     if (allowed.size() < 4) {
+        place_background_thread();
+        CHECK(mask_of(0) == allowed);
+        if (!allowed.empty()) {
+            std::string err;
+            CHECK(configure("auto", err));
+            (void) set_topology(allowed[0], V{});
+            place_background_thread();
+            CHECK(mask_of(0) == allowed);
+        }
         std::printf("aux_cpus_test: live placement skipped (needs 4 allowed CPUs, have %zu)\n", allowed.size());
         return;
     }
     const int host = allowed[0], worker = allowed[1], aux_a = allowed[2], aux_b = allowed[3];
+    // before configure() is called, place_background_thread() is a safe no-op
+    place_background_thread();
+    CHECK(mask_of(0) == allowed);
     std::string err;
     CHECK(configure(std::to_string(aux_a) + "," + std::to_string(aux_b), err));
     // before the plan exists nothing is moved
@@ -197,6 +209,80 @@ void test_live() {
     owned.join();
     late.join();
     pinned.join();
+
+    // Regression test: a child spawned from a single-core pinned host thread inherits {host} on Linux;
+    // place_background_thread() must move it to plan() when --aux-cpus is on and off host/worker CPUs when off.
+    auto contains = [](const V& v, int cpu) { return std::find(v.begin(), v.end(), cpu) != v.end(); };
+    {
+        V inherited_on, mask_on, inherited_off, mask_off, parent_after_on, parent_after_off;
+        std::thread host_parent([&] {
+            cpu_set_t hm;
+            CPU_ZERO(&hm);
+            CPU_SET(host, &hm);
+            CHECK(sched_setaffinity(0, sizeof hm, &hm) == 0);
+            note_owned_thread();
+            CHECK(mask_of(0) == V{host});
+
+            set_enabled(true);
+            CHECK(enabled());
+            std::thread child_on([&] {
+                inherited_on = mask_of(0);
+                place_background_thread();
+                mask_on = mask_of(0);
+            });
+            child_on.join();
+            parent_after_on = mask_of(0);
+
+            set_enabled(false);
+            CHECK(!enabled());
+            std::thread child_off([&] {
+                inherited_off = mask_of(0);
+                place_background_thread();
+                mask_off = mask_of(0);
+            });
+            child_off.join();
+            parent_after_off = mask_of(0);
+        });
+        host_parent.join();
+
+        CHECK(inherited_on == V{host});
+        CHECK(mask_on == aux);
+        CHECK(!contains(mask_on, host));
+        CHECK(!contains(mask_on, worker));
+        CHECK(parent_after_on == V{host});
+
+        CHECK(inherited_off == V{host});
+        CHECK(!mask_off.empty());
+        CHECK(!contains(mask_off, host));
+        CHECK(!contains(mask_off, worker));
+        CHECK(parent_after_off == V{host});
+    }
+
+    // No-spare safety: when every non-host CPU is occupied by workers, place_background_thread() remains safe.
+    {
+        V all_workers;
+        for (int c : allowed)
+            if (c != host) all_workers.push_back(c);
+        (void) set_topology(host, all_workers);
+        CHECK(plan().empty());
+        CHECK(!enabled());
+        V mask_full;
+        std::thread host_parent([&] {
+            cpu_set_t hm;
+            CPU_ZERO(&hm);
+            CPU_SET(host, &hm);
+            CHECK(sched_setaffinity(0, sizeof hm, &hm) == 0);
+            note_owned_thread();
+            std::thread child([&] {
+                place_background_thread();
+                mask_full = mask_of(0);
+            });
+            child.join();
+        });
+        host_parent.join();
+        CHECK(!mask_full.empty());
+        CHECK(!contains(mask_full, host));
+    }
 }
 #else
 void test_live() { std::printf("aux_cpus_test: live placement is Linux only\n"); }

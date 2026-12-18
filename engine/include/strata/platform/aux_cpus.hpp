@@ -323,6 +323,22 @@ inline bool place_off_host() {
     return sched_setaffinity(0, sizeof to, &to) == 0;
 }
 
+/// First thing a background worker thread calls at entry: moves to the configured aux CPU set when `--aux-cpus` is
+/// enabled, or off the host and pool worker CPUs when disabled.  Safe no-op when unconfigured, owned, or without spare
+/// CPUs.
+inline void place_background_thread() {
+    detail::State& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const int tid = detail::self_tid();
+    if (s.owned.find(tid) != s.owned.end()) return;
+    if (s.enabled.load(std::memory_order_acquire)) {
+        (void) detail::move_locked(s, tid);
+        return;
+    }
+    cpu_set_t to;
+    if (detail::off_host_target_locked(s, to)) (void) sched_setaffinity(0, sizeof to, &to);
+}
+
 /// Called on the host thread: every other thread that runs on exactly the host's CPUs (it inherited them: the prefill
 /// copy threads started by the first prompt, a helper the host started) goes where place_off_host puts a thread.  The
 /// pool's workers and the host threads are never moved.  Returns how many moved.
@@ -417,6 +433,7 @@ inline int restore() { return 0; }
 inline void set_enabled(bool) {}
 inline bool enabled() { return false; }
 inline bool place_off_host() { return false; }   // (a new thread does not inherit the host's CPU set here)
+inline void place_background_thread() {}
 inline int release_host_inheritors() { return 0; }
 inline std::vector<int> plan() { return {}; }
 inline std::string set_topology(int, const std::vector<int>&) { return "strata aux cpus: not available on this system"; }
