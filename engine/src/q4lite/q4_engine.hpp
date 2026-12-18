@@ -22,7 +22,12 @@ namespace strata::kernels { class PleTable; }
 namespace strata::q4lite {
 
 class KvElastic;   // q4_kv_elastic.hpp
-namespace gpu { struct BwTree16Dev; }   // q4_tree_bw.hpp
+namespace gpu {
+struct BwTree16Dev;   // q4_tree_bw.hpp
+// STRATA_HALO_Q4 fast form: dequantize Q8_0 PLE hot-seed rows into ple_emb (seed_idx[b] < 0 leaves miss slots intact).
+void halo_ple_seed_dequant(const uint8_t* q8_rows, int row_bytes, int head_dim,
+                           const int* seed_idx, int total_heads, float* ple_emb, cudaStream_t s);
+}
 
 struct EngineOptions {
     int max_tokens = 256;        // tokens per forward() call

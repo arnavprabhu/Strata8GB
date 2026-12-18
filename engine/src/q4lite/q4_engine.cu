@@ -235,6 +235,15 @@ __global__ void k_halo_ple_seed_dequant(const uint8_t* __restrict__ q8_rows, int
 
 }  // namespace
 
+namespace gpu {
+void halo_ple_seed_dequant(const uint8_t* q8_rows, int row_bytes, int head_dim,
+                           const int* seed_idx, int total_heads, float* ple_emb, cudaStream_t s) {
+    if (total_heads <= 0 || head_dim <= 0) return;
+    k_halo_ple_seed_dequant<<<static_cast<unsigned>(total_heads), static_cast<unsigned>(head_dim), 0, s>>>(
+        q8_rows, row_bytes, head_dim, seed_idx, ple_emb);
+}
+}  // namespace gpu
+
 struct Q4Engine::Impl {
     cudaStream_t s = nullptr, s2 = nullptr;   // s2: the shared expert runs beside the router and the routed experts
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
@@ -1546,7 +1555,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 I.pre_valid = false;
                 if (hits == total_h) {
                     if (!cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx.data(), total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
-                    k_halo_ple_seed_dequant<<<static_cast<unsigned>(total_h), static_cast<unsigned>(m_->ple_seed_head_dim), 0, s>>>(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, m_->ple_seed_head_dim, I.d_ple_seed_idx, I.ple_emb);
+                    gpu::halo_ple_seed_dequant(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, m_->ple_seed_head_dim, I.d_ple_seed_idx, static_cast<int>(total_h), I.ple_emb, s);
                     return;
                 }
                 if (hits > 0) {
@@ -1555,7 +1564,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         if (I.h_ple_seed_idx[i] < 0) I.ple->read_row(I.ple_rows[i], I.ple_host.data() + i * static_cast<size_t>(hd));
                     if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err) ||
                         !cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx.data(), total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
-                    k_halo_ple_seed_dequant<<<static_cast<unsigned>(total_h), static_cast<unsigned>(hd), 0, s>>>(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, hd, I.d_ple_seed_idx, I.ple_emb);
+                    gpu::halo_ple_seed_dequant(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, hd, I.d_ple_seed_idx, static_cast<int>(total_h), I.ple_emb, s);
                     return;
                 }
             }
