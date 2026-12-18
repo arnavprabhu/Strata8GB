@@ -395,12 +395,6 @@
      "line": 88,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/platform/direct_file.cpp",
-     "line": 87,
-     "backend": "sycl",
-     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -423,7 +417,7 @@
    "last_date": "2026-12-13",
    "status": "opt-in",
    "owner": "platform",
-   "note": "opt-in: on Linux, use native kernel AIO (io_setup/io_submit/io_getevents/io_destroy + eventfd) instead of the blocking pread thread pool in DirectFile, with automatic fallback to the POSIX thread pool if io_setup fails with EAGAIN or ENOSYS (engine/src/platform/direct_file.cpp, engine/sycl/src/platform/direct_file.cpp)",
+   "note": "opt-in: on Linux, use native kernel AIO (io_setup/io_submit/io_getevents/io_destroy + eventfd) instead of the blocking pread thread pool in DirectFile, with automatic fallback to the POSIX thread pool if io_setup fails with EAGAIN or ENOSYS (engine/src/platform/direct_file.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

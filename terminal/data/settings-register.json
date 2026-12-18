@@ -36757,12 +36757,6 @@
      "line": 64,
      "backend": "cuda-hip",
      "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/platform/direct_file.cpp",
-     "line": 64,
-     "backend": "sycl",
-     "fn": "getenv"
     }
    ],
    "parse": "int",

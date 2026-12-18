@@ -120,20 +120,32 @@ struct Req {
     OVERLAPPED ov;
     uint64_t tag;
 };
+
+std::atomic<size_t> g_last_win_close_all_reqs{0};
+std::atomic<size_t> g_last_win_close_free_reqs{0};
 }  // namespace
+
+namespace testing {
+size_t last_close_all_reqs_for_test() { return g_last_win_close_all_reqs.load(std::memory_order_acquire); }
+size_t last_close_free_reqs_for_test() { return g_last_win_close_free_reqs.load(std::memory_order_acquire); }
+}  // namespace testing
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE port = nullptr;
     uint64_t size = 0;
     uint32_t sector_align = 4096;
-    std::mutex mu;                      // everything below
+    mutable std::mutex mu;              // guards handles, metadata, shutdown state, counters, and queues
     std::deque<Req*> free_reqs;
     std::vector<Req*> all_reqs;
     std::deque<Completion> immediate;   // requests that completed without a port packet (EOF), failed, or overflowed wait()
     std::deque<Pending> queue;          // submitted, not yet issued
     std::condition_variable cv;
+    std::condition_variable cv_close;
     bool stop = false;
+    bool closing = false;
+    size_t inflight = 0;
+    size_t waiters = 0;
     std::vector<std::thread> pool;
 
     Req* take() {
@@ -148,23 +160,30 @@ struct DirectFile::Impl {
     }
 
     void issue(const Pending& p) {
-        Req* r;
+        Req* r = nullptr;
+        HANDLE f = INVALID_HANDLE_VALUE;
         {
             std::lock_guard<std::mutex> lk(mu);
+            if (stop || closing || file == INVALID_HANDLE_VALUE || port == nullptr) return;
             r = take();
+            f = file;
+            ++inflight;
         }
         std::memset(&r->ov, 0, sizeof r->ov);
         r->ov.Offset = (DWORD) (p.offset & 0xFFFFFFFFull);
         r->ov.OffsetHigh = (DWORD) (p.offset >> 32);
         r->tag = p.tag;
-        if (!ReadFile(file, p.buffer, p.length, nullptr, &r->ov)) {
+        if (!ReadFile(f, p.buffer, p.length, nullptr, &r->ov)) {
             const DWORD e = GetLastError();
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
                 free_reqs.push_back(r);
-                // at or past end of file: a zero-byte completion; anything else: a failed one
-                immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
-                PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
+                if (inflight > 0) --inflight;
+                if (!closing && port != nullptr) {
+                    // at or past end of file: a zero-byte completion; anything else: a failed one
+                    immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
+                    PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
+                }
             }
         }
     }
@@ -172,25 +191,14 @@ struct DirectFile::Impl {
     void worker() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            cv.wait(lk, [&] { return stop || !queue.empty(); });
-            if (stop && queue.empty()) return;
+            cv.wait(lk, [&] { return stop || closing || !queue.empty(); });
+            if (stop || closing) return;
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
             issue(p);
             lk.lock();
         }
-    }
-
-    void stop_pool() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
-        cv.notify_all();
-        for (std::thread& t : pool) t.join();
-        pool.clear();
-        stop = false;
     }
 };
 
@@ -227,61 +235,170 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
     DWORD first_error = ERROR_PATH_NOT_FOUND;
     bool tried = false;
+    HANDLE f = INVALID_HANDLE_VALUE;
     const std::wstring* const candidates[2] = {&as_utf8, &as_acp};
     for (const std::wstring* wp : candidates) {
         if (wp->empty()) continue;
-        impl_->file = CreateFileW(wp->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                  FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (impl_->file != INVALID_HANDLE_VALUE) break;
+        f = CreateFileW(wp->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (f != INVALID_HANDLE_VALUE) break;
         if (!tried) first_error = GetLastError();
         tried = true;
     }
-    if (impl_->file == INVALID_HANDLE_VALUE) {
+    if (f == INVALID_HANDLE_VALUE) {
         err = "DirectFile: cannot open " + path + " (error " + std::to_string((unsigned long) first_error) + ")";
         return false;
     }
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(impl_->file, &sz)) {
+    if (!GetFileSizeEx(f, &sz)) {
         err = "DirectFile: cannot size " + path;
-        close();
+        CloseHandle(f);
         return false;
     }
-    impl_->size = (uint64_t) sz.QuadPart;
+    uint32_t align = alignment();
     FILE_STORAGE_INFO fsi{};
-    if (GetFileInformationByHandleEx(impl_->file, FileStorageInfo, &fsi, sizeof(fsi))) {
-        impl_->sector_align = round_up_sector_alignment(fsi.LogicalBytesPerSector,
-                                                        fsi.PhysicalBytesPerSectorForAtomicity);
-    } else {
-        impl_->sector_align = alignment();
+    if (GetFileInformationByHandleEx(f, FileStorageInfo, &fsi, sizeof(fsi))) {
+        align = round_up_sector_alignment(fsi.LogicalBytesPerSector,
+                                          fsi.PhysicalBytesPerSectorForAtomicity);
     }
-    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
-    if (impl_->port == nullptr) {
+    HANDLE p = CreateIoCompletionPort(f, nullptr, 0, 1);
+    if (p == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
-        close();
+        CloseHandle(f);
         return false;
     }
     // Completions of reads that finish synchronously are still queued to the port, so every issued read
     // produces exactly one packet; `wait` is the only completion path.
     const int n = io_threads(4);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->file = f;
+        impl_->port = p;
+        impl_->size = (uint64_t) sz.QuadPart;
+        impl_->sector_align = align;
+        impl_->stop = false;
+        impl_->closing = false;
+        impl_->inflight = 0;
+        impl_->waiters = 0;
+        impl_->immediate.clear();
+        impl_->queue.clear();
+        impl_->pool.reserve((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
+        }
+    }
     return true;
 }
 
 void DirectFile::close() {
-    impl_->stop_pool();
-    if (impl_->port != nullptr) CloseHandle(impl_->port);
-    if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
-    impl_->port = nullptr;
-    impl_->file = INVALID_HANDLE_VALUE;
-    impl_->size = 0;
-    impl_->sector_align = alignment();
-    impl_->immediate.clear();
-    impl_->queue.clear();
+    HANDLE f = INVALID_HANDLE_VALUE;
+    HANDLE p = nullptr;
+    std::vector<std::thread> threads;
+    {
+        std::unique_lock<std::mutex> lk(impl_->mu);
+        impl_->cv_close.wait(lk, [&] { return !impl_->closing; });
+        if (impl_->file == INVALID_HANDLE_VALUE && impl_->port == nullptr && impl_->pool.empty()) {
+            impl_->size = 0;
+            impl_->sector_align = alignment();
+            impl_->immediate.clear();
+            impl_->queue.clear();
+            g_last_win_close_all_reqs.store(impl_->all_reqs.size(), std::memory_order_release);
+            g_last_win_close_free_reqs.store(impl_->free_reqs.size(), std::memory_order_release);
+            return;
+        }
+        impl_->closing = true;
+        impl_->stop = true;
+        impl_->queue.clear();
+        f = impl_->file;
+        p = impl_->port;
+        threads.swap(impl_->pool);
+    }
+    impl_->cv.notify_all();
+    for (std::thread& t : threads) {
+        if (t.joinable()) t.join();
+    }
+
+    // Cancel all in-flight overlapped reads outside impl_->mu.
+    if (f != INVALID_HANDLE_VALUE) {
+        (void) CancelIoEx(f, nullptr);
+    }
+
+    // Post wake packets until all active wait() callers exit GetQueuedCompletionStatusEx().
+    if (p != nullptr) {
+        std::unique_lock<std::mutex> lk(impl_->mu);
+        while (impl_->waiters > 0) {
+            const size_t n_waiters = impl_->waiters;
+            lk.unlock();
+            for (size_t i = 0; i < n_waiters; ++i) {
+                PostQueuedCompletionStatus(p, 0, 0, nullptr);
+            }
+            lk.lock();
+            if (impl_->waiters == 0) break;
+            impl_->cv_close.wait_for(lk, std::chrono::milliseconds(1), [&] { return impl_->waiters == 0; });
+        }
+    }
+
+    // Drain all remaining in-flight overlapped completions so the kernel no longer holds any Req* or caller buffer.
+    if (p != nullptr) {
+        for (;;) {
+            size_t remaining = 0;
+            {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                remaining = impl_->inflight;
+            }
+            if (remaining == 0) break;
+
+            OVERLAPPED_ENTRY entries[64];
+            ULONG got = 0;
+            if (!GetQueuedCompletionStatusEx(p, entries, 64, &got, 100, FALSE)) {
+                if (GetLastError() == WAIT_TIMEOUT) {
+                    if (f != INVALID_HANDLE_VALUE) (void) CancelIoEx(f, nullptr);
+                    continue;
+                }
+                break;
+            }
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            for (ULONG i = 0; i < got; ++i) {
+                if (entries[i].lpOverlapped == nullptr) continue;  // discard wake packets
+                Req* r = (Req*) entries[i].lpOverlapped;
+                impl_->free_reqs.push_back(r);
+                if (impl_->inflight > 0) --impl_->inflight;
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->port = nullptr;
+        impl_->file = INVALID_HANDLE_VALUE;
+        impl_->size = 0;
+        impl_->sector_align = alignment();
+        impl_->immediate.clear();
+        impl_->queue.clear();
+        impl_->inflight = 0;
+        impl_->stop = false;
+        impl_->closing = false;
+        g_last_win_close_all_reqs.store(impl_->all_reqs.size(), std::memory_order_release);
+        g_last_win_close_free_reqs.store(impl_->free_reqs.size(), std::memory_order_release);
+    }
+    impl_->cv_close.notify_all();
+
+    if (p != nullptr) CloseHandle(p);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
 }
 
-bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
-uint64_t DirectFile::size() const { return impl_->size; }
-uint32_t DirectFile::sector_alignment() const { return impl_->sector_align; }
+bool DirectFile::is_open() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->file != INVALID_HANDLE_VALUE && !impl_->closing;
+}
+uint64_t DirectFile::size() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->size;
+}
+uint32_t DirectFile::sector_alignment() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->sector_align;
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};
@@ -289,18 +406,24 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 }
 
 bool DirectFile::submit_batch(const ReadRequest* requests, size_t count, std::string& err) {
-    if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (count == 0) return true;
-    if (requests == nullptr) { err = "DirectFile: null batch"; return false; }
-    const uint32_t align = impl_->sector_align;
-    for (size_t i = 0; i < count; ++i) {
-        if (!validate_request(requests[i].offset, requests[i].buffer, requests[i].length, align)) {
-            err = "DirectFile: unaligned request";
-            return false;
-        }
-    }
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->file == INVALID_HANDLE_VALUE || impl_->closing) {
+            err = "DirectFile: not open";
+            return false;
+        }
+        if (count == 0) return true;
+        if (requests == nullptr) {
+            err = "DirectFile: null batch";
+            return false;
+        }
+        const uint32_t align = impl_->sector_align;
+        for (size_t i = 0; i < count; ++i) {
+            if (!validate_request(requests[i].offset, requests[i].buffer, requests[i].length, align)) {
+                err = "DirectFile: unaligned request";
+                return false;
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
             impl_->queue.push_back(Pending{requests[i].offset, requests[i].buffer, requests[i].length, requests[i].tag});
         }
@@ -313,45 +436,66 @@ bool DirectFile::submit_batch(const ReadRequest* requests, size_t count, std::st
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     if (max <= 0 || out == nullptr) return 0;
     int n = 0;
+    HANDLE wait_port = nullptr;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->file == INVALID_HANDLE_VALUE || impl_->port == nullptr || impl_->closing) return 0;
         while (n < max && !impl_->immediate.empty()) {
             out[n++] = impl_->immediate.front();
             impl_->immediate.pop_front();
         }
+        if (n == max) return n;
+        wait_port = impl_->port;
+        ++impl_->waiters;
     }
-    if (n == max || !is_open()) return n;
+
     OVERLAPPED_ENTRY entries[64];
     const ULONG want = (ULONG) (max - n < 64 ? max - n : 64);
     ULONG got = 0;
     const DWORD t = timeout_ms < 0 ? INFINITE : (DWORD) timeout_ms;
-    if (!GetQueuedCompletionStatusEx(impl_->port, entries, want, &got, n > 0 ? 0 : t, FALSE)) return n;
+    const BOOL ok = GetQueuedCompletionStatusEx(wait_port, entries, want, &got, n > 0 ? 0 : t, FALSE);
+
     std::lock_guard<std::mutex> lk(impl_->mu);
-    for (ULONG i = 0; i < got; ++i) {
-        if (entries[i].lpOverlapped == nullptr) {          // a wake() packet (or an immediate completion's nudge)
-            while (n < max && !impl_->immediate.empty()) {
-                out[n++] = impl_->immediate.front();
-                impl_->immediate.pop_front();
+    if (ok) {
+        for (ULONG i = 0; i < got; ++i) {
+            if (entries[i].lpOverlapped == nullptr) {      // a wake() packet (or an immediate completion's nudge)
+                if (!impl_->closing) {
+                    while (n < max && !impl_->immediate.empty()) {
+                        out[n++] = impl_->immediate.front();
+                        impl_->immediate.pop_front();
+                    }
+                    if (n < max) out[n++] = Completion{WAKE_TAG, 0, true};
+                }
+                continue;
             }
-            if (n < max) out[n++] = Completion{WAKE_TAG, 0, true};
-            continue;
+            Req* r = (Req*) entries[i].lpOverlapped;
+            const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
+            Completion c;
+            c.tag = r->tag;
+            c.bytes = entries[i].dwNumberOfBytesTransferred;
+            // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
+            c.ok = status == 0 || status == 0xC0000011u;
+            if (!impl_->closing) {
+                if (n < max) out[n++] = c;
+                else impl_->immediate.push_back(c);
+            }
+            impl_->free_reqs.push_back(r);
+            if (impl_->inflight > 0) --impl_->inflight;
         }
-        Req* r = (Req*) entries[i].lpOverlapped;
-        const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
-        Completion c;
-        c.tag = r->tag;
-        c.bytes = entries[i].dwNumberOfBytesTransferred;
-        // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
-        c.ok = status == 0 || status == 0xC0000011u;
-        if (n < max) out[n++] = c;
-        else impl_->immediate.push_back(c);
-        impl_->free_reqs.push_back(r);
+    }
+    --impl_->waiters;
+    if (impl_->closing) {
+        if (impl_->waiters == 0) impl_->cv_close.notify_all();
+        return 0;
     }
     return n;
 }
 
 void DirectFile::wake() {
-    if (impl_->port != nullptr) PostQueuedCompletionStatus(impl_->port, 0, 0, nullptr);
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->port != nullptr && !impl_->closing) {
+        PostQueuedCompletionStatus(impl_->port, 0, 0, nullptr);
+    }
 }
 
 #else
@@ -613,7 +757,10 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     }
     g_last_open_used_linux_aio.store(false, std::memory_order_release);
 #endif
-    const int n = io_threads(16);
+#ifndef STRATA_DIRECT_FILE_DEFAULT_THREADS_LINUX
+#define STRATA_DIRECT_FILE_DEFAULT_THREADS_LINUX 16
+#endif
+    const int n = io_threads(STRATA_DIRECT_FILE_DEFAULT_THREADS_LINUX);
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
     return true;
 }
