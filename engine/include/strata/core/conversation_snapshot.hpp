@@ -110,6 +110,8 @@ size_t conversation_park_vram_release_all();
 /// conversation_park_join, unless every K/V layer of `image` has its slot (the restore then reads no host buffer
 /// the background copy could still be filling; a layer that falls back to the host joins for itself).
 void conversation_park_join_for(const SavedConversation& image);
+/// Minor page faults taken during K/V buffer resizes since the last conversation_park_async_begin() (STRATA_PARK_TRACE).
+long conversation_kv_save_trace_faults();
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
 // conversation_checkpoint_save(from) + conversation_checkpoint_restore(to) of `ids` without a host image, for two
