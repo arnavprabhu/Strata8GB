@@ -1,5 +1,6 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/slot_copy_defaults.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
@@ -37,8 +38,8 @@ int main() {
     unset("STRATA_GFX1151_DEFAULTS");
     // 0.2.10: the parallel-request stack, Windows gfx1151 with 2 or more batch slots only
     unset("STRATA_GFX1151_DEFAULTS");
-    CHECK(parallel_default_env("gfx1151", true, 4).size() == 9);
-    CHECK(parallel_default_env("gfx1151:sramecc-:xnack-", true, 2).size() == 9);
+    CHECK(parallel_default_env("gfx1151", true, 4).size() == 7);
+    CHECK(parallel_default_env("gfx1151:sramecc-:xnack-", true, 2).size() == 7);
     CHECK(parallel_default_env("gfx1151", true, 1).empty());
     CHECK(parallel_default_env("gfx1151", true, 0).empty());
     CHECK(parallel_default_env("gfx1151", false, 4).empty());      // Linux: the launcher sets its own stack
@@ -47,26 +48,62 @@ int main() {
     put("STRATA_GFX1151_DEFAULTS", "0");
     CHECK(parallel_default_env("gfx1151", true, 4).empty());
     unset("STRATA_GFX1151_DEFAULTS");
-    for (const auto& kv : parallel_default_env("gfx1151", true, 4)) CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
-    // the same nine on Linux CUDA with 2 or more slots (was serve/server.py PARALLEL_STACK_ENV)
-    CHECK(parallel_default_env_cuda(true, 2).size() == 9);
-    CHECK(parallel_default_env_cuda(true, 8).size() == 9);
+    for (const auto& kv : parallel_default_env("gfx1151", true, 4)) {
+        CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
+        CHECK(kv.first != "STRATA_SLOT_COPY_DIRECT");
+        CHECK(kv.first != "STRATA_SLOT_COPY_BATCHSYNC");
+    }
+    // the same seven on Linux CUDA with 2 or more slots (STRATA_SLOT_COPY_DIRECT and STRATA_SLOT_COPY_BATCHSYNC are default-on globally)
+    CHECK(parallel_default_env_cuda(true, 2).size() == 7);
+    CHECK(parallel_default_env_cuda(true, 8).size() == 7);
     CHECK(parallel_default_env_cuda(true, 1).empty());
     CHECK(parallel_default_env_cuda(true, 0).empty());
     CHECK(parallel_default_env_cuda(false, 4).empty());            // HIP, Windows, Metal, SYCL builds
-    for (const auto& kv : parallel_default_env_cuda(true, 4)) CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
+    for (const auto& kv : parallel_default_env_cuda(true, 4)) {
+        CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
+        CHECK(kv.first != "STRATA_SLOT_COPY_DIRECT");
+        CHECK(kv.first != "STRATA_SLOT_COPY_BATCHSYNC");
+    }
     {
         const auto cuda = parallel_default_env_cuda(true, 4), gfx = parallel_default_env("gfx1151", true, 4);
         CHECK(cuda == gfx);                                         // one table for both
         unset("STRATA_QSA_SLOTS");
         put("STRATA_CKPT_POOL", "0");                               // the user's =0 stays
         const auto set = apply_parallel_defaults_cuda(true, 4);
-        CHECK(set.size() == 8);
+        CHECK(set.size() == 6);
         CHECK(std::getenv("STRATA_CKPT_POOL") != nullptr && std::string(std::getenv("STRATA_CKPT_POOL")) == "0");
         CHECK(std::getenv("STRATA_QSA_SLOTS") != nullptr && std::string(std::getenv("STRATA_QSA_SLOTS")) == "1");
         for (const auto& kv : cuda) unset(kv.first.c_str());
         CHECK(apply_parallel_defaults_cuda(true, 1).empty());
         CHECK(std::getenv("STRATA_QSA_SLOTS") == nullptr);
+    }
+    // Regression: direct slot copy, batch sync, turn-checkpoint direct KV copy, and streamed KV residency copy
+    // must default to ON across all architectures and disable only when explicitly set to "0".
+    {
+        struct SlotCopySwitch {
+            const char* name;
+            bool (*resolve)(const char*) noexcept;
+            bool (*from_env)() noexcept;
+        };
+        const SlotCopySwitch switches[] = {
+            {"STRATA_SLOT_COPY_DIRECT",    slot_copy_direct_resolve,    slot_copy_direct_env},
+            {"STRATA_SLOT_COPY_BATCHSYNC", slot_copy_batchsync_resolve, slot_copy_batchsync_env_default},
+            {"STRATA_SLOT_CKPT_KV_DIRECT", slot_ckpt_kv_direct_resolve, slot_ckpt_kv_direct_env},
+            {"STRATA_KV_COPY_RESIDENT",    kv_copy_resident_resolve,    kv_copy_resident_env},
+        };
+        for (const auto& sw : switches) {
+            CHECK(sw.resolve(nullptr));
+            CHECK(sw.resolve(""));
+            CHECK(sw.resolve("1"));
+            CHECK(!sw.resolve("0"));
+            unset(sw.name);
+            CHECK(sw.from_env());
+            put(sw.name, "1");
+            CHECK(sw.from_env());
+            put(sw.name, "0");
+            CHECK(!sw.from_env());
+            unset(sw.name);
+        }
     }
     // QUAL-GDN on Linux CUDA
     CHECK(gdn_default_env_cuda(true).size() == 2);

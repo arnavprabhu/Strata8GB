@@ -36374,29 +36374,31 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 598,
+     "file": "engine/include/strata/core/slot_copy_defaults.hpp",
+     "line": 40,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:143"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "research",
+   "status": "default",
    "owner": "program",
-   "note": "[reviewed] #5864, opt-in (off by default): =1 lets a direct K/V copy between a batch slot and the main sessions carry the streamed K/V's VRAM pages and map along; unset, the target's residency is reset. Not measured here.",
+   "note": "on by default on all CUDA and HIP builds: a direct K/V copy between a batch slot and the main sessions carries the streamed K/V's VRAM pages and residency map along; STRATA_KV_COPY_RESIDENT=0 restores the kv_stream_reset fallback.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68134,29 +68136,31 @@
    ],
    "reads": [
     {
-     "file": "engine/src/program/generate.cpp",
-     "line": 18081,
+     "file": "engine/include/strata/core/slot_copy_defaults.hpp",
+     "line": 31,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:142"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "research",
+   "status": "default",
    "owner": "program",
-   "note": "[reviewed] #5864, opt-in (off by default): =1, with STRATA_SLOT_COPY_DIRECT=1: the hand-back of a turn checkpoint copies the K/V straight from the slot's pools; unset, through a host image. Not measured here.",
+   "note": "on by default on all CUDA and HIP builds (with STRATA_SLOT_COPY_DIRECT): a turn-checkpoint hand-back copies QSA K/V straight from the slot's pools (queued when STRATA_SLOT_COPY_BATCHSYNC is on); STRATA_SLOT_CKPT_KV_DIRECT=0 restores the host-image path.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68209,29 +68213,22 @@
    ],
    "reads": [
     {
-     "file": "engine/src/program/generate.cpp",
-     "line": 602,
+     "file": "engine/include/strata/core/slot_copy_defaults.hpp",
+     "line": 22,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [
-    {
-     "file": "engine/src/core/arch_defaults.cpp",
-     "line": 242,
-     "value": "1",
-     "arch": "gfx1151"
-    }
-   ],
+   "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BATCHING.md:140"
+    "docs/BATCHING.md:141"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -68240,7 +68237,7 @@
    "last_date": "2026-11-21",
    "status": "default",
    "owner": "program",
-   "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
+   "note": "on by default on all CUDA and HIP builds: queues direct slot copies on each device's private copy stream and synchronizes once per device; STRATA_SLOT_COPY_BATCHSYNC=0 restores per-copy waits.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68251,30 +68248,23 @@
    ],
    "reads": [
     {
-     "file": "engine/src/program/generate.cpp",
-     "line": 17977,
+     "file": "engine/include/strata/core/slot_copy_defaults.hpp",
+     "line": 13,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
-   "engine_defaults": [
-    {
-     "file": "engine/src/core/arch_defaults.cpp",
-     "line": 241,
-     "value": "1",
-     "arch": "gfx1151"
-    }
-   ],
+   "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BATCHING.md:139",
-    "docs/BATCHING.md:622"
+    "docs/BATCHING.md:140",
+    "docs/BATCHING.md:625"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -68283,7 +68273,7 @@
    "last_date": "2026-11-21",
    "status": "default",
    "owner": "program",
-   "note": "the engine's own default (the parallel-request stack, bit-exact, QUAL-PAR): on with 2 or more batch slots on Linux CUDA (arch_defaults.cpp parallel_default_env_cuda, applied in generate.cpp) and on Windows gfx1151; NAME=0 turns it off; a value you set is kept",
+   "note": "on by default on all CUDA and HIP builds: copies batch slot running state, QSA K/V, and --batch-mtp draft K/V directly on device; STRATA_SLOT_COPY_DIRECT=0 restores the host-bounce path.",
    "retire_after": "",
    "retired_in": ""
   },

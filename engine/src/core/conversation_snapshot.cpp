@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/slot_copy_defaults.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -590,12 +591,12 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 // copied).  The pages are the source's view of the same bytes the host copy just received: a writer updates the
 // host copy always and a slot's page when its block is resident, on either state, so a page copied here says what
 // its block says in the target's host copy for every cell the conversation holds.  The call counters stay the
-// target's.  Opt-in (#5864, off until the two-card measurement): STRATA_KV_COPY_RESIDENT=1; unset, the reset, as
-// before.  False: not applicable (the caller resets).
+// target's.  On by default (#5864); STRATA_KV_COPY_RESIDENT=0 restores the reset.  `copied == false`: not
+// applicable (the caller resets).
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
-    static const bool on = [] { const char* e = std::getenv("STRATA_KV_COPY_RESIDENT"); return e != nullptr && e[0] != '\0' && e[0] != '0'; }();
+    const bool on = kv_copy_resident_env();
     const auto& mf = from.map;
     const auto& mt = to.map;
     if (!on || from.kv_mode != 1 || to.kv_mode != 1 || from.n_slots != to.n_slots || mf.n_slots != mt.n_slots ||

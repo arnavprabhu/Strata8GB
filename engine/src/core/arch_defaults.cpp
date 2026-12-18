@@ -238,8 +238,6 @@ static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
         {"STRATA_CKPT_POOL", "1"},
         {"STRATA_CKPT_POOL_READY", "4"},
         {"STRATA_SLOT_CKPT_MOVE", "1"},
-        {"STRATA_SLOT_COPY_DIRECT", "1"},
-        {"STRATA_SLOT_COPY_BATCHSYNC", "1"},
         {"STRATA_BATCH_GDN_GROUPS", "1"},
         {"STRATA_BATCH_ATTN_ROWS", "1"},
         {"STRATA_BATCH_SELF_COMMIT", "1"},

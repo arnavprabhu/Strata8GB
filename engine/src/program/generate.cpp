@@ -25,6 +25,7 @@
 #include "strata/platform/io_priority.hpp"
 #include "strata/core/adapt_async_default.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/slot_copy_defaults.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/reader_room.hpp"
 #include "strata/core/residency_trim.hpp"
@@ -601,15 +602,12 @@ bool slot_ckpt_move_env() {
     }();
     return on;
 }
-// STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
+// STRATA_SLOT_COPY_BATCHSYNC (read once; on by default, =0 to disable): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
 // its copies on each device's private copy stream and synchronizes every device once at the end, instead of waiting
 // for each of its ~116 copies.  A streamed K/V state's residency refresh waits for its copies through an event.  The
 // same copies in the same order on one stream, so the slot holds the same bytes
 bool slot_copy_batchsync_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_SLOT_COPY_BATCHSYNC");
-        return v && v[0] != '0';
-    }();
+    static const bool on = strata::core::slot_copy_batchsync_env_default();
     return on;
 }
 
@@ -18184,11 +18182,8 @@ int main(int argc, char** argv) {
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
         // a slot copy can go device to device (the same bytes into the same places as the checkpoint/K-V image
         // round trip through host memory, which costs ~40-90 ms per admission on a 4-card split); each device is
-        // synchronized once before and once after.  Opt-in: STRATA_SLOT_COPY_DIRECT=1 (default: the host path).
-        static const bool slot_copy_direct = [] {
-            const char* v = std::getenv("STRATA_SLOT_COPY_DIRECT");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        // synchronized once before and once after.  On by default; STRATA_SLOT_COPY_DIRECT=0 restores the host path.
+        static const bool slot_copy_direct = strata::core::slot_copy_direct_env();
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
             auto sync_all = [&]() {
@@ -18260,13 +18255,26 @@ int main(int argc, char** argv) {
                 // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
                 // kernel launch there.
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
-                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
-                    !strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
-                                                           draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e)) return false;
+                if (slot_copy_direct) {
+                    const bool queued = slot_copy_batchsync_env();
+                    if (!strata::core::conversation_kv_copy(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, e, queued)) {
+                        (void) cudaDeviceSynchronize();
+                        return false;
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        e = "batch admission: draft KV device sync failed";
+                        return false;
+                    }
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        !strata::core::conversation_kv_restore(image, slot_mtp[(size_t) b]->kv_state(),
+                                                               draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 slot_mtp[(size_t) b]->set_prompt_len(upto);
             }
             return true;
@@ -18287,28 +18295,34 @@ int main(int argc, char** argv) {
             // K/V through a host image, which also empties a streamed state's residency: the turn then read every
             // block it attends to from RAM again.  The K/V up to the checkpoint is the same bytes straight from the
             // slot's pools, residency included; only the running state comes from the checkpoint.
-            // Opt-in (#5864, off until the two-card measurement): STRATA_SLOT_CKPT_KV_DIRECT=1, with
-            // STRATA_SLOT_COPY_DIRECT=1; unset, the image, as before.)
-            static const bool ckpt_kv_direct = [] {
-                const char* v = std::getenv("STRATA_SLOT_CKPT_KV_DIRECT");
-                return v != nullptr && v[0] != '\0' && v[0] != '0';
-            }();
+            // On by default (with STRATA_SLOT_COPY_DIRECT); STRATA_SLOT_CKPT_KV_DIRECT=0 restores the host image.)
+            static const bool ckpt_kv_direct = strata::core::slot_ckpt_kv_direct_env();
             if (slot_copy_direct && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
             } else if (slot_copy_direct && ckpt_kv_direct) {
+                auto sync_all = [&]() {
+                    bool ok = true;
+                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                        ok = cudaDeviceSynchronize() == cudaSuccess && ok;
+                    }
+                    return ok;
+                };
+                auto failed = [&]() { (void) sync_all(); return false; };
+                if (!sync_all()) { e = "batch slot restore: device sync failed"; return false; }
+                const bool queued = slot_copy_batchsync_env();
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                     strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                     if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
-                        return false;
+                        return failed();
                     for (int64_t j = 0; j < from.qsa_alloc; ++j)
                         if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
-                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, false))
-                            return false;
-                    if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                                                                to.qsa_states[to.qsa_ord0 + j], g, upto, true, e, queued))
+                            return failed();
                 }
+                if (!sync_all()) { e = "batch slot restore: device sync failed"; return false; }
             } else
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
@@ -18343,13 +18357,26 @@ int main(int argc, char** argv) {
             if (batch_mtp) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(mtp.device());
-                strata::core::ConversationKv image;
-                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
-                    !strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
+                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e)) return false;
+                if (slot_copy_direct) {
+                    const bool queued = slot_copy_batchsync_env();
+                    if (!strata::core::conversation_kv_copy(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
+                                                            draft_geometry, upto, false, e, queued)) {
+                        (void) cudaDeviceSynchronize();
+                        return false;
+                    }
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        e = "batch slot restore: draft KV device sync failed";
+                        return false;
+                    }
+                } else {
+                    strata::core::ConversationKv image;
+                    if (!strata::core::conversation_kv_save(image, slot_mtp[(size_t) b]->kv_state(),
                                                         draft_geometry, upto, false, e) ||
-                    !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
-                    cudaDeviceSynchronize() != cudaSuccess)
-                    return false;
+                        !strata::core::conversation_kv_restore(image, mtp.kv_state(), draft_geometry, upto, false, e) ||
+                        cudaDeviceSynchronize() != cudaSuccess)
+                        return false;
+                }
                 mtp.set_prompt_len(upto);
             }
             return true;
