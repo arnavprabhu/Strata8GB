@@ -462,6 +462,35 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME spec_admission_pick COMMAND ${CMAKE_COMMAND} -E env STRATA_SPEC_PROB_GATE=pick $<TARGET_FILE:spec_admission_test> pick)
   add_test(NAME spec_admission_top COMMAND ${CMAKE_COMMAND} -E env STRATA_SPEC_PROB_GATE=top $<TARGET_FILE:spec_admission_test> top)
   add_test(NAME spec_admission_exact_top_only COMMAND ${CMAKE_COMMAND} -E env STRATA_SPEC_PROB_GATE=TOP $<TARGET_FILE:spec_admission_test> pick)
+  # Host-only: core MtpDrafter KV bounds clamping and min_p NaN-safe early-stop rules (no SYCL runtime or GPU).
+  add_executable(mtp_bounds_test ${STRATA_ROOT}/tests/core/mtp_bounds_test.cpp)
+  target_include_directories(mtp_bounds_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME mtp_bounds_test COMMAND mtp_bounds_test)
+  # Host-only: probabilistic draft acceptance (STRATA_SPEC_PROB): rejection sampling preserves p (no SYCL runtime or GPU).
+  add_executable(spec_prob_test ${STRATA_ROOT}/src/core/spec_prob_test.cpp)
+  target_include_directories(spec_prob_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME spec_prob_test COMMAND spec_prob_test)
+  # Host-only: DFlash2 block-attention mode defaults and causal visibility (no SYCL runtime or GPU).
+  add_executable(dflash2_attention_mode_test ${STRATA_ROOT}/tests/core/dflash2_attention_mode_test.cpp)
+  target_include_directories(dflash2_attention_mode_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME dflash2_attention_mode_test COMMAND dflash2_attention_mode_test)
+  # Host-only: DFlash2 effective draft limit and output masking (no SYCL runtime or GPU).
+  add_executable(dflash2_draft_limit_test ${STRATA_ROOT}/tests/core/dflash2_draft_limit_test.cpp)
+  target_include_directories(dflash2_draft_limit_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME dflash2_draft_limit_test COMMAND dflash2_draft_limit_test)
+  add_test(NAME dflash2_draft_limit_env_unset COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_DF2_MAX_DRAFTS $<TARGET_FILE:dflash2_draft_limit_test> 0)
+  add_test(NAME dflash2_draft_limit_env_3 COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=3 $<TARGET_FILE:dflash2_draft_limit_test> 3)
+  add_test(NAME dflash2_draft_limit_env_0 COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=0 $<TARGET_FILE:dflash2_draft_limit_test> 0)
+  add_test(NAME dflash2_draft_limit_env_neg COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=-2 $<TARGET_FILE:dflash2_draft_limit_test> -2)
+  add_test(NAME dflash2_draft_limit_env_invalid COMMAND ${CMAKE_COMMAND} -E env STRATA_DF2_MAX_DRAFTS=abc $<TARGET_FILE:dflash2_draft_limit_test> 0)
+  # Host-only: DFlash2 max-drafts cap clamping, tree_mode transition zeroing, and choose_window bounds (no SYCL runtime or GPU).
+  add_executable(dflash2_max_drafts_test ${STRATA_ROOT}/tests/core/dflash2_max_drafts_test.cpp)
+  target_include_directories(dflash2_max_drafts_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME dflash2_max_drafts_test COMMAND dflash2_max_drafts_test)
+  # Host-only: DFlash2 PLE prefetch window selection (no SYCL runtime or GPU).
+  add_executable(dflash2_ple_prefetch_test ${STRATA_ROOT}/tests/core/dflash2_ple_prefetch_test.cpp)
+  target_include_directories(dflash2_ple_prefetch_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME dflash2_ple_prefetch_test COMMAND dflash2_ple_prefetch_test)
   if(STRATA_NATIVE_EXPERTS)
     # a token's native expert rows are the same bits at every number of tokens that share its expert (host CPU kernels)
     add_executable(native_arithmetic_parity ${STRATA_ROOT}/src/kernels/cpu/native_arithmetic_parity.cpp)
