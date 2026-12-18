@@ -1,5 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "q4_selective_logits.hpp"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
@@ -838,7 +839,7 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
-bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
+bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out, const uint8_t* logits_copy_mask) {
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
@@ -1476,7 +1477,24 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
-    const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && logits == nullptr &&
+    const int n_copy_logits = q4_count_copy_rows(n_logits, logits != nullptr, logits_copy_mask);
+    auto copy_selected_logits_d2h = [&](cudaStream_t st) -> bool {
+        if (n_logits <= 0 || !logits) return true;
+        logits->resize(static_cast<size_t>(n_copy_logits) * c.V);
+        if (n_copy_logits == 0) return true;
+        std::vector<LogitCopySpan> spans;
+        q4_plan_copy_spans(n_logits, logits_copy_mask, spans);
+        for (const auto& sp : spans) {
+            if (!cu_ok(cudaMemcpyAsync(logits->data() + static_cast<size_t>(sp.dst_row) * c.V,
+                                       I.lg + static_cast<size_t>(sp.src_row) * c.V,
+                                       static_cast<size_t>(sp.count) * c.V * sizeof(float),
+                                       cudaMemcpyDeviceToHost, st), "logits D2H", err)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && n_copy_logits == 0 &&
                               (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
@@ -1977,10 +1995,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
         if (!ok) return false;
-        if (n_logits > 0 && logits) {
-            logits->resize(static_cast<size_t>(n_logits) * c.V);
-            if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
-        }
+        if (!copy_selected_logits_d2h(s)) return false;
         if (n_logits > 0 && argmax_out) {
             if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
             if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
@@ -2069,10 +2084,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             ok = cu_ok(cudaGraphLaunch(I.gbatch[bkey], s), "batch graph launch", err);
         }
         if (!ok) return false;
-        if (n_logits > 0 && logits) {
-            logits->resize(static_cast<size_t>(n_logits) * c.V);
-            if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
-        }
+        if (!copy_selected_logits_d2h(s)) return false;
         if (want_am) {
             if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
         }
@@ -2189,10 +2201,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     capture(c.n_layers, "mixer_out", I.x, D);
     sec("hc_final");
-    if (n_logits > 0 && logits) {
-        logits->resize(static_cast<size_t>(n_logits) * c.V);
-        if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
-    }
+    if (!copy_selected_logits_d2h(s)) return false;
     if (n_logits > 0 && argmax_out) {
         if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
         if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
@@ -2231,7 +2240,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
 // ---- --parallel: one decode step of B sequences.  Row r runs ids[r] in slot slots[r] (distinct slots) at that slot's next position; the dense, hyper-connection, router and expert work
 // is one batch over the B rows, the GDN / attention recurrences run per slot.  Returns the logits of every row (logits [B][V]) and / or the greedy token of every row.
-bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vector<float>* logits, std::string& err, int* argmax_out) {
+bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vector<float>* logits, std::string& err, int* argmax_out, const uint8_t* logits_copy_mask) {
     Impl& I = *p_;
     if (I.nslots < 2) { err = "forward_batch: the engine has one slot (--parallel N)"; return false; }
     if (B < 1 || B > I.nslots || B > opt.max_tokens || B > opt.logits_rows) { err = "forward_batch: B must be 1.." + std::to_string(std::min(I.nslots, std::min(opt.max_tokens, opt.logits_rows))); return false; }
@@ -2259,7 +2268,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     const int tc_saved = I.moe.tc_min_n;
     if (!tc_env && B >= 8) I.moe.tc_min_n = std::min(tc_saved, 8);
     I.batch = true;
-    const bool ok = forward(ids, B, B, logits, err, argmax_out);
+    const bool ok = forward(ids, B, B, logits, err, argmax_out, logits_copy_mask);
     I.batch = false;
     I.moe.tc_min_n = tc_saved;
     return ok;
