@@ -5,6 +5,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/on_device.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -502,51 +503,69 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
                                (size_t)bytes, dpct::get_in_order_queue())),
           "cudaMalloc");
     if (poison_) {
-        const int threads = 256;
-        const uint64_t n = bytes / sizeof(float);
-        const uint64_t blocks = (n + threads - 1) / threads;
-        // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
-        // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
-        const uint64_t max_blocks = 0x7FFFFFFFull;
-        for (uint64_t b = 0; b < blocks; b += max_blocks) {
-            const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
-            {
-                auto exp_props = sycl::ext::oneapi::experimental::properties{
-                    sycl::ext::oneapi::experimental::use_root_sync};
+        try {
+            const int threads = 256;
+            const uint64_t n = bytes / sizeof(float);
+            const uint64_t blocks = (n + threads - 1) / threads;
+            // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
+            // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
+            const uint64_t max_blocks = 0x7FFFFFFFull;
+            for (uint64_t b = 0; b < blocks; b += max_blocks) {
+                const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
+                {
+                    auto exp_props = sycl::ext::oneapi::experimental::properties{
+                        sycl::ext::oneapi::experimental::use_root_sync};
 
-                strata::kprof::kp(&dpct::get_in_order_queue(), __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
-                    auto float_base__b_threads_ct0 =
-                        (float *)base_ + b * threads;
-                    auto n_b_threads_ct1 = n - b * threads;
+                    strata::kprof::kp(&dpct::get_in_order_queue(), __FILE__, __func__, __LINE__)->submit([&](sycl::handler &cgh) {
+                        auto float_base__b_threads_ct0 =
+                            (float *)base_ + b * threads;
+                        auto n_b_threads_ct1 = n - b * threads;
 
-                    cgh.parallel_for<
-                        dpct_kernel_name<class poison_kernel_58fc0a>>(
-                        sycl::nd_range<3>(sycl::range(1, 1, (unsigned)chunk) *
-                                              sycl::range(1, 1, threads),
-                                          sycl::range(1, 1, threads)),
-                        exp_props, [=](sycl::nd_item<3> item_ct1) {
-                            poison_kernel(float_base__b_threads_ct0,
-                                          n_b_threads_ct1);
-                        });
-                });
+                        cgh.parallel_for<
+                            dpct_kernel_name<class poison_kernel_58fc0a>>(
+                            sycl::nd_range<3>(sycl::range(1, 1, (unsigned)chunk) *
+                                                  sycl::range(1, 1, threads),
+                                              sycl::range(1, 1, threads)),
+                            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                                poison_kernel(float_base__b_threads_ct0,
+                                              n_b_threads_ct1);
+                            });
+                    });
+                }
+                /*
+                DPCT1010: SYCL uses exceptions to report errors and does not
+                use the error codes. The cudaGetLastError function call was replaced
+                with 0. You need to rewrite this code.
+                */
+                check(0, "poison_kernel");
             }
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
-            check(0, "poison_kernel");
+            check(DPCT_CHECK_ERROR(
+                      dpct::get_current_device().queues_wait_and_throw()),
+                  "poison sync");
+        } catch (...) {
+            if (base_) {
+                const OnDevice on_dev(ordinal_);
+                try {
+                    strata::device_alloc_unregister(base_);
+                    sycl::free(base_, dpct::get_in_order_queue());
+                } catch (...) {
+                }
+                base_ = nullptr;
+            }
+            throw;
         }
-        check(DPCT_CHECK_ERROR(
-                  dpct::get_current_device().queues_wait_and_throw()),
-              "poison sync");
     }
 }
 
 DeviceArena::~DeviceArena() {
-    if (base_) sycl::free(
-        base_,
-        dpct::get_in_order_queue()); // best effort: a destructor must not throw
+    if (!base_) return;
+    const OnDevice on_dev(ordinal_);
+    try {
+        strata::device_alloc_unregister(base_);
+        sycl::free(base_, dpct::get_in_order_queue()); // best effort: a destructor must not throw
+    } catch (...) {
+    }
+    base_ = nullptr;
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
