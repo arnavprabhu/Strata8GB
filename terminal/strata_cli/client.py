@@ -163,7 +163,11 @@ class Endpoint:
                 raise
             return sanitize_telemetry(normalize_status_only(self.get("/v1/status")))
         status = self.get("/v1/status")
-        return sanitize_telemetry(normalize_legacy(metrics, status))
+        legacy = normalize_legacy(metrics, status)
+        overview = sanitize_overview(metrics)
+        if overview is not None:
+            legacy["overview"] = overview
+        return sanitize_telemetry(legacy)
 
 
 def _number(value: Any) -> int | float | None:
@@ -394,6 +398,66 @@ def _replica_stage_samples(value: Any, replica_stages: list[dict]) -> list[dict]
     return rows
 
 
+_OVERVIEW_LIVE_NUMS = ("queued", "prompt_read", "prompt_total", "prompt_tokens",
+                       "generated", "max_tokens", "tok_s", "prefill_tok_s_mean")
+_OVERVIEW_ENGINE_NUMS = ("max_context", "expert_slots", "experts", "expert_cache_mib")
+_OVERVIEW_HW_NUMS = ("gpu_util", "gpu_mem_used", "gpu_mem_total", "gpu_temp", "gpu_power", "gpu_power_limit",
+                     "gpu_pcie_rx_mb", "gpu_pcie_gen", "gpu_pcie_gen_max", "gpu_pcie_width", "gpu_pcie_width_max",
+                     "cpu_pct", "cpu", "disk_read_mb", "disk_write_mb", "ram_used", "ram_total")
+_OVERVIEW_GPU_FIELDS = ("index", "name", "util", "mem_used", "mem_total", "temp", "power", "power_limit",
+                        "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_width_max")
+_OVERVIEW_STATIC_NUMS = ("gpu_vram_total_mib", "gpu_count", "cores", "threads", "sockets", "numa_nodes")
+_OVERVIEW_HISTORY_KEYS = ("tok_s", "prefill_tok_s_mean", "gpu_util", "gpu_mem_used", "gpu_temp",
+                          "gpu_power", "gpu_pcie_rx_mb", "cpu", "disk_read_mb")
+_OVERVIEW_REQ_NUMS = ("time", "prompt_tokens", "reused", "output_tokens", "decode_ms", "decode_tok_s", "duration_s")
+
+
+def sanitize_overview(raw: Any) -> dict[str, Any] | None:
+    """Keep only the bounded, privacy-safe fields consumed by strata_cli.overview.build()."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("live"), dict):
+        return None
+    live_raw = raw["live"]
+    engine_raw = _object(raw.get("engine"))
+    totals_raw = _object(raw.get("totals"))
+    hw_raw = _object(raw.get("hardware"))
+    static_raw = _object(raw.get("hardware_static"))
+    hist_raw = _object(raw.get("history"))
+    live = {"state": _short(live_raw.get("state"), 40), **{k: _number(live_raw.get(k)) for k in _OVERVIEW_LIVE_NUMS}}
+    engine = {"model": _short(engine_raw.get("model")), "error": bool(engine_raw.get("error")),
+              **{k: _number(engine_raw.get(k)) for k in _OVERVIEW_ENGINE_NUMS}}
+    totals = {"output_tokens": _number(totals_raw.get("output_tokens")),
+              "decode_ms": _number(totals_raw.get("decode_ms"))}
+    hardware: dict[str, Any] = {k: _number(hw_raw.get(k)) for k in _OVERVIEW_HW_NUMS}
+    gpus = _rows(hw_raw.get("gpus"), _OVERVIEW_GPU_FIELDS, 16)
+    if gpus:
+        hardware["gpus"] = gpus
+    hardware_static = {"gpu_name": _short(static_raw.get("gpu_name")),
+                       **{k: _number(static_raw.get(k)) for k in _OVERVIEW_STATIC_NUMS}}
+    history = {k: [_number(x) for x in hist_raw[k][-60:]]
+               for k in _OVERVIEW_HISTORY_KEYS if isinstance(hist_raw.get(k), list)}
+    requests = []
+    if isinstance(raw.get("requests"), list):
+        for item in raw["requests"][:6]:
+            if not isinstance(item, dict):
+                continue
+            requests.append({
+                "error": bool(item.get("error")),
+                "finish_reason": _short(item.get("finish_reason"), 32),
+                "finish": _short(item.get("finish"), 32),
+                **{k: _number(item.get(k)) for k in _OVERVIEW_REQ_NUMS},
+            })
+    return {
+        "time": _number(raw.get("time")),
+        "live": live,
+        "engine": engine,
+        "totals": totals,
+        "hardware": hardware,
+        "hardware_static": hardware_static,
+        "history": history,
+        "requests": requests,
+    }
+
+
 def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
     """Accept only bounded, privacy-safe v1 fields from a potentially remote server."""
     instance, model = _object(raw.get("instance")), _object(raw.get("model"))
@@ -430,7 +494,8 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                       if reported_slots is not None else None)
     placement_resolved = topology.get("resolved") is True and bool(stages) and all(
         row["device_index"] is not None for row in stages)
-    return {
+    overview = sanitize_overview(raw.get("overview"))
+    result = {
         "schema_version": 1, "source": _short(raw.get("source")), "sampled_at": _number(raw.get("sampled_at")),
         "instance": {"id": _short(instance.get("id"), 64), "boot_time": _number(instance.get("boot_time")),
                      "server": _short(instance.get("server")),
@@ -483,6 +548,9 @@ def sanitize_telemetry(raw: dict[str, Any]) -> dict[str, Any]:
                         row.get("stage_in_flight") for row in replica_stage_samples) else None),
                     "placement": "reported" if placement_resolved else "partial" if stages else "unavailable"},
     }
+    if overview is not None:
+        result["overview"] = overview
+    return result
 
 
 def normalize_status_only(status: dict[str, Any]) -> dict[str, Any]:
