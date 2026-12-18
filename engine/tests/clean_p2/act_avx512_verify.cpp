@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -47,8 +48,11 @@ int main(int argc, char** argv) {
     std::mt19937_64 rng(2112);
     int fail = 0;
     for (const K& k : ks) {
-        long bad = 0, bad_ref = 0, total = 0, differ_from_ref = 0, zero_blocks = 0;
-        for (int mode = 0; mode < 12; ++mode) {
+        long bad = 0, bad_ref = 0, total = 0, differ_from_ref = 0;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float fmax = std::numeric_limits<float>::max();
+        for (int mode = 0; mode < 16; ++mode) {
             const int nblk = blocks;
             const int n = nblk * k.blk;
             std::vector<float> x(n);
@@ -80,7 +84,32 @@ int main(int argc, char** argv) {
                     }
                     case 9: for (int i = 0; i < k.blk; ++i) { uint32_t u; do { u = (uint32_t)rng(); } while (((u >> 23) & 255) == 255); xb[i] = bits_to_f(u); if (!std::isfinite(xb[i]) || std::fabs(xb[i]) > 1e37f) xb[i] = nd(rng); } break;   // raw bit patterns
                     case 10: for (int i = 0; i < k.blk; ++i) xb[i] = std::ldexp(nd(rng), (int)(rng() % 60) - 30); break;                                  // wide dynamic range
-                    default: for (int i = 0; i < k.blk; ++i) xb[i] = (float)((int)(rng() % 255) - 127) * scale; break;                                     // integers: ties after scaling
+                    case 11: for (int i = 0; i < k.blk; ++i) xb[i] = (float)((int)(rng() % 255) - 127) * scale; break;                                     // integers: ties after scaling
+                    case 12: for (int i = 0; i < k.blk; ++i) xb[i] = qnan; break;                                                                          // all-NaN
+                    case 13: {                                                                                                                             // mixed-NaN across lanes
+                        for (int i = 0; i < k.blk; ++i) xb[i] = nd(rng) * scale;
+                        const int n_nan = 1 + (int)(rng() % 4);
+                        for (int j = 0; j < n_nan; ++j) xb[rng() % k.blk] = qnan;
+                        if (b % 4 == 0) xb[k.blk - 1] = qnan;
+                        break;
+                    }
+                    case 14: {                                                                                                                             // Inf / -Inf
+                        if (b % 5 == 0) {
+                            for (int i = 0; i < k.blk; ++i) xb[i] = (rng() & 1) ? pinf : -pinf;
+                        } else {
+                            for (int i = 0; i < k.blk; ++i) xb[i] = nd(rng) * scale;
+                            xb[rng() % k.blk] = (rng() & 1) ? pinf : -pinf;
+                        }
+                        break;
+                    }
+                    default: {                                                                                                                             // >1e37f extreme floats
+                        for (int i = 0; i < k.blk; ++i) {
+                            const float mag = 1e37f + (float)(rng() % 1000) * ((fmax - 1e37f) / 1000.0f);
+                            xb[i] = (rng() % 3 == 0) ? ((rng() & 1) ? mag : -mag) : nd(rng) * scale;
+                        }
+                        xb[rng() % k.blk] = (rng() & 1) ? fmax : -fmax;
+                        break;
+                    }
                 }
             }
             std::vector<uint8_t> a((size_t)nblk * k.bytes, 0xA5), b((size_t)nblk * k.bytes, 0xA5), c((size_t)nblk * k.bytes, 0xA5);
@@ -91,15 +120,7 @@ int main(int argc, char** argv) {
                 ++total;
                 const uint8_t* pa = &a[(size_t)blk * k.bytes];
                 const uint8_t* pb = &b[(size_t)blk * k.bytes];
-                // the one intended difference: an all-zero Q8_K block (d == 0, qs == 0) leaves bsums untouched in the Avx2 quantiser, the new one writes zeros
-                bool zero_block = false;
-                if (k.blk == 256 && std::memcmp(pa, pb, 260) == 0) {
-                    zero_block = true;
-                    for (int o = 0; o < 260; ++o) zero_block = zero_block && pa[o] == 0;
-                    for (int o = 260; o < 292; ++o) zero_block = zero_block && pb[o] == 0;
-                    if (zero_block) ++zero_blocks;
-                }
-                if (!zero_block && std::memcmp(pa, pb, k.bytes)) {
+                if (std::memcmp(pa, pb, k.bytes)) {
                     if (++bad <= 3) {
                         printf("  %s MISMATCH mode %d block %d, differing byte offsets (oracle/new):", k.name, mode, blk);
                         int shown = 0;

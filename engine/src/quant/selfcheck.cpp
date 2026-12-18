@@ -282,6 +282,78 @@ bool check_dot_x4(const DotX4Kernel& k, std::string* why) {
     return true;
 }
 
+void oracle_q8_0_1_x86(const float* x, void* vy, int64_t n, bool q81) {
+    uint8_t* y = (uint8_t*) vy;
+    const size_t stride = q81 ? 36 : 34;
+    const size_t qoff = q81 ? 4 : 2;
+    auto vmax = [](float a, float b) { return a > b ? a : b; };
+    for (int64_t b = 0; b < n / 32; ++b) {
+        const float* xb = x + 32 * b;
+        float m8[8];
+        for (int j = 0; j < 8; ++j) {
+            float m = std::fabs(xb[j]);
+            m = vmax(m, std::fabs(xb[8 + j]));
+            m = vmax(m, std::fabs(xb[16 + j]));
+            m = vmax(m, std::fabs(xb[24 + j]));
+            m8[j] = m;
+        }
+        float m4[4];
+        for (int j = 0; j < 4; ++j) m4[j] = vmax(m8[4 + j], m8[j]);
+        const float amax = vmax(vmax(m4[0], m4[2]), vmax(m4[1], m4[3]));
+        const float d = amax / 127.0f;
+        const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+        uint8_t* yb = y + (size_t) b * stride;
+        const uint16_t dh = fp32_to_fp16(d);
+        std::memcpy(yb, &dh, 2);
+        uint32_t usum = 0;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j] * id;
+            int32_t q;
+            if (std::isnan(v) || v >= 2147483648.0f || v < -2147483648.0f) q = INT32_MIN;
+            else q = (int32_t) std::nearbyintf(v);
+            const int8_t q8 = (int8_t) (q > 127 ? 127 : (q < -128 ? -128 : q));
+            yb[qoff + (size_t) j] = (uint8_t) q8;
+            usum += (uint32_t) q;
+        }
+        if (q81) {
+            const uint16_t sh = fp32_to_fp16(d * (float) (int32_t) usum);
+            std::memcpy(yb + 2, &sh, 2);
+        }
+    }
+}
+
+void oracle_q8_0_1_neon(const float* x, void* vy, int64_t n, bool q81) {
+    uint8_t* y = (uint8_t*) vy;
+    const size_t stride = q81 ? 36 : 34;
+    const size_t qoff = q81 ? 4 : 2;
+    for (int64_t b = 0; b < n / 32; ++b) {
+        const float* xb = x + 32 * b;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(xb[j]));
+        const float d = amax / 127.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* yb = y + (size_t) b * stride;
+        const uint16_t dh = fp32_to_fp16(d);
+        std::memcpy(yb, &dh, 2);
+        uint32_t usum = 0;
+        for (int j = 0; j < 32; ++j) {
+            const float v = xb[j] * id;
+            int32_t q;
+            if (std::isnan(v)) q = 0;
+            else if (v >= 2147483648.0f) q = INT32_MAX;
+            else if (v <= -2147483648.0f) q = INT32_MIN;
+            else q = (int32_t) std::nearbyintf(v);
+            const int8_t q8 = (int8_t) (q > 127 ? 127 : (q < -128 ? -128 : q));
+            yb[qoff + (size_t) j] = (uint8_t) q8;
+            usum += (uint32_t) q;
+        }
+        if (q81) {
+            const uint16_t sh = fp32_to_fp16(d * (float) (int32_t) usum);
+            std::memcpy(yb + 2, &sh, 2);
+        }
+    }
+}
+
 bool check_act(const ActKernel& k, std::string* why) {
     const TypeInfo* ti = type_info(k.act);
     if (ti == nullptr) return false;
@@ -303,26 +375,42 @@ bool check_act(const ActKernel& k, std::string* why) {
             return false;
         }
     }
-    if (k.act == Type::Q8_K) {
+    {
         const float qnan = std::numeric_limits<float>::quiet_NaN();
-        constexpr int nb = 5;
+        const bool is_q8k = k.act == Type::Q8_K;
+        const bool is_generic_q8 = !is_q8k && k.arith == Arith::Generic;
+        // Upstream generic q8_0_ref/q8_1_ref casts roundf(NaN/Inf) to int8_t (UB under UBSan), so test only all-zero for Generic Q8_0/Q8_1.
+        const int nb = is_generic_q8 ? 1 : 5;
         const int n = ti->blck * nb;
         std::vector<float> x((size_t) n, 0.0f);
-        // block 0: all-zero; block 1: denormals; block 2: all-NaN;
-        // block 3: finite max at x[5] + NaN at x[255]; block 4: finite max at x[5] + NaN at x[37]
-        for (int i = 0; i < ti->blck; ++i) {
-            x[(size_t) (1 * ti->blck + i)] = (float) ((i % 7) - 3) * 1e-40f;
-            x[(size_t) (2 * ti->blck + i)] = qnan;
-            const float fin = (float) ((int) (r.next() % 2001) - 1000) * 0.001f;
-            x[(size_t) (3 * ti->blck + i)] = fin;
-            x[(size_t) (4 * ti->blck + i)] = fin;
+        if (!is_generic_q8) {
+            // block 0: all-zero; block 1: denormals; block 2: all-NaN;
+            // block 3: finite max at x[5] + NaN at final lane; block 4: finite max at x[5] + NaN in same SIMD lane
+            const int same_lane = ti->blck == 32 ? 21 : 37;
+            for (int i = 0; i < ti->blck; ++i) {
+                x[(size_t) (1 * ti->blck + i)] = (float) ((i % 7) - 3) * 1e-40f;
+                x[(size_t) (2 * ti->blck + i)] = qnan;
+                const float fin = (float) ((int) (r.next() % 2001) - 1000) * 0.001f;
+                x[(size_t) (3 * ti->blck + i)] = fin;
+                x[(size_t) (4 * ti->blck + i)] = fin;
+            }
+            x[(size_t) (3 * ti->blck + 5)] = 10.0f;
+            x[(size_t) (3 * ti->blck + ti->blck - 1)] = qnan;
+            x[(size_t) (4 * ti->blck + 5)] = -10.0f;
+            x[(size_t) (4 * ti->blck + same_lane)] = qnan;
         }
-        x[(size_t) (3 * ti->blck + 5)] = 10.0f;
-        x[(size_t) (3 * ti->blck + 255)] = qnan;
-        x[(size_t) (4 * ti->blck + 5)] = -10.0f;
-        x[(size_t) (4 * ti->blck + 37)] = qnan;
         std::vector<uint8_t> a((size_t) nb * ti->bytes, 0xAB), b((size_t) nb * ti->bytes, 0xAB);
-        ref->fn(x.data(), a.data(), n);
+        if (is_q8k || is_generic_q8) {
+            ref->fn(x.data(), a.data(), n);
+        } else if (k.arith == Arith::Neon) {
+            oracle_q8_0_1_neon(x.data(), a.data(), n, k.act == Type::Q8_1);
+        } else {
+            const ActKernel* avx2_ref = k.isa == Isa::Avx512 ? act_kernel(k.act, Arith::Avx2, Isa::Avx2) : nullptr;
+            if (avx2_ref != nullptr && avx2_ref->arith == Arith::Avx2 && avx2_ref->isa == Isa::Avx2)
+                avx2_ref->fn(x.data(), a.data(), n);
+            else
+                oracle_q8_0_1_x86(x.data(), a.data(), n, k.act == Type::Q8_1);
+        }
         k.fn(x.data(), b.data(), n);
         if (std::memcmp(a.data(), b.data(), a.size()) != 0) {
             if (why) *why = std::string(k.name) + ": edge-case blocks differ from the reference quantizer";

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -34,13 +35,19 @@ static void model_q8_0_1(const float* x, uint8_t* y, int64_t k, bool q81) {
         uint8_t* yb = y + bytes * b;
         const uint16_t dh = f2h(d);
         std::memcpy(yb, &dh, 2);
-        int sum = 0;
+        uint32_t usum = 0;
         for (int i = 0; i < 32; ++i) {
-            const int q = (int)std::nearbyintf(xb[i] * id);
-            yb[(q81 ? 4 : 2) + i] = (uint8_t)(int8_t)q;
-            sum += q;
+            const float v = xb[i] * id;
+            int32_t q;
+            if (std::isnan(v)) q = 0;
+            else if (v >= 2147483648.0f) q = INT32_MAX;
+            else if (v <= -2147483648.0f) q = INT32_MIN;
+            else q = (int32_t)std::nearbyintf(v);
+            const int8_t q8 = (int8_t)(q > 127 ? 127 : (q < -128 ? -128 : q));
+            yb[(q81 ? 4 : 2) + i] = (uint8_t)q8;
+            usum += (uint32_t)q;
         }
-        if (q81) { const uint16_t sh = f2h(d * (float)sum); std::memcpy(yb + 2, &sh, 2); }
+        if (q81) { const uint16_t sh = f2h(d * (float)(int32_t)usum); std::memcpy(yb + 2, &sh, 2); }
     }
 }
 
@@ -58,7 +65,8 @@ int main(int argc, char** argv) {
         const int bs = kind == 2 ? 256 : 32;
         const int nblk = 1 + (int)(rng() % 3);
         std::vector<float> x((size_t)bs * nblk);
-        const int mode = (int)(rng() % 14);
+        const int mode = (int)(rng() % 17);
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
         for (int b = 0; b < nblk; ++b) {
             float* xb = &x[(size_t)bs * b];
             const float scale = std::ldexp(1.0f, (int)(rng() % 40) - 25) * (1.0f + (float)(rng() % 1000) / 777.0f);
@@ -77,16 +85,23 @@ int main(int argc, char** argv) {
                     case 10: xb[i] = nd(rng) * scale; break;
                     case 11: xb[i] = nd(rng) * scale; break;
                     case 12: xb[i] = nd(rng) * scale; break;
-                    default: xb[i] = (float)((int)(rng() % 255) - 127) * 0.37f * scale; break;
+                    case 13: xb[i] = (float)((int)(rng() % 255) - 127) * 0.37f * scale; break;
+                    case 14: xb[i] = qnan; break;                                                            // all-NaN
+                    case 15: xb[i] = nd(rng) * scale; break;                                                 // mixed-NaN
+                    default: xb[i] = (float)((i % 7) - 3) * 1e-40f; break;                                   // subnormal overflow saturation (id = +Inf)
                 }
             }
             if (mode == 5) { xb[3] = 5.0f * scale; xb[bs - 2] = -5.0f * scale; }                // maximum twice, opposite signs
             if (mode == 10) xb[(int)(rng() % bs)] = -9.0f * scale;
             if (mode == 11) xb[(int)(rng() % bs)] = INFINITY;
             if (mode == 12) xb[(int)(rng() % bs)] = -INFINITY;
+            if (mode == 15) {
+                xb[(int)(rng() % bs)] = qnan;
+                if (it % 3 == 0) xb[bs - 1] = qnan;
+            }
         }
         const size_t ybytes = (size_t)(kind == 0 ? 34 : kind == 1 ? 36 : 292) * nblk;
-        std::vector<uint8_t> got(ybytes, 0), want(ybytes, 0);
+        std::vector<uint8_t> got(ybytes, 0xAB), want(ybytes, 0xAB);
         if (kind == 0) { k0->fn(x.data(), got.data(), (int64_t)x.size()); model_q8_0_1(x.data(), want.data(), (int64_t)x.size(), false); }
         else if (kind == 1) { k1->fn(x.data(), got.data(), (int64_t)x.size()); model_q8_0_1(x.data(), want.data(), (int64_t)x.size(), true); }
         else { kK->fn(x.data(), got.data(), (int64_t)x.size()); quantize_q8_K_ref(x.data(), want.data(), (int64_t)x.size()); }
@@ -105,7 +120,7 @@ int main(int argc, char** argv) {
         for (int t = 0; t < 20000; ++t) {
             std::vector<float> x(256);
             for (auto& v : x) v = nd(rng) * std::ldexp(1.0f, (int)(rng() % 20) - 10);
-            std::vector<uint8_t> a(292, 0), b(292, 0);
+            std::vector<uint8_t> a(292, 0xAB), b(292, 0xAB);
             neon::quantize_q8_K(x.data(), a.data(), 256);
             quantize_q8_K_ref(x.data(), b.data(), 256);
             b2 += a != b;
