@@ -243,7 +243,8 @@ def _read_state(name: str, pending_ok: bool = False) -> dict | None:
     """The owner's state file, or None when there is none. `pending_ok` (a start waiting for the owner it just launched): an empty or half-written
     file is that owner still writing its state (it creates the file as its lease, then writes it), so it reads as not there yet instead of
     unreadable (#5601: the test start of an update failed on a 0-byte read that was 191 bytes 100 ms later)."""
-    path, socket_path, _ = _paths(_name(name))
+    directory = runtime_dir()
+    path = directory / f"{_name(name)}.json"
     try:
         details = path.lstat()
     except FileNotFoundError:
@@ -260,10 +261,13 @@ def _read_state(name: str, pending_ok: bool = False) -> dict | None:
         if pending_ok:
             return None
         raise ProfileError("runtime state file is unreadable", 5) from None
-    # POSIX: the address is the one derived from the profile. Windows: the port is chosen when the owner binds, so
-    # the state file carries it, and the only address a client may be sent to is a loopback port.
+    # POSIX: the address is derived from the profile (or an owner-only fallback directory when the
+    # runtime directory path exceeds the AF_UNIX sun_path limit). Windows: the port is chosen when
+    # the owner binds, so the state file carries it, and only a loopback port is accepted.
     address_ok = bool(re.fullmatch(r"tcp:127\.0\.0\.1:[1-9][0-9]{0,4}", str(state.get("socket", "")))) \
-        if WINDOWS and isinstance(state, dict) else (isinstance(state, dict) and state.get("socket") == socket_path)
+        if WINDOWS and isinstance(state, dict) else (
+            isinstance(state, dict) and owner_transport.is_valid_socket_address(directory, name, state.get("socket"))
+        )
     if not isinstance(state, dict) or state.get("schema_version") != 1 or state.get("profile") != name or \
             not address_ok or not isinstance(state.get("token"), str) or \
             not re.fullmatch(r"[0-9a-f]{64}", state["token"]):
@@ -319,7 +323,7 @@ def _child_present(child: dict, written: float | None = None) -> bool:
 
 
 def _host_lease_active(name: str) -> bool:
-    path, _, _ = _paths(name)
+    path = runtime_dir() / f"{name}.json"
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         if not _lock_file(descriptor, exclusive=True):
@@ -335,7 +339,8 @@ def _recover_stale(name: str, *, wait: float) -> bool:
     state = _read_state(name)
     if state is None:
         return False
-    state_path, socket_path, _ = _paths(name)
+    state_path = runtime_dir() / f"{name}.json"
+    socket_path = state["socket"]
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(state_path, flags)
     try:
