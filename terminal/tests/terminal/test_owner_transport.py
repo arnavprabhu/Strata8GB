@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import stat
 import sys
@@ -23,11 +24,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from strata_control import owner_transport as ot  # noqa: E402
+from strata_control import runtime  # noqa: E402
 from strata_control.private_files import restrict_to_current_user  # noqa: E402
+from strata_control.profiles import ProfileError  # noqa: E402
 
 
 class TestAddressing(unittest.TestCase):
@@ -40,12 +44,76 @@ class TestAddressing(unittest.TestCase):
             self.assertTrue(addr.startswith("tcp:"))
         else:
             self.assertTrue(addr.endswith(".sock"))
+            parent_st = Path(addr).parent.lstat()
+            self.assertEqual(parent_st.st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(parent_st.st_mode) & 0o077, 0)
 
     @unittest.skipIf(ot.WINDOWS, "the Windows address is a placeholder; the listener picks the port")
     def test_address_is_stable_for_the_same_inputs(self):
         d = Path("/tmp/strata-runtime")
         self.assertEqual(ot.address_for(d, "default"), ot.address_for(d, "default"))
         self.assertNotEqual(ot.address_for(d, "default"), ot.address_for(d, "other"))
+
+    @unittest.skipIf(ot.WINDOWS, "POSIX fallback socket directories")
+    def test_long_path_prefers_verified_xdg_runtime_dir(self):
+        long_dir = Path("/Users/someone-with-a-very-long-account-name/Documents/deepseek-harness/state")
+        xdg_dir = Path(tempfile.mkdtemp(prefix="strata-xdg-", dir="/tmp"))
+        try:
+            os.chmod(xdg_dir, 0o700)
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_dir)}, clear=False):
+                addr = ot.address_for(long_dir, "default")
+            self.assertLessEqual(len(addr.encode()), 90)
+            self.assertEqual(Path(addr).parent, xdg_dir)
+            self.assertTrue(Path(addr).name.startswith("strata-"))
+            self.assertEqual(stat.S_IMODE(Path(addr).parent.lstat().st_mode), 0o700)
+        finally:
+            shutil.rmtree(xdg_dir, ignore_errors=True)
+
+    @unittest.skipIf(ot.WINDOWS, "POSIX fallback socket directories")
+    def test_long_path_ignores_insecure_or_symlink_xdg_runtime_dir(self):
+        long_dir = Path("/Users/someone-with-a-very-long-account-name/Documents/deepseek-harness/state")
+        tmp_root = Path(tempfile.mkdtemp(prefix="st-", dir="/tmp"))
+        bad_xdg = tmp_root / "xdg-loose"
+        bad_xdg.mkdir(mode=0o755)
+        os.chmod(bad_xdg, 0o755)
+        good_target = tmp_root / "xdg-real"
+        good_target.mkdir(mode=0o700)
+        symlink_xdg = tmp_root / "xdg-link"
+        symlink_xdg.symlink_to(good_target)
+        try:
+            with mock.patch.object(ot, "_FALLBACK_TMP_ROOT", tmp_root):
+                for xdg_candidate in (bad_xdg, symlink_xdg):
+                    with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(xdg_candidate)}, clear=False):
+                        addr = ot.address_for(long_dir, "default")
+                    self.assertNotEqual(Path(addr).parent, xdg_candidate)
+                    self.assertEqual(Path(addr).parent, tmp_root / f"strata-{os.getuid()}")
+                    parent_mode = stat.S_IMODE(Path(addr).parent.lstat().st_mode)
+                    self.assertEqual(parent_mode & 0o077, 0)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    @unittest.skipIf(ot.WINDOWS, "POSIX fallback socket directories")
+    def test_long_path_falls_back_to_mkdtemp_when_user_dir_is_squatted(self):
+        long_dir = Path("/Users/someone-with-a-very-long-account-name/Documents/deepseek-harness/state")
+        tmp_root = Path(tempfile.mkdtemp(prefix="st-", dir="/tmp"))
+        try:
+            squatted = tmp_root / f"strata-{os.getuid()}"
+            squatted.mkdir(mode=0o755)
+            os.chmod(squatted, 0o755)
+            env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ot, "_FALLBACK_TMP_ROOT", tmp_root):
+                addr = ot.address_for(long_dir, "default")
+            self.assertLessEqual(len(addr.encode()), 90)
+            parent = Path(addr).parent
+            self.assertNotEqual(parent, squatted)
+            self.assertEqual(parent.parent, tmp_root)
+            self.assertTrue(parent.name.startswith(f"strata-{os.getuid()}-"))
+            parent_st = parent.lstat()
+            self.assertTrue(stat.S_ISDIR(parent_st.st_mode))
+            self.assertEqual(parent_st.st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(parent_st.st_mode) & 0o077, 0)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 @unittest.skipIf(ot.WINDOWS, "POSIX socket binding")
@@ -54,7 +122,6 @@ class TestPosixListener(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="strata-transport-"))
 
     def tearDown(self):
-        import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_round_trip_and_private_permissions(self):
@@ -77,6 +144,126 @@ class TestPosixListener(unittest.TestCase):
                 client.sendall(json.dumps({"hello": "owner"}).encode() + b"\n")
             t.join(timeout=5)
             self.assertEqual([json.loads(received[0])], [{"hello": "owner"}])
+
+    def test_bind_creates_socket_without_group_or_world_bits_before_chmod(self):
+        long_dir = Path("/Users/someone-with-a-very-long-account-name/Documents/deepseek-harness/state")
+        tmp_root = Path(tempfile.mkdtemp(prefix="st-", dir="/tmp"))
+        prev_umask = os.umask(0o022)
+        try:
+            env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ot, "_FALLBACK_TMP_ROOT", tmp_root):
+                addr = ot.address_for(long_dir, "default")
+            parent_mode = stat.S_IMODE(Path(addr).parent.lstat().st_mode)
+            self.assertEqual(parent_mode & 0o077, 0, f"parent {Path(addr).parent} not owner-only: {oct(parent_mode)}")
+
+            observed_pre_chmod: list[int] = []
+            real_chmod = os.chmod
+
+            def spying_chmod(path, mode, *args, **kwargs):
+                if Path(path) == Path(addr):
+                    observed_pre_chmod.append(stat.S_IMODE(os.lstat(path).st_mode))
+                return real_chmod(path, mode, *args, **kwargs)
+
+            with mock.patch("os.chmod", side_effect=spying_chmod):
+                with ot.Listener(addr, timeout=1) as listener:
+                    self.assertEqual(len(observed_pre_chmod), 1)
+                    self.assertEqual(
+                        observed_pre_chmod[0] & 0o077,
+                        0,
+                        f"socket created with mode {oct(observed_pre_chmod[0])} before chmod",
+                    )
+                    self.assertEqual(stat.S_IMODE(os.lstat(listener.address).st_mode), 0o600)
+
+            # Verify ambient umask was restored.
+            restored = os.umask(prev_umask)
+            self.assertEqual(restored, 0o022)
+        finally:
+            os.umask(prev_umask)
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    def test_bind_rejects_insecure_or_symlink_parent_directory(self):
+        loose_dir = self.tmp / "loose"
+        loose_dir.mkdir(mode=0o755)
+        os.chmod(loose_dir, 0o755)
+        with self.assertRaises(ot.TransportError):
+            ot.Listener(str(loose_dir / "owner.sock")).bind()
+
+        real_private = self.tmp / "real-private"
+        real_private.mkdir(mode=0o700)
+        link_parent = self.tmp / "link-parent"
+        link_parent.symlink_to(real_private)
+        with self.assertRaises(ot.TransportError):
+            ot.Listener(str(link_parent / "owner.sock")).bind()
+
+    def test_bind_rejects_symlinks_and_non_sockets_without_unlinking(self):
+        dangling = self.tmp / "dangling.sock"
+        dangling.symlink_to(self.tmp / "does-not-exist")
+        with self.assertRaises(ot.TransportError):
+            ot.Listener(str(dangling)).bind()
+        self.assertTrue(dangling.is_symlink())
+
+        target = self.tmp / "real.txt"
+        target.write_text("keep")
+        live_link = self.tmp / "live.sock"
+        live_link.symlink_to(target)
+        with self.assertRaises(ot.TransportError):
+            ot.Listener(str(live_link)).bind()
+        self.assertTrue(live_link.is_symlink())
+        self.assertTrue(target.exists())
+
+        regular = self.tmp / "regular.sock"
+        regular.write_text("keep")
+        with self.assertRaises(ot.TransportError):
+            ot.Listener(str(regular)).bind()
+        self.assertTrue(regular.exists())
+
+    def test_bind_replaces_stale_owned_socket(self):
+        addr = str(self.tmp / "stale.sock")
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(addr)
+        stale.close()
+        self.assertTrue(Path(addr).exists())
+        with ot.Listener(addr, timeout=0.5) as listener:
+            self.assertEqual(stat.S_IMODE(os.lstat(listener.address).st_mode), 0o600)
+
+    def test_runtime_read_state_accepts_randomized_fallback_and_rejects_insecure_parent(self):
+        long_runtime_dir = self.tmp / ("a" * 30) / ("b" * 30) / ("c" * 30)
+        long_runtime_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(long_runtime_dir, 0o700)
+
+        tmp_root = Path(tempfile.mkdtemp(prefix="st-", dir="/tmp"))
+        try:
+            squatted = tmp_root / f"strata-{os.getuid()}"
+            squatted.mkdir(mode=0o755)
+            os.chmod(squatted, 0o755)
+
+            env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+            env["STRATA_RUNTIME_DIR"] = str(long_runtime_dir)
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(ot, "_FALLBACK_TMP_ROOT", tmp_root):
+                addr = ot.address_for(long_runtime_dir, "local")
+                with ot.Listener(addr, timeout=0.5) as listener:
+                    state_file = long_runtime_dir / "local.json"
+                    payload = {
+                        "schema_version": 1,
+                        "profile": "local",
+                        "socket": listener.address,
+                        "token": "a" * 64,
+                        "host_pid": os.getpid(),
+                    }
+                    state_file.write_text(json.dumps(payload), encoding="utf-8")
+                    os.chmod(state_file, 0o600)
+
+                    loaded = runtime._read_state("local")
+                    self.assertIsNotNone(loaded)
+                    self.assertEqual(loaded["socket"], listener.address)
+
+                    # A socket inside a non-private directory must be rejected.
+                    bad_payload = dict(payload, socket=str(squatted / Path(addr).name))
+                    state_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+                    with self.assertRaises(ProfileError):
+                        runtime._read_state("local")
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
 
     def test_the_socket_path_is_removed_on_close(self):
         addr = ot.address_for(self.tmp, "default")
