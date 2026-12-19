@@ -236,3 +236,13 @@ if(NOT Q4LITE_HIP)
   add_test(NAME q4_bw_parity_test COMMAND q4_bw_parity_test)
   set_tests_properties(q4_bw_parity_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+# CPU-only regression test for attention scratch sizing and elastic ix_pooled pool specs
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
+  add_executable(q4_attn_sizing_test ${engine_root}/tests/q4lite/q4_attn_sizing_test.cpp)
+  target_link_libraries(q4_attn_sizing_test PRIVATE q4lite_gpu)
+  if(NOT Q4LITE_HIP)
+    set_target_properties(q4_attn_sizing_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+  add_test(NAME q4_attn_sizing_test COMMAND q4_attn_sizing_test)
+endif()

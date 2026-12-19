@@ -69,13 +69,14 @@ K::QsaShapes qshapes(const AttnShape& s) {
 }
 
 // The prompt path's decode-kernel attention runs in batches of this many queries (the scratch holds that many queries'
-// partials).  32 as before; STRATA_HALO_Q4 (exact and fast form, Strix Halo only): up to 256 per launch pair - the grid is
-// (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch, so the output bits are the same
-// with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
+// partials).  Up to 32 on non-Halo, clamped to max_n (>= 1) so single-token worker scratches hold 1 query;
+// STRATA_HALO_Q4 (exact and fast form, Strix Halo only): up to 256 per launch pair (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024),
+// also clamped to max_n (>= 1) - the grid is (chunks, kv heads, queries) and a query's partials and merge do not depend on the batch,
+// so the output bits are the same with fewer launches.
 int attn_batch_of(int max_n) {
-    if (!halo_q4_on()) return 32;
+    if (!halo_q4_on()) return std::max(1, std::min(32, max_n));
     const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
-    return std::max(32, std::min(want, max_n));
+    return std::max(1, std::min(want, max_n));
 }
 
 bool halo_two_pass_on() {
@@ -358,6 +359,8 @@ size_t attn_state_bytes_ext_ix(const AttnShape& s, int max_ctx) {
     return seal_aux + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + 16;
 }
 
+bool attn_halo_two_pass_on() { return halo_two_pass_on(); }
+
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
     const uint64_t pos = (uint64_t) max_ctx;
     const uint64_t nkv = (uint64_t) s.nkv, hd = (uint64_t) s.hd;
@@ -516,10 +519,12 @@ size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx) {
     const K::QsaShapes q = qshapes(s);
     const int cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);
     const int max_blocks = max_ctx / 4 + 2;
-    const size_t attn_scr = (size_t) attn_batch_of(max_n) * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
-    const size_t tp_extra = (max_n >= 16 && halo_two_pass_on()) ? al16(halo_qsa::two_pass_scratch_bytes(256, max_ctx)) : 0;
+    const int sel_batch = std::max(1, std::min(256, max_n));
+    const int attn_batch = attn_batch_of(max_n);
+    const size_t attn_scr = (size_t) attn_batch * K::qsa_decode_attn_scratch_floats(cap, q) * 4;
+    const size_t tp_extra = (max_n >= 16 && halo_two_pass_on()) ? al16(halo_qsa::two_pass_scratch_bytes(sel_batch, max_ctx)) : 0;
     return 2 * al16((size_t) max_n * s.q_width() * 4) + al16((size_t) max_n * s.kv_width() * 4) + al16((size_t) max_n * s.ixh * s.ixd * 4) +
-           al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) 256 * max_blocks * 4) +
+           al16((size_t) max_n * s.ixd * 4) + al16((size_t) max_n * s.nh * 4) + al16((size_t) max_n * K::kStepCount * 4) + al16((size_t) sel_batch * max_blocks * 4) +
            al16((size_t) max_n * cap * 4) + al16(attn_scr) + ((g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) ? al16((size_t) max_n * s.kv_width() * 4) : 0) + tp_extra + 64;
 }
 
@@ -529,7 +534,7 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.max_n = max_n;
     o.cap = (int) K::qsa_selection_width(K::kTopkMaxCells, q);
     o.max_blocks = max_ctx / 4 + 2;
-    o.sel_batch = 256;
+    o.sel_batch = std::max(1, std::min(256, max_n));
     o.attn_batch = attn_batch_of(max_n);
     uint8_t* p = (uint8_t*) base;
     o.q = (float*) p;      p += al16((size_t) max_n * s.q_width() * 4);
@@ -539,7 +544,7 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     o.raw = (float*) p;    p += al16((size_t) max_n * s.ixd * 4);
     o.pos = (int32_t*) p;  p += al16((size_t) max_n * s.nh * 4);
     o.steps = (int32_t*) p; p += al16((size_t) max_n * K::kStepCount * 4);
-    o.sel_scores = (float*) p; p += al16((size_t) 256 * o.max_blocks * 4);
+    o.sel_scores = (float*) p; p += al16((size_t) o.sel_batch * o.max_blocks * 4);
     o.sel_ids = (int32_t*) p;  p += al16((size_t) max_n * o.cap * 4);
     o.attn_scratch = (float*) p; p += al16((size_t) o.attn_batch * K::qsa_decode_attn_scratch_floats(o.cap, q) * 4);
     if (g_kv_fmt == kKvK8V4 || g_kv_fmt == kKvQ4) { o.v_rot = (float*) p; p += al16((size_t) max_n * s.kv_width() * 4); }
@@ -1604,10 +1609,11 @@ bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const Att
         }
         K::qsa_block_topk(sc.sel_scores, sc.steps, B, sc.max_blocks, sc.cap, q, sc.sel_ids, stream, max_active);
 
-        // 6. Batched QSA decode attention (chunks of 8 slots per launch; sc.attn_batch >= 32 >= 8)
+        // 6. Batched QSA decode attention (chunks of min(kAttnRowsMax, sc.attn_batch) slots per launch)
         if (kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) B * s.nh, stream);
-        for (int r0 = 0; r0 < B; r0 += K::kAttnRowsMax) {
-            const int nb = std::min(K::kAttnRowsMax, B - r0);
+        const int attn_chunk = std::max(1, std::min(K::kAttnRowsMax, sc.attn_batch));
+        for (int r0 = 0; r0 < B; r0 += attn_chunk) {
+            const int nb = std::min(attn_chunk, B - r0);
             K::QsaAttnPoolsRows rows{};
             rows.n = nb;
             for (int i = 0; i < nb; ++i) rows.p[i] = pools_of(*sts[r0 + i]);
