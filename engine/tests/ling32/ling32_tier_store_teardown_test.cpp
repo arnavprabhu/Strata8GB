@@ -280,9 +280,41 @@ int main() {
             check(st.live_device_allocs.empty(), "leaked device allocation on partial init failure");
         }
 
+        // 3. ExpertStore::grow_bytes respects propagated StoreOptions::vram_reserve_bytes (e.g. 1536 MiB WDDM floor)
+        // instead of eroding free VRAM down to the 192 MiB STRATA_L32_REGROW_RESERVE_MB default.
+        {
+            st.reset();
+            unsetenv("STRATA_L32_REGROW_RESERVE_MB");
+            constexpr size_t kMiB = 1048576ull;
+            // 192 dynamic slots = 3 chunks of 64 slots (each chunk = 64 * 64 KiB = 4 MiB).
+            const TierPlan regrow_plan = make_mode_c_plan(rt, /*vr=*/2, /*rr=*/4, /*dyn_slots=*/192, /*ring_slots=*/16);
+            StoreOptions so_floor = so;
+            so_floor.vram_reserve_bytes = 1536ull * kMiB;
+            auto store = ExpertStore::create(f, M, regrow_plan, rt, so_floor, err);
+            check(store != nullptr, err.c_str());
+
+            // Release 2 chunks (8 MiB), leaving 64 slots live (>= 32 minimum).
+            const size_t freed = store->release_bytes(8ull * kMiB);
+            check(freed == 8ull * kMiB, "expected release_bytes to free 2 chunks (8 MiB)");
+
+            // With 1536 MiB + 5 MiB free, grow_bytes may only take 1 chunk (4 MiB) and must stop above 1536 MiB.
+            st.mock_free_vram = 1536ull * kMiB + 5ull * kMiB;
+            st.track_vram_usage = true;
+            const size_t taken1 = store->grow_bytes(~static_cast<size_t>(0));
+            check(taken1 == 4ull * kMiB, "expected grow_bytes to take exactly 1 chunk (4 MiB) above 1536 MiB floor");
+            check(st.mock_free_vram >= 1536ull * kMiB, "grow_bytes eroded free VRAM below propagated 1536 MiB floor");
+
+            // A second grow_bytes call with only 1 MiB above the 1536 MiB floor must take 0 bytes.
+            const size_t taken2 = store->grow_bytes(~static_cast<size_t>(0));
+            check(taken2 == 0, "expected grow_bytes to take 0 bytes when next chunk would drop below 1536 MiB floor");
+
+            store.reset();
+            check(st.live_device_allocs.empty(), "leaked device allocation after grow_bytes floor test");
+        }
+
         f.close();
         unlink(path.c_str());
-        std::cout << "ling32_tier_store_teardown_test: passed active SSD teardown, route_ev cleanup, and partial init failure\n";
+        std::cout << "ling32_tier_store_teardown_test: passed active SSD teardown, route_ev cleanup, partial init failure, and grow_bytes reserve floor\n";
         return 0;
     } catch (const std::exception& e) {
         unlink(path.c_str());

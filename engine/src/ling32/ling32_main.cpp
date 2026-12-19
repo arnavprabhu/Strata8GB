@@ -294,15 +294,7 @@ uint64_t host_ram_available() {
     ms.dwLength = sizeof ms;
     return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullAvailPhys) : 0;
 #else
-    if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof line, mi))
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
-        std::fclose(mi);
-        return static_cast<uint64_t>(kb) * 1024ull;
-    }
-    return 0;
+    return probe_linux_host_ram_available();
 #endif
 }
 
@@ -745,6 +737,8 @@ int cmd_run(const RunOpts& o_in) {
     RankTable rt;
     bool tiered = false;
     bool igpu_zero_copy = false;   // Windows iGPU: the RAM tier and the ring are device-visible host memory of the same RAM: read in place unless --miss says otherwise
+    uint64_t runtime_vram_reserve = 0;   // single runtime VRAM reserve floor propagated to EngineOptions and StoreOptions
+    bool win_discrete_cuda_headroom = false;
     {
         cudaSetDevice(o.device);
         size_t fr = 0, tot = 0;
@@ -776,6 +770,8 @@ int cmd_run(const RunOpts& o_in) {
             // beyond the dedicated memory, it pages it into shared system memory: the prefill scratch, the graphs and the desktop's own use ended up there and a 33,784-token prompt took 620 s instead of 100 s.
             // Plan against the free memory minus a headroom (STRATA_L32_WDDM_HEADROOM_MB, default 1536; 0 switches it off).
             static const uint64_t headroom = [] { const char* e = std::getenv("STRATA_L32_WDDM_HEADROOM_MB"); return static_cast<uint64_t>(e && e[0] ? std::max(0, std::atoi(e)) : 1536) << 20; }();
+            win_discrete_cuda_headroom = true;
+            runtime_vram_reserve = headroom;
             if (headroom > 0) {
                 plan_vram = fr > headroom ? fr - headroom : 0;
                 std::printf("Windows: the card is planned within %.2f of its %.2f GiB free (%.2f GiB headroom against WDDM paging)\n", plan_vram / 1073741824.0, fr / 1073741824.0, headroom / 1073741824.0);
@@ -876,6 +872,11 @@ int cmd_run(const RunOpts& o_in) {
             h2d_gbps = measure_h2d_gbps(o.device);
             std::printf("tier store: host-to-device link moved %.1f GB/s (pinned 256 MiB copies, median of 3)\n", h2d_gbps);
         }
+        if (tiered && !win_discrete_cuda_headroom) {
+            const char* e = std::getenv("STRATA_L32_ALLOC_MARGIN_MB");
+            if (e && e[0]) runtime_vram_reserve = static_cast<uint64_t>(std::max(0, std::atoi(e))) << 20;
+            else runtime_vram_reserve = plan.vram_reserve;
+        }
     }
     l32::trace("main: plan done, loading the model (%s)", tiered ? "tiered" : "tier A");
     GpuModel M;
@@ -918,6 +919,7 @@ int cmd_run(const RunOpts& o_in) {
         if (o.turbo_ssd && plan.mode != TierMode::C) std::printf("note: --turbo-ssd is ignored: this plan has no SSD tier (Mode %s)\n", plan.mode == TierMode::B ? "B" : "A");
         so.cpu_coexec = o.cpu_coexec;
         so.cpu_threads = o.cpu_threads;
+        so.vram_reserve_bytes = runtime_vram_reserve;
         if (o.cpu_coexec > 0 && (o.act_q8 || o.moe_q8)) { std::fprintf(stderr, "strata-ling32: --cpu-coexec needs float activations (no --act q8, no --moe-q8)\n"); return 2; }
         store = ExpertStore::create(f, M, plan, rt, so, err);
         if (!store) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
@@ -1004,6 +1006,7 @@ int cmd_run(const RunOpts& o_in) {
     eo.mla_expanded = o.mla_expanded;
     eo.mla_exp_min_n = o.mla_exp_min_n;
     eo.mla_exp_slab = o.mla_exp_slab;
+    eo.vram_reserve_bytes = runtime_vram_reserve;
     eo.device = o.device;
     if (!E.init(M, eo, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     if (store) {
