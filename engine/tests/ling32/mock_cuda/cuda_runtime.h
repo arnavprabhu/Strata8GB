@@ -93,6 +93,9 @@ struct State {
     int fail_host_alloc_on = -1;
     int fail_device_alloc_on = -1;
     int fail_event_create_on = -1;
+    size_t mock_free_vram = 8ull << 30;
+    size_t mock_total_vram = 8ull << 30;
+    bool track_vram_usage = false;
     std::set<void*> live_host_allocs;
     std::set<void*> live_device_allocs;
     std::set<void*> live_registered;
@@ -114,6 +117,9 @@ struct State {
         fail_host_alloc_on = -1;
         fail_device_alloc_on = -1;
         fail_event_create_on = -1;
+        mock_free_vram = 8ull << 30;
+        mock_total_vram = 8ull << 30;
+        track_vram_usage = false;
         live_host_allocs.clear();
         live_device_allocs.clear();
         live_registered.clear();
@@ -150,8 +156,10 @@ inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int) {
     return cudaSuccess;
 }
 inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
-    if (free_b) *free_b = 8ull << 30;
-    if (total_b) *total_b = 8ull << 30;
+    auto& s = strata_ling32_mock_cuda::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (free_b) *free_b = s.mock_free_vram;
+    if (total_b) *total_b = s.mock_total_vram;
     return cudaSuccess;
 }
 
@@ -163,6 +171,7 @@ inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     void* q = std::calloc(bytes > 0 ? bytes : 1, 1);
     if (!q) return cudaErrorMemoryAllocation;
     s.live_device_allocs.insert(q);
+    if (s.track_vram_usage) s.mock_free_vram = s.mock_free_vram > bytes ? s.mock_free_vram - bytes : 0;
     *p = q;
     return cudaSuccess;
 }

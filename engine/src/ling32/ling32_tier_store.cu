@@ -1204,7 +1204,9 @@ struct ExpertStore::Impl {
     // and at most MAX_BYTES.  The new slots start empty (state 0: the prefetch and the demand copies fill them).  Called between forwards, like release_bytes.
     size_t grow_bytes(size_t max_bytes) {
         if (dyn_dead == 0 || slot_small == 0 || dyn_chunks.empty()) return 0;
-        static const size_t reserve = [] { const char* e = std::getenv("STRATA_L32_REGROW_RESERVE_MB"); return static_cast<size_t>(e && e[0] ? std::atoi(e) : 192) * 1048576ull; }();
+        const char* e = std::getenv("STRATA_L32_REGROW_RESERVE_MB");
+        const size_t env_reserve = static_cast<size_t>(e && e[0] ? std::max(0, std::atoi(e)) : 192) * 1048576ull;
+        const size_t reserve = std::max(env_reserve, static_cast<size_t>(so.vram_reserve_bytes));
         std::unique_lock<std::mutex> lk(mu);
         size_t taken = 0;
         int slots = 0;
@@ -1213,7 +1215,7 @@ struct ExpertStore::Impl {
             const int s0 = ci * kDynChunk, s1 = std::min(n_small, s0 + kDynChunk);
             const size_t cb = static_cast<size_t>(s1 - s0) * slot_small;
             size_t fr = 0, tot = 0;
-            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < cb + reserve) { (void)cudaGetLastError(); break; }
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < cb || fr - cb < reserve) { (void)cudaGetLastError(); break; }
             uint8_t* cp = nullptr;
             if (cudaMalloc(reinterpret_cast<void**>(&cp), cb) != cudaSuccess) { (void)cudaGetLastError(); break; }
             dyn_chunks[static_cast<size_t>(ci)] = cp;
