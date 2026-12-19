@@ -8,8 +8,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
+import { isInside } from './chat-files.mjs';
 
 export const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
 export const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
@@ -19,7 +20,75 @@ export const MAX_IMAGES = 4;
 const UPLOAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUploadId = id => typeof id === 'string' && UPLOAD_ID_RE.test(id);
 
-const safeName = name => String(name ?? 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, 120) || 'file';
+const MAX_SAFE_NAME_LEN = 120;
+const MAX_COLLISION_ATTEMPTS = 10_000;
+const EXCLUSIVE_WRITE_FLAGS = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0);
+
+const safeName = name => String(name ?? 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '').slice(0, MAX_SAFE_NAME_LEN) || 'file';
+
+const outsideError = () => Object.assign(new Error("That file is outside this chat's folder, so it was not saved."), { code: 'outside' });
+
+function ensureContainedSubdir(realRoot, parent, segment) {
+  const next = join(parent, segment);
+  let st;
+  try {
+    st = lstatSync(next);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      if (err?.code === 'ELOOP') throw outsideError();
+      throw err;
+    }
+    try {
+      mkdirSync(next);
+    } catch (mkErr) {
+      if (mkErr?.code !== 'EEXIST') throw mkErr;
+    }
+    try {
+      st = lstatSync(next);
+    } catch (stErr) {
+      if (stErr?.code === 'ELOOP') throw outsideError();
+      throw stErr;
+    }
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw outsideError();
+  let realNext;
+  try { realNext = realpathSync(next); } catch { throw outsideError(); }
+  if (!isInside(realRoot, realNext)) throw outsideError();
+  return realNext;
+}
+
+function ensureAttachmentsDir(root) {
+  if (!root) throw Object.assign(new Error('This chat has no folder yet. Choose one first.'), { code: 'no-folder' });
+  let realRoot;
+  try { realRoot = realpathSync(root); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
+  let rootStat;
+  try { rootStat = statSync(realRoot); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
+  if (!rootStat.isDirectory()) throw outsideError();
+  const strataDir = ensureContainedSubdir(realRoot, realRoot, '.strata');
+  return ensureContainedSubdir(realRoot, strataDir, 'attachments');
+}
+
+function makeCollisionName(baseSafe, n) {
+  const ext = extname(baseSafe);
+  const stem = basename(baseSafe, ext);
+  const tag = `-${n}`;
+  const maxStem = MAX_SAFE_NAME_LEN - tag.length - ext.length;
+  const candidate = maxStem > 0
+    ? `${stem.slice(0, maxStem)}${tag}${ext}`
+    : `${baseSafe.slice(0, Math.max(1, MAX_SAFE_NAME_LEN - tag.length))}${tag}`;
+  return safeName(candidate);
+}
+
+function entryExists(filePath) {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return false;
+    if (err?.code === 'ELOOP') throw outsideError();
+    throw err;
+  }
+}
 
 /** The files of a multipart/form-data body: [{ name, type, bytes }]. */
 export function parseMultipart(body, contentType) {
@@ -92,12 +161,38 @@ export function createUploads({ dir, folderOf, attachments }) {
     }
     if (/^image\//i.test(f.type)) throw Object.assign(new Error(`"${safeName(f.name)}" is a picture type the model cannot read. Use PNG, JPEG or WebP.`), { code: 'bad-image' });
     const root = folderOf(chatId);
-    const target = join(root, '.strata', 'attachments');
-    mkdirSync(target, { recursive: true });
-    let name = safeName(f.name), n = 1;
-    while (existsSync(join(target, name))) name = `${basename(f.name, extname(f.name))}-${++n}${extname(f.name)}`.replace(/[\\/:*?"<>|]/g, '_');
-    const path = join(target, name);
-    writeFileSync(path, f.bytes);
+    const realTarget = ensureAttachmentsDir(root);
+    const baseSafe = safeName(f.name);
+    let name = baseSafe;
+    let n = 1;
+    let written = false;
+    while (n <= MAX_COLLISION_ATTEMPTS) {
+      const dest = join(realTarget, name);
+      if (entryExists(dest)) {
+        name = makeCollisionName(baseSafe, ++n);
+        continue;
+      }
+      let fd;
+      try {
+        fd = openSync(dest, EXCLUSIVE_WRITE_FLAGS);
+      } catch (err) {
+        if (err?.code === 'EEXIST') {
+          name = makeCollisionName(baseSafe, ++n);
+          continue;
+        }
+        if (err?.code === 'ELOOP') throw outsideError();
+        throw err;
+      }
+      try {
+        writeFileSync(fd, f.bytes);
+      } finally {
+        closeSync(fd);
+      }
+      written = true;
+      break;
+    }
+    if (!written) throw new Error('Could not save this file because too many files have the same name.');
+    const path = join(root, '.strata', 'attachments', name);
     attachments.add(chatId, path);
     return { id: null, kind: 'file', name, type: f.type, size: f.bytes.length, path, attached: true };
   }
