@@ -2224,7 +2224,7 @@ async function api(req, res, path, method, url) {
     const sid = url.searchParams.get('sessionId') ?? '';
     if (!sid) return error(res, 400, 'sessionId is required');
     try { const body = await readRaw(req); return json(res, 200, { files: uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name') }) }); }
-    catch (e) { return error(res, e.code === 'too-big' ? 413 : 400, e.message); }
+    catch (e) { return error(res, e.code === 'too-big' ? 413 : e.code === 'outside' ? 403 : 400, e.message); }
   }
   const uploadGet = /^\/api\/chat\/upload\/([0-9a-f-]{36})$/.exec(path);
   if (uploadGet && method === 'GET') {
