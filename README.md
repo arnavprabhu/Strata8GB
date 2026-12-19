@@ -27,14 +27,14 @@
 
 ## Strata8GB — High-Speed 256K Local Inference on 8 GB GPUs
 
-**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `0.1.75.2`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
+**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`1503ce9f3`, source version `0.1.85`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
 
 | Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **114.4–116.9 tok/s** *(64-tok; 108.1–111.1 2K)* | **76.8–86.2 tok/s** *(207K; 93.2 on 0.1.75.0)* | **2,095 / 2,328 tok/s** *(207K; 2,624 @ 24K)* | **2,035 slots** (19.9%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
 | **Qwen3.6-35B-A3B `UD-Q4_K_XL`** (`main` `k8v4` + `STRATA_Q36_MTP_SAMPLED`; 200K report on [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb)) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [docs/QWEN36.md](docs/QWEN36.md) · [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
 
-**What's added on `main` (over upstream `7f7dda380`):**
+**What's added on `main` (over upstream `1503ce9f3`):**
 - **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels** (`dot_avx2.cpp`, `kq_dots_avx2.cpp`, `kq_avx2.cpp`, `native_expert.cpp`) — eliminates store-forwarding stalls on `IQ4_XS`/`Q4_K`/`Q5_K` single-token CPU experts and adds register-tiled `NT=1..4` multi-token AVX2 kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` experts, on from 2 tokens per expert (`STRATA_KQ256_MIN`; `STRATA_KQ256=0` turns them off; bit-exact). `kq_cpu_bench` on an i9-13900H, one thread: 1.1-1.4x the expert-row throughput at 2 tokens, 1.1-1.75x at 4.
 - **Decoupled shared-L3 prefetch & hybrid worker opt-in** (`STRATA_POOL_STATIC=0` + `STRATA_L3_PF=1`, opt-in `STRATA_POOL_HYBRID_WORKERS=1` in `pool.cpp`/`pool_plan.hpp`/`generate.cpp`) — prevents P-cores from stalling behind E-cores on heterogeneous Intel CPUs and optionally counts all non-LP E-cores.
 - **Serve-loop DFlash2 PLE prefetch overlap, partial-hit reuse & token `madvise`** (`ngram.cpp`/`generate.cpp`, opt-in `STRATA_PLE_TOKEN_MADVISE=1`) — matches `draft_conf` product, overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`), and adds opt-in POSIX per-token `MADV_WILLNEED`.
@@ -150,7 +150,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.28-windows-x64-setup.exe` · `Strata-0.2.28-linux-x86_64.AppImage` · `Strata-0.2.28-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.35-windows-x64-setup.exe` · `Strata-0.2.35-linux-x86_64.AppImage` · `Strata-0.2.35-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
