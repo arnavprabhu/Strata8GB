@@ -77,6 +77,7 @@ size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all o
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
 size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx);           // Q4-ELASTIC: the same without the K / V pools (given from outside: q4_kv_elastic.hpp)
 size_t attn_state_bytes_ext_ix(const AttnShape& s, int max_ctx);        // Blackwell B4 fix: without K / V AND without ix_pooled (all in KvElastic)
+bool attn_halo_two_pass_on();                                           // true when STRATA_HALO_Q4 fast two-pass INT8 indexing is active on the current device
 // one KV array of an attention layer (the pools of the current KV format: fp16 2, int8 / fp8 4, q4_0 2, k8v4 3 arrays): bytes per position and for max_ctx positions
 struct KvPoolSpec { uint64_t per_cell = 0, full = 0, extra = 0; };
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   // the count, in the order attn_state_assign_ext takes the pools
