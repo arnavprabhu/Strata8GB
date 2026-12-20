@@ -475,7 +475,13 @@ uint32_t PleReader::page_bytes() const { return impl_->page_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio) {
     Impl& m = *impl_;
+#if defined(STRATA_Q4_PLE_BATCH_BUILD)
+    // SpecMoEOff++: up to 16 * 16 = 256 speculative verify rows fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
+    // The q4_lite shape only (cmake/strata_geometry.cmake); every other build keeps the 64 below (Flash-Next, Hy4-Flash, ...).
+    constexpr size_t kStackMisses = 256;
+#else
     constexpr size_t kStackMisses = 64;
+#endif
     // In threaded mode, large batches (n > kStackMisses, e.g. prompt prefill) split the critical section so
     // hash-map deduplication, Job allocation, and std::sort run outside m.mu without stalling the I/O worker.
     if (m.threaded && n > kStackMisses) {

@@ -3,7 +3,7 @@
 > **Strata8GB fork notice:** Upstream `Niko1221/Strata` release installers and git URLs on this page omit Strata8GB's 8 GB engine patches. To clone, build, and update this fork (`arnavprabhu/Strata8GB`), follow **[docs/FORK_INSTALL.md](FORK_INSTALL.md)**.
 
 Use this guide to work on Strata's code or maintain a source-based installation. It is for developers.
-To just use Strata (version 0.2.28), install the [desktop app or the Terminal](INSTALL.md). Installed apps do not use `START-HERE.bat`.
+To just use Strata (version 0.2.35), install the [desktop app or the Terminal](INSTALL.md). Installed apps do not use `START-HERE.bat`.
 
 The repository includes `START-HERE.bat`, `UPDATE.bat` and `setup.sh`. (`SETUP.bat` and `update.sh` went away with the 0.2.16 folder
 layout: `START-HERE.bat --setup` and `./setup.sh --setup` do what `SETUP.bat` did, `START-HERE.bat --update` and `./setup.sh --update` what `update.sh` did.)

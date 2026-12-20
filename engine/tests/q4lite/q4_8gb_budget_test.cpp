@@ -109,102 +109,36 @@ int main() {
     // Streamed QSA state + DFlash2 reserve + baseline 64 MiB reserve must fit comfortably inside 7,807 MiB
     CHECK(static_cast<uint64_t>(session_qsa_vram_mib) + df2_res + k8GbDefaultReserveMib < k8GbAllocatableVramMib);
 
-    // 5. DFlash2 host-embedding gating: 8 GB GPU keeps embed_tokens on host; 12 GB / 16 GB+ keep GPU embeddings
-    CHECK(!q4_dflash2_allow_gpu_embed(/*total_mib=*/8192, /*free_mib=*/k8GbAllocatableVramMib));
-    CHECK(!q4_dflash2_allow_gpu_embed(/*total_mib=*/k8GbAllocatableVramMib, /*free_mib=*/k8GbAllocatableVramMib));
-    CHECK(!q4_dflash2_allow_gpu_embed(/*total_mib=*/12288, /*free_mib=*/6000));   // 12 GB card with heavy external load
-    CHECK(q4_dflash2_allow_gpu_embed(/*total_mib=*/12288, /*free_mib=*/10500));  // 12 GB card with display headroom
-    CHECK(q4_dflash2_allow_gpu_embed(/*total_mib=*/16384, /*free_mib=*/15000));  // 16 GB card
+    // 5. DFlash2 reserve math (upstream planner sized from the pack): floor, chunk and pack monotonicity
+    const uint64_t kCompactMib = 10958;   // Compact Qwen4-35B-A3B model (experts offloaded to RAM)
+    CHECK(q4_dflash2_reserve_mib(256, 1) >= 720);
+    CHECK(q4_dflash2_reserve_mib(4096, 1) > q4_dflash2_reserve_mib(256, 1));
+    CHECK(q4_dflash2_reserve_mib(1024, 2) > q4_dflash2_reserve_mib(1024, 1));
+    CHECK(q4_dflash2_reserve_mib(4096, 1, 600) > q4_dflash2_reserve_mib(4096, 1, 213));
+    CHECK(q4_dflash2_extra_mib(4096) > q4_dflash2_extra_mib(256));
+    CHECK(q4_dflash2_resident_mib(256, 1) > q4_dflash2_reserve_mib(256, 1));
 
-    // 6. DFlash2 exact post-expert tap (q4_engine.cu enable_taps) and suffix (q4_tree_bw.cu BwGpuSuffixIndex) math
-    // d_taps + d_taps_win = (chunk + 16) * 5 * 2048 * 4 B: 10.625 MiB at chunk 256, 160.625 MiB at chunk 4096
-    CHECK(std::abs(q4_dflash2_taps_mib(256) - 10.625) < 1e-6);
-    CHECK(std::abs(q4_dflash2_taps_mib(4096) - 160.625) < 1e-6);
-    // BwGpuSuffixIndex = 3.5 MiB hash tables + max(max_ctx, 32768) * 4 B: 3.625 MiB at 8K/32K, 4.5 MiB at 256K
-    CHECK(std::abs(q4_dflash2_suffix_mib(8192) - 3.625) < 1e-6);
-    CHECK(std::abs(q4_dflash2_suffix_mib(32768) - 3.625) < 1e-6);
-    CHECK(std::abs(q4_dflash2_suffix_mib(k256kMaxCells) - 4.5) < 1e-6);
-    // Reserve grows with chunk (up to 4096), context (up to 256K), and slots
-    const uint64_t df2_256_8k = q4_dflash2_reserve_mib(256, 1, 8192);
-    const uint64_t df2_256_256k = q4_dflash2_reserve_mib(256, 1, k256kMaxCells);
-    const uint64_t df2_4096_256k = q4_dflash2_reserve_mib(4096, 1, k256kMaxCells);
-    const uint64_t df2_4096_2s = q4_dflash2_reserve_mib(4096, 2, k256kMaxCells);
-    CHECK(df2_256_8k == 738);
-    CHECK(df2_256_256k == 739);
-    CHECK(df2_4096_256k == 1157);
-    CHECK(df2_4096_256k > df2_256_256k + 400);
-    CHECK(df2_4096_2s == df2_4096_256k + 300);
-
-    // 7. Co-enabled --mtp + --dflash2 reserve accounting (after chunk auto-scaling)
-    const uint64_t kCompactMib = 10958;
-    const uint64_t mtp_res_1024 = q4_mtp_reserve_mib(1024, 131072, 1);
-    const uint64_t df2_extra_1024 = q4_dflash2_extra_reserve_mib(1024, 131072);
-    CHECK(df2_extra_1024 == 275);   // ceil(230 + 40.625 + 4.0) = 275 MiB
-    const Q4Dflash2Plan co_16g = q4_dflash2_plan(
-        /*free_mib=*/15000, kCompactMib, /*chunk=*/1024, /*chunk_explicit=*/false,
-        /*max_ctx=*/131072, /*slots=*/1, /*user_reserve_mib=*/mtp_res_1024,
-        /*embed_on_host=*/false, /*with_mtp=*/true, /*mtp_q8=*/false);
-    CHECK(!co_16g.drop_dflash2);
-    CHECK(co_16g.chunk == 1024 && co_16g.slots == 1);
-    CHECK(co_16g.reserve_mib == mtp_res_1024 + df2_extra_1024);
-    CHECK(!co_16g.notes.empty());
-    // Explicit larger --vram-reserve still wins when co-enabled
-    const Q4Dflash2Plan co_explicit_res = q4_dflash2_plan(
-        15000, kCompactMib, 1024, false, 131072, 1, /*user_reserve_mib=*/3500,
-        /*embed_on_host=*/false, /*with_mtp=*/true, /*mtp_q8=*/false);
-    CHECK(!co_explicit_res.drop_dflash2 && co_explicit_res.reserve_mib == 3500);
-    // Q8 MTP trunk variant also reserves both drafters
-    const uint64_t mtp_q8_res = q4_mtp_reserve_mib_bw(1024, 131072, 1, true);
-    const Q4Dflash2Plan co_q8 = q4_dflash2_plan(
-        15000, kCompactMib, 1024, false, 131072, 1, mtp_q8_res,
-        /*embed_on_host=*/false, /*with_mtp=*/true, /*mtp_q8=*/true);
-    CHECK(!co_q8.drop_dflash2 && co_q8.reserve_mib == mtp_q8_res + df2_extra_1024);
-
-    // 8. DFlash2 3-step fallback ladder (host-only embed drop; slots -> chunk -> drop; 12 GB+ parity)
+    // 6. 8 GB card, Compact model: an automatic chunk steps down to 256 and DFlash2 stays on
     {
-        // 8 GB GPU: q4_dflash2_allow_gpu_embed is false -> embed_on_host=true -> drops DFlash2 with a note
-        const bool embed_host_8g = !q4_dflash2_allow_gpu_embed(8192, k8GbAllocatableVramMib);
-        const Q4Dflash2Plan p_8g = q4_dflash2_plan(
-            k8GbAllocatableVramMib, kCompactMib, 256, false, k256kMaxCells, 1, 640, embed_host_8g);
-        CHECK(p_8g.drop_dflash2);
-        CHECK(p_8g.chunk == 256 && p_8g.slots == 1 && p_8g.reserve_mib == 640);
-        CHECK(!p_8g.notes.empty());
+        const Q4Dflash2Plan p = q4_dflash2_plan(k8GbAllocatableVramMib, kCompactMib, 4096, /*chunk_explicit=*/false, k8GbDefaultReserveMib);
+        CHECK(!p.drop_df2);
+        CHECK(p.chunk == 256);
+        CHECK(p.reserve_mib == q4_dflash2_reserve_mib(256, 1));
+        CHECK(q4_dflash2_resident_mib(p.chunk, 1) <= k8GbAllocatableVramMib);
+    }
 
-        // Step 1: shrink slots first when multi-slot exceeds free VRAM
-        const uint64_t res_1s = q4_dflash2_resident_mib(256, 8192, 1);
-        const uint64_t res_4s = q4_dflash2_resident_mib(256, 8192, 4);
-        CHECK(res_4s > res_1s);
-        const Q4Dflash2Plan p_slots = q4_dflash2_plan(
-            res_1s + 700, kCompactMib, 256, false, 8192, 4, 640, false);
-        CHECK(!p_slots.drop_dflash2 && p_slots.slots < 4 && p_slots.slots >= 1 && p_slots.chunk == 256);
+    // 7. A larger explicit user reserve is kept; an explicit chunk is never changed
+    {
+        const Q4Dflash2Plan p = q4_dflash2_plan(16000, kCompactMib, 1024, /*chunk_explicit=*/true, 3500);
+        CHECK(!p.drop_df2 && p.chunk == 1024 && p.reserve_mib == 3500);
+    }
 
-        // Step 2: shrink chunk (when not explicit) before dropping DFlash2
-        const uint64_t res_256 = q4_dflash2_resident_mib(256, k256kMaxCells, 1);
-        const uint64_t res_4096 = q4_dflash2_resident_mib(4096, k256kMaxCells, 1);
-        CHECK(res_4096 > res_256);
-        const Q4Dflash2Plan p_chunk = q4_dflash2_plan(
-            (res_256 + res_4096) / 2, kCompactMib, 4096, /*chunk_explicit=*/false, k256kMaxCells, 1, 640, false);
-        CHECK(!p_chunk.drop_dflash2 && p_chunk.chunk < 4096 && p_chunk.chunk >= 256);
-        CHECK(p_chunk.reserve_mib == q4_dflash2_reserve_mib(p_chunk.chunk, 1, k256kMaxCells));
-
-        // Explicit --chunk is respected until Step 3 (drops DFlash2 instead of shrinking chunk)
-        const Q4Dflash2Plan p_chunk_exp = q4_dflash2_plan(
-            (res_256 + res_4096) / 2, kCompactMib, 4096, /*chunk_explicit=*/true, k256kMaxCells, 1, 640, false);
-        CHECK(p_chunk_exp.drop_dflash2 && p_chunk_exp.chunk == 4096 && p_chunk_exp.reserve_mib == 640);
-
-        // Step 3: free VRAM below even 1-slot chunk-256 resident footprint -> drops DFlash2
-        const Q4Dflash2Plan p_drop = q4_dflash2_plan(
-            res_256 - 200, kCompactMib, 1024, false, k256kMaxCells, 3, 640, false);
-        CHECK(p_drop.drop_dflash2 && p_drop.reserve_mib == 640);
-
-        // 12 GB / 16 GB+ default-path parity: keeps chunk, slots, and GPU embeddings unchanged when DFlash2 fits
-        const Q4Dflash2Plan p_12g = q4_dflash2_plan(
-            10500, kCompactMib, 256, false, 8192, 1, 640, /*embed_on_host=*/false);
-        CHECK(!p_12g.drop_dflash2 && p_12g.chunk == 256 && p_12g.slots == 1 && p_12g.reserve_mib == df2_256_8k);
-        const Q4Dflash2Plan p_24g = q4_dflash2_plan(
-            23599, /*Ultra=*/26778, 1024, false, 131072, 1, 640, /*embed_on_host=*/false);
-        CHECK(!p_24g.drop_dflash2 && p_24g.chunk == 1024 && p_24g.slots == 1 &&
-              p_24g.reserve_mib == q4_dflash2_reserve_mib(1024, 1, 131072));
+    // 8. A card that cannot hold the drafter beside the trunk drops DFlash2; unknown free memory (0) never drops it
+    {
+        const Q4Dflash2Plan p_drop = q4_dflash2_plan(3000, kCompactMib, 256, /*chunk_explicit=*/true, k8GbDefaultReserveMib);
+        CHECK(p_drop.drop_df2);
+        const Q4Dflash2Plan p_unknown = q4_dflash2_plan(0, kCompactMib, 4096, /*chunk_explicit=*/false, k8GbDefaultReserveMib);
+        CHECK(!p_unknown.drop_df2 && p_unknown.chunk == 4096);
     }
 
     // On an 8 GB card (7,807 MiB allocatable) with a Compact model (10,958 MiB, experts offloaded to RAM),

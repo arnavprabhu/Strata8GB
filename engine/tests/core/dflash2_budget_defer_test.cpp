@@ -26,6 +26,8 @@
 namespace strata::kernels {
 
 bool df2_bf16_ring_supported() { return false; }
+int df2_attn_part_chunks(int) { return kDf2MaxChunks; }   // (no STRATA_DF2_ATTN_SPLIT here)
+bool df2_kv_fuse_supported() { return false; }
 
 size_t native_q8_1_bytes(int cols, int nrows) { return (size_t) nrows * (size_t) (cols / 32) * 36u; }
 size_t native_q8_1_il_bytes(int cols, int nrows) { return native_q8_1_bytes(cols, nrows); }
