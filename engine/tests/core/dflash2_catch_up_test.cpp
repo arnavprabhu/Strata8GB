@@ -306,10 +306,10 @@ int main() {
     CHECK(dut.n_catchups == 1);
     CHECK(dut.n_catchup_rows == 64);
     CHECK(dut.ring_hi() == 164);
-    if (batch_expected && mapped_expected) {
-        CHECK(dut.has_ctx_batch());     // the 64-row run took the batched context path
+    if (batch_expected) {
+        CHECK(dut.has_ctx_batch());     // the 64-row run took the batched context path (catch-up now uploads it whole)
     } else {
-        CHECK(!dut.has_ctx_batch());    // default (8-row chunks) or STRATA_DF2_CTX_BATCH=0: never batched
+        CHECK(!dut.has_ctx_batch());    // STRATA_DF2_CTX_BATCH=0: never batched
     }
     CHECK(replay_reference_8row(ref, dev_ref, 100, 64, err));
     CHECK(verify_ring_parity(dut, ref, 100, 164, err));
