@@ -24,7 +24,10 @@ REPO = Path(__file__).resolve().parents[3]
 WORKFLOWS = REPO / ".github" / "workflows"
 CHECK = WORKFLOWS / "check.yml"
 # tools/check steps the Linux job does not run, and why (anything else in tools/check must be in the matrix)
-NOT_IN_CI = {"py-optional": "needs torch (requirements-nvfp4-local.txt), several GB for a CPU wheel; skipped without it, so --strict would fail"}
+NOT_IN_CI = {"py-optional": "needs torch (requirements-nvfp4-local.txt), several GB for a CPU wheel; skipped without it, so --strict would fail",
+             "cmake-metal": "upstream step: needs macOS and Xcode's Metal toolchain; the fork's runners are Linux",
+             "cuda-compile": "upstream step: needs nvcc (CUDA toolkit), which a hosted runner lacks; skipped without it, so --strict would fail",
+             "hip-compile": "upstream step: needs ROCm's hipcc, which a hosted runner lacks; skipped without it, so --strict would fail"}
 UPSTREAM_ONLY = ("docker-images.yml", "intel-runner.yml", "intake.yml", "reopen.yml", "title-area.yml")
 ALLOWED_TRIGGERS = {"push", "pull_request", "workflow_dispatch"}
 
