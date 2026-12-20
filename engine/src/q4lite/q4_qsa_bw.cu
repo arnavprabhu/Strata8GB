@@ -3,6 +3,7 @@
 #include "q4_qsa_env_math.hpp"
 #include "q4_bw.hpp"
 #include "q4_bw_headroom.hpp"
+#include "q4_prefill.hpp"
 
 #include "strata/kernels/qsa.hpp"
 
@@ -627,6 +628,7 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
             }
             if (!bw_qsa_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
 
+            scratch_epoch_bump();
             const bool freeing_existing =
                 (need_env && (ws->env_lo || ws->env_hi || ws->env_sc)) ||
                 (need_sc && ws->env_scores != nullptr) ||
@@ -731,6 +733,7 @@ uint64_t bw_qsa_vram_reserve() {
 void bw_qsa_release() {
 #if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
+    if (!bw_qsa_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_qsa_map()) {
         auto& ws = kv.second;
         if (ws.env_lo) cudaFree(ws.env_lo);

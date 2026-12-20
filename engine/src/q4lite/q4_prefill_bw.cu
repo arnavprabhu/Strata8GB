@@ -10,6 +10,7 @@
 #include "q4_prefill_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_bw_headroom.hpp"
+#include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
 
@@ -791,6 +792,7 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
                     nz = 1;
                     ws = nullptr;
                 } else {
+                    scratch_epoch_bump();
                     if (ws->part) {
                         cudaStreamSynchronize(s);
                         cudaFree(ws->part);
@@ -885,6 +887,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
             (void)bw::bw_checked_add(reclaim_bytes, x_old, &reclaim_bytes);
         }
         if (!bw_prefill_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
+        scratch_epoch_bump();
         if ((need_w && ws.w_f16) || (need_x && ws.x_f16)) cudaStreamSynchronize(s);
         bool alloc_w_now = false;
         if (need_w) {
@@ -976,6 +979,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
                     (void)bw::bw_checked_add(reclaim_bytes, sx_old, &reclaim_bytes);
                 }
                 if (ok_sz && bw_prefill_headroom_ok(alloc_bytes, reclaim_bytes)) {
+                    scratch_epoch_bump();
                     if ((need_sw && ws.sw) || (need_sx && ws.sx)) cudaStreamSynchronize(s);
                     bool alloc_sw_now = false;
                     if (need_sw) {
@@ -1086,6 +1090,7 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
         if (!bw::bw_prefill_f16_bytes(w_elems, &w_bytes)) return false;
         (void)bw::bw_prefill_f16_bytes(ws.w_cap, &w_old);
         if (!bw_prefill_headroom_ok(w_bytes, w_old)) return false;
+        scratch_epoch_bump();
         if (ws.w_f16) {
             cudaStreamSynchronize(s);
             cudaFree(ws.w_f16);
@@ -1204,12 +1209,22 @@ void bw_prefill_release_scratch(int dev, cudaStream_t s) {
     else cudaDeviceSynchronize();
 
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+    bool freed = false;
     if (dev >= 0) {
         auto it = bw_pf_map().find(dev);
-        if (it != bw_pf_map().end()) ws_free_transient_scratch(it->second);
+        if (it != bw_pf_map().end() && ws_has_transient_scratch(it->second)) {
+            ws_free_transient_scratch(it->second);
+            freed = true;
+        }
     } else {
-        for (auto& kv : bw_pf_map()) ws_free_transient_scratch(kv.second);
+        for (auto& kv : bw_pf_map()) {
+            if (ws_has_transient_scratch(kv.second)) {
+                ws_free_transient_scratch(kv.second);
+                freed = true;
+            }
+        }
     }
+    if (freed) scratch_epoch_bump();
     update_has_scratch_locked();
 #endif
 }
@@ -1265,6 +1280,7 @@ void bw_prefill_warmup(int dev) {
 void bw_prefill_release() {
 #if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+    if (!bw_pf_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_pf_map()) {
         BwPrefillWs& ws = kv.second;
         for (auto& pk : ws.plans) {

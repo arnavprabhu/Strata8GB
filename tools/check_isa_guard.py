@@ -64,7 +64,7 @@ WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "kq
 # illegal instruction before main, with nothing in the log).  The initialisers must not exist: constexpr tables, or
 # function-local statics read behind the CPU check.
 INIT_FREE_OBJECTS = WIDE_OBJECTS + (
-    "nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp",
+    "nvfp4_avx2.cpp", "kq_avx1.cpp", "q2_avx1.cpp", "iq_avx1.cpp", "q4s_avx2.cpp",
     "dot_avx2.cpp", "act_avx2.cpp", "dot_avx.cpp", "act_avx.cpp", "sk_codecs_avx2.cpp",
 )
 
