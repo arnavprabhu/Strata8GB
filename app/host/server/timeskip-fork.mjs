@@ -243,7 +243,7 @@ async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSyml
 
 /** Copy a project folder for a trial, without dependency/VCS folders. */
 export async function copyProject(from, to) {
-  await copyTree(from, to, { skip: SKIP, skipOutsideSymlinks: true, label: 'trial copy' });
+  await copyTree(from, to, { skip: SKIP, skipOutsideSymlinks: true, label: 'trial copy' });      // (async readdir / copyFile, #8466)
 }
 
 /** The question that picks the lever. */

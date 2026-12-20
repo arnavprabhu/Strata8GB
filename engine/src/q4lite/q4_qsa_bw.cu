@@ -2,6 +2,7 @@
 #include "q4_qsa_bw.hpp"
 #include "q4_qsa_env_math.hpp"
 #include "q4_bw.hpp"
+#include "q4_prefill.hpp"
 
 #include "strata/kernels/qsa.hpp"
 
@@ -564,6 +565,7 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
         std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
         ws = &bw_qsa_map()[dev];
         if (static_cast<size_t>(n_env) > ws->env_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->env_lo); cudaFree(ws->env_hi); cudaFree(ws->env_sc);
             ws->env_lo = ws->env_hi = nullptr; ws->env_sc = nullptr; ws->env_cap = 0;
             const size_t cap = static_cast<size_t>(max_blocks + kEnvGroup - 1) / kEnvGroup;
@@ -577,6 +579,7 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
         }
         const size_t sc_need = static_cast<size_t>(nq) * static_cast<size_t>(n_env);
         if (sc_need > ws->env_sc_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->env_scores); ws->env_scores = nullptr; ws->env_sc_cap = 0;
             if (cudaMalloc(&ws->env_scores, sc_need * sizeof(float)) != cudaSuccess) {
                 (void)cudaGetLastError();
@@ -585,6 +588,7 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
             ws->env_sc_cap = sc_need;
         }
         if (static_cast<size_t>(nq) > ws->top_q_cap) {
+            scratch_epoch_bump();
             cudaFree(ws->top_env_ids); cudaFree(ws->top_env_cnt);
             cudaFree(ws->max_pruned); cudaFree(ws->pass2_strict_cnt);
             ws->top_env_ids = ws->top_env_cnt = nullptr;
@@ -641,6 +645,7 @@ bool bw_qsa_two_pass_scores(const float* pooled, const float* dead, const float*
 void bw_qsa_release() {
 #if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
+    if (!bw_qsa_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_qsa_map()) {
         auto& ws = kv.second;
         if (ws.env_lo) cudaFree(ws.env_lo);
