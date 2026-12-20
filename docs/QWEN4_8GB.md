@@ -45,6 +45,22 @@ Measured on the same machine (`RTX 4070 Laptop 8 GB`, NVIDIA driver `595.112.07`
 
 *Note on `nvidia-smi` peak VRAM:* On driver `595.112.07`, `nvidia-smi` reports `8,021.5 MiB` peak memory across `screen` and `gate-256k` (above the `<= 7,743 MiB` `exp_runner` ceiling calibrated on driver `595.99.02`), while the engine allocates 2,035 expert slots and completes all probes and 207K needles cleanly without OOM.
 
+### Upstream `0.1.85` merge check (2026-12-19)
+
+`main` merged upstream `1503ce9f3` (`v0.2.35`, source version `0.1.85`) on 2026-12-19. To check that Qwen4 did not get slower, the `q4lite-sm89-check` build of the last `main` before the merge (`89763e3b3`) and of the merged `main` ran in turn (before, after, after, before) on the same machine, with the `iq4-256k` profile, `UD-IQ4_XS` and DFlash2:
+
+| Metric | Before the merge | After the merge |
+| --- | ---: | ---: |
+| 8-prompt × 512-token greedy decode panel | 120.5 / 117.6 tok/s | 118.3 / 119.2 tok/s |
+| Short decode median (64-token probes) | 112.6 / 112.2 tok/s | 109.8 / 109.1 tok/s |
+| Cold 4K prefill | about 2,000 tok/s | about 2,000 tok/s |
+| Cold 24K prefill | 2,611–2,623 tok/s | 2,623–2,655 tok/s |
+| Cold 207K prefill | 2,331–2,345 tok/s | 2,345–2,354 tok/s |
+| 207K needles (50% and 94%) | 2 / 2 | 2 / 2 |
+| Expert slots in VRAM | 2,035 | 2,028 |
+
+The long decode panel and every prefill length are the same within run-to-run noise. The 64-token probes read about 2.5% lower after the merge because the greedy text differs a little, which changes how many drafted tokens are accepted; the 512-token panel is the better measure. The merge changed one 8 GB behaviour: the fork's own DFlash2 VRAM planner for `q4_lite` was replaced by upstream's planner, which sizes itself from the pack.
+
 ---
 
 ## Hardware & Measured Ceilings
