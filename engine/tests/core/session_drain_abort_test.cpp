@@ -38,11 +38,13 @@ void doorbell_reset(const Doorbell& db) {
 }
 
 void qsa_state_release(QsaState&) { ++g_qsa_release_calls; }
+void qsa_state_elastic_release(QsaState&) {}
 
 uint64_t gdn_buffers_bytes(const ModelGeometry&) { return 64; }
 uint64_t gdn_buffers_init(const ModelGeometry&, void*, GdnBuffers&) { return 64; }
-uint64_t qsa_state_bytes(const ModelGeometry&, int64_t, bool, int64_t) { return 64; }
-uint64_t qsa_state_init(const ModelGeometry&, int64_t, void*, QsaState& st, const QsaState*, int64_t, PinPolicy) {
+uint64_t qsa_state_bytes(const ModelGeometry&, int64_t, bool, int64_t, bool, bool) { return 64; }
+uint64_t qsa_state_init(const ModelGeometry&, int64_t, void*, QsaState& st, const QsaState*, int64_t,
+                        const std::shared_ptr<SharedKvArena>&, std::shared_ptr<SharedKvBinding>*, int32_t, PinPolicy) {
     st.host_step = g_dummy_host_step;
     st.host_pos = g_dummy_host_pos;
     return 64;

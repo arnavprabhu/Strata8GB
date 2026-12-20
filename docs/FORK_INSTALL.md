@@ -26,6 +26,15 @@ To target an 8 GB model directly:
 ./setup.sh --family qwen36 --model UD-Q4_K_XL
 ```
 
+NemoChonk-Nano-95B-A7B (Compact, 35.5 GiB) also runs on an 8 GB card, slowly: about 13 tok/s at 64K context on
+an RTX 4070 Laptop with 30 GiB RAM. It uses the upstream `strata-nemochonk` engine, which is downloaded on first
+start; Strata8GB adds no engine change for it. Use 64K context on an 8 GB card (about 10% faster than 128K). See
+[docs/NEMOCHONK.md](NEMOCHONK.md#on-an-8-gb-laptop-strata8gb).
+
+```bash
+python terminal/strata.py launch --family nemochonk --model compact --context 64k --vision off --yes --no-tui
+```
+
 ### Windows
 
 ```bat

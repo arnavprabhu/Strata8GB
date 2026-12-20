@@ -40,7 +40,14 @@ typedef CUgraph_st* cudaGraph_t;
 typedef CUgraphExec_st* cudaGraphExec_t;
 struct cudaDeviceProp {
     char luid[8];
+    char name[256];
+    int major;
+    int minor;
+    int integrated;
+    size_t totalGlobalMem;
+    int multiProcessorCount;
 };
+enum cudaDeviceAttr { cudaDevAttrMaxSharedMemoryPerBlockOptin = 97 };
 
 constexpr unsigned cudaHostAllocDefault = 0x00;
 
@@ -168,6 +175,10 @@ inline cudaError_t cudaGetDevice(int* d) { if (d) *d = 0; return cudaSuccess; }
 inline cudaError_t cudaGetDeviceCount(int* count) { if (count) *count = 1; return cudaSuccess; }
 inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int) {
     if (prop) std::memset(prop, 0, sizeof(*prop));
+    return cudaSuccess;
+}
+inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr, int) {
+    if (value) *value = 0;
     return cudaSuccess;
 }
 inline cudaError_t cudaMallocHost(void** p, size_t bytes) { return cudaHostAlloc(p, bytes, cudaHostAllocDefault); }
