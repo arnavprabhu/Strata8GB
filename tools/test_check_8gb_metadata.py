@@ -189,7 +189,7 @@ class Check8GbMetadata(unittest.TestCase):
         self.assertTrue(any("must run q4_8gb_budget_parity_test" in p for p in problems), problems)
 
     def test_the_real_upstream_lookup(self):
-        v, why = M.upstream_cmake_version(ROOT, "7f7dda380")
+        v, why = M.upstream_cmake_version(ROOT, "1503ce9f3")
         if v is None:
             self.skipTest(why)
         self.assertEqual(v, M.parse_cmake_version((ROOT / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")))
