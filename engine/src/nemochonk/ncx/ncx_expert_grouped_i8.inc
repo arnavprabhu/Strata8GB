@@ -123,7 +123,7 @@ constexpr int NCX_I8_XS1 = 768 + 32;    // row stride (bytes) of the staged late
 constexpr int NCX_I8_XS2 = 1024 + 32;   // the same for one 1024-wide tile of the second matrix's input
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), z_p), grid (4096 / 128, work items), 256 threads (8 warps x 16 rows). Dynamic smem: planes + scales.
-template <bool X16, int NT>
+template <bool X16, int NT, bool COMPACT = false>
 __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                 const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ zq, const float* __restrict__ zs,
                                                 const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
@@ -178,34 +178,35 @@ __global__ void __launch_bounds__(256) k_i8_w1(const ExpDesc* __restrict__ tab, 
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int q = n * 8 + 2 * t + (j & 1);
-            if (q < cnt) h[(size_t)order[s0 + q] * ROWS + row0 + (j >> 1) * 8] = acc[n][j];
+            if (q < cnt) h[(size_t)(COMPACT ? (s0 + q) : order[s0 + q]) * ROWS + row0 + (j >> 1) * 8] = acc[n][j];
         }
     }
 }
 
 // relu^2 of the w1 outputs, H-transform when the second matrix is rotated, quantisation per 128 -> aq[p][plane][4096], as[p][32]; grid (4096 / 512, pairs), 128 threads
-template <bool X16>
+template <bool X16, bool COMPACT = false>
 __global__ void __launch_bounds__(128) k_expert_act_q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl, const float* __restrict__ h,
                                                        float clamp_scale, int8_t* __restrict__ aq, float* __restrict__ asc) {
     const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = COMPACT ? (int)blockIdx.y : p;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int chunk = blockIdx.x * 4 + warp;
-    const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)p * 4096 + chunk * 128 + lane * 4);
+    const float4 hv = *reinterpret_cast<const float4*>(h + (size_t)idx * 4096 + chunk * 128 + lane * 4);
     float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
     if (d.flags & 2) warp_fwht128(v, lane);
     float sc;
     uint32_t wh, wl;
     sm86q::quant128<X16>(v, sc, wh, wl);
-    int8_t* ap = aq + (size_t)p * 8192;
+    int8_t* ap = aq + (size_t)idx * 8192;
     *reinterpret_cast<uint32_t*>(ap + chunk * 128 + lane * 4) = wh;
     if constexpr (X16) *reinterpret_cast<uint32_t*>(ap + 4096 + chunk * 128 + lane * 4) = wl;
-    if (lane == 0) asc[(size_t)p * 32 + chunk] = sc;
+    if (lane == 0) asc[(size_t)idx * 32 + chunk] = sc;
 }
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a_p); grid (768 / 128, work items), 256 threads; the input is staged in tiles of 1024
-template <bool X16, int NT>
+template <bool X16, int NT, bool COMPACT = false>
 __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e, const int* __restrict__ wl_s,
                                                 const int* __restrict__ wl_c, const int* __restrict__ ng, const int8_t* __restrict__ aq, const float* __restrict__ asc,
                                                 const uint8_t* __restrict__ e8p, float* __restrict__ y) {
@@ -237,7 +238,7 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
             const int q = i >> 6, c16 = i & 63;
             uint4 vh = make_uint4(0, 0, 0, 0), vl = vh;
             if (q < cnt) {
-                const int8_t* ap = aq + (size_t)order[s0 + q] * 8192 + kt * 1024 + c16 * 16;
+                const int8_t* ap = aq + (size_t)(COMPACT ? (s0 + q) : order[s0 + q]) * 8192 + kt * 1024 + c16 * 16;
                 vh = *reinterpret_cast<const uint4*>(ap);
                 if constexpr (X16) vl = *reinterpret_cast<const uint4*>(ap + 4096);
             }
@@ -246,7 +247,7 @@ __global__ void __launch_bounds__(256) k_i8_w2(const ExpDesc* __restrict__ tab, 
         }
         for (int i = threadIdx.x; i < (8 * NT) * 8; i += 256) {
             const int q = i >> 3, j = i & 7;
-            xsc[q * 8 + j] = q < cnt ? asc[(size_t)order[s0 + q] * 32 + kt * 8 + j] : 1.0f;
+            xsc[q * 8 + j] = q < cnt ? asc[(size_t)(COMPACT ? (s0 + q) : order[s0 + q]) * 32 + kt * 8 + j] : 1.0f;
         }
         __syncthreads();
         #pragma unroll 1
@@ -302,8 +303,10 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
     static bool attr_set = false;
     if (!attr_set) {
         attr_set = true;
-        cudaFuncSetAttribute(k_i8_w1<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
-        cudaFuncSetAttribute(k_i8_w2<X16, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
+        cudaFuncSetAttribute(k_i8_w1<X16, NT, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
+        cudaFuncSetAttribute(k_i8_w2<X16, NT, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
+        cudaFuncSetAttribute(k_i8_w1<X16, NT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem1);
+        cudaFuncSetAttribute(k_i8_w2<X16, NT, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
     }
     if (g_cur_T > g_zq_cap) {
         if (g_zq) { cudaFree(g_zq); cudaFree(g_zs); }
@@ -311,9 +314,16 @@ static void launch_i8_chain(const ExpDesc* tab, const int* d_ids, const int* d_p
         if (cudaMalloc(&g_zq, (size_t)g_zq_cap * 3072) != cudaSuccess || cudaMalloc(&g_zs, (size_t)g_zq_cap * 64) != cudaSuccess) { std::fprintf(stderr, "ncx: grouped i8 latent scratch alloc failed\n"); std::abort(); }
     }
     k_zq<X16><<<g_cur_T, 192, 0, st>>>(sc.z, g_zq, g_zs);
-    k_i8_w1<X16, NT><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq, g_zs, e8p, K10, sc.h);
-    if (g_probe) g_probe("x_w1");
-    k_expert_act_q<X16><<<dim3(4096 / 512, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
-    k_i8_w2<X16, NT><<<dim3(768 / 128, need2), 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
+    if (sc.compact) {
+        k_i8_w1<X16, NT, true><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq, g_zs, e8p, K10, sc.h);
+        if (g_probe) g_probe("x_w1");
+        k_expert_act_q<X16, true><<<dim3(4096 / 512, np), 128, 0, st>>>(tab, d_ids, order, sc.h, clamp_scale, sc.aq, sc.as);
+        k_i8_w2<X16, NT, true><<<dim3(768 / 128, need2), 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
+    } else {
+        k_i8_w1<X16, NT, false><<<dim3(4096 / 128, need2), 256, smem1, st>>>(tab, order, wl_e, wl_s, wl_c, ng, g_zq, g_zs, e8p, K10, sc.h);
+        if (g_probe) g_probe("x_w1");
+        k_expert_act_q<X16, false><<<dim3(4096 / 512, np), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.aq, sc.as);
+        k_i8_w2<X16, NT, false><<<dim3(768 / 128, need2), 256, smem2, st>>>(tab, order, wl_e, wl_s, wl_c, ng, sc.aq, sc.as, e8p, sc.y);
+    }
     if (g_probe) g_probe("x_w2");
 }
