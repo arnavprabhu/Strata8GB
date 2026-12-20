@@ -43,6 +43,9 @@ void kv_stream_reset(const KvStreamMap&, void*) {}
 uint64_t qsa_decode_attn_scratch_floats(int64_t, const QsaShapes&) { return 0; }
 uint64_t shared_expert_scratch_bytes(int64_t) { return 0; }
 void kv_ring_table(int32_t*, int64_t, int64_t, void*) {}
+bool native_rope_enabled() { return false; }          // (qsa_rope_table_needed: the native kernels are off here)
+bool native_qsa_indexer_enabled() { return false; }
+bool rope_table_opted_in() { return false; }
 size_t gr_workspace_init(const GrShapes&, void*, GrWorkspace&) { return 0; }   // (sizes nothing: the mock arena is host memory)
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {   // as kv_stream.cu sizes one block of the host copy
     const uint64_t rows = (uint64_t) (s.n_head_kv * s.page_size);
