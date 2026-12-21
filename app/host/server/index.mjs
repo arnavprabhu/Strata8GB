@@ -46,7 +46,7 @@ import { createFatalShutdown } from './fatal-handlers.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { access as fsAccess } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
@@ -476,13 +476,31 @@ for the choice being made.`,
   const extra = [];
   skillFolders.clear();
   for (const [dir, source, prefix] of [[CREATED_SKILLS, 'created', 'my-'], [join(WORKSPACE, 'skills'), 'workspace', 'ws-']]) {
-    if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+    let realDir;
+    try {
+      if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+      realDir = realpathSync(dir);
+    } catch { continue; }
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
-      try { if (!statSync(full).isDirectory()) continue; } catch { continue; }
+      let realFull;
+      try {
+        const fullStat = lstatSync(full);
+        if (fullStat.isSymbolicLink() || !fullStat.isDirectory()) continue;
+        realFull = realpathSync(full);
+      } catch { continue; }
+      if (!isInside(realDir, realFull) || realFull === realDir) continue;
       let text = '', sizeKb = 1;
       const md = join(full, 'SKILL.md');
-      try { text = readFileSync(md, 'utf8'); sizeKb = Math.max(0.1, statSync(md).size / 1024); } catch { /* a folder with no SKILL.md is listed but has nothing to show */ }
+      let mdStat = null;
+      try { mdStat = lstatSync(md); } catch { /* a folder with no SKILL.md is listed but has nothing to show */ }
+      if (mdStat) {
+        if (mdStat.isSymbolicLink() || !mdStat.isFile()) continue;
+        let realMd;
+        try { realMd = realpathSync(md); } catch { continue; }
+        if (!isInside(realFull, realMd) || realMd === realFull) continue;
+        try { text = readFileSync(realMd, 'utf8'); sizeKb = Math.max(0.1, mdStat.size / 1024); } catch { continue; }
+      }
       const parsed = parseSkillFile(text);
       skillFolders.set(`${prefix}${name}`, full);
       extra.push({
@@ -2336,14 +2354,41 @@ async function api(req, res, path, method, url) {
       const picked = typed ? { path: typed } : await chooseFolder('Choose a skill folder (it should contain SKILL.md)');
       if (picked.unavailable) {const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
       if (picked.cancelled) return json(res, 200, { cancelled: true });
-      const chosen = picked.path;
+      const chosen = resolve(picked.path);
+      let chosenStat, realChosen;
+      try {
+        chosenStat = lstatSync(chosen);
+        if (chosenStat.isSymbolicLink() || !chosenStat.isDirectory()) {
+          return error(res, 400, `That path must be a regular skill folder, not a symbolic link.`);
+        }
+        realChosen = realpathSync(chosen);
+      } catch {
+        return error(res, 400, `That folder could not be read.`);
+      }
       const base = basename(chosen);
       const mdPath = join(chosen, 'SKILL.md');
-      if (!existsSync(mdPath)) {
+      let mdStat;
+      try {
+        mdStat = lstatSync(mdPath);
+      } catch {
         return error(res, 400, `That folder has no SKILL.md, so there is nothing for the model to read. A skill folder holds a SKILL.md with its instructions.`);
       }
+      if (mdStat.isSymbolicLink() || !mdStat.isFile()) {
+        return error(res, 400, `SKILL.md must be a regular file inside the skill folder, not a symbolic link.`);
+      }
+      let realMd;
+      try { realMd = realpathSync(mdPath); } catch {
+        return error(res, 400, `SKILL.md could not be read safely.`);
+      }
+      if (!isInside(realChosen, realMd) || realMd === realChosen) {
+        return error(res, 400, `SKILL.md must stay inside the skill folder.`);
+      }
       const dest = join(WORKSPACE, 'skills', base);
-      if (existsSync(dest)) {
+      let destExists = existsSync(dest);
+      if (!destExists) {
+        try { lstatSync(dest); destExists = true; } catch { /* does not exist */ }
+      }
+      if (destExists) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
