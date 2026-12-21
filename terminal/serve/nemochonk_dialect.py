@@ -60,34 +60,71 @@ def _earliest(buf: str, tags):
     return best, which
 
 
+class _BalancedScanner:
+    """Incremental balanced-delimiter scanner for a growing buffer."""
+
+    __slots__ = ("pos", "started", "depth", "in_str", "esc")
+
+    def __init__(self) -> None:
+        self.pos = 0
+        self.started = False
+        self.depth = 0
+        self.in_str = False
+        self.esc = False
+
+    def reset(self) -> None:
+        self.pos = 0
+        self.started = False
+        self.depth = 0
+        self.in_str = False
+        self.esc = False
+
+    def advance(self, s: str, open_ch: str, close_ch: str) -> int:
+        n = len(s)
+        if not self.started:
+            i = self.pos
+            while i < n and s[i].isspace():
+                i += 1
+            self.pos = i
+            if i >= n:
+                return -1
+            if s[i] != open_ch:
+                return -2
+            self.started = True
+        depth = self.depth
+        in_str = self.in_str
+        esc = self.esc
+        for k in range(self.pos, n):
+            c = s[k]
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+            elif c == '"':
+                in_str = True
+            elif c in "{[":
+                depth += 1
+            elif c in "}]":
+                depth -= 1
+                if depth == 0:
+                    self.pos = k + 1
+                    self.depth = 0
+                    self.in_str = False
+                    self.esc = False
+                    return k + 1 if c == close_ch else -2
+        self.pos = n
+        self.depth = depth
+        self.in_str = in_str
+        self.esc = esc
+        return -1
+
+
 def _scan_balanced(s: str, open_ch: str, close_ch: str) -> int:
     """`s` starts (after whitespace) with `open_ch`: the index just past its matching `close_ch` (strings and escapes respected), -1 while it is not closed yet, -2 when `s` does not start with it."""
-    i = 0
-    while i < len(s) and s[i].isspace():
-        i += 1
-    if i >= len(s):
-        return -1
-    if s[i] != open_ch:
-        return -2
-    depth, in_str, esc = 0, False, False
-    for k in range(i, len(s)):
-        c = s[k]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-        elif c == '"':
-            in_str = True
-        elif c in "{[":
-            depth += 1
-        elif c in "}]":
-            depth -= 1
-            if depth == 0:
-                return k + 1 if c == close_ch else -2
-    return -1
+    return _BalancedScanner().advance(s, open_ch, close_ch)
 
 
 def call_text(name: str, args_json: str) -> str:
@@ -105,6 +142,7 @@ class NemochonkDialect:
         self.calls = 0
         self.max_args_chars = max_args_chars
         self._call_text = ""         # what the open call has consumed so far, as written (returned as text when it turns out to be no call)
+        self._scanner = _BalancedScanner()
 
     # ------------------------------------------------------------------ the stream
     @property
@@ -193,12 +231,14 @@ class NemochonkDialect:
         if self._call_text:
             out.append(("content", self._call_text))
         self._call_text, self.name, self.state = "", "", "text"
+        self._scanner.reset()
 
     def _step_name(self, out: list, final: bool) -> bool:
         stripped = self.buf.lstrip()
         if not self.name and stripped.startswith("["):                # the array form: [TOOL_CALLS][{"name": ..., "arguments": ...}]
             if _ARRAY_OPEN.match(stripped):
                 self.state = "array"
+                self._scanner.reset()
                 return True
             if (stripped == "[" or _ARRAY_WAIT.fullmatch(stripped)) and not final:
                 return False                                           # could still become either: wait for the next character
@@ -231,6 +271,7 @@ class NemochonkDialect:
                 return True
             self._call_text += tag
             self.state = "args"
+            self._scanner.reset()
             return True
         # another structural tag before [ARGS]: the call never got its arguments, so it is not run; the text stays as it was written, the tag is read again
         self.buf = tag + self.buf
@@ -238,7 +279,7 @@ class NemochonkDialect:
         return True
 
     def _step_args(self, out: list, final: bool) -> bool:
-        end = _scan_balanced(self.buf, "{", "}")
+        end = self._scanner.advance(self.buf, "{", "}")
         if end == -2:                                                # not a JSON object
             stripped = self.buf.lstrip()
             nxt, tag = _earliest(stripped, (CALLS, THINK, THINK_END))
@@ -255,7 +296,7 @@ class NemochonkDialect:
             self._abort(out)                                         # non-JSON after [ARGS]: it is text; whatever follows goes on as text too
             return True
         if end == -1:
-            if not self.buf.strip():
+            if not self._scanner.started:
                 if final or len(self.buf) > MAX_GAP_CHARS:
                     self.buf = ""
                     self._emit(out, "{}")
@@ -287,9 +328,10 @@ class NemochonkDialect:
         out.append(("content", call_text(self.name, args_json)))
         self.calls += 1
         self.state, self.name, self._call_text = "text", "", ""
+        self._scanner.reset()
 
     def _step_array(self, out: list, final: bool) -> bool:
-        end = _scan_balanced(self.buf, "[", "]")
+        end = self._scanner.advance(self.buf, "[", "]")
         if end == -2 or (end == -1 and final):
             self._call_text += self.buf
             self.buf = ""
@@ -323,6 +365,7 @@ class NemochonkDialect:
             out.append(("content", call_text(x["name"], json.dumps(args, ensure_ascii=False))))
             self.calls += 1
         self.state, self.name, self._call_text = "text", "", ""
+        self._scanner.reset()
         return True
 
     def _flush(self, out: list) -> None:
@@ -332,6 +375,7 @@ class NemochonkDialect:
             out.append((kind, self.buf))
             self.buf = ""
         self.state = "text" if self.state != "think" else "think"
+        self._scanner.reset()
 
 
 # ---- the names PR #10138's dialect had (so a merge of that PR keeps working): this module replaces it ----
