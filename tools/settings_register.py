@@ -5,7 +5,7 @@
     python tools/settings_register.py --check     # scan only; print what is missing from / extra in the register; exit 1 on a difference
     python tools/settings_register.py --names     # print the names the engine reads, one per line
     python tools/settings_register.py --no-git    # regenerate without the git history fields (fast)
-    python tools/settings_register.py --docs      # write docs/SETTINGS.md from the register
+    python tools/settings_register.py --docs      # write docs/SETTINGS_FORK.md (and docs/SETTINGS.md when not in fork overlay mode or with --upstream-docs)
 
 What counts as "the engine reads it": the name is the string literal argument of a ``getenv`` call or of one of the engine's env
 helpers (``env_on``, ``env_int``, ``pipe_dbg_env``, the architecture switches ``q4_arch_flag`` / ``q4_arch_int`` / ``sub_on`` / ``sub_exact`` ...) in engine/src/, engine/include/, engine/metal/src/ or sycl/src/. Calls that write or remove a
@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 FORK_REGISTER = ROOT / "terminal" / "data" / "settings-register-fork.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
+FORK_SETTINGS_PAGE = "docs/SETTINGS_FORK.md"
 
 ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
@@ -511,7 +512,7 @@ def scan_docs(names):
     has_ncx = any(n.startswith("NCX_") for n in names)
     for p in _files(DOC_PATHS, (".md",)):
         rel = _rel(p)
-        if rel == SETTINGS_PAGE:   # the generated page lists the names itself; it is not a source of documentation
+        if rel in (SETTINGS_PAGE, FORK_SETTINGS_PAGE):   # the generated pages list the names themselves; they are not sources of documentation
             continue
         for i, l in enumerate(_read_lines(p)):
             if "STRATA_" not in l and not (has_ncx and "NCX_" in l):
@@ -608,9 +609,10 @@ def _doc_links(e, limit=3):
     return ", ".join(out) or "-"
 
 
-def render_page(entries):
+def render_page(entries, launch_doc=None):
     optin = [e for e in entries if e.get("status") == "opt-in"]
     roll = [e for e in entries if e.get("status") == "rollback"]
+    base_launch = launch_settings(_load_json(REGISTER) if launch_doc is None else launch_doc)
     out = [
         "# Engine settings",
         "",
@@ -654,7 +656,7 @@ def render_page(entries):
         "`STRATA_KQP_R9700` stays a switch you turn on: off by default in 0.2.34 (the release checks on the R9700 did not pass).",
         "`STRATA_KQP_B70` is on by default on a Windows Intel Arc Pro B70 for the K-quant GGUF tiers, only with an engine package that has the fix (`kqp_fix`).",
     ]
-    ling = [e for e in launch_settings() if e.get("family") == "ling-3.2-air"]
+    ling = [e for e in base_launch if e.get("family") == "ling-3.2-air"]
     if ling:
         out += [
             "",
@@ -669,7 +671,7 @@ def render_page(entries):
         for e in ling:
             out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")      # (a pipe would end the table cell)
         out.append("")
-    q4 = [e for e in launch_settings() if e.get("family") == "qwen4-35b-a3b"]
+    q4 = [e for e in base_launch if e.get("family") == "qwen4-35b-a3b"]
     if q4:
         out += [
             "",
@@ -685,6 +687,72 @@ def render_page(entries):
         for e in q4:
             out.append(f"| `{e['name'].replace('|', '/')}` | {e['note'].replace('|', '/')} | {e['kind']} | {e['status']} |")
         out.append("")
+    out.append("")
+    return "\n".join(out)
+
+
+def render_fork_page(entries):
+    """Render docs/SETTINGS_FORK.md from terminal/data/settings-register-fork.json (all non-retired fork settings)."""
+    active = [e for e in entries if e.get("status") != "retired"]
+    defaults = [e for e in active if e.get("status") == "default"]
+    optin = [e for e in active if e.get("status") == "opt-in"]
+    roll = [e for e in active if e.get("status") == "rollback"]
+    other = [e for e in active if e.get("status") not in ("default", "opt-in", "rollback")]
+    out = [
+        "# Strata8GB fork engine settings",
+        "",
+        "<!-- Generated from terminal/data/settings-register-fork.json by tools/settings_register.py --docs. Do not edit by hand; change the fork register. -->",
+        "",
+        "This page lists every non-retired engine environment variable added by Strata8GB in `terminal/data/settings-register-fork.json`.",
+        "Upstream engine settings live untouched in [SETTINGS.md](SETTINGS.md). See [FORK_CHANGES.md](FORK_CHANGES.md) and",
+        "[QWEN4_8GB.md](QWEN4_8GB.md) for narrative details.",
+        "",
+        "## Fork default overrides of upstream switches",
+        "",
+        "Strata8GB changes two engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):",
+        "",
+        "- **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path.",
+        "- **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check.",
+    ]
+
+    def _add_table(heading: str, intro: str, rows: list[dict]):
+        out.extend([
+            "",
+            f"## {heading} ({len(rows)})",
+            "",
+            intro,
+            "",
+            "| Setting | Value | Applies to | Described in | Notes |",
+            "|---|---|---|---|---|",
+        ])
+        for e in rows:
+            note = str(e.get("note") or "").replace("|", "/").replace("\n", " ").strip() or "-"
+            out.append(f"| `{e['name']}` | {_kind(e)} | {_where(e)} | {_doc_links(e)} | {note} |")
+
+    if defaults:
+        _add_table(
+            "Default-on fork settings",
+            "Active by default in Strata8GB without setting an environment variable.",
+            defaults,
+        )
+    if optin:
+        _add_table(
+            "Opt-in fork switches",
+            "Off unless you set them.",
+            optin,
+        )
+    if roll:
+        _add_table(
+            "Rollback fork switches",
+            "On by default; setting the switch restores earlier behaviour.",
+            roll,
+        )
+    if other:
+        _add_table(
+            "Other fork settings",
+            "Additional non-retired fork settings.",
+            other,
+        )
     out.append("")
     return "\n".join(out)
 
@@ -712,6 +780,24 @@ def _load_json(path: Path) -> dict:
     if not path.exists():
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_base_register_entries(register_path: Path | None = None) -> list[dict]:
+    """Load settings exclusively from the upstream base register."""
+    reg_path = REGISTER if register_path is None else register_path
+    if not reg_path.exists():
+        return []
+    entries = _load_json(reg_path).get("settings", [])
+    return sorted(entries, key=lambda e: e["name"])
+
+
+def load_fork_register_entries(fork_path: Path | None = None) -> list[dict]:
+    """Load settings exclusively from the fork overlay register."""
+    ov_path = FORK_REGISTER if fork_path is None else fork_path
+    if not ov_path.exists():
+        return []
+    entries = _load_json(ov_path).get("settings", [])
+    return sorted(entries, key=lambda e: e["name"])
 
 
 def load_register_entries(register_path: Path | None = None, fork_path: Path | None = None) -> list[dict]:
@@ -742,17 +828,52 @@ def register_key_problems(register_path: Path | None = None, fork_path: Path | N
     return problems
 
 
-def settings_page_problems(entries, page_path: Path | None = None) -> list[str]:
-    """Verify that docs/SETTINGS.md matches render_page(entries)."""
-    path = (ROOT / SETTINGS_PAGE) if page_path is None else page_path
-    expected = render_page(entries)
+def settings_page_problems(entries=None, page_path: Path | None = None, *,
+                           fork_entries=None, fork_page_path: Path | None = None,
+                           check_upstream_exact: bool | None = None) -> list[str]:
+    """Verify docs/SETTINGS.md and docs/SETTINGS_FORK.md.
+
+    - docs/SETTINGS_FORK.md (when fork entries exist) must exist and match render_fork_page(fork_entries).
+    - docs/SETTINGS.md must exist, must not contain any fork-only setting names, and when check_upstream_exact
+      is True (default when page_path is passed explicitly or no fork register exists) must match render_page(base_entries).
+      In fork overlay mode, upstream docs/SETTINGS.md is kept untouched at the upstream base commit to avoid merge conflicts.
+    """
+    problems: list[str] = []
+    base_entries = load_base_register_entries() if entries is None else entries
+    f_entries = load_fork_register_entries() if fork_entries is None else fork_entries
+    base_path = (ROOT / SETTINGS_PAGE) if page_path is None else page_path
+    fork_path = (ROOT / FORK_SETTINGS_PAGE) if fork_page_path is None else fork_page_path
+    strict_base = (page_path is not None or not f_entries) if check_upstream_exact is None else check_upstream_exact
+
     try:
-        actual = path.read_text(encoding="utf-8")
+        actual = base_path.read_text(encoding="utf-8")
     except OSError:
-        return [f"{SETTINGS_PAGE} is missing (run: python tools/settings_register.py --docs)"]
-    if actual != expected:
-        return [f"{SETTINGS_PAGE} is out of date (run: python tools/settings_register.py --docs)"]
-    return []
+        problems.append(f"{SETTINGS_PAGE} is missing (run: python tools/settings_register.py --docs --upstream-docs)")
+    else:
+        base_names = {e["name"] for e in base_entries}
+        fork_only_names = sorted({e["name"] for e in f_entries if e["name"] not in base_names})
+        leaked = [nm for nm in fork_only_names if f"`{nm}`" in actual]
+        if leaked:
+            problems.append(
+                f"{SETTINGS_PAGE} contains fork-only setting(s) ({', '.join(leaked[:5])}); "
+                f"fork settings belong in {FORK_SETTINGS_PAGE}"
+            )
+        if strict_base:
+            expected = render_page(base_entries)
+            if actual != expected:
+                problems.append(f"{SETTINGS_PAGE} is out of date (run: python tools/settings_register.py --docs --upstream-docs)")
+
+    if f_entries or fork_page_path is not None:
+        expected_fork = render_fork_page(f_entries)
+        try:
+            actual_fork = fork_path.read_text(encoding="utf-8")
+        except OSError:
+            problems.append(f"{FORK_SETTINGS_PAGE} is missing (run: python tools/settings_register.py --docs)")
+        else:
+            if actual_fork != expected_fork:
+                problems.append(f"{FORK_SETTINGS_PAGE} is out of date (run: python tools/settings_register.py --docs)")
+
+    return problems
 
 
 def read_path_problems(entries=None, root: Path | None = None) -> list[str]:
@@ -932,7 +1053,8 @@ def main(argv=None):
     ap.add_argument("--names", action="store_true")
     ap.add_argument("--no-git", action="store_true")
     ap.add_argument("--fork", action="store_true", help="regenerate only terminal/data/settings-register-fork.json for fork-only entries")
-    ap.add_argument("--docs", action="store_true", help="write docs/SETTINGS.md from the register (opt-in and rollback entries)")
+    ap.add_argument("--docs", action="store_true", help="write docs/SETTINGS_FORK.md from the fork register (and docs/SETTINGS.md from the base register when not in fork overlay mode or with --upstream-docs)")
+    ap.add_argument("--upstream-docs", action="store_true", help="with --docs, also overwrite upstream docs/SETTINGS.md from terminal/data/settings-register.json")
     a = ap.parse_args(argv)
     if a.names:
         print("\n".join(sorted(engine_names())))
@@ -940,6 +1062,8 @@ def main(argv=None):
     if a.check:
         have = engine_names()
         entries = load_register_entries()
+        base_entries = load_base_register_entries()
+        fork_entries = load_fork_register_entries()
         reg = {e["name"] for e in entries}
         retired = {e["name"] for e in entries if e.get("status") == "retired" and e.get("retired_in")}   # kept on purpose: not read any more
         missing, extra = sorted(have - reg), sorted(reg - have - retired)
@@ -956,7 +1080,7 @@ def main(argv=None):
         bad_fork = fork_register_problems()
         for line in bad_fork:
             print("fork register:", line)
-        bad_page = settings_page_problems(entries)
+        bad_page = settings_page_problems(base_entries, fork_entries=fork_entries)
         for line in bad_page:
             print("docs:", line)
         bad_reads = read_path_problems(entries)
@@ -964,9 +1088,19 @@ def main(argv=None):
             print("reads:", line)
         return 1 if (missing or extra or bad or bad_keys or bad_fork or bad_page or bad_reads) else 0
     if a.docs:
-        entries = load_register_entries()
-        (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")
-        print(f"wrote {ROOT / SETTINGS_PAGE}")
+        base_page = ROOT / SETTINGS_PAGE
+        if FORK_REGISTER.exists():
+            fork_entries = load_fork_register_entries()
+            (ROOT / FORK_SETTINGS_PAGE).write_text(render_fork_page(fork_entries), encoding="utf-8", newline="\n")
+            print(f"wrote {ROOT / FORK_SETTINGS_PAGE}")
+            if a.upstream_docs or not base_page.exists():
+                base_entries = load_base_register_entries()
+                base_page.write_text(render_page(base_entries), encoding="utf-8", newline="\n")
+                print(f"wrote {base_page}")
+        else:
+            base_entries = load_base_register_entries()
+            base_page.write_text(render_page(base_entries), encoding="utf-8", newline="\n")
+            print(f"wrote {base_page}")
         return 0
     if a.fork:
         doc = build(with_git=not a.no_git)
