@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
-#include <vector>
 
 #if defined(STRATA_SK_TIER_NS)
 #define STRATA_SK_NS_OPEN namespace strata::quant::sk::STRATA_SK_TIER_NS {
@@ -1021,10 +1021,13 @@ void dequant_paired2_sk_rows(
     float* out_row0,
     float* out_row1,
     size_t ncols) noexcept {
-    std::vector<float> tmp(2 * ncols);
-    (dequant_sk_row)(pair_raw, code, tmp.data(), 2 * ncols);   // no ADL: this tier's copy
-    std::memcpy(out_row0, tmp.data(), ncols * sizeof(float));
-    std::memcpy(out_row1, tmp.data() + ncols, ncols * sizeof(float));
+    if (ncols == 0) return;
+    float* tmp = static_cast<float*>(std::malloc(2 * ncols * sizeof(float)));
+    if (!tmp) std::abort();
+    (dequant_sk_row)(pair_raw, code, tmp, 2 * ncols);   // no ADL: this tier's copy
+    std::memcpy(out_row0, tmp, ncols * sizeof(float));
+    std::memcpy(out_row1, tmp + ncols, ncols * sizeof(float));
+    std::free(tmp);
 }
 
 void gemv_paired2_sk_q8_1(

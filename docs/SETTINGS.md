@@ -10,12 +10,18 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (732)
+## Switches you can turn on (738)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
+| `NCX_NSTAGE` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
+| `NCX_PP_ALIAS` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
+| `NCX_PP_COMPACT` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
+| `NCX_PP_GRPCAP` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
+| `NCX_SSD_NOSORT` | on / off | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
+| `NCX_SSD_PAR` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
 | `STRATA_ADAPT_FETCH_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_AMD_COMMUNITY_TUNING` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |

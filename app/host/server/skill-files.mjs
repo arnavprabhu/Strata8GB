@@ -6,8 +6,8 @@
  * list (bundled, written, added, edited, switched on or off) into one folder the Harness is told to scan (`materializeSkills`), every time
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { access, copyFile, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { access, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { copyTree } from './copy-tree.mjs';
@@ -408,7 +408,7 @@ async function archiveSkillFolderAsync(sourceDir, removedRoot, { maxCount = KEEP
   await mkdir(removedRoot, { recursive: true });
   const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
   try { await rename(sourceDir, to); } catch {
-    await cp(sourceDir, to, { recursive: true });
+    copyTree(sourceDir, to);      // (not cp/cpSync: #8466 and safe symlink handling, copy-tree.mjs)
     await rm(sourceDir, { recursive: true, force: true });
   }
   try {
