@@ -87,6 +87,6 @@ int main() {
 #else
 int main() {
     std::printf("SKIPPED: conversation_heap_test needs Linux with glibc\n");
-    return 0;
+    return 77;
 }
 #endif

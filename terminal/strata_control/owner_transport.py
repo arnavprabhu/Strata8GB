@@ -34,10 +34,14 @@ connect), plus the addressing helpers. It owns no policy, no identity and no lif
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
+import re
 import socket
 import stat
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 #: The largest single message either side will read. Both the state file and the socket protocol
@@ -46,9 +50,76 @@ MAX_MESSAGE = 64 * 1024
 
 WINDOWS = sys.platform == "win32"
 
+_SUN_PATH_LIMIT = 90
+_FALLBACK_TMP_ROOT = Path("/tmp")
+_UMASK_LOCK = threading.Lock()
+
 
 class TransportError(OSError):
     """The channel could not be established, with the reason the caller should report."""
+
+
+def _socket_digest(runtime_dir: Path, name: str) -> str:
+    return hashlib.sha256(f"{runtime_dir}\0{name}".encode()).hexdigest()[:16]
+
+
+def _is_verified_private_dir(path: Path, *, require_0700: bool = False) -> bool:
+    """Return True iff ``path`` is a real directory owned by this user with no group/world bits."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if path.is_symlink() or stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        return False
+    if require_0700 and mode != 0o700:
+        return False
+    return (mode & 0o700) == 0o700
+
+
+def _verify_private_parent_dir(parent: Path) -> None:
+    """Raise TransportError unless ``parent`` is an owner-only 0700 directory owned by this user."""
+    try:
+        st = parent.lstat()
+    except OSError as exc:
+        raise TransportError(f"socket parent directory is unavailable: {parent}") from exc
+    if parent.is_symlink() or stat.S_ISLNK(st.st_mode):
+        raise TransportError(f"socket parent directory must not be a symlink: {parent}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise TransportError(f"socket parent is not a directory: {parent}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise TransportError(f"socket parent directory is owned by another user: {parent}")
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o077) != 0 or (mode & 0o700) != 0o700:
+        raise TransportError(f"socket parent directory must be owner-only (0700): {parent} ({oct(mode)})")
+
+
+def _fallback_socket_dir() -> tuple[Path, bool]:
+    """Return ``(directory, is_xdg)`` for a verified owner-only fallback socket directory."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        xdg_dir = Path(xdg)
+        if xdg_dir.is_absolute() and _is_verified_private_dir(xdg_dir, require_0700=True):
+            return xdg_dir, True
+
+    uid = os.getuid()
+    tmp_root = _FALLBACK_TMP_ROOT
+    fallback_dir = tmp_root / f"strata-{uid}"
+    try:
+        os.mkdir(fallback_dir, 0o700)
+    except (FileExistsError, OSError):
+        pass
+    if _is_verified_private_dir(fallback_dir):
+        return fallback_dir, False
+
+    private_dir = Path(tempfile.mkdtemp(prefix=f"strata-{uid}-", dir=str(tmp_root)))
+    if not _is_verified_private_dir(private_dir):
+        raise TransportError(f"fallback socket directory is not owner-only: {private_dir}")
+    return private_dir, False
 
 
 def address_for(runtime_dir: Path, name: str) -> str:
@@ -56,19 +127,74 @@ def address_for(runtime_dir: Path, name: str) -> str:
 
     On POSIX this is the socket path. The digest keeps it inside the ``AF_UNIX`` length limit
     (``sun_path`` is about 104 bytes on macOS and 108 on Linux), which a long home directory would
-    otherwise exceed; when even the private-directory form is too long the address falls back to a
-    short ``/tmp`` path that only this user can traverse.
+    otherwise exceed; when even the private-directory form is too long the address falls back to an
+    owner-only ``0700`` directory (preferring ``XDG_RUNTIME_DIR``, then ``/tmp/strata-<uid>``, and
+    finally a private ``mkdtemp`` directory if that name is squatted).
     """
     if WINDOWS:
         # The port is chosen by the listener and written into the state file; the address here is
         # only a placeholder that the caller always overwrites with the real one.
         return f"tcp:127.0.0.1:0"
-    import hashlib
-    digest = hashlib.sha256(f"{runtime_dir}\0{name}".encode()).hexdigest()[:16]
+    digest = _socket_digest(runtime_dir, name)
     candidate = runtime_dir / f"{digest}.sock"
-    if len(str(candidate).encode()) <= 90:
+    if len(str(candidate).encode()) <= _SUN_PATH_LIMIT:
         return str(candidate)
-    return f"/tmp/strata-{os.getuid()}-{digest}.sock"
+
+    fallback_dir, is_xdg = _fallback_socket_dir()
+    filename = f"strata-{digest}.sock" if is_xdg else f"{digest}.sock"
+    fallback_candidate = fallback_dir / filename
+    if is_xdg and len(str(fallback_candidate).encode()) > _SUN_PATH_LIMIT:
+        # XDG_RUNTIME_DIR was too long for sun_path; fall back to /tmp/strata-<uid> or mkdtemp.
+        uid = os.getuid()
+        tmp_root = _FALLBACK_TMP_ROOT
+        user_dir = tmp_root / f"strata-{uid}"
+        try:
+            os.mkdir(user_dir, 0o700)
+        except (FileExistsError, OSError):
+            pass
+        if _is_verified_private_dir(user_dir):
+            fallback_candidate = user_dir / f"{digest}.sock"
+        else:
+            private_dir = Path(tempfile.mkdtemp(prefix=f"strata-{uid}-", dir=str(tmp_root)))
+            if not _is_verified_private_dir(private_dir):
+                raise TransportError(f"fallback socket directory is not owner-only: {private_dir}")
+            fallback_candidate = private_dir / f"{digest}.sock"
+
+    if len(str(fallback_candidate).encode()) > _SUN_PATH_LIMIT:
+        raise TransportError(f"fallback socket path exceeds sun_path limit: {fallback_candidate}")
+    return str(fallback_candidate)
+
+
+def is_valid_socket_address(runtime_dir: Path, name: str, address: object) -> bool:
+    """Validate a socket address read from the runtime state file without creating directories."""
+    if not isinstance(address, str) or not address:
+        return False
+    if WINDOWS:
+        return bool(re.fullmatch(r"tcp:127\.0\.0\.1:[1-9][0-9]{0,4}", address))
+    digest = _socket_digest(runtime_dir, name)
+    primary = runtime_dir / f"{digest}.sock"
+    if len(str(primary).encode()) <= _SUN_PATH_LIMIT:
+        return address == str(primary)
+    if len(address.encode()) > _SUN_PATH_LIMIT:
+        return False
+    sock_path = Path(address)
+    if not sock_path.is_absolute():
+        return False
+    if sock_path.name not in (f"{digest}.sock", f"strata-{digest}.sock"):
+        return False
+    if not _is_verified_private_dir(sock_path.parent):
+        return False
+    try:
+        st = sock_path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if sock_path.is_symlink() or stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    return (stat.S_IMODE(st.st_mode) & 0o077) == 0
 
 
 class Listener:
@@ -94,13 +220,35 @@ class Listener:
             self.address = f"tcp:127.0.0.1:{sock.getsockname()[1]}"
         else:
             path = Path(self.requested)
-            if path.exists():
+            _verify_private_parent_dir(path.parent)
+            if path.is_symlink():
+                raise TransportError(f"refusing to bind over symlink: {path}")
+            try:
+                existing = path.lstat()
+            except FileNotFoundError:
+                existing = None
+            if existing is not None:
+                if stat.S_ISLNK(existing.st_mode):
+                    raise TransportError(f"refusing to bind over symlink: {path}")
+                if not stat.S_ISSOCK(existing.st_mode):
+                    raise TransportError(f"refusing to bind over non-socket path: {path}")
+                if hasattr(os, "getuid") and existing.st_uid != os.getuid():
+                    raise TransportError(f"refusing to remove socket owned by another user: {path}")
                 # A leftover socket from a crashed owner. Only unlink when nothing is listening,
                 # which is exactly what the caller's stale check established before calling bind.
                 path.unlink()
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.bind(str(path))
-            os.chmod(path, 0o600)
+            try:
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o077)
+                    try:
+                        sock.bind(str(path))
+                    finally:
+                        os.umask(old_umask)
+                os.chmod(path, 0o600)
+            except BaseException:
+                sock.close()
+                raise
         sock.listen(5)
         sock.settimeout(self._timeout)
         self._sock = sock
