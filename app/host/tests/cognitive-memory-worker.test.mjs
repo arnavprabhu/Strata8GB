@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -395,6 +396,107 @@ test('regression guard: 1000-memory worker operations keep main-thread event loo
     hist.disable();
     const maxDelayMs = hist.max / 1e6;
     assert.ok(maxDelayMs < 50, `expected main-thread event loop max delay < 50ms, got ${maxDelayMs.toFixed(2)}ms`);
+  } finally {
+    await mgr.close();
+    cleanup(root);
+  }
+});
+
+test('createCognitiveMemoryToolExecutor + worker enforce workspace containment and blockedFolders for cited_files', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-cm-cite-boundary-'));
+  const ws = join(root, 'ws');
+  const blockedDir = join(ws, 'blocked');
+  const outsideDir = join(root, 'outside');
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const inWorkspaceFile = join(ws, 'in-workspace.txt');
+  const outsideRelCanary = join(root, 'canary-outside.txt');
+  const outsideAbsCanary = join(outsideDir, 'outside-abs-canary.txt');
+  const blockedCanary = join(blockedDir, 'blocked-canary.txt');
+  writeFileSync(inWorkspaceFile, 'in-workspace-initial\n');
+  writeFileSync(outsideRelCanary, 'outside-rel-initial\n');
+  writeFileSync(outsideAbsCanary, 'outside-abs-initial\n');
+  writeFileSync(blockedCanary, 'blocked-initial\n');
+
+  const linkOutside = join(ws, 'link-outside.txt');
+  let symlinksSupported = true;
+  try {
+    symlinkSync(outsideAbsCanary, linkOutside);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksSupported = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const mgr = createCognitiveMemoryManager({ dataDir: join(root, 'data') });
+  const executeTool = createCognitiveMemoryToolExecutor({
+    resolveKnownWorkspace: (wsId, wsPath, extraRoots = []) =>
+      resolveKnownWorkspacePath(wsId, wsPath, { defaultWorkspace: ws, workspaces: [{ id: 'w1', path: ws }], extraRoots }),
+    cognitiveMemoryStore: mgr,
+    workspaceIndexManager: null,
+    getBlockedFolders: () => [{ shown: blockedDir, forms: [blockedDir] }],
+    defaultWorkspace: ws,
+  });
+
+  try {
+    const citedInputs = [
+      'in-workspace.txt',
+      '../canary-outside.txt',
+      outsideAbsCanary,
+      ...(symlinksSupported ? ['link-outside.txt'] : []),
+      blockedCanary,
+    ];
+    const saved = await executeTool('memory_remember', {
+      title: 'Citation boundary check',
+      content: 'Verify citation boundary enforcement.',
+      kind: 'fact',
+      scope: 'workspace',
+      cited_files: citedInputs,
+    }, ws);
+    assert.match(saved.text, /^Saved memory \[mem_[0-9a-f]{12}\]/);
+
+    // Inspect persisted citations in SQLite: outside & blocked paths must have null mtimeMs/size/hash
+    const db = new DatabaseSync(mgr.dbPath, { readOnly: true });
+    let citations;
+    try {
+      const row = db.prepare('SELECT citations_json FROM memories WHERE title = ?').get('Citation boundary check');
+      citations = JSON.parse(row.citations_json);
+    } finally {
+      db.close();
+    }
+    const byPath = new Map(citations.map(c => [c.path, c]));
+    assert.notEqual(byPath.get('in-workspace.txt').hash, null);
+    for (const disallowed of citedInputs.slice(1)) {
+      assert.equal(byPath.get(disallowed).mtimeMs, null, `mtimeMs should be null for ${disallowed}`);
+      assert.equal(byPath.get(disallowed).size, null, `size should be null for ${disallowed}`);
+      assert.equal(byPath.get(disallowed).hash, null, `hash should be null for ${disallowed}`);
+    }
+
+    // Mutate outsideRelCanary and blockedCanary, delete outsideAbsCanary, then recall
+    const futureSec = Math.floor((Date.now() + 5000) / 1000);
+    writeFileSync(outsideRelCanary, 'outside-rel-mutated\n');
+    utimesSync(outsideRelCanary, futureSec, futureSec);
+    writeFileSync(blockedCanary, 'blocked-mutated\n');
+    utimesSync(blockedCanary, futureSec, futureSec);
+    rmSync(outsideAbsCanary);
+
+    const recalled = await executeTool('memory_recall', { query: 'citation boundary enforcement' }, ws);
+    assert.match(recalled.text, /Citation boundary check/);
+    assert.ok(!recalled.text.includes('(modified)'), `unexpected (modified) in: ${recalled.text}`);
+    assert.ok(!recalled.text.includes('(deleted)'), `unexpected (deleted) in: ${recalled.text}`);
+
+    // Mutate legitimate in-workspace file and confirm staleness still reports for it
+    writeFileSync(inWorkspaceFile, 'in-workspace-mutated\n');
+    utimesSync(inWorkspaceFile, futureSec + 2, futureSec + 2);
+    const recalledAfterEdit = await executeTool('memory_recall', { query: 'citation boundary enforcement' }, ws);
+    assert.ok(recalledAfterEdit.text.includes('in-workspace.txt (modified)'));
+    assert.ok(!recalledAfterEdit.text.includes('canary-outside'));
+    assert.ok(!recalledAfterEdit.text.includes('outside-abs-canary'));
+    assert.ok(!recalledAfterEdit.text.includes('link-outside'));
+    assert.ok(!recalledAfterEdit.text.includes('blocked-canary'));
   } finally {
     await mgr.close();
     cleanup(root);
