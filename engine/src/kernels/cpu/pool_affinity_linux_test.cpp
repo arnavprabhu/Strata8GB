@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
 
 int main() {
     std::puts("SKIP Linux affinity test: Linux is required");
-    return 0;
+    return 77;
 }
 
 #endif

@@ -92,7 +92,8 @@ export class HarnessProcess {
   get running() { return this.#child !== null && this.exited === null; }
 
   /** Start the agent and resolve with its loopback URL and launch token. */
-  async start({ timeoutMs = 120_000 } = {}) {
+  async start({ timeoutMs = 120_000, signal = null } = {}) {
+    signal?.throwIfAborted();
     mkdirSync(this.home, { recursive: true });
     mkdirSync(this.cwd, { recursive: true });
     const args = [this.harness.bin, '--profile', 'web', '--patch', this.patchFile, '--port', '0', '--no-open'];
@@ -104,34 +105,54 @@ export class HarnessProcess {
     let text = '';
     const log = [];
     const keep = chunk => { log.push(chunk.toString()); if (log.length > 200) log.shift(); };
-    child.on('exit', (code, signal) => {
-      this.exited = { code, signal };
+    child.on('exit', (code, exitSignal) => {
+      this.exited = { code, signal: exitSignal };
       if (this.logFile) { try { writeFileSync(this.logFile, redact(log.join(''), Object.values(this.extraEnv))); } catch { /* best effort */ } }
       this.#onExit(this.exited);
     });
     child.stderr.on('data', keep);
     const info = await new Promise((resolveInfo, reject) => {
-      const timer = setTimeout(() => reject(new Error(`the agent did not print its address within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+      let settled = false;
+      const finish = fn => value => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        child.stdout.removeListener('data', onData);
+        child.removeListener('exit', onExit);
+        child.removeListener('error', onError);
+        fn(value);
+      };
+      const resolveOnce = finish(resolveInfo);
+      const rejectOnce = finish(reject);
+      const onAbort = () => rejectOnce(signal.reason ?? new Error('aborted'));
+      const timer = setTimeout(() => rejectOnce(new Error(`the agent did not print its address within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
       const onData = chunk => {
         keep(chunk);
         text += chunk.toString();
         const m = URL_PATTERN.exec(text);
         if (m) {
-          clearTimeout(timer);
           // The address is out: the rest of the agent's life streams its log to stdout, and nothing here reads it. Without
           // this the string and the regex grew with the whole uptime of one long session (the app's memory climbed until WebView2 OOMed).
-          child.stdout.removeListener('data', onData);
           child.stdout?.resume?.();
           text = '';
-          resolveInfo({ port: Number(m[1]), token: m[2], baseUrl: `http://127.0.0.1:${m[1]}` });
+          resolveOnce({ port: Number(m[1]), token: m[2], baseUrl: `http://127.0.0.1:${m[1]}` });
         } else if (text.length > 64 * 1024) {
           text = text.slice(-8 * 1024);   // a stray address can only be near the end of what came so far
         }
       };
+      const onExit = code => rejectOnce(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`));
+      const onError = e => rejectOnce(e);
+      if (signal?.aborted) { onAbort(); return; }
+      signal?.addEventListener('abort', onAbort, { once: true });
       child.stdout.on('data', onData);
-      child.on('exit', code => { clearTimeout(timer); reject(new Error(`the agent exited during start (code ${code}): ${redact(log.join('').slice(-600), Object.values(this.extraEnv))}`)); });
-      child.on('error', e => { clearTimeout(timer); reject(e); });
+      child.on('exit', onExit);
+      child.on('error', onError);
     }).catch(async error => { await this.stop(); throw error; });
+    if (signal?.aborted) {
+      await this.stop();
+      throw signal.reason ?? new Error('aborted');
+    }
     this.info = info;
     if (this.pidFile) { try { writeFileSync(this.pidFile, JSON.stringify({ pid: child.pid, at: new Date().toISOString() })); } catch { /* the record is a courtesy */ } }
     return info;
@@ -140,7 +161,11 @@ export class HarnessProcess {
   /** Stop this process and its children. Only ever touches the PID this object started. */
   async stop({ graceMs = 3000 } = {}) {
     const child = this.#child;
-    if (!child || this.exited) return;
+    if (!child) return;
+    if (this.exited) {
+      if (this.pidFile) rmSync(this.pidFile, { force: true });
+      return;
+    }
     const done = new Promise(r => child.once('exit', r));
     if (process.platform === 'win32') {
       // /T takes the shells and PTYs the agent started; /PID is this child only.

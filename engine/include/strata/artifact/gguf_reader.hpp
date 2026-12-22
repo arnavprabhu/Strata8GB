@@ -102,6 +102,16 @@ inline const char* gguf_type_name(uint32_t t) {
         return "IQ4_XS";
     case 24:
         return "I8";
+    case 25:
+        return "I16";
+    case 26:
+        return "I32";
+    case 27:
+        return "I64";
+    case 28:
+        return "F64";
+    case 29:
+        return "IQ1_M";
     case 30:
         return "BF16";
     case 34:
@@ -143,10 +153,12 @@ inline const char* gguf_type_name(uint32_t t) {
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     switch (t) {
     case 0:
+    case 26:   // I32
         elems = 1;
         bytes = 4;
         return true;
     case 1:
+    case 25:   // I16
     case 30:
         elems = 1;
         bytes = 2;
@@ -195,6 +207,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 210;
         return true;
+    case 15:   // Q8_K
+        elems = 256;
+        bytes = 292;
+        return true;
     case 16:
         elems = 256;
         bytes = 66;
@@ -227,9 +243,22 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 136;
         return true;
+    case 27:   // I64
+    case 28:   // F64
+        elems = 1;
+        bytes = 8;
+        return true;
     case 29:   // IQ1_M
         elems = 256;
         bytes = 56;
+        return true;
+    case 34:   // TQ1_0
+        elems = 256;
+        bytes = 54;
+        return true;
+    case 35:   // TQ2_0
+        elems = 256;
+        bytes = 66;
         return true;
     case 43:   // F8_E4M3: one OCP FP8 value per byte (hy4-flash Engram table)
     case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
@@ -243,6 +272,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 39:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
         elems = 32;
         bytes = 17;
+        return true;
+    case 41:   // Q1_0
+        elems = 128;
+        bytes = 18;
         return true;
     case 42:
         elems = 64;

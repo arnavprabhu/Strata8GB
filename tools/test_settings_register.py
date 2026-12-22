@@ -168,13 +168,66 @@ class SettingsRegister(unittest.TestCase):
             self.assertNotIn("NCX_CPU_EXPERTS", reads)
 
     def test_settings_page_is_up_to_date(self):
-        self.assertEqual(sr.settings_page_problems(self.entries), [])
+        base_entries = sr.load_base_register_entries()
+        fork_entries = sr.load_fork_register_entries()
+        self.assertEqual(sr.settings_page_problems(base_entries, fork_entries=fork_entries), [])
+
+        fork_page = (sr.ROOT / sr.FORK_SETTINGS_PAGE).read_text(encoding="utf-8")
+        self.assertIn("`STRATA_SLOT_VRAM_RESERVE_MIB`", fork_page)
+        self.assertIn("`STRATA_KQ256_MIN`", fork_page)
+        self.assertIn("`STRATA_KQ256`", fork_page)
+        for entry in fork_entries:
+            if entry.get("status") != "retired":
+                self.assertIn(f"`{entry['name']}`", fork_page)
+
+        base_page = (sr.ROOT / sr.SETTINGS_PAGE).read_text(encoding="utf-8")
+        base_names = {e["name"] for e in base_entries}
+        for entry in fork_entries:
+            if entry["name"] not in base_names:
+                self.assertNotIn(f"`{entry['name']}`", base_page)
+
         with tempfile.TemporaryDirectory() as tmp:
-            stale = Path(tmp) / "SETTINGS.md"
-            stale.write_text("stale content\n", encoding="utf-8")
-            problems = sr.settings_page_problems(self.entries, page_path=stale)
+            stale_base = Path(tmp) / "SETTINGS.md"
+            stale_base.write_text("stale content\n", encoding="utf-8")
+            fresh_fork = Path(tmp) / "SETTINGS_FORK.md"
+            fresh_fork.write_text(sr.render_fork_page(fork_entries), encoding="utf-8")
+            problems = sr.settings_page_problems(
+                base_entries, page_path=stale_base, fork_entries=fork_entries, fork_page_path=fresh_fork
+            )
             self.assertEqual(len(problems), 1)
-            self.assertIn("out of date", problems[0])
+            self.assertIn("docs/SETTINGS.md is out of date", problems[0])
+
+            missing_base = Path(tmp) / "MISSING_SETTINGS.md"
+            problems = sr.settings_page_problems(
+                base_entries, page_path=missing_base, fork_entries=fork_entries, fork_page_path=fresh_fork
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS.md is missing", problems[0])
+
+            leaked_base = Path(tmp) / "LEAKED_SETTINGS.md"
+            leaked_base.write_text(sr.render_page(base_entries) + "\n| `STRATA_DF2_MAX_DRAFTS` |\n", encoding="utf-8")
+            problems = sr.settings_page_problems(
+                base_entries, page_path=leaked_base, fork_entries=fork_entries, fork_page_path=fresh_fork,
+                check_upstream_exact=False,
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("fork-only setting", problems[0])
+            self.assertIn("STRATA_DF2_MAX_DRAFTS", problems[0])
+
+            stale_fork = Path(tmp) / "STALE_FORK.md"
+            stale_fork.write_text("stale fork content\n", encoding="utf-8")
+            problems = sr.settings_page_problems(
+                base_entries, fork_entries=fork_entries, fork_page_path=stale_fork
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS_FORK.md is out of date", problems[0])
+
+            missing_fork = Path(tmp) / "MISSING_FORK.md"
+            problems = sr.settings_page_problems(
+                base_entries, fork_entries=fork_entries, fork_page_path=missing_fork
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS_FORK.md is missing", problems[0])
 
     def test_reads_files_exist(self):
         self.assertEqual(sr.read_path_problems(self.entries), [])
@@ -232,10 +285,13 @@ class SettingsRegister(unittest.TestCase):
         fork = {e["name"]: e for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
         entry = fork["STRATA_ARENA_CACHE_DROP_HEADROOM"]
         self.assertEqual(entry["status"], "opt-in")
-        self.assertIn("docs/DETAILS.md", {m.rsplit(":", 1)[0] for m in entry["doc_mentions"]})
-        page = (sr.ROOT / "docs" / "SETTINGS.md").read_text(encoding="utf-8")
+        mentions = {m.rsplit(":", 1)[0] for m in entry["doc_mentions"]}
+        self.assertIn("docs/FORK_CHANGES.md", mentions)
+        self.assertIn("docs/QWEN4_8GB.md", mentions)
+        self.assertNotIn("docs/DETAILS.md", mentions)
+        page = (sr.ROOT / sr.FORK_SETTINGS_PAGE).read_text(encoding="utf-8")
         row = next(l for l in page.splitlines() if l.startswith("| `STRATA_ARENA_CACHE_DROP_HEADROOM`"))
-        self.assertIn("DETAILS.md", row)
+        self.assertIn("FORK_CHANGES.md", row)
         self.assertNotRegex(row, r"\|\s*-\s*\|\s*$")
 
     def test_fork_register_freshness_and_doc_mentions(self):
@@ -344,6 +400,113 @@ class SettingsRegister(unittest.TestCase):
                 }],
             }), encoding="utf-8")
             self.assertEqual(sr.fork_register_problems(fork_path, engine_reads={}, doc_mentions={}), [])
+
+    def test_default_cli_updates_fork_register_only_when_fork_overlay_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_reg = Path(tmp) / "settings-register.json"
+            fork_reg = Path(tmp) / "settings-register-fork.json"
+            base_sentinel = json.dumps({
+                "version": 1,
+                "settings": [{"name": "STRATA_BASE_ONLY", "status": "opt-in", "since": "v0.2.30"}],
+            }, indent=1) + "\n"
+            base_reg.write_text(base_sentinel, encoding="utf-8")
+            fork_reg.write_text(json.dumps({
+                "version": 1,
+                "settings": [{"name": "STRATA_FORK_ONLY", "status": "opt-in"}],
+            }, indent=1) + "\n", encoding="utf-8")
+            fake_doc = {
+                "version": 1,
+                "scanned": [],
+                "launch": [],
+                "statuses": list(sr.STATUSES),
+                "settings": [
+                    {"name": "STRATA_BASE_ONLY", "status": "opt-in", "since": "v0.2.30"},
+                    {"name": "STRATA_FORK_ONLY", "status": "opt-in", "since": None},
+                ],
+            }
+            buf = io.StringIO()
+            with mock.patch.object(sr, "REGISTER", base_reg), \
+                 mock.patch.object(sr, "FORK_REGISTER", fork_reg), \
+                 mock.patch.object(sr, "build", return_value=fake_doc), \
+                 redirect_stdout(buf):
+                rc = sr.main(["--no-git"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(base_reg.read_text(encoding="utf-8"), base_sentinel)
+            fork_written = json.loads(fork_reg.read_text(encoding="utf-8"))
+            self.assertEqual([e["name"] for e in fork_written["settings"]], ["STRATA_FORK_ONLY"])
+
+    def test_upstream_cli_flag_rewrites_base_register_and_splits_fork(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base_reg = Path(tmp) / "settings-register.json"
+            fork_reg = Path(tmp) / "settings-register-fork.json"
+            base_reg.write_text(json.dumps({
+                "version": 1,
+                "settings": [{"name": "STRATA_BASE_ONLY", "status": "opt-in", "since": "v0.2.30"}],
+            }), encoding="utf-8")
+            fork_reg.write_text(json.dumps({
+                "version": 1,
+                "settings": [{"name": "STRATA_FORK_ONLY", "status": "opt-in"}],
+            }), encoding="utf-8")
+            fake_doc = {
+                "version": 1,
+                "scanned": [],
+                "launch": [],
+                "statuses": list(sr.STATUSES),
+                "settings": [
+                    {"name": "STRATA_BASE_ONLY", "status": "opt-in", "since": "v0.2.30"},
+                    {"name": "STRATA_FORK_ONLY", "status": "opt-in", "since": None},
+                ],
+            }
+            buf = io.StringIO()
+            with mock.patch.object(sr, "REGISTER", base_reg), \
+                 mock.patch.object(sr, "FORK_REGISTER", fork_reg), \
+                 mock.patch.object(sr, "build", return_value=fake_doc), \
+                 redirect_stdout(buf):
+                rc = sr.main(["--upstream", "--no-git"])
+            self.assertEqual(rc, 0)
+            base_written = json.loads(base_reg.read_text(encoding="utf-8"))
+            fork_written = json.loads(fork_reg.read_text(encoding="utf-8"))
+            self.assertEqual([e["name"] for e in base_written["settings"]], ["STRATA_BASE_ONLY"])
+            self.assertEqual([e["name"] for e in fork_written["settings"]], ["STRATA_FORK_ONLY"])
+
+    def test_fork_and_upstream_flags_are_mutually_exclusive(self):
+        with self.assertRaises(SystemExit) as cm:
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                sr.main(["--fork", "--upstream"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_build_preserves_existing_since_when_local_git_tags_are_absent(self):
+        fake_reads = {
+            "STRATA_TAGGED": [{"file": "engine/src/x.cpp", "line": 1, "backend": "cpu", "fn": "getenv", "parse": "flag", "default_state": "off", "code_default": None}],
+        }
+        fake_git = {
+            "STRATA_TAGGED": {
+                "first_commit": "abcdef1234",
+                "first_date": "2026-12-01",
+                "since": None,
+                "last_commit": "abcdef1234",
+                "last_date": "2026-12-01",
+            },
+        }
+        old_entries = [{
+            "name": "STRATA_TAGGED",
+            "status": "opt-in",
+            "owner": "core",
+            "note": "kept",
+            "retire_after": "",
+            "retired_in": "",
+            "since": "v0.2.31",
+        }]
+        with mock.patch.object(sr, "scan_engine", return_value=(fake_reads, {})), \
+             mock.patch.object(sr, "scan_launch", return_value=({}, {}, {})), \
+             mock.patch.object(sr, "scan_engine_defaults", return_value={}), \
+             mock.patch.object(sr, "scan_docs", return_value={}), \
+             mock.patch.object(sr, "scan_git", return_value=fake_git), \
+             mock.patch.object(sr, "load_register_entries", return_value=old_entries), \
+             mock.patch.object(sr, "launch_settings", return_value=[]):
+            doc = sr.build(with_git=True)
+        entry = next(e for e in doc["settings"] if e["name"] == "STRATA_TAGGED")
+        self.assertEqual(entry["since"], "v0.2.31")
 
 
 class LaunchSettings(unittest.TestCase):

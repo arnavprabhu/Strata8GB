@@ -24,6 +24,10 @@ LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*(<[^>]*>|[^)\s]*(?:\([^)\s
 REFDEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
 HTML_ATTR = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.I)
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+# Upstream workflow files intentionally omitted in this fork while keeping the upstream doc file unmodified.
+FORK_REMOVED_UPSTREAM_LINKS = frozenset({
+    ("docs/DOCKER.md", "../.github/workflows/docker-images.yml"),
+})
 
 
 def strip_code(text, inline=True):
@@ -113,6 +117,8 @@ def check_page(page, want_anchors=False):
         frag = unquote(t.split("#", 1)[1]) if "#" in t else ""
         dest = resolve(page, t) if not t.startswith("#") else os.path.join(ROOT, page)
         if dest is None:
+            continue
+        if (page, t) in FORK_REMOVED_UPSTREAM_LINKS:
             continue
         if not os.path.exists(dest):
             problems.append((page, n, t, "missing file"))

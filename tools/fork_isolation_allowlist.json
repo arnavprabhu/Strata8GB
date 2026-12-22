@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "sync_labels": [
+    "upstream-sync"
+  ],
+  "allowed_upstream_files": [],
+  "allowed_default_flips": []
+}
