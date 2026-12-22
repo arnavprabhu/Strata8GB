@@ -86,3 +86,37 @@ test('the Flash-Next family\'s own architecture (qwen4exp) is accepted by the im
  const info=inspectLocalModel(file);
  assert.equal(info.variant.local.architecture,'qwen4exp');
 });
+
+test('local GGUF importer accepts F8_E4M3, Gyro trellis, ternary, and all 43 contract types, and rejects unknown types',t=>{
+ const root=fixture(t);
+ const contract=JSON.parse(readFileSync(join(cwd,'..','..','tools','gguf_type_geometry.json'),'utf8'));
+ assert.equal(contract.types.length,43);
+ const fp8File=join(root,'hy4flash-fp8.gguf');
+ ggufFixture(fp8File,{arch:'hy4flash',tensorType:43,tensorElements:64,payloadBytes:64});
+ assert.equal(readGGUF(fp8File).parameters,64);
+ assert.equal(inspectLocalModel(fp8File).variant.local.architecture,'hy4flash');
+ for(const [id,elems,bytes] of [[143,128,28],[144,128,34],[145,128,26],[146,128,30],[147,128,42],[148,128,50],[149,128,58]]){
+  const trellisFile=join(root,`gyro-${id}.gguf`);
+  ggufFixture(trellisFile,{arch:'qwen4exp',tensorType:id,tensorElements:elems,payloadBytes:bytes});
+  assert.equal(readGGUF(trellisFile).parameters,elems);
+  assert.equal(inspectLocalModel(trellisFile).variant.local.architecture,'qwen4exp');
+ }
+ for(const [id,elems,bytes] of [[34,256,54],[35,256,66],[41,128,18],[42,64,18]]){
+  const ternaryFile=join(root,`ternary-${id}.gguf`);
+  ggufFixture(ternaryFile,{arch:'qwen4exp',tensorType:id,tensorElements:elems,payloadBytes:bytes});
+  assert.equal(readGGUF(ternaryFile).parameters,elems);
+  assert.equal(inspectLocalModel(ternaryFile).variant.local.architecture,'qwen4exp');
+ }
+ for(const entry of contract.types){
+  const f=join(root,`type-${entry.id}.gguf`);
+  ggufFixture(f,{tensorType:entry.id,tensorElements:entry.block_elements,payloadBytes:entry.block_bytes});
+  assert.equal(readGGUF(f).parameters,entry.block_elements,`readGGUF should accept type ${entry.id} (${entry.name})`);
+ }
+ for(const unknownId of [4,5,31,44,142,150,999]){
+  const badFile=join(root,`unknown-${unknownId}.gguf`);
+  ggufFixture(badFile,{tensorType:unknownId,tensorElements:256,payloadBytes:512});
+  assert.throws(()=>readGGUF(badFile),/not supported/);
+  assert.throws(()=>inspectLocalModel(badFile),/not supported/);
+ }
+});
+

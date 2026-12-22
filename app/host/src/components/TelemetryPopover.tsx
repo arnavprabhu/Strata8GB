@@ -5,7 +5,7 @@ import { contextTokens } from '../lib/experience';
 import { ContextRing } from './ContextRing';
 import { Popover } from './Popover';
 import { chatMetrics, compactTokens, elapsed } from '../lib/chat-metrics';
-import { getSessionStreamingOverlay, useStore } from '../lib/store';
+import { getSessionStreamingOverlay, useMonitor, useStore } from '../lib/store';
 import { Num } from './Num';
 import { refreshNative, selectNativeStructural, useNative } from '../lib/native';
 import type { Session } from '../lib/types';
@@ -31,7 +31,7 @@ function Row({ label, value }: {
 export function ChatTelemetry({ session }: {
     session: Session | null;
 }) {
-    const monitor = useStore(s => s.monitor);
+    const monitor = useMonitor();
     const hardware = useStore(s => s.hardware);
     const engine = useStore(s => s.engine);
     // The context shown is the one the loaded model runs with (the engine's own --max-context), not a catalog or settings default.
@@ -90,7 +90,7 @@ export function ChatTelemetry({ session }: {
 export function HeaderContextMeter({ session }: { session: Session | null }) {
     const [open, setOpen] = useState(false);
     const ref = useRef<HTMLButtonElement>(null);
-    const monitor = useStore(s => s.monitor);
+    const monitor = useMonitor();
     const hardware = useStore(s => s.hardware);
     const engine = useStore(s => s.engine);
     const native = useNative(open ? undefined : selectNativeStructural);
