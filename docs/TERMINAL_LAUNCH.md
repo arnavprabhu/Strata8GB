@@ -1,7 +1,5 @@
 # `strata launch`: set up, serve and watch
 
-> **Strata8GB fork notice:** The upstream `Niko1221/Strata` one-line installer and release feed omit Strata8GB's 8 GB engine patches. To install Strata8GB from source and register your locally compiled fork engine for `strata launch` via `strata components add-build`, follow **[docs/FORK_INSTALL.md](FORK_INSTALL.md)**.
-
 This page is for anyone who uses the installed Terminal. One command chooses a model, tunes it, starts serving and
 opens a monitor. It also connects your coding apps. Text previews of the screens are in
 [docs/terminal-previews/](terminal-previews/) (`launch-*.txt`).

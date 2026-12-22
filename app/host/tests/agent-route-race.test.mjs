@@ -4,11 +4,12 @@
 // waits for a chat that already holds the running one, (d) a stream opened on a closed gateway tells its owner.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { GatewayClient } from '../server/agent/gateway-client.mjs';
+import { HarnessProcess } from '../server/agent/harness-runtime.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const instance = id => ({ id, label: 'S', baseUrl: 'http://127.0.0.1:9', modelId: `m-${id}`, context: 32768, slots: 2 });
@@ -212,4 +213,218 @@ test('an ordinary turn recovers committed text when every live chunk was lost', 
   assert.ok(await untilEnded(x, 2000));
   await x.done;
   assert.deepEqual(x.frames.filter(f => f.type === 'delta').map(f => f.text), ['Recovered answer.']);
+});
+
+function makeFakeHarness(dir, script) {
+  const harnessDir = join(dir, 'fake-harness');
+  mkdirSync(join(harnessDir, 'lib'), { recursive: true });
+  mkdirSync(join(harnessDir, 'node_modules'), { recursive: true });
+  const bin = join(harnessDir, 'lib', 'bin.js');
+  writeFileSync(bin, script, 'utf8');
+  writeFileSync(join(harnessDir, 'package.json'), JSON.stringify({ name: 'fake-harness', version: '0.0.1', type: 'module' }), 'utf8');
+  return { dir: harnessDir, bin, version: '0.0.1' };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+
+test('HarnessProcess.start aborts promptly, stops the child, and skips harness.pid', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-hp-abort-'));
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
+  const harness = makeFakeHarness(dir, 'setInterval(() => {}, 60000);\n');
+  const patchFile = join(dir, 'patch.yml');
+  writeFileSync(patchFile, '', 'utf8');
+  const pidFile = join(dir, 'harness.pid');
+
+  // Pre-aborted signal rejects without spawning any child.
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('already closed'));
+  const hpPre = new HarnessProcess({ harness, home: join(dir, 'home-pre'), patchFile, cwd: join(dir, 'run-pre'), pidFile });
+  await assert.rejects(() => hpPre.start({ timeoutMs: 5000, signal: preAborted.signal }), /already closed/);
+  assert.equal(hpPre.pid, null);
+  assert.equal(existsSync(pidFile), false);
+
+  // Aborting while waiting for the loopback URL kills the child and skips writing harness.pid.
+  const ac = new AbortController();
+  const hp = new HarnessProcess({ harness, home: join(dir, 'home'), patchFile, cwd: join(dir, 'run'), pidFile });
+  const starting = hp.start({ timeoutMs: 10_000, signal: ac.signal });
+  for (let i = 0; i < 100 && !hp.pid; i++) await sleep(10);
+  const childPid = hp.pid;
+  assert.ok(childPid, 'child process spawned');
+  ac.abort(new Error('bridge closed'));
+  await assert.rejects(() => starting, /bridge closed/);
+  assert.equal(hp.running, false);
+  assert.equal(isPidAlive(childPid), false, 'child process was stopped');
+  assert.equal(existsSync(pidFile), false, 'harness.pid was not written');
+});
+
+test('bridge.close during startRuntimeImpl stops the runtime, rejects waiting callers, and is idempotent', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-close-race-'));
+  const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
+
+  const started = deferred();
+  const releaseStart = deferred();
+  let startCalls = 0;
+  let stopCalls = 0;
+  let gwClosed = false;
+  let eventsClosed = false;
+  let observedSignal = null;
+
+  const bridge = createAgentBridge({
+    dataDir: dir,
+    localInstances: () => [instance('i1')],
+    connections: () => [],
+    env: process.env,
+    startRuntimeImpl: async (profile, { signal } = {}) => {
+      startCalls += 1;
+      observedSignal = signal;
+      started.resolve();
+      // Deliberately resolve *after* close() to exercise the post-await closeEpoch guard.
+      await releaseStart.promise;
+      return {
+        hp: { running: true, pid: 4242, stop: async () => { stopCalls += 1; } },
+        gw: { close() { gwClosed = true; }, async rpc() { return {}; }, openStream() { return { close() {} }; } },
+        profile,
+        clientId: 'c',
+        events: { close() { eventsClosed = true; } },
+      };
+    },
+  });
+
+  const frames1 = [], frames2 = [];
+  const turn1 = bridge.runTurn({ chatId: 'c1', message: 'hello', workspacePath: ws, mode: 'bypass', onFrame: f => frames1.push(f), requestId: 'r1' }).catch(e => ({ thrown: e }));
+  await started.promise;
+  // Second caller waits on `starting` in ensureRuntime.
+  const turn2 = bridge.runTurn({ chatId: 'c2', message: 'hello', workspacePath: ws, mode: 'bypass', onFrame: f => frames2.push(f), requestId: 'r2' }).catch(e => ({ thrown: e }));
+  await sleep(30);
+
+  // Repeated concurrent close() calls must abort startup, await teardown, and not throw.
+  let close1Done = false;
+  const close1 = bridge.close().then(() => { close1Done = true; });
+  const close2 = bridge.close();
+  await sleep(30);
+  assert.equal(observedSignal?.aborted, true, 'startingAbort signal was aborted');
+  assert.equal(close1Done, false, 'close() waits for in-flight startup to settle');
+
+  releaseStart.resolve();
+  await Promise.all([close1, close2]);
+  const [res1, res2] = await Promise.all([turn1, turn2]);
+
+  assert.equal(startCalls, 1, 'waiting caller did not loop to spawn a second runtime');
+  assert.equal(stopCalls, 1, 'runtime returned after close() was stopped');
+  assert.equal(gwClosed, true);
+  assert.equal(eventsClosed, true);
+  assert.equal(bridge._debug().rt, null, 'rt was never published');
+  assert.equal(res1?.thrown?.code, 'agent-closed', 'initiating caller rejected with agent-closed');
+  assert.equal(res2?.thrown?.code, 'agent-closed', 'waiting caller rejected with agent-closed');
+});
+
+test('bridge.close stops a real HarnessProcess during hp.start and during gw.connect with no stale harness.pid', async t => {
+  for (const phase of ['hp.start', 'gw.connect']) {
+    const dir = mkdtempSync(join(tmpdir(), `strata-real-close-${phase.replace('.', '-')}-`));
+    const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
+    t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
+
+    const marker = join(dir, 'child.pid');
+    const script = phase === 'hp.start'
+      ? `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, String(process.pid));\nsetInterval(() => {}, 60000);\n`
+      : `import { writeFileSync } from 'node:fs';\nimport { createServer } from 'node:http';\nwriteFileSync(${JSON.stringify(marker)}, String(process.pid));\nconst s = createServer(() => {});\ns.listen(0, '127.0.0.1', () => { const { port } = s.address(); console.log('http://127.0.0.1:' + port + '/?token=tok123'); });\n`;
+    const harness = makeFakeHarness(dir, script);
+    const bridge = createAgentBridge({
+      dataDir: dir,
+      localInstances: () => [instance('i1')],
+      connections: () => [],
+      env: { ...process.env, STRATA_HARNESS_DIR: harness.dir },
+      startTimeoutMs: 10_000,
+      controlRpcMs: 10_000,
+    });
+    const frames = [];
+    const turn = bridge.runTurn({ chatId: 'real', message: 'hello', workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f), requestId: 'req-real' }).catch(e => ({ thrown: e }));
+
+    const pidFile = join(dir, 'agent', 'harness.pid');
+    for (let i = 0; i < 200; i++) {
+      if (phase === 'hp.start' && existsSync(marker)) break;
+      if (phase === 'gw.connect' && existsSync(pidFile)) break;
+      await sleep(20);
+    }
+    assert.equal(existsSync(marker), true, `${phase}: child process started`);
+    if (phase === 'gw.connect') assert.equal(existsSync(pidFile), true, 'gw.connect: harness.pid written before connect');
+    const childPid = Number(await import('node:fs').then(fs => fs.readFileSync(marker, 'utf8')));
+
+    await bridge.close();
+    await turn;
+
+    assert.equal(isPidAlive(childPid), false, `${phase}: child process stopped before close() resolved`);
+    assert.equal(existsSync(pidFile), false, `${phase}: no stale harness.pid left behind`);
+    assert.equal(bridge._debug().rt, null, `${phase}: rt not published`);
+  }
+});
+
+test('resumeAfterUpdate can start a fresh runtime after close() cancelled an earlier startup', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-resume-after-close-'));
+  const ws = join(dir, 'ws'); mkdirSync(ws, { recursive: true });
+  t.after(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ } });
+
+  const firstStarted = deferred();
+  let startCount = 0;
+  let stopCount = 0;
+  const follows = [];
+  const bridge = createAgentBridge({
+    dataDir: dir,
+    localInstances: () => [instance('i1')],
+    connections: () => [],
+    env: process.env,
+    startRuntimeImpl: async (profile, { signal } = {}) => {
+      const n = ++startCount;
+      if (n === 1) {
+        firstStarted.resolve();
+        await new Promise((_, reject) => {
+          if (signal?.aborted) return reject(signal.reason);
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      const gw = {
+        close() {},
+        async rpc(method) {
+          if (method === 'session/create') return { sessionId: `sess-${n}` };
+          if (method === 'session/projections') return { values: { permissions: { currentValue: 'strata-bypass' } } };
+          if (method === 'commands/execute') return { result: { kind: 'success' } };
+          return {};
+        },
+        openStream(endpoint, args, handlers) {
+          const entry = { endpoint, args, handlers };
+          if (endpoint === 'session/follow') { follows.push(entry); queueMicrotask(() => handlers.onItem?.({ type: 'snapshot', cursor: 0, records: [] })); }
+          return { close() {} };
+        },
+      };
+      return { hp: { running: true, pid: 5000 + n, stop: async () => { stopCount += 1; } }, gw, profile, clientId: 'c', events: { close() {} } };
+    },
+  });
+  t.after(async () => { await bridge.close(); });
+
+  const firstTurn = bridge.runTurn({ chatId: 'c1', message: 'first', workspacePath: ws, mode: 'bypass', onFrame: () => {}, requestId: 'r1' }).catch(e => ({ thrown: e }));
+  await firstStarted.promise;
+  await bridge.close();
+  await firstTurn;
+  assert.equal(bridge._debug().rt, null);
+
+  await bridge.prepareForUpdate();
+  const resumed = await bridge.resumeAfterUpdate();
+  assert.equal(resumed.resumed, true);
+
+  const frames = [];
+  const secondTurn = bridge.runTurn({ chatId: 'c2', message: 'second', workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f), requestId: 'r2' });
+  for (let i = 0; i < 100 && follows.length === 0; i++) await sleep(10);
+  assert.equal(startCount, 2, 'fresh runtime started after resumeAfterUpdate');
+  assert.ok(bridge._debug().rt, 'rt published for resumed runtime');
+  follows[0].handlers.onItem({ type: 'event', event: { seq: 1, type: 'user/message', data: { source: { rpcId: 'r2' } } } });
+  follows[0].handlers.onItem({ type: 'event', event: { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Working again.' }] } } } });
+  follows[0].handlers.onItem({ type: 'event', event: { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } } });
+  await secondTurn;
+  assert.deepEqual(frames.filter(f => f.type === 'delta').map(f => f.text), ['Working again.']);
+  await bridge.close();
+  assert.equal(stopCount, 1);
 });
