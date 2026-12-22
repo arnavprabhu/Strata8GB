@@ -27,12 +27,19 @@ To target an 8 GB model directly:
 ```
 
 NemoChonk-Nano-95B-A7B (Compact, 35.5 GiB) also runs on an 8 GB card, slowly: about 13 tok/s at 64K context on
-an RTX 4070 Laptop with 30 GiB RAM. It uses the upstream `strata-nemochonk` engine, which is downloaded on first
-start; Strata8GB adds no engine change for it. Use 64K context on an 8 GB card (about 10% faster than 128K). See
-[docs/NEMOCHONK.md](NEMOCHONK.md#on-an-8-gb-laptop-strata8gb).
+an RTX 4070 Laptop with 30 GiB RAM. By default, setup downloads the signed upstream `strata-nemochonk` engine
+(`"engine_origin": "upstream_prebuilt"`); pass `--build` on CUDA to compile Strata8GB's local fork binary
+(`engine-nemochonk/`, `"engine_origin": "fork_local"`) with the opt-in `ncx` prefill switches (`NCX_SSD_PAR`,
+`NCX_NSTAGE`, `NCX_SSD_NOSORT`, `NCX_PP_COMPACT`, `NCX_PP_GRPCAP`, `NCX_PP_ALIAS`, off by default pending full gate
+validation). Use 64K context on an 8 GB card (about 10% faster than 128K). See
+[docs/NEMOCHONK_8GB.md](NEMOCHONK_8GB.md).
 
 ```bash
-python terminal/strata.py launch --family nemochonk --model compact --context 64k --vision off --yes --no-tui
+# Default (signed upstream strata-nemochonk):
+./setup.sh --family nemochonk --model Compact --context 64k --vision off --yes
+
+# Opt-in local fork build (CUDA only, compiles engine-nemochonk/):
+./setup.sh --family nemochonk --model Compact --context 64k --vision off --build
 ```
 
 ### Windows
@@ -58,6 +65,7 @@ On an 8 GB class discrete NVIDIA CUDA GPU (6.0–9.5 GiB VRAM), source setup com
 
 - **Qwen4 `UD-IQ4_XS`** compiles into `terminal/engine-q4_lite/` and applies the 8 GB tuning profile ([docs/QWEN4_8GB.md](QWEN4_8GB.md)). Optional: you can swap `--ple-gguf` to the public `Qwen4-35B-A3B-PLE-Q8_0.gguf` table (`20.27 GiB`) without re-packing for higher PLE precision at 0 extra VRAM — see [Optional: Higher-Precision `Q8_0` PLE Table](QWEN4_8GB.md#optional-higher-precision-q8_0-ple-table-drop-in-swap).
 - **Qwen3.6 `UD-Q4_K_XL`** compiles into `terminal/engine/` (or `terminal/engine-cuda12/` for CUDA 12 builds).
+- **NemoChonk** defaults to the signed upstream `strata-nemochonk` component (`"engine_origin": "upstream_prebuilt"`). Pass `--build` on CUDA to compile `engine/src/nemochonk/` into `terminal/engine-nemochonk/` (`"engine_origin": "fork_local"`) for the opt-in `ncx` prefill switches ([docs/NEMOCHONK_8GB.md](NEMOCHONK_8GB.md)); HIP and SYCL local builds are not supported.
 - **`.strata` builds** (`Compact`, `Balanced`, `Ultra`) always use the signed upstream `strata-q4-lite` component because this source tree does not build `strata-q4-lite`.
 
 Setup records `engine_origin` (`"fork_local"` or `"upstream_prebuilt"`) in the generated `strata-<model>.json` run config so you can always see which engine a model starts.
@@ -83,7 +91,7 @@ Stop any running model first, then pull fork commits and rebuild stale local eng
 - **Linux:** `./setup.sh --update`
 - **Windows:** `UPDATE.bat`
 
-`--update` pulls from `arnavprabhu/Strata8GB` and automatically recompiles `engine-q4_lite/` (Qwen4) and `engine/` (Qwen3.6) whenever engine sources changed (or when `--build` is passed).
+`--update` pulls from `arnavprabhu/Strata8GB` and automatically recompiles `engine-q4_lite/` (Qwen4), `engine/` (Qwen3.6), and `engine-nemochonk/` (NemoChonk, only when an installed NemoChonk config points to it) whenever engine sources changed (or when `--build` is passed), without installing build tools automatically.
 
 > **Note about `strata update`:** Running `strata update` or `strata update --check` reads the upstream `Niko1221/Strata` signed release feed (`DEFAULT_FEED`), which does **not** include Strata8GB's engine patches. Use `./setup.sh --update` or `UPDATE.bat` to update a Strata8GB checkout.
 
