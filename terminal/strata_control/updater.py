@@ -580,7 +580,12 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
             os.symlink(linkname, target)
         for target, _linkname, member_name in links:
             try:
-                resolved = target.resolve()
+                resolved = target.resolve(strict=True)
+            except FileNotFoundError:
+                try:
+                    resolved = target.resolve(strict=False)
+                except (OSError, RuntimeError):
+                    raise components.UnsafeArchive(f"the symbolic link {member_name!r} cannot be resolved safely") from None
             except (OSError, RuntimeError):
                 raise components.UnsafeArchive(f"the symbolic link {member_name!r} cannot be resolved safely") from None
             if resolved != root and root not in resolved.parents:

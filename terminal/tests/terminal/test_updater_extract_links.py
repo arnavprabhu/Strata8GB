@@ -125,14 +125,26 @@ class ExtractWithLinksSecurityTest(unittest.TestCase):
                     updater._extract_with_links(archive, self.root / f"dest-{case_name}", "tar.gz")
 
     def test_symlink_loop_is_refused(self):
-        archive = _make_tar(self.root / "loop.tar.gz", [
-            ("symlink", "a", "b"),
-            ("symlink", "b", "a"),
-        ])
-        dest = self.root / "dest-loop"
-        with self.assertRaises(updater.UpdateError):
-            updater.extract(archive, dest, "tar.gz", installed_bytes=1024 * 1024, allow_links=True)
-        self.assertFalse(dest.exists())
+        cases = (
+            ("mutual", [
+                ("symlink", "a", "b"),
+                ("symlink", "b", "a"),
+            ]),
+            ("self", [
+                ("symlink", "self", "self"),
+            ]),
+            ("via_dir_symlink", [
+                ("symlink", "d", "."),
+                ("symlink", "e", "d/e"),
+            ]),
+        )
+        for case_name, entries in cases:
+            with self.subTest(case_name):
+                archive = _make_tar(self.root / f"loop-{case_name}.tar.gz", entries)
+                dest = self.root / f"dest-loop-{case_name}"
+                with self.assertRaises(updater.UpdateError):
+                    updater.extract(archive, dest, "tar.gz", installed_bytes=1024 * 1024, allow_links=True)
+                self.assertFalse(dest.exists())
 
     def test_legitimate_relative_symlinks_extract_cleanly(self):
         archive = _make_tar(self.root / "valid.tar.gz", [
