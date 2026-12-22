@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -288,6 +289,53 @@ class Check8GbMetadata(unittest.TestCase):
         self.assertTrue(any("docs/NEMOCHONK_8GB.md documents 0.1.76" in p for p in problems), problems)
         problems = self.check(nemochonk_8gb_doc=NEMOCHONK_8GB_DOC.replace("7f7dda380", "deadbeef0"))
         self.assertTrue(any("cite different upstream commits" in p for p in problems), problems)
+
+    def test_upstream_docs_isolation_guard(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            git = ["git", "-C", str(repo)]
+            env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+                "PATH": "/usr/bin:/bin:/usr/local/bin",
+            }
+            subprocess.run([*git, "init", "-q"], check=True, env=env)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "DETAILS.md").write_text("# Details\nUpstream text.\n", encoding="utf-8")
+            (repo / "docs" / "SETTINGS.md").write_text("# Engine settings\nUpstream.\n", encoding="utf-8")
+            (repo / "docs" / "NEMOCHONK.md").write_text("# NemoChonk\nUpstream.\n", encoding="utf-8")
+            subprocess.run([*git, "add", "docs/"], check=True, env=env)
+            subprocess.run([*git, "commit", "-q", "-m", "upstream"], check=True, env=env)
+            upstream_sha = subprocess.check_output([*git, "rev-parse", "--short=9", "HEAD"], text=True, env=env).strip()
+
+            # 1. Adding fork-owned docs does not trigger the guard
+            (repo / "docs" / "FORK_CHANGES.md").write_text("# Fork changes\n", encoding="utf-8")
+            (repo / "docs" / "SETTINGS_FORK.md").write_text("# Fork settings\n", encoding="utf-8")
+            probs, note = M.check_upstream_docs_isolation(repo, upstream_sha)
+            self.assertEqual(probs, [])
+            self.assertIsNone(note)
+
+            # 2. Inline edit to allowlist-excluded upstream doc under docs/ fails the guard
+            (repo / "docs" / "DETAILS.md").write_text("# Details\nUpstream text.\nFork edit.\n", encoding="utf-8")
+            probs, note = M.check_upstream_docs_isolation(repo, upstream_sha)
+            self.assertEqual(len(probs), 1, probs)
+            self.assertIn("docs/DETAILS.md", probs[0])
+            self.assertIsNone(note)
+
+            # 3. Restore DETAILS.md and edit allowlisted docs/NEMOCHONK.md -> permitted by allowlist
+            (repo / "docs" / "DETAILS.md").write_text("# Details\nUpstream text.\n", encoding="utf-8")
+            (repo / "docs" / "NEMOCHONK.md").write_text("# NemoChonk\nAllowlisted edit.\n", encoding="utf-8")
+            probs, note = M.check_upstream_docs_isolation(repo, upstream_sha)
+            self.assertEqual(probs, [])
+            self.assertIsNone(note)
+
+            # 4. Missing commit (shallow clone) returns a note rather than a failure
+            probs, note = M.check_upstream_docs_isolation(repo, "000000000")
+            self.assertEqual(probs, [])
+            self.assertIsNotNone(note)
+            self.assertIn("not in this clone", note)
 
 
 if __name__ == "__main__":

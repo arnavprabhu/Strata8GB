@@ -21,6 +21,8 @@
 #include "q4_engine.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
+#include "q4_prefill_bw.hpp"
+#include "q4_qsa_bw.hpp"
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
@@ -644,6 +646,9 @@ int main(int argc, char** argv) {
         eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
+    const uint64_t bw_reserve_bytes = o.vram_reserve_mb * (1ull << 20);
+    gpu::bw_prefill_set_vram_reserve(bw_reserve_bytes);
+    gpu::bw_qsa_set_vram_reserve(bw_reserve_bytes);
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
