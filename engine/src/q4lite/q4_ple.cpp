@@ -69,8 +69,8 @@ void PleHash::rows(const int32_t* tok, int n, const int32_t* ctx, uint32_t* out)
         int64_t sh[8];   // shifted tokens 0..ngram-1
         for (int s = 0; s < ngram; ++s) {
             bool ok = p - s >= 0;
-            for (int q = p - s; ok && q < p; ++q)   // an EOS between the source and the current position cuts the context
-                if (hist[q] == eos) ok = false;
+            for (int q = p - s; ok && q < p; ++q)   // an EOS or negative sentinel between the source and the current position cuts the context
+                if (hist[q] < 0 || hist[q] == eos) ok = false;
             sh[s] = ok ? hist[p - s] : eos;
         }
         for (int g = 2; g <= ngram; ++g) {

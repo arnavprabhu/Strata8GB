@@ -202,6 +202,7 @@ struct LoaderImpl {
                 m.h_embed_buf_ = static_cast<uint8_t*>(hp);
                 if (!f.read_tensor(*t, 1, hp, err)) return false;
                 m.h_embed = m.h_embed_buf_;
+                m.embed_host_bytes = t->bytes;
             }
             m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
         } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed, false)) {
@@ -539,6 +540,7 @@ void GpuModel::release() {
     vram_slab_tab_ = nullptr;
     h_embed_buf_ = nullptr;
     h_embed = nullptr;
+    embed_host_bytes = 0;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
     d_vram_slab_ptrs = nullptr;
