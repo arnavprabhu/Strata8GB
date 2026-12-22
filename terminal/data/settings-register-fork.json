@@ -31,7 +31,7 @@
    "doc_mentions": [
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:111",
-    "README.md:48"
+    "README.md:49"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -75,7 +75,7 @@
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:115",
     "docs/NEMOCHONK_8GB.md:125",
-    "README.md:48"
+    "README.md:49"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -120,7 +120,7 @@
     "docs/NEMOCHONK_8GB.md:113",
     "docs/NEMOCHONK_8GB.md:114",
     "docs/NEMOCHONK_8GB.md:124",
-    "README.md:48"
+    "README.md:49"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -164,7 +164,7 @@
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:114",
     "docs/NEMOCHONK_8GB.md:125",
-    "README.md:48"
+    "README.md:49"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -201,7 +201,7 @@
    "doc_mentions": [
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:112",
-    "README.md:48"
+    "README.md:49"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -259,7 +259,7 @@
     "docs/NEMOCHONK_8GB.md:111",
     "docs/NEMOCHONK_8GB.md:112",
     "docs/NEMOCHONK_8GB.md:123",
-    "README.md:48"
+    "README.md:49"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -408,14 +408,14 @@
     "docs/FORK_CHANGES.md:49",
     "docs/FORK_CHANGES.md:51",
     "docs/QWEN4_8GB.md:95",
-    "docs/QWEN4_8GB.md:233",
+    "docs/QWEN4_8GB.md:235",
     "README.md:42"
    ],
    "first_commit": "abfd740697",
    "first_date": "2026-12-07",
    "since": null,
-   "last_commit": "72bbc3cc5b",
-   "last_date": "2026-12-13",
+   "last_commit": "5ed819464d",
+   "last_date": "2026-12-18",
    "status": "opt-in",
    "owner": "",
    "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp)",
@@ -508,6 +508,73 @@
    "status": "default",
    "owner": "kernels/cpu",
    "note": "fewest tokens per expert for the register-tiled multi-token AVX2 Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 turns them off and goes back to the per-token dot_x4/dot path, same bits) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PARK_BATCH_SYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_snapshot.cpp",
+     "line": 318,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 479,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 484
+    },
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 486
+    },
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 487
+    },
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 492
+    },
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 494
+    },
+    {
+     "file": "engine/src/core/conversation_validation_test.cpp",
+     "line": 495
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:114",
+    "README.md:46"
+   ],
+   "first_commit": "d35fa06f74",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "d35fa06f74",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in: batch non-fast_host K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and use resize_for_overwrite() to skip payload zero-fill; off by default (engine/src/core/conversation_snapshot.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -645,7 +712,7 @@
     "docs/QWEN4_8GB.md:82",
     "docs/QWEN4_8GB.md:110",
     "README.md:30",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "a0aaf53706",
    "first_date": "2026-12-15",
