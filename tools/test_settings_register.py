@@ -168,13 +168,66 @@ class SettingsRegister(unittest.TestCase):
             self.assertNotIn("NCX_CPU_EXPERTS", reads)
 
     def test_settings_page_is_up_to_date(self):
-        self.assertEqual(sr.settings_page_problems(self.entries), [])
+        base_entries = sr.load_base_register_entries()
+        fork_entries = sr.load_fork_register_entries()
+        self.assertEqual(sr.settings_page_problems(base_entries, fork_entries=fork_entries), [])
+
+        fork_page = (sr.ROOT / sr.FORK_SETTINGS_PAGE).read_text(encoding="utf-8")
+        self.assertIn("`STRATA_SLOT_VRAM_RESERVE_MIB`", fork_page)
+        self.assertIn("`STRATA_KQ256_MIN`", fork_page)
+        self.assertIn("`STRATA_KQ256`", fork_page)
+        for entry in fork_entries:
+            if entry.get("status") != "retired":
+                self.assertIn(f"`{entry['name']}`", fork_page)
+
+        base_page = (sr.ROOT / sr.SETTINGS_PAGE).read_text(encoding="utf-8")
+        base_names = {e["name"] for e in base_entries}
+        for entry in fork_entries:
+            if entry["name"] not in base_names:
+                self.assertNotIn(f"`{entry['name']}`", base_page)
+
         with tempfile.TemporaryDirectory() as tmp:
-            stale = Path(tmp) / "SETTINGS.md"
-            stale.write_text("stale content\n", encoding="utf-8")
-            problems = sr.settings_page_problems(self.entries, page_path=stale)
+            stale_base = Path(tmp) / "SETTINGS.md"
+            stale_base.write_text("stale content\n", encoding="utf-8")
+            fresh_fork = Path(tmp) / "SETTINGS_FORK.md"
+            fresh_fork.write_text(sr.render_fork_page(fork_entries), encoding="utf-8")
+            problems = sr.settings_page_problems(
+                base_entries, page_path=stale_base, fork_entries=fork_entries, fork_page_path=fresh_fork
+            )
             self.assertEqual(len(problems), 1)
-            self.assertIn("out of date", problems[0])
+            self.assertIn("docs/SETTINGS.md is out of date", problems[0])
+
+            missing_base = Path(tmp) / "MISSING_SETTINGS.md"
+            problems = sr.settings_page_problems(
+                base_entries, page_path=missing_base, fork_entries=fork_entries, fork_page_path=fresh_fork
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS.md is missing", problems[0])
+
+            leaked_base = Path(tmp) / "LEAKED_SETTINGS.md"
+            leaked_base.write_text(sr.render_page(base_entries) + "\n| `STRATA_DF2_MAX_DRAFTS` |\n", encoding="utf-8")
+            problems = sr.settings_page_problems(
+                base_entries, page_path=leaked_base, fork_entries=fork_entries, fork_page_path=fresh_fork,
+                check_upstream_exact=False,
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("fork-only setting", problems[0])
+            self.assertIn("STRATA_DF2_MAX_DRAFTS", problems[0])
+
+            stale_fork = Path(tmp) / "STALE_FORK.md"
+            stale_fork.write_text("stale fork content\n", encoding="utf-8")
+            problems = sr.settings_page_problems(
+                base_entries, fork_entries=fork_entries, fork_page_path=stale_fork
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS_FORK.md is out of date", problems[0])
+
+            missing_fork = Path(tmp) / "MISSING_FORK.md"
+            problems = sr.settings_page_problems(
+                base_entries, fork_entries=fork_entries, fork_page_path=missing_fork
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS_FORK.md is missing", problems[0])
 
     def test_reads_files_exist(self):
         self.assertEqual(sr.read_path_problems(self.entries), [])
@@ -232,10 +285,13 @@ class SettingsRegister(unittest.TestCase):
         fork = {e["name"]: e for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
         entry = fork["STRATA_ARENA_CACHE_DROP_HEADROOM"]
         self.assertEqual(entry["status"], "opt-in")
-        self.assertIn("docs/DETAILS.md", {m.rsplit(":", 1)[0] for m in entry["doc_mentions"]})
-        page = (sr.ROOT / "docs" / "SETTINGS.md").read_text(encoding="utf-8")
+        mentions = {m.rsplit(":", 1)[0] for m in entry["doc_mentions"]}
+        self.assertIn("docs/FORK_CHANGES.md", mentions)
+        self.assertIn("docs/QWEN4_8GB.md", mentions)
+        self.assertNotIn("docs/DETAILS.md", mentions)
+        page = (sr.ROOT / sr.FORK_SETTINGS_PAGE).read_text(encoding="utf-8")
         row = next(l for l in page.splitlines() if l.startswith("| `STRATA_ARENA_CACHE_DROP_HEADROOM`"))
-        self.assertIn("DETAILS.md", row)
+        self.assertIn("FORK_CHANGES.md", row)
         self.assertNotRegex(row, r"\|\s*-\s*\|\s*$")
 
     def test_fork_register_freshness_and_doc_mentions(self):

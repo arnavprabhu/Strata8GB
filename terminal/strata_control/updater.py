@@ -41,7 +41,7 @@ import time
 import uuid
 import zipfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from strata_control import acquisition, components, engine_component as ec, feed as feedmod, folder_use, longpath, preset_marks, signing, transfer
@@ -517,22 +517,40 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
     root = destination.resolve()
     with tarfile.open(archive, mode) as tar:
         members = tar.getmembers()
+        member_parts: list[tuple[tarfile.TarInfo, tuple[str, ...]]] = []
+        symlink_paths: set[tuple[str, ...]] = set()
         for m in members:
             components._check_member_within(destination, m.name)
+            parts = PurePosixPath(m.name.replace("\\", "/")).parts
+            if not parts:
+                raise components.UnsafeArchive(f"the archive contains an empty member name: {m.name!r}")
+            member_parts.append((m, parts))
             if m.isdir() or m.isfile():
                 continue
             if not m.issym():
                 raise components.UnsafeArchive(f"the archive contains a member that is not a file or a symbolic link ({m.name!r})")
             link = m.linkname.replace("\\", "/")
-            if not link or link.startswith("/") or re.match(r"^[A-Za-z]:", link):
+            if not link or "\x00" in link or link.startswith("/") or re.match(r"^[A-Za-z]:", link):
                 raise components.UnsafeArchive(f"the archive has an absolute symbolic link ({m.name!r})")
-            resolved = (destination / m.name).parent.joinpath(link).resolve()
+            try:
+                resolved = root.joinpath(*parts).parent.joinpath(link).resolve()
+            except (OSError, RuntimeError):
+                raise components.UnsafeArchive(f"the symbolic link {m.name!r} cannot be resolved safely") from None
             if resolved != root and root not in resolved.parents:
                 raise components.UnsafeArchive(f"the symbolic link {m.name!r} leaves the package")
+            if parts in symlink_paths:
+                raise components.UnsafeArchive(f"the archive contains a duplicate symbolic link ({m.name!r})")
+            symlink_paths.add(parts)
+        for m, parts in member_parts:
+            if not m.issym() and parts in symlink_paths:
+                raise components.UnsafeArchive(f"the archive has a symbolic link colliding with another member ({m.name!r})")
+            for i in range(1, len(parts)):
+                if parts[:i] in symlink_paths:
+                    raise components.UnsafeArchive(f"the archive member {m.name!r} traverses a symbolic link")
         destination.mkdir(parents=True, exist_ok=True)
-        links = []
-        for m in members:
-            target = components._check_member_within(destination, m.name)
+        links: list[tuple[Path, str, str]] = []
+        for m, parts in member_parts:
+            target = root.joinpath(*parts)
             if m.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             elif m.isfile():
@@ -543,10 +561,35 @@ def _extract_with_links(archive: Path, destination: Path, fmt: str) -> None:
                 if m.mode & 0o111:
                     target.chmod(0o755)
             else:
-                links.append((target, m.linkname))
-        for target, linkname in links:
+                links.append((target, m.linkname, m.name))
+        for target, linkname, member_name in links:
+            cur = root
+            for part in target.parent.relative_to(root).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise components.UnsafeArchive(f"the symbolic link {member_name!r} traverses a symbolic link parent")
+            try:
+                parent_resolved = target.parent.resolve()
+            except (OSError, RuntimeError):
+                raise components.UnsafeArchive(f"the symbolic link {member_name!r} has an unresolvable parent") from None
+            if parent_resolved != root and root not in parent_resolved.parents:
+                raise components.UnsafeArchive(f"the symbolic link {member_name!r} parent leaves the package")
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                raise components.UnsafeArchive(f"the symbolic link {member_name!r} collides with an existing entry")
             os.symlink(linkname, target)
+        for target, _linkname, member_name in links:
+            try:
+                resolved = target.resolve(strict=True)
+            except FileNotFoundError:
+                try:
+                    resolved = target.resolve(strict=False)
+                except (OSError, RuntimeError):
+                    raise components.UnsafeArchive(f"the symbolic link {member_name!r} cannot be resolved safely") from None
+            except (OSError, RuntimeError):
+                raise components.UnsafeArchive(f"the symbolic link {member_name!r} cannot be resolved safely") from None
+            if resolved != root and root not in resolved.parents:
+                raise components.UnsafeArchive(f"the symbolic link {member_name!r} leaves the package")
 
 
 def extract(archive: Path, destination: Path, fmt: str, installed_bytes: int, *, allow_links: bool = False) -> None:
