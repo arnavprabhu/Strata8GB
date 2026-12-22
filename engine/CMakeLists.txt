@@ -321,6 +321,17 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     add_test(NAME session_capture_cleanup_test COMMAND session_capture_cleanup_test)
     set_tests_properties(session_capture_cleanup_test PROPERTIES TIMEOUT 60)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/weights_async_pipeline_test.cpp")
+    add_executable(weights_async_pipeline_test
+      tests/core/weights_async_pipeline_test.cpp
+      src/core/weights.cpp
+      src/core/weights_index.cpp
+      src/platform/memory.cpp)
+    target_include_directories(weights_async_pipeline_test PRIVATE tests/core/mock_cuda include)
+    target_compile_features(weights_async_pipeline_test PRIVATE cxx_std_17)
+    add_test(NAME weights_async_pipeline_test COMMAND weights_async_pipeline_test)
+    set_tests_properties(weights_async_pipeline_test PROPERTIES TIMEOUT 60)
+  endif()
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
@@ -708,6 +719,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(q4_qsa_env_math_test tests/q4lite/q4_qsa_env_math_test.cpp)
   target_include_directories(q4_qsa_env_math_test PRIVATE src/q4lite)
   add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
+  add_executable(q4_bw_headroom_test tests/q4lite/q4_bw_headroom_test.cpp)
+  target_include_directories(q4_bw_headroom_test PRIVATE src/q4lite)
+  add_test(NAME q4_bw_headroom_test COMMAND q4_bw_headroom_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)

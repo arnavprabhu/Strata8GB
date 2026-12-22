@@ -903,6 +903,11 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
 
+  # Unified q4lite host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU, no weights)
+  add_executable(q4_host_budget_test tests/q4lite/q4_host_budget_test.cpp src/core/conversation_memory.cpp)
+  target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+  add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
+
   # Elastic KV VRAM reserve enforcement and atomic multi-pool rollback regression gate (mock CUDA + mock VMM, no GPU)
   add_executable(q4_kv_elastic_test tests/q4lite/q4_kv_elastic_test.cpp)
   target_include_directories(q4_kv_elastic_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/mock_cuda)

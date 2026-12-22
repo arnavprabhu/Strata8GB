@@ -3,6 +3,7 @@
 #include "q4_bw.hpp"
 #include "q4_elastic_pin_plan.hpp"
 #include "q4_halo.hpp"
+#include "q4_host_budget.hpp"
 #include "q4_specmoeoff.hpp"
 
 #include "strata/core/vmm.hpp"
@@ -106,7 +107,9 @@ struct ElasticExperts::Impl {
     uint64_t file_base = 0;
     platform::DirectFile df;
     uint32_t align = 4096;
+    uint8_t* ring_raw = nullptr;
     uint8_t* ring = nullptr;
+    size_t ring_alloc_bytes = 0;
     size_t stride = 0;
     int slots = 0, hand = 0;
     std::vector<int32_t> slot_owner, slot_of;
@@ -254,7 +257,9 @@ void ElasticExperts::release() {
     if (p_->arena) { cudaFreeHost(p_->arena); p_->arena = nullptr; }
     p_->arena_dev = nullptr;
     p_->halo_uma = false;
-    if (p_->ring) { cudaFreeHost(p_->ring); p_->ring = nullptr; }
+    if (p_->ring_raw) { cudaFreeHost(p_->ring_raw); p_->ring_raw = nullptr; }
+    p_->ring = nullptr;
+    p_->ring_alloc_bytes = 0;
     if (p_->h_tab) { cudaFreeHost(const_cast<uint8_t**>(p_->h_tab)); p_->h_tab = nullptr; }
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
     if (p_->m) { p_->m->stager = nullptr; p_->m->tracker = nullptr; }
@@ -426,7 +431,15 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     uint64_t budget = opt.ram_budget_bytes;
     uint64_t max_body0 = 0;
     for (size_t z = 0; z < n; ++z) max_body0 = std::max<uint64_t>(max_body0, model.experts[z].body_bytes);
-    const uint64_t slab_align = (max_body0 + 4095) / 4096 * 4096;
+    std::string df_open_err;
+    uint32_t sector_align = 4096u;
+    if (!opt.path.empty()) {
+        if (I.df.open(opt.path, df_open_err)) {
+            sector_align = effective_sector_alignment(I.df.sector_alignment());
+        }
+    }
+    I.align = sector_align;
+    const uint64_t slab_align = align_slab_stride(max_body0, sector_align);
     uint64_t R = I.total;
     for (int attempt = 0;; ++attempt) {
         R = I.total;
@@ -440,7 +453,8 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             const uint64_t room = budget > home ? budget - home : 0;
             uint64_t want_R = std::min<uint64_t>(I.total, P + room);
             if (want_R < I.total) {   // some experts stay on the drive: the pinned ring (default 1024 slots, measured: 256 slots read 2.4 GiB and decoded 40.5 tok/s, 2048 read 0.9 GiB and decoded 48.1) comes out of the same budget
-                const uint64_t ring_bytes = static_cast<uint64_t>(std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024)) * slab_align;
+                const size_t n_slots = static_cast<size_t>(std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024));
+                const uint64_t ring_bytes = static_cast<uint64_t>(ring_alloc_size(static_cast<size_t>(slab_align), n_slots, sector_align));
                 want_R = std::min<uint64_t>(I.total, P + (room > ring_bytes ? room - ring_bytes : 0));
             }
             if (want_R < I.total) {   // the last whole slab that ends within the budget
@@ -448,6 +462,10 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
                 for (size_t z = 0; z < n; ++z) if (I.end[z] <= want_R && I.end[z] > R) R = I.end[z];
                 for (size_t z = 0; z < n; ++z) if (I.end[z] > R && I.end[z] > P) { I.is_ssd[z] = 1; ++I.n_ssd; }
             }
+        }
+        if (I.n_ssd && !I.df.is_open()) {
+            err = "the SSD tier cannot open " + opt.path + ": " + (df_open_err.empty() ? "path not set" : df_open_err);
+            return false;
         }
         I.arena_hi = R;
         // the pinned copy behind the prefix (the drive's experts are left in the file), and the ring of the SSD tier
@@ -479,15 +497,26 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         }
         if (e != cudaSuccess) { I.arena = nullptr; I.arena_dev = nullptr; (void) cudaGetLastError(); ok = false; what = "the RAM tier"; }
         if (ok && I.n_ssd) {
-            I.align = 4096;
+            I.align = sector_align;
             I.stride = static_cast<size_t>(slab_align);
             I.slots = std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
-            if ((opt.test_pin_limit_bytes && I.stride * static_cast<size_t>(I.slots) > opt.test_pin_limit_bytes) || cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); ok = false; what = "the ring of the SSD tier"; }
+            const size_t ring_bytes = ring_alloc_size(I.stride, static_cast<size_t>(I.slots), I.align);
+            if ((opt.test_pin_limit_bytes && ring_bytes > opt.test_pin_limit_bytes) ||
+                cudaMallocHost(reinterpret_cast<void**>(&I.ring_raw), ring_bytes) != cudaSuccess) {
+                I.ring_raw = nullptr; I.ring = nullptr; I.ring_alloc_bytes = 0; (void) cudaGetLastError(); ok = false; what = "the ring of the SSD tier";
+            } else {
+                I.ring_alloc_bytes = ring_bytes;
+                I.ring = reinterpret_cast<uint8_t*>(align_ring_ptr(reinterpret_cast<uintptr_t>(I.ring_raw), I.align));
+            }
         }
         if (ok) break;
         if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; I.arena_dev = nullptr; }
+        if (I.ring_raw) { cudaFreeHost(I.ring_raw); I.ring_raw = nullptr; I.ring = nullptr; I.ring_alloc_bytes = 0; }
         if (mapped_ >= total_chunks_ && !I.n_ssd) break;   // everything fits on the card: the host copy is made when the first KV chunk asks (take)
-        const uint64_t held = R - I.arena_lo + static_cast<uint64_t>(I.n_ssd ? I.stride * static_cast<size_t>(I.slots) : 0);
+        const uint64_t ring_held = (I.n_ssd && I.stride && I.slots > 0)
+            ? static_cast<uint64_t>(ring_alloc_size(I.stride, static_cast<size_t>(I.slots), I.align))
+            : 0;
+        const uint64_t held = R - I.arena_lo + ring_held;
         const uint64_t next_budget = elastic_retry_budget(held);
         if (attempt >= 14 || next_budget == 0) {
             err = std::string("the driver could not pin RAM for ") + what + " (" + std::to_string(held >> 20) + " MiB); lower --ram-budget-mib or raise --ram-reserve-mib";
@@ -506,12 +535,12 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         std::printf("\n");
     }
     if (I.n_ssd) {
-        if (!I.df.open(opt.path, err)) { err = "the SSD tier cannot open " + opt.path + ": " + err; return false; }
-        I.align = std::max<uint32_t>(4096, I.df.sector_alignment());
         if (I.stride % I.align != 0) { err = "the ring stride is not a multiple of the drive's sector size"; return false; }
         if (reinterpret_cast<uintptr_t>(I.ring) % I.align != 0) { err = "the pinned ring is not sector aligned"; return false; }
         I.slot_owner.assign(static_cast<size_t>(I.slots), -1);
         I.slot_stamp.assign(static_cast<size_t>(I.slots), 0);
+    } else if (I.df.is_open()) {
+        I.df.close();
     }
     void* stage = nullptr;
     e = cudaMallocHost(&stage, kStage);
@@ -970,7 +999,11 @@ bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }
 
 uint64_t ElasticExperts::pinned_bytes() const {
     if (!p_) return 0;
-    return (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
+    const uint64_t arena_bytes = p_->arena ? (p_->arena_hi - p_->arena_lo) : 0;
+    const uint64_t ring_bytes = p_->ring_raw
+        ? static_cast<uint64_t>(p_->ring_alloc_bytes)
+        : (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
+    return sum_pinned_bytes(arena_bytes, ring_bytes, p_->evict_segs);
 }
 
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {

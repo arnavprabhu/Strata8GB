@@ -33,6 +33,11 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
                                       const int32_t* steps, int nq, int64_t max_blocks, int64_t active_blocks,
                                       float* out_scores, cudaStream_t s);
 
+// Propagate the active VRAM reserve floor (bytes) from q4_main.cpp so lazy QSA envelope
+// workspace allocations never erode headroom below the configured reserve.
+void bw_qsa_set_vram_reserve(uint64_t reserve_bytes);
+uint64_t bw_qsa_vram_reserve();
+
 void bw_qsa_release();
 
 }  // namespace strata::q4lite::gpu
