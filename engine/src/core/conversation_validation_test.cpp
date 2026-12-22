@@ -552,11 +552,11 @@ void batched_kv_transfer() {
     check(!conversation_kv_restore(image, st, g, kCells, true, error), "stream sync failure returns false");
     fail_copy = fail_stream_sync = 0;
 
-    // kv_mode != 0: default parallel host memcpy translates st.host.* through host_cpu_base even when
-    // host_cpu_base != host_device_base (unmapped device alias), without CUDA copy calls for planes 0..3.
+    // kv_mode != 0: opt-in parallel host memcpy (STRATA_PARK_HOST_MEMCPY=1) translates st.host.* through host_cpu_base
+    // even when host_cpu_base != host_device_base (unmapped device alias), without CUDA copy calls for planes 0..3.
     const char* host_env = std::getenv("STRATA_PARK_HOST_MEMCPY");
-    const bool host_memcpy_default_on = !(host_env != nullptr && host_env[0] == '0' && host_env[1] == '\0');
-    if (host_memcpy_default_on) {
+    const bool host_memcpy_on = host_env != nullptr && host_env[0] != '\0' && host_env[0] != '0';
+    if (host_memcpy_on) {
         ModelGeometry hg = g;
         hg.n_head_kv = 1; hg.head_dim = 64; hg.idx_key_dim = 8;
         Pools pool(hg, 1);   // INT8: uses planes 0, 1, 2, 3 + pooled plane 4

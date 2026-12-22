@@ -311,13 +311,13 @@ bool finish_queued(QueuedSyncGuard& guard, std::string& error) {
     return false;
 }
 
-// STRATA_PARK_HOST_MEMCPY (default ON; set "0" to disable): for kv_mode != 0 (streamed/draft-ring K/V whose parts
-// 0..3 live in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead
-// of CUDA copy calls.
+// STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
+// in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead of
+// CUDA copy calls.
 bool park_host_memcpy_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");
-        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
 }
