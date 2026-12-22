@@ -112,6 +112,8 @@ Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_F
    - Opt-in `STRATA_ASYNC_WEIGHT_LOAD=1` uses a two-slot pinned staging ring (48 MiB total) and persistent file handles to overlap weight file reads with async H2D copies. Off by default (uses the 1-slot synchronous path).
 14. **Batched KV park/restore CUDA syncs (`engine/src/core/conversation_snapshot.cpp`)**
    - Opt-in `STRATA_PARK_BATCH_SYNC=1` batches non-`fast_host` K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and uses `resize_for_overwrite()` to skip payload zero-fill. Off by default.
+15. **`strata-ling32` VRAM headroom, atomic KV rollback & cgroup RAM limits (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`)**
+   - Opt-in `STRATA_L32_SAFE_LOW_VRAM=1` keeps a 600 MiB reserve, full `vram_fixed`, and 2.5% margin on `<= 9 GiB` cards. Opt-in `STRATA_L32_CGROUP_RAM_LIMIT=1` clamps Ling-3.2-Air host RAM probes to cgroup v2/v1 available headroom on Linux. Both off by default.
 
 ---
 

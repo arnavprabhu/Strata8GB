@@ -308,6 +308,13 @@ if(NOT Q4LITE_HIP)
   add_test(NAME q4_bw_parity_test COMMAND q4_bw_parity_test)
   set_tests_properties(q4_bw_parity_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  # CUDA parity test for GpuModel::load_ple_hot_seed and k_halo_ple_seed_dequant (skips with code 77 without a GPU)
+  add_executable(q4_ple_hot_seed_test ${engine_root}/tests/q4lite/q4_ple_hot_seed_test.cu)
+  target_link_libraries(q4_ple_hot_seed_test PRIVATE q4lite_gpu)
+  set_target_properties(q4_ple_hot_seed_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  add_test(NAME q4_ple_hot_seed_test COMMAND q4_ple_hot_seed_test)
+  set_tests_properties(q4_ple_hot_seed_test PROPERTIES SKIP_RETURN_CODE 77)
+
   add_executable(test_monomoe_swapab ${engine_root}/tests/q4lite/test_monomoe_swapab.cu)
   target_link_libraries(test_monomoe_swapab PRIVATE q4lite_gpu)
   set_target_properties(test_monomoe_swapab PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
