@@ -605,6 +605,21 @@ void test_error_paths_zero_leaks() {
 }  // namespace
 
 int main() {
+    // Default (unset) must use the 1-slot synchronous path.
+#if defined(_WIN32)
+    _putenv_s("STRATA_ASYNC_WEIGHT_LOAD", "");
+#else
+    unsetenv("STRATA_ASYNC_WEIGHT_LOAD");
+#endif
+    test_load_1slot_fallback();
+    test_load_hc_q8_1slot_fallback();
+
+    // Opt-in enables the 2-slot async H2D pipeline and its fallback/error paths.
+#if defined(_WIN32)
+    _putenv_s("STRATA_ASYNC_WEIGHT_LOAD", "1");
+#else
+    setenv("STRATA_ASYNC_WEIGHT_LOAD", "1", 1);
+#endif
     test_load_async_and_parity();
     test_load_1slot_fallback();
     test_load_hc_q8_single_open_and_parity();

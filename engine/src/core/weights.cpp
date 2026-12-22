@@ -131,8 +131,17 @@ struct ScopedDeviceMem {
     }
 };
 
+/// Opt-in gate for the 2-slot async H2D staging ring (48 MiB pinned for CHUNK = 8 MiB).
+/// Default is false to preserve the 1-slot synchronous upload path (24 MiB pinned).
+/// Set STRATA_ASYNC_WEIGHT_LOAD=1 to enable async pipelining.
+bool async_weight_load_enabled() {
+    const char* v = std::getenv("STRATA_ASYNC_WEIGHT_LOAD");
+    return v != nullptr && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
+
 /// 2-slot pinned staging ring with a dedicated non-blocking copy stream and timing-disabled completion events.
-/// Falls back cleanly to a 1-slot synchronous path if allocating the second pinned pair or async primitives fails.
+/// Defaults to the 1-slot synchronous path unless STRATA_ASYNC_WEIGHT_LOAD is enabled, and falls back cleanly
+/// to the 1-slot synchronous path if allocating the second pinned pair or async primitives fails.
 struct StagingRing {
     void* buf_a[2] = {nullptr, nullptr};
     void* buf_b[2] = {nullptr, nullptr};
@@ -147,12 +156,17 @@ struct StagingRing {
     StagingRing& operator=(const StagingRing&) = delete;
     ~StagingRing() { release(); }
 
-    bool init(size_t size_a, size_t size_b) {
+    bool init(size_t size_a, size_t size_b, bool enable_async = async_weight_load_enabled()) {
         release();
         if (cudaHostAlloc(&buf_a[0], size_a, cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc(&buf_b[0], size_b, cudaHostAllocDefault) != cudaSuccess) {
             release();
             return false;
+        }
+        if (!enable_async) {
+            async_mode = false;
+            slot = 0;
+            return true;
         }
         // Try to enable 2-slot async pipelining; on tight pinned-memory hosts, fall back cleanly to 1-slot sync.
         const bool slot1_ok =
@@ -447,9 +461,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         return false;
     }
 
-    // Two-slot pinned staging ring (48 MiB total for CHUNK = 8 MiB) with a non-blocking copy stream so disk reads
-    // and host format conversions overlap with PCIe H2D DMA transfers.  Falls back to 1-slot synchronous copies if
-    // the second pinned pair cannot be allocated on a host with tight pinned memory limits.
+    // By default uses the 1-slot synchronous staging path (24 MiB pinned for CHUNK = 8 MiB).
+    // When STRATA_ASYNC_WEIGHT_LOAD=1 is set, uses a two-slot pinned staging ring (48 MiB total)
+    // with a non-blocking copy stream so disk reads and host format conversions overlap with PCIe H2D DMA transfers.
+    // Falls back to 1-slot synchronous copies if the second pinned pair cannot be allocated.
     //
     // STAGE_OUT IS NOT OPTIONAL.  The first version of this loop converted the values straight into the
     // destination pointer - which is DEVICE memory - from host code.  A host write to a device address is
