@@ -13,6 +13,7 @@
 #pragma once
 
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/platform/cgroup_mem.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -104,7 +105,20 @@ struct TierRequestOpts {
     uint64_t mtp_expert_bytes = 0; // of it: Section 4 (the 512 experts), which the store serves as pool slots (mtp_in_pool) instead of keeping them on the card
     bool mtp_in_pool = false;
     int pool = -1;                 // --tier-pool on|off|auto (-1): the card holds ONE LRU pool of expert slots, preloaded with the best-ranked experts, instead of a static hot prefix + a small pool (auto: cards up to 30 GiB)
+    bool safe_low_vram_reserve = false;  // opt-in (STRATA_L32_SAFE_LOW_VRAM=1): keep 600 MiB reserve, full vram_fixed, and 2.5% margin on <= 9 GiB cards
 };
+
+// Opt-in (default OFF): keep the 600 MiB reserve, full vram_fixed, and 2.5% margin on <= 9 GiB cards in pool mode.
+inline bool safe_low_vram_reserve_env() {
+    const char* v = std::getenv("STRATA_L32_SAFE_LOW_VRAM");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+// Opt-in (default OFF): clamp Linux MemAvailable to cgroup v2/v1 available memory headroom.
+inline bool cgroup_ram_limit_env() {
+    const char* v = std::getenv("STRATA_L32_CGROUP_RAM_LIMIT");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 
 // what the engine itself needs on the card besides the expert slabs
 struct TierSizes {
@@ -140,6 +154,7 @@ struct TierPlan {
     uint64_t ring_bytes = 0;
     uint64_t vram_fixed = 0, vram_total_planned = 0, host_fixed = 0, ram_total_planned = 0;
     uint64_t vram_budget = 0, ram_budget = 0;
+    uint64_t vram_reserve = 0;           // planner safety reserve floor propagated to runtime make_room / grow_bytes
 
     std::string describe() const {
         char b[1400];
@@ -173,12 +188,17 @@ inline TierPlan plan_tier(const TierHardware& hw, const TierRequestOpts& rq, con
     p.vram_fixed = 450 * MiB + 100 * MiB + sz.trunk_bytes + sz.latent_bytes + kda_state + act + (rq.prefetch ? sz.lookahead_bytes : 0);
     // pool mode (see below) uses the card more tightly: measured at the end of the start-up on a 4090, an A4000, a 3060 and a 3060 Ti, 1.7 - 2.1 GiB of the card were still free with the
     // plan above (the 600 MiB reserve, the 2.5 % margin, and an activation estimate that is 0.55 - 0.8 GiB high).  So: 256 MiB reserve (auto budget only), 1 % margin, fixed - 512 MiB.
+    // Opt-in (STRATA_L32_SAFE_LOW_VRAM=1 or rq.safe_low_vram_reserve): on <= 9 GiB effective VRAM, keep the 600 MiB reserve, full vram_fixed, and 2.5 % margin so lazy KV growth retains headroom.
+    const bool safe_low_vram = rq.safe_low_vram_reserve || safe_low_vram_reserve_env();
+    const uint64_t effective_vram = rq.vram_budget ? std::min(rq.vram_budget, vram_total) : vram_total;
     const bool pool_wanted = rq.pool == 1 || (rq.pool == -1 && p.vram_budget <= rq.pool_auto_max);
-    if (pool_wanted) {
+    const bool pool_tight = pool_wanted && !(safe_low_vram && effective_vram <= 9 * GiB);
+    p.vram_reserve = pool_tight ? 256 * MiB : 600 * MiB;
+    if (pool_tight) {
         if (!rq.vram_budget) p.vram_budget = vram_total > 256 * MiB ? vram_total - 256 * MiB : 0;
         p.vram_fixed -= std::min<uint64_t>(p.vram_fixed, 512 * MiB);
     }
-    const uint64_t margin = p.vram_budget / (pool_wanted ? 100 : 40);       // 2.5 % (pool mode 1 %): allocator slack
+    const uint64_t margin = p.vram_budget / (pool_tight ? 100 : 40);       // 2.5 % (tight pool mode 1 %): allocator slack
     const uint64_t vram_free_for_experts = p.vram_budget > p.vram_fixed + margin ? p.vram_budget - p.vram_fixed - margin : 0;
 
     // ---- RAM
@@ -314,6 +334,37 @@ inline bool mtp_auto_pays(TierMode mode, bool unified, double h2d_gbps, std::str
     if (h2d_gbps >= kMtpAutoMinLinkGbps) { say("the host-to-device link has room (>= 32 GB/s)"); return true; }
     say("tier B over a link below 32 GB/s: the controller never finds a gain");
     return false;
+}
+
+// Linux host RAM available for tier planning: reads MemAvailable and MemTotal from `meminfo_path`.
+// When `use_cgroup` is true (opt-in: STRATA_L32_CGROUP_RAM_LIMIT=1), clamps to Linux cgroup v2/v1 available headroom.
+// Pure C++ file I/O so synthetic cgroup fixtures can be unit-tested on any OS.
+inline uint64_t probe_linux_host_ram_available(const std::string& meminfo_path = "/proc/meminfo",
+                                               const std::string& self_cgroup = "/proc/self/cgroup",
+                                               const std::string& cgroup_root = "/sys/fs/cgroup",
+                                               bool use_cgroup = false) {
+    uint64_t mem_avail = 0;
+    uint64_t mem_total = 0;
+    if (std::FILE* mi = std::fopen(meminfo_path.c_str(), "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof line, mi)) {
+            if (mem_avail == 0 && std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                mem_avail = static_cast<uint64_t>(kb) * 1024ull;
+            } else if (mem_total == 0 && std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+                mem_total = static_cast<uint64_t>(kb) * 1024ull;
+            }
+            if (mem_avail != 0 && mem_total != 0) break;
+        }
+        std::fclose(mi);
+    }
+    if (use_cgroup) {
+        const auto cg = strata::platform::cgroup_mem::probe_cgroup_room(mem_total, self_cgroup, cgroup_root);
+        if (cg.limited && cg.available_bytes != strata::platform::cgroup_mem::kUnlimited) {
+            return mem_avail > 0 ? std::min(mem_avail, cg.available_bytes) : cg.available_bytes;
+        }
+    }
+    return mem_avail;
 }
 
 }  // namespace strata::ling32

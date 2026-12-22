@@ -67,6 +67,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp
   ${engine_root}/src/platform/memory.cpp
+  ${engine_root}/src/core/conversation_memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
   ${engine_root}/src/ling32/ling32_vision.cpp
@@ -263,6 +264,34 @@ add_executable(q4_qsa_env_math_test ${engine_root}/tests/q4lite/q4_qsa_env_math_
 target_include_directories(q4_qsa_env_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
 
+# Lazy NVIDIA BW/NV prefill and QSA workspace headroom gate math (header only, no GPU)
+add_executable(q4_bw_headroom_test ${engine_root}/tests/q4lite/q4_bw_headroom_test.cpp)
+target_include_directories(q4_bw_headroom_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_bw_headroom_test COMMAND q4_bw_headroom_test)
+
+# Unified host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU)
+add_executable(q4_host_budget_test ${engine_root}/tests/q4lite/q4_host_budget_test.cpp)
+target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(q4_host_budget_test PRIVATE q4lite_core)
+add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
+
+# PleHash parity against strata::kernels::ngram_rows (normal, EOS, negative sentinels; no GPU, no weights)
+add_executable(q4_ple_test ${engine_root}/tests/q4lite/q4_ple_test.cpp)
+target_link_libraries(q4_ple_test PRIVATE q4lite_core)
+add_test(NAME q4_ple_test COMMAND q4_ple_test)
+
+# top1_prob finite-check, normalization, clamping, and MTP gating safety (header only, no GPU)
+add_executable(q4_spec_math_test ${engine_root}/tests/q4lite/q4_spec_math_test.cpp)
+target_include_directories(q4_spec_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_spec_math_test COMMAND q4_spec_math_test)
+
+# Q4Dflash2 STRATA_DF2_MAX_DRAFTS clamping and tree draft-slot bounding invariants (header only, no GPU)
+add_executable(q4_dflash2_draft_limit_test ${engine_root}/tests/q4lite/q4_dflash2_draft_limit_test.cpp)
+target_include_directories(q4_dflash2_draft_limit_test PRIVATE ${engine_root}/include)
+add_test(NAME q4_dflash2_draft_limit_test COMMAND q4_dflash2_draft_limit_test)
+add_test(NAME q4_dflash2_draft_limit_env_test COMMAND q4_dflash2_draft_limit_test)
+set_tests_properties(q4_dflash2_draft_limit_env_test PROPERTIES ENVIRONMENT "STRATA_DF2_MAX_DRAFTS=4")
+
 # Phase 2 PR 2.3: SpecMoEOff++ CPU SIMD parity (all 8 S_K codecs), PLE hash (EOS + image_tok), 72-B IQ4_NL GPU dequant, k(s) solver
 add_executable(q4_specmoeoff_test ${engine_root}/tests/q4lite/q4_specmoeoff_test.cpp)
 target_link_libraries(q4_specmoeoff_test PRIVATE q4lite_gpu)
@@ -295,4 +324,14 @@ if(NOT Q4LITE_HIP)
   target_link_libraries(test_pr24_prefill PRIVATE q4lite_gpu)
   set_target_properties(test_pr24_prefill PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
+endif()
+
+# CPU-only regression test for attention scratch sizing and elastic ix_pooled pool specs
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
+  add_executable(q4_attn_sizing_test ${engine_root}/tests/q4lite/q4_attn_sizing_test.cpp)
+  target_link_libraries(q4_attn_sizing_test PRIVATE q4lite_gpu)
+  if(NOT Q4LITE_HIP)
+    set_target_properties(q4_attn_sizing_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+  add_test(NAME q4_attn_sizing_test COMMAND q4_attn_sizing_test)
 endif()

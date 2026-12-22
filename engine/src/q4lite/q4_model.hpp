@@ -127,6 +127,7 @@ struct LoadOptions {
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
 struct ExpertPlan {
     uint64_t vram_budget = ~0ull;      // bytes of the VRAM pool for expert slabs (all of them when it is large enough)
+    uint64_t host_ram_budget = ~0ull;  // bytes of pinned host RAM for overflow experts (~0ull = no limit)
     double vram_frac = -1.0;           // >= 0: instead, this fraction of the expert BYTES goes to VRAM (measurements)
     std::vector<uint32_t> order;       // (layer * n_exp + expert), hottest first; empty = expert id order
 };
@@ -183,6 +184,7 @@ public:
     std::vector<Layer> layers;
     DevMat embed, head;              // S8_K [V, D]
     const uint8_t* h_embed = nullptr;   // embed_on_host: pinned S8_K bytes
+    uint64_t embed_host_bytes = 0;      // bytes pinned in h_embed
     HcWeights mixer;                 // final hyper_connection_mixer (no inject)
     const uint8_t* d_sec4 = nullptr;
     std::vector<ExpertDesc> experts; // host copy, [il * n_exp + eid]

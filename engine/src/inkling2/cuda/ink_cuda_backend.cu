@@ -1399,6 +1399,8 @@ public:
 
     bool supports_candidates() const noexcept override { return initialized_; }
 
+    bool supports_mixed_logits() const noexcept override { return initialized_; }
+
     bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) override {
         if (!initialized_) { err = "CUDA backend not initialized"; return false; }
         // the scratch is allocated before anything runs, so a failure here leaves the step untouched (the caller keeps the full-row path)
@@ -1411,6 +1413,37 @@ public:
         out.idx.assign((size_t)nrows * kInkCandidates, 0);
         out.finite.assign((size_t)nrows, 1);
         return forward_batch_impl(batch, nullptr, &out, nullptr, err);
+    }
+
+    bool forward_batch_mixed(
+        const StepBatch& batch,
+        CandRows& cand_out,
+        float* full_logits_out,
+        bool& all_full_out,
+        std::string& err) override {
+        if (!initialized_) { err = "CUDA backend not initialized"; return false; }
+        const int nrows = batch.count_logits();
+        const int nfull = batch.count_full_logits();
+        const int ncand = nrows - nfull;
+        if (ncand <= 0) {
+            all_full_out = (nrows > 0);
+            return forward_batch_impl(batch, nrows > 0 ? full_logits_out : nullptr, nullptr, nullptr, err);
+        }
+        // Allocate candidate scratch before anything runs so OOM leaves the step untouched for fallback
+        if (!topk_.ensure(std::max(64, ncand))) {
+            cand_out.rows = 0;
+            all_full_out = false;
+            err = "no memory for the candidate scratch";
+            return false;
+        }
+        const int V = model_.man.c.vocab_unpadded;
+        cand_out.rows = nrows;
+        cand_out.k = std::min(kInkCandidates, V);
+        cand_out.val.assign((size_t)nrows * kInkCandidates, 0.0f);
+        cand_out.idx.assign((size_t)nrows * kInkCandidates, 0);
+        cand_out.finite.assign((size_t)nrows, 1);
+        all_full_out = false;
+        return forward_batch_impl(batch, nfull > 0 ? full_logits_out : nullptr, &cand_out, nullptr, err);
     }
 
     bool forward_batch_impl(
@@ -1506,66 +1539,113 @@ public:
         tree_snap_ready_ = false;
         const int V = model_.man.c.vocab_unpadded;
 
-        // Pre-compute packed output row index for every token with want_logits[i] != 0
+        // Pre-compute packed output row indices for every token with want_logits[i] != 0:
+        //   out_row[i]:  index in [0..total_want) (used for cand_out or full-only logits_out)
+        //   full_row[i]: packed index in [0..total_full) for rows that need full-vocabulary logits (-1 if candidate-only)
         std::vector<int> out_row(N, -1);
+        std::vector<int> full_row(N, -1);
         int total_want = 0;
+        int total_full = 0;
         for (int i = 0; i < N; ++i) {
-            if (batch.want_logits[i]) out_row[i] = total_want++;
+            if (batch.want_logits[i]) {
+                out_row[i] = total_want++;
+                if (!cand_out || (logits_out && batch.row_wants_full_logits(i))) {
+                    full_row[i] = total_full++;
+                }
+            }
         }
 
         if (taps_out) {
             for (int t = 0; t < 4; ++t) taps_out->taps[t].assign((size_t)N * strata::ink::kInkHidden, 0.0f);
         }
 
-        // Helper: extract wanted logits rows from runner_->d_h_norm[0..M-1] into logits_out
-        auto emit_selected_logits = [&](const std::vector<int>& local_idx, const std::vector<int>& dst_rows) {
+        // Helper: extract wanted logits rows from runner_->d_h_norm[0..M-1] into cand_out and/or packed logits_out
+        auto emit_selected_logits = [&](const std::vector<int>& local_idx, const std::vector<int>& dst_cand, const std::vector<int>& dst_full) {
             const int nw = (int)local_idx.size();
             if (nw == 0 || (!logits_out && !cand_out)) return;
+            // Partition rows so all candidate-eligible rows occupy [0..n_cand) and all full-logit rows occupy [n_cand..nw).
+            // When n_cand == 0 or n_full == 0 the original order is preserved (keeping the zero-gather contiguous_0 fast path).
+            std::vector<int> ord_local;
+            std::vector<int> cand_dst;
+            std::vector<int> full_dst;
+            ord_local.reserve(nw);
+            for (int k = 0; k < nw; ++k) {
+                if (cand_out && dst_full[k] < 0) {
+                    ord_local.push_back(local_idx[k]);
+                    cand_dst.push_back(dst_cand[k]);
+                }
+            }
+            for (int k = 0; k < nw; ++k) {
+                if (logits_out && dst_full[k] >= 0) {
+                    ord_local.push_back(local_idx[k]);
+                    full_dst.push_back(dst_full[k]);
+                }
+            }
+            const int n_cand = (int)cand_dst.size();
+            const int n_full = (int)full_dst.size();
+            const int n_tot = n_cand + n_full;
+            if (n_tot == 0) return;
+
             const float* h_src = runner_->d_h_norm;
-            if (nw == 1) {
-                h_src = runner_->d_h_norm + (size_t)local_idx[0] * strata::ink::kInkHidden;
+            if (n_tot == 1) {
+                h_src = runner_->d_h_norm + (size_t)ord_local[0] * strata::ink::kInkHidden;
             } else {
                 bool contiguous_0 = true;
-                for (int k = 0; k < nw; ++k) if (local_idx[k] != k) { contiguous_0 = false; break; }
+                for (int k = 0; k < n_tot; ++k) if (ord_local[k] != k) { contiguous_0 = false; break; }
                 if (!contiguous_0) {
-                    INK_CK(cudaMemcpyAsync(d_sel_idx_, local_idx.data(), (size_t)nw * 4, cudaMemcpyHostToDevice, runner_->st));
-                    strata::ink::k_ink_gather_rows<<<nw, 256, 0, runner_->st>>>(runner_->d_h_norm, d_sel_idx_, d_h_sel_, nw);
+                    INK_CK(cudaMemcpyAsync(d_sel_idx_, ord_local.data(), (size_t)n_tot * 4, cudaMemcpyHostToDevice, runner_->st));
+                    strata::ink::k_ink_gather_rows<<<n_tot, 256, 0, runner_->st>>>(runner_->d_h_norm, d_sel_idx_, d_h_sel_, n_tot);
                     h_src = d_h_sel_;
                 }
             }
+            const int kc = std::min(kInkCandidates, V);
+            auto unpack_cands = [&](int c_off, int c_n) {
+                for (int k = 0; k < c_n; ++k) {
+                    const int dst = cand_dst[c_off + k];
+                    const uint64_t* keys = topk_.h_out + (size_t)k * strata::ink::kTopkCand;
+                    for (int j = 0; j < kc; ++j) {
+                        int32_t id = strata::ink::ink_topk_key_index(keys[j]);
+                        if (id < 0 || id >= V) id = 0;     // only a NaN logit can leave a pad key here
+                        cand_out->val[(size_t)dst * kInkCandidates + j] = strata::ink::ink_topk_key_value(keys[j]);
+                        cand_out->idx[(size_t)dst * kInkCandidates + j] = id;
+                    }
+                    cand_out->finite[dst] = topk_.h_fin[k] != 0 ? 1 : 0;
+                }
+            };
+            auto copy_full_rows = [&](int f_off, int f_n) {
+                bool contiguous_dst = true;
+                for (int k = 1; k < f_n; ++k) if (full_dst[f_off + k] != full_dst[f_off + k - 1] + 1) { contiguous_dst = false; break; }
+                if (contiguous_dst) {
+                    std::memcpy(logits_out + (size_t)full_dst[f_off] * V, h_logits_pin_, (size_t)f_n * V * sizeof(float));
+                } else {
+                    for (int k = 0; k < f_n; ++k) {
+                        std::memcpy(logits_out + (size_t)full_dst[f_off + k] * V,
+                                    h_logits_pin_ + (size_t)k * V, (size_t)V * sizeof(float));
+                    }
+                }
+            };
             const bool hp = runner_->prof_enabled;
             auto hnow = [] { return std::chrono::steady_clock::now(); };
             auto hms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
             auto hq0 = hnow();
-            if (model_.all_sf4_vram && nw > 4) {
-                for (int o0 = 0; o0 < nw; o0 += 4) {
-                    const int oc = std::min(4, nw - o0);
+            if (model_.all_sf4_vram && n_tot > 4) {
+                for (int o0 = 0; o0 < n_tot; o0 += 4) {
+                    const int oc = std::min(4, n_tot - o0);
                     runner_->head_logits_from(h_src + (size_t)o0 * strata::ink::kInkHidden, oc);
-                    if (cand_out && topk_.ensure(oc)) {
-                        INK_CK(topk_.run(runner_->d_logits, oc, V, runner_->st));
-                        INK_CK(cudaStreamSynchronize(runner_->st));
-                        const int kc = std::min(kInkCandidates, V);
-                        for (int k = 0; k < oc; ++k) {
-                            const int dst = dst_rows[o0 + k];
-                            const uint64_t* keys = topk_.h_out + (size_t)k * strata::ink::kTopkCand;
-                            for (int j = 0; j < kc; ++j) {
-                                int32_t id = strata::ink::ink_topk_key_index(keys[j]);
-                                if (id < 0 || id >= V) id = 0;
-                                cand_out->val[(size_t)dst * kInkCandidates + j] = strata::ink::ink_topk_key_value(keys[j]);
-                                cand_out->idx[(size_t)dst * kInkCandidates + j] = id;
-                            }
-                            cand_out->finite[dst] = topk_.h_fin[k] != 0 ? 1 : 0;
-                        }
-                    } else {
-                        ensure_pinned_logits(oc, V);
-                        INK_CK(cudaMemcpyAsync(h_logits_pin_, runner_->d_logits,
-                                               (size_t)oc * V * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
-                        INK_CK(cudaStreamSynchronize(runner_->st));
-                        for (int k = 0; k < oc; ++k) {
-                            std::memcpy(logits_out + (size_t)dst_rows[o0 + k] * V,
-                                        h_logits_pin_ + (size_t)k * V, (size_t)V * sizeof(float));
-                        }
+                    const int c_n = (o0 < n_cand) ? std::min(oc, n_cand - o0) : 0;
+                    const int f_n = oc - c_n;
+                    const int f_off = (o0 >= n_cand) ? (o0 - n_cand) : 0;
+                    if (c_n > 0 && topk_.ensure(c_n)) {
+                        INK_CK(topk_.run(runner_->d_logits, c_n, V, runner_->st));
                     }
+                    if (f_n > 0) {
+                        ensure_pinned_logits(f_n, V);
+                        INK_CK(cudaMemcpyAsync(h_logits_pin_, runner_->d_logits + (size_t)c_n * V,
+                                               (size_t)f_n * V * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
+                    }
+                    INK_CK(cudaStreamSynchronize(runner_->st));
+                    if (c_n > 0) unpack_cands(o0, c_n);
+                    if (f_n > 0) copy_full_rows(f_off, f_n);
                 }
                 return;
             }
@@ -1574,22 +1654,14 @@ public:
             static const bool hs_on = strata::ink::ink_head_screen_wanted(gpu_id_);
             static const bool hs_chk = [] { const char* e = std::getenv("STRATA_INK_HEAD_SCREEN_CHECK"); return e != nullptr && e[0] == '1'; }();
             static long hs_cmp = 0, hs_bad = 0;
-            if (hs_on && nw == 1 && cand_out && !hs_chk && topk_.ensure(1) && runner_->head_screen_cands(h_src, topk_)) {
-                const int kc = std::min(kInkCandidates, V);
-                const int dst = dst_rows[0];
-                for (int j = 0; j < kc; ++j) {
-                    int32_t id = strata::ink::ink_topk_key_index(topk_.h_out[j]);
-                    if (id < 0 || id >= V) id = 0;
-                    cand_out->val[(size_t)dst * kInkCandidates + j] = strata::ink::ink_topk_key_value(topk_.h_out[j]);
-                    cand_out->idx[(size_t)dst * kInkCandidates + j] = id;
-                }
-                cand_out->finite[dst] = topk_.h_fin[0] != 0 ? 1 : 0;
+            if (hs_on && n_tot == 1 && n_cand == 1 && !hs_chk && topk_.ensure(1) && runner_->head_screen_cands(h_src, topk_)) {
+                unpack_cands(0, 1);
                 return;
             }
             uint64_t hs_ref[strata::ink::kTopkCand];
             int hs_ref_fin = 1;
             bool hs_do_cmp = false;
-            if (hs_on && hs_chk && nw == 1 && cand_out && topk_.ensure(1)) {
+            if (hs_on && hs_chk && n_tot == 1 && n_cand == 1 && topk_.ensure(1)) {
                 runner_->head_logits_from(h_src, 1);
                 INK_CK(topk_.run(runner_->d_logits, 1, V, runner_->st));
                 INK_CK(cudaStreamSynchronize(runner_->st));
@@ -1606,56 +1678,37 @@ public:
                 std::memcpy(topk_.h_out, hs_ref, sizeof(hs_ref));
                 topk_.h_fin[0] = hs_ref_fin;
             }
-            (void)hs_do_cmp;
-            if (!hs_do_cmp) runner_->head_logits_from(h_src, nw);
+            if (!hs_do_cmp) runner_->head_logits_from(h_src, n_tot);
             if (hp) INK_CK(cudaStreamSynchronize(runner_->st));
             auto hq1 = hnow();
-            if (cand_out && topk_.ensure(nw)) {
-                // candidate rows: the 128 best (id, logit) of each wanted row and its finite flag; no full row leaves the card
-                INK_CK(topk_.run(runner_->d_logits, nw, V, runner_->st));
-                if (steptime_e1 && nw == 1 && StepTimeGuard::on()) cudaEventRecord(steptime_e1, runner_->st);
-                INK_CK(cudaStreamSynchronize(runner_->st));
-                const int kc = std::min(kInkCandidates, V);
-                for (int k = 0; k < nw; ++k) {
-                    const int dst = dst_rows[k];
-                    const uint64_t* keys = topk_.h_out + (size_t)k * strata::ink::kTopkCand;
-                    for (int j = 0; j < kc; ++j) {
-                        int32_t id = strata::ink::ink_topk_key_index(keys[j]);
-                        if (id < 0 || id >= V) id = 0;     // only a NaN logit can leave a pad key here
-                        cand_out->val[(size_t)dst * kInkCandidates + j] = strata::ink::ink_topk_key_value(keys[j]);
-                        cand_out->idx[(size_t)dst * kInkCandidates + j] = id;
-                    }
-                    cand_out->finite[dst] = topk_.h_fin[k] != 0 ? 1 : 0;
-                }
-                return;
+            if (n_cand > 0 && topk_.ensure(n_cand)) {
+                // candidate rows: the 128 best (id, logit) of each candidate-eligible row and its finite flag; no full row leaves the card
+                INK_CK(topk_.run(runner_->d_logits, n_cand, V, runner_->st));
+                if (steptime_e1 && n_tot == 1 && n_full == 0 && StepTimeGuard::on()) cudaEventRecord(steptime_e1, runner_->st);
             }
-            // Use pinned host staging buffer for full PCIe 5.0 DMA bandwidth (~50 GB/s vs ~12 GB/s pageable)!
-            ensure_pinned_logits(nw, V);
-            INK_CK(cudaMemcpyAsync(h_logits_pin_, runner_->d_logits,
-                                   (size_t)nw * V * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
+            if (n_full > 0) {
+                // Use pinned host staging buffer for full PCIe 5.0 DMA bandwidth (~50 GB/s vs ~12 GB/s pageable)!
+                ensure_pinned_logits(n_full, V);
+                INK_CK(cudaMemcpyAsync(h_logits_pin_, runner_->d_logits + (size_t)n_cand * V,
+                                       (size_t)n_full * V * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
+            }
             INK_CK(cudaStreamSynchronize(runner_->st));
             auto hq2 = hnow();
-            struct HostProfGuard {
-                bool on; double head, d2h; std::chrono::steady_clock::time_point t2; int nw;
-                ~HostProfGuard() {
-                    if (!on) return;
-                    static double s_head = 0, s_d2h = 0, s_cpy = 0; static long s_n = 0, s_rows = 0;
-                    s_head += head; s_d2h += d2h; s_cpy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count(); ++s_n; s_rows += nw;
-                    if (s_n % 32 == 0) {
-                        std::fprintf(stderr, "[InkCUDA PROF host] %ld logits batches (%.1f rows avg): unembed+softcap %.2f ms, D2H %.2f ms, copy to caller %.2f ms per batch\n",
-                                     s_n, (double)s_rows / s_n, s_head / s_n, s_d2h / s_n, s_cpy / s_n);
+            if (n_cand > 0) unpack_cands(0, n_cand);
+            if (n_full > 0) {
+                struct HostProfGuard {
+                    bool on; double head, d2h; std::chrono::steady_clock::time_point t2; int nw;
+                    ~HostProfGuard() {
+                        if (!on) return;
+                        static double s_head = 0, s_d2h = 0, s_cpy = 0; static long s_n = 0, s_rows = 0;
+                        s_head += head; s_d2h += d2h; s_cpy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count(); ++s_n; s_rows += nw;
+                        if (s_n % 32 == 0) {
+                            std::fprintf(stderr, "[InkCUDA PROF host] %ld logits batches (%.1f rows avg): unembed+softcap %.2f ms, D2H %.2f ms, copy to caller %.2f ms per batch\n",
+                                         s_n, (double)s_rows / s_n, s_head / s_n, s_d2h / s_n, s_cpy / s_n);
+                        }
                     }
-                }
-            } hpg{hp, hms(hq0, hq1), hms(hq1, hq2), hq2, nw};
-            bool contiguous_dst = true;
-            for (int k = 1; k < nw; ++k) if (dst_rows[k] != dst_rows[k - 1] + 1) { contiguous_dst = false; break; }
-            if (contiguous_dst) {
-                std::memcpy(logits_out + (size_t)dst_rows[0] * V, h_logits_pin_, (size_t)nw * V * sizeof(float));
-            } else {
-                for (int k = 0; k < nw; ++k) {
-                    std::memcpy(logits_out + (size_t)dst_rows[k] * V,
-                                h_logits_pin_ + (size_t)k * V, (size_t)V * sizeof(float));
-                }
+                } hpg{hp, hms(hq0, hq1), hms(hq1, hq2), hq2, n_full};
+                copy_full_rows(0, n_full);
             }
         };
 
@@ -1714,12 +1767,12 @@ public:
                         : runner_->forward_seq_layer_major(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb);
                     if (ok_lm && last_mc > 0) {
                         const int base_off = total_m - last_mc;
-                        std::vector<int> loc_idx, dst_rows;
+                        std::vector<int> loc_idx, dst_rows, dst_full;
                         for (int k = 0; k < last_mc; ++k) {
                             const int oi = idxs[base_off + k];
-                            if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
+                            if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); dst_full.push_back(full_row[oi]); }
                         }
-                        emit_selected_logits(loc_idx, dst_rows);
+                        emit_selected_logits(loc_idx, dst_rows, dst_full);
                         return;
                     }
                 }
@@ -1817,12 +1870,12 @@ public:
                     copy_host_taps(slice);
                 }
 
-                std::vector<int> loc_idx, dst_rows;
+                std::vector<int> loc_idx, dst_rows, dst_full;
                 for (int k = 0; k < M; ++k) {
                     const int oi = idxs[off + k];
-                    if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
+                    if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); dst_full.push_back(full_row[oi]); }
                 }
-                emit_selected_logits(loc_idx, dst_rows);
+                emit_selected_logits(loc_idx, dst_rows, dst_full);
                 off += M;
             }
         };
@@ -1889,12 +1942,12 @@ public:
                 dspark_->ingest_taps_slots(runner_->d_taps, dec_slots.data(), dec_pos.data(), B);
             }
             if (taps_out) copy_host_taps(dec_orig);
-            std::vector<int> loc_idx, dst_rows;
+            std::vector<int> loc_idx, dst_rows, dst_full;
             for (int k = 0; k < B; ++k) {
                 const int oi = dec_orig[k];
-                if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
+                if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); dst_full.push_back(full_row[oi]); }
             }
-            emit_selected_logits(loc_idx, dst_rows);
+            emit_selected_logits(loc_idx, dst_rows, dst_full);
         }
 
         static const bool admit_prof_be = std::getenv("STRATA_INK_ADMIT_PROF") != nullptr;

@@ -30,6 +30,7 @@ struct StoreOptions {
     int cpu_coexec = 0;            // experts per decode layer the CPU may compute instead of staging them to the card (0: off); needs float activations
     int cpu_threads = 0;           // worker threads for them (0: half the hardware threads)
     int prefill_min_batch = 128;   // a batch of fewer tokens is not prefetched (measured: 47-68 token prompts prefilled 27 % slower with the union prefetch, a 391-token one 6 % faster)
+    uint64_t vram_reserve_bytes = 0;   // runtime VRAM headroom floor respected by grow_bytes (max with STRATA_L32_REGROW_RESERVE_MB)
     bool quiet = false;
 };
 

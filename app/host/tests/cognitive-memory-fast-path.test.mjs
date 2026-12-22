@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { createCognitiveMemoryStore, verifyCitations } from '../server/cognitive-memory.mjs';
 
@@ -195,6 +196,202 @@ test('remember hashes cited files once, and list/recall/recallForFirstTurn cache
     assert.equal(io.counts.stat, 2, 'still stats each unique file once');
     assert.equal(io.counts.read, 1, 'modified shared file is read only once across 3 memories');
     assert.equal(io.counts.hash, 1, 'modified shared file is hashed only once across 3 memories');
+  } finally {
+    store.close();
+    cleanup(dir);
+  }
+});
+
+test('snapshotFileCitation and verifyCitations enforce canonical workspace containment and blockedFolders', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-cm-containment-'));
+  const ws = join(dir, 'ws');
+  const blockedDir = join(ws, 'secrets');
+  const outsideDir = join(dir, 'outside');
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const inWsFile = join(ws, 'in-workspace.txt');
+  const outsideRelFile = join(dir, 'canary-outside.txt');
+  const outsideAbsFile = join(outsideDir, 'outside-abs.txt');
+  const blockedFile = join(blockedDir, 'blocked-canary.txt');
+  const targetInside = join(ws, 'target-inside.txt');
+  writeFileSync(inWsFile, 'in-workspace-v1\n');
+  writeFileSync(outsideRelFile, 'outside-rel-v1\n');
+  writeFileSync(outsideAbsFile, 'outside-abs-v1\n');
+  writeFileSync(blockedFile, 'blocked-v1\n');
+  writeFileSync(targetInside, 'inside-target-v1\n');
+
+  const linkOutside = join(ws, 'link-outside.txt');
+  const linkBlocked = join(ws, 'link-blocked.txt');
+  const dynamicLink = join(ws, 'dynamic-link.txt');
+  let symlinksSupported = true;
+  try {
+    symlinkSync(outsideAbsFile, linkOutside);
+    symlinkSync(blockedFile, linkBlocked);
+    symlinkSync(targetInside, dynamicLink);
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinksSupported = false;
+    } else {
+      throw err;
+    }
+  }
+
+  const io = makeCountingIo();
+  const store = createCognitiveMemoryStore({
+    dataDir: join(dir, 'data'),
+    statSyncImpl: io.statSyncImpl,
+    readFileSyncImpl: io.readFileSyncImpl,
+    createHashImpl: io.createHashImpl,
+  });
+
+  try {
+    const blockedFolders = [{ shown: blockedDir, forms: [blockedDir] }];
+    const citedInputs = [
+      'in-workspace.txt',
+      '../canary-outside.txt',
+      outsideAbsFile,
+      blockedFile,
+      'secrets/blocked-canary.txt',
+      ...(symlinksSupported ? ['link-outside.txt', 'link-blocked.txt'] : []),
+    ];
+
+    // 1. remember() only stats/reads/hashes the single legitimate in-workspace file
+    io.reset();
+    const saved = store.remember({
+      title: 'Containment boundary check',
+      content: 'Verify citation containment and blocked folder enforcement.',
+      kind: 'fact',
+      scope: 'workspace',
+      workspacePath: ws,
+      citedFiles: citedInputs,
+      blockedFolders,
+    });
+    assert.equal(saved.action, 'created');
+    assert.equal(io.counts.stat, 1, 'only the allowed in-workspace file may be statSync-ed');
+    assert.equal(io.counts.read, 1, 'only the allowed in-workspace file may be readFileSync-ed');
+    assert.equal(io.counts.hash, 1, 'only the allowed in-workspace file may be hashed');
+
+    // Inspect persisted citations JSON directly in SQLite
+    const db = new DatabaseSync(store.dbPath, { readOnly: true });
+    let persistedCitations;
+    try {
+      const row = db.prepare('SELECT citations_json FROM memories WHERE id = ?').get(saved.memory.id);
+      persistedCitations = JSON.parse(row.citations_json);
+    } finally {
+      db.close();
+    }
+    const byPath = new Map(persistedCitations.map(c => [c.path, c]));
+    assert.notEqual(byPath.get('in-workspace.txt').mtimeMs, null);
+    assert.notEqual(byPath.get('in-workspace.txt').size, null);
+    assert.notEqual(byPath.get('in-workspace.txt').hash, null);
+    for (const disallowed of citedInputs.slice(1)) {
+      const entry = byPath.get(disallowed);
+      assert.ok(entry, `citation entry should still be recorded for ${disallowed}`);
+      assert.equal(entry.mtimeMs, null, `mtimeMs must be null for disallowed path ${disallowed}`);
+      assert.equal(entry.size, null, `size must be null for disallowed path ${disallowed}`);
+      assert.equal(entry.hash, null, `hash must be null for disallowed path ${disallowed}`);
+    }
+
+    // 2. Mutate/delete outside & blocked files and verify recall/list/recallForFirstTurn never touch or report them
+    const futureSec = Math.floor((Date.now() + 5000) / 1000);
+    writeFileSync(outsideRelFile, 'outside-rel-v2-mutated\n');
+    utimesSync(outsideRelFile, futureSec, futureSec);
+    writeFileSync(blockedFile, 'blocked-v2-mutated\n');
+    utimesSync(blockedFile, futureSec, futureSec);
+    rmSync(outsideAbsFile);
+
+    io.reset();
+    const recalled = store.recall({ query: 'containment boundary', workspacePath: ws, blockedFolders, touch: false });
+    assert.equal(recalled.length, 1);
+    assert.equal(recalled[0].stale, false);
+    assert.deepEqual(recalled[0].staleFiles, []);
+    assert.equal(io.counts.stat, 1, 'recall only stats the single allowed in-workspace file');
+    assert.equal(io.counts.read, 0);
+    assert.equal(io.counts.hash, 0);
+
+    // 3. Legacy persisted out-of-workspace & blocked citations with non-null mtimeMs/size/hash cannot act as deletion or modification oracles
+    const legacyCitations = [
+      { path: '../canary-outside.txt', mtimeMs: 123456, size: 10, hash: 'deadbeefdeadbeef' },
+      { path: outsideAbsFile, mtimeMs: 123456, size: 10, hash: 'deadbeefdeadbeef' },
+      { path: blockedFile, mtimeMs: 123456, size: 10, hash: 'deadbeefdeadbeef' },
+      { path: 'secrets/deleted-blocked.txt', mtimeMs: 123456, size: 10, hash: 'deadbeefdeadbeef' },
+      ...(symlinksSupported ? [{ path: 'link-outside.txt', mtimeMs: 123456, size: 10, hash: 'deadbeefdeadbeef' }] : []),
+    ];
+    io.reset();
+    const legacyCheck = verifyCitations(legacyCitations, ws, { blockedFolders, ...io });
+    assert.deepEqual(legacyCheck, { stale: false, staleFiles: [] });
+    assert.equal(io.counts.stat, 0, 'legacy disallowed citations must never be statSync-ed');
+    assert.equal(io.counts.read, 0);
+    assert.equal(io.counts.hash, 0);
+
+    // 4. Global-scoped memory without workspacePath skips filesystem snapshotting and verification
+    io.reset();
+    const globalSaved = store.remember({
+      title: 'Global note with absolute citation',
+      content: 'Global memory must not stat raw absolute paths without a workspace.',
+      kind: 'fact',
+      scope: 'global',
+      workspacePath: '',
+      citedFiles: [inWsFile, outsideRelFile],
+    });
+    assert.equal(globalSaved.action, 'created');
+    assert.equal(io.counts.stat, 0, 'global memory without workspacePath must not stat files');
+    assert.equal(io.counts.read, 0);
+    assert.equal(io.counts.hash, 0);
+
+    io.reset();
+    const globalCheck = verifyCitations([{ path: inWsFile, mtimeMs: 123456, size: 10, hash: 'deadbeefdeadbeef' }], '', io);
+    assert.deepEqual(globalCheck, { stale: false, staleFiles: [] });
+    assert.equal(io.counts.stat, 0);
+
+    // 5. Dynamic symlink retargeting after remember: initially in-workspace, later retargeted outside or into blocked folder
+    if (symlinksSupported) {
+      io.reset();
+      const dynSaved = store.remember({
+        title: 'Dynamic symlink check',
+        content: 'Tracks a symlink that later moves outside the workspace.',
+        kind: 'fact',
+        scope: 'workspace',
+        workspacePath: ws,
+        citedFiles: ['dynamic-link.txt'],
+        blockedFolders,
+      });
+      assert.equal(dynSaved.action, 'created');
+      assert.equal(io.counts.stat, 1);
+
+      // Retarget symlink outside workspace
+      rmSync(dynamicLink);
+      symlinkSync(outsideRelFile, dynamicLink);
+      io.reset();
+      const afterRetargetOutside = store.list({ workspacePath: ws, blockedFolders });
+      const dynAfterOutside = afterRetargetOutside.find(m => m.id === dynSaved.memory.id);
+      assert.equal(dynAfterOutside.stale, false);
+      assert.deepEqual(dynAfterOutside.staleFiles, []);
+
+      // Retarget symlink into blocked folder
+      rmSync(dynamicLink);
+      symlinkSync(blockedFile, dynamicLink);
+      io.reset();
+      const afterRetargetBlocked = store.recallForFirstTurn({ message: 'dynamic symlink check', workspacePath: ws, blockedFolders });
+      const dynTurn1 = afterRetargetBlocked.memories.find(m => m.id === dynSaved.memory.id);
+      assert.ok(dynTurn1);
+      assert.equal(dynTurn1.stale, false);
+      assert.ok(!afterRetargetBlocked.block.includes('dynamic-link.txt (modified)'));
+      assert.ok(!afterRetargetBlocked.block.includes('dynamic-link.txt (deleted)'));
+    }
+
+    // 6. Legitimate in-workspace file still detects modifications and deletions
+    writeFileSync(inWsFile, 'in-workspace-v2-modified\n');
+    utimesSync(inWsFile, futureSec + 2, futureSec + 2);
+    const afterInWsEdit = store.recall({ query: 'containment boundary', workspacePath: ws, blockedFolders, touch: false });
+    assert.equal(afterInWsEdit[0].stale, true);
+    assert.deepEqual(afterInWsEdit[0].staleFiles, ['in-workspace.txt (modified)']);
+
+    rmSync(inWsFile);
+    const afterInWsDelete = store.recall({ query: 'containment boundary', workspacePath: ws, blockedFolders, touch: false });
+    assert.equal(afterInWsDelete[0].stale, true);
+    assert.deepEqual(afterInWsDelete[0].staleFiles, ['in-workspace.txt (deleted)']);
   } finally {
     store.close();
     cleanup(dir);
