@@ -1394,7 +1394,7 @@ uint32_t ExpertPool::begin_batch(int n, bool per_worker) {
             ns.head.store(pack_head(e, (uint32_t) ns.tasks, 0), std::memory_order_release);
         }
         pub_ns_ = now_ns();
-    } else if (ccd_on_ && !per_worker_ && mode_ != 0 && n >= 2 && !(mode_ == 7 && dep_nb_ < 2)) {
+    } else if (ccd_on_ && !per_worker && mode_ != 0 && n >= 2 && !(mode_ == 7 && dep_nb_ < 2)) {
         ccd_batch_ = true;
         int c0 = 0, c1 = 0;
         if (mode_ == 7) {

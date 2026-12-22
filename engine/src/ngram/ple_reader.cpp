@@ -512,9 +512,9 @@ uint32_t PleReader::page_bytes() const { return impl_->page_bytes; }
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, Priority prio) {
     Impl& m = *impl_;
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)
-    // SpecMoEOff++: up to 16 * 16 = 256 speculative verify rows fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
+    // Up to 32 * 16 = 512 speculative verify rows (covers T=17..32) fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
     // The q4_lite shape only (cmake/strata_geometry.cmake); every other build keeps the 64 below (Flash-Next, Hy4-Flash, ...).
-    constexpr size_t kStackMisses = 256;
+    constexpr size_t kStackMisses = 512;
 #else
     constexpr size_t kStackMisses = 64;
 #endif
@@ -667,13 +667,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         return Ticket{id};
     }
     std::deque<Job>& dst_q = (prio == Priority::Urgent) ? m.urgent_queue : m.prefetch_queue;
-#if defined(STRATA_Q4_PLE_BATCH_BUILD)
-    // Up to 32 * 16 = 512 speculative verify rows (covers T=17..32) fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
-    // The q4_lite shape only (cmake/strata_geometry.cmake); every other build keeps the 64 below (Flash-Next, Hy4-Flash, ...).
-    constexpr size_t kStackMisses = 512;
-#else
-    constexpr size_t kStackMisses = 64;
-#endif
     uint32_t n_jobs = 0;
     if (n <= kStackMisses) {
         Miss misses[kStackMisses];

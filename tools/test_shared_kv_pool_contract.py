@@ -199,7 +199,7 @@ def audit_shared_kv_pool_sources(generate_src: str, *, require_all_sites: bool =
         if trunc_in_loop and not waits_before_trunc:
             errors.append("ASYNC_COMMIT_TRUNCATE_RACE")
         # Also verify deferred release is actually drained AFTER commit_slot_prefixes_wait!
-        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 24000])   # 0.2.34: the kquants-parallel window code (bucket graphs, DFlash2 leases) sits between BDONE and the wait
+        m_wait = re.search(r"ver\.commit_slot_prefixes_wait\s*\(\s*err\s*\)", generate_src[end_pos : end_pos + 32000])   # 0.2.37: window code (bucket graphs, DFlash2 leases) sits between BDONE and the wait
         if m_wait:
             after_wait = generate_src[end_pos + m_wait.end() : end_pos + m_wait.end() + 600]
             if not (

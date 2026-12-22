@@ -147,6 +147,7 @@ struct ConversationCheckpoint {
         pinned = o.pinned;
         plan = o.plan;
         stage_parts = o.stage_parts;
+        shared_payload = o.shared_payload;
         // `pending` stays empty: the copy owns freshly copied buffers with no in-flight DMA.
     }
 
@@ -171,6 +172,7 @@ struct ConversationCheckpoint {
           pinned(o.pinned),
           plan(o.plan),
           stage_parts(std::move(o.stage_parts)),
+          shared_payload(std::move(o.shared_payload)),
           pending(std::move(o.pending)) {}
 
     ConversationCheckpoint& operator=(ConversationCheckpoint&& o) noexcept {
@@ -188,6 +190,7 @@ struct ConversationCheckpoint {
             pinned = o.pinned;
             plan = o.plan;
             stage_parts = std::move(o.stage_parts);
+            shared_payload = std::move(o.shared_payload);
             pending = std::move(o.pending);
         }
         return *this;

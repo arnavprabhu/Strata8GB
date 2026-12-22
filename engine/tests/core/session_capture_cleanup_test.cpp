@@ -143,6 +143,21 @@ bool block_layer_post(const WeightTable&, const ModelGeometry&, int64_t, int64_t
 
 }  // namespace strata::core
 
+namespace strata::kernels {
+
+void* qsa_e12_decode_set_capture_key(void* key) {
+    static thread_local void* cur = nullptr;
+    void* prev = cur;
+    cur = key;
+    return prev;
+}
+
+bool qsa_e12_decode_prepare_scratch(int, void*, int64_t, int64_t) { return true; }
+
+void qsa_e12_decode_release_scratch(int, void*) {}
+
+}  // namespace strata::kernels
+
 namespace {
 
 using namespace strata::core;

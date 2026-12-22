@@ -86,6 +86,7 @@ class Sidecars(unittest.TestCase):
 
     def test_a_stale_mtp_key_does_not_add_the_mtp_beside_the_chosen_dflash2(self):
         cfg = self.cfg(**{F.MTP_CONFIG_KEY: str(self.mtp), F.MTP_MODE_KEY: "auto", F.MTP_SPEC_CONFIG_KEY: 3, "drafting": "dflash2",
+                          "backend": "cuda",
                           "dflash2": {"pack": "/p/qwen4-35b-a3b.df2p", "tap": "block-input", "family": "qwen4"}})
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "6", "--draft", "dflash2", "--draft-model", "/p/qwen4-35b-a3b.df2p",
                        "--draft-tap", "block-input", "--draft-conf", "0.25"]

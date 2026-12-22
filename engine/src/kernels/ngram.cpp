@@ -406,7 +406,9 @@ struct PleTable::Impl {
     /// MADV_WILLNEED unless STRATA_PLE_TOKEN_MADVISE=1 (opt-in, unmeasured: sixteen syscalls a token on the decode
     /// path, where the release only hinted on Windows); the prompt-window hint of `gather_batch` keeps its madvise.
     void prefetch_mmap_rows(const uint32_t* row_ids, size_t count, bool one_token) const {
-        if (data == nullptr || !g_ple_prefetch || locked || faulted || count == 0) return;
+        // Only skip on `faulted` for single-token hints; gather_batch (one_token=false) sends a table that was
+        // touched at open but not locked here for its hints (#7930), and the small-batch path returns before it.
+        if (data == nullptr || !g_ple_prefetch || locked || (one_token && faulted) || count == 0) return;
 #if defined(_WIN32)
         (void) one_token;
         constexpr size_t kChunk = 4096;

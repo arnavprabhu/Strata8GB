@@ -136,17 +136,16 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("STRATA_DF2_MAPPED_RING", self.registered)
         self.assertIn("STRATA_PLE_TOKEN_MADVISE", self.registered)
 
-    def test_fork_ncx_switches_are_in_fork_overlay_only(self):
-        ncx_fork = ("NCX_NSTAGE", "NCX_PP_ALIAS", "NCX_PP_COMPACT", "NCX_PP_GRPCAP", "NCX_SSD_NOSORT", "NCX_SSD_PAR")
+    def test_fork_ncx_switches_retired_from_registers(self):
+        # Fork commit c1166b04f's NCX_* tuning switches were retired when merging upstream 51bf0d33c
+        # (v0.2.37 / 7c98495a3), so none of them remain in engine sources or either settings register.
+        retired_ncx = ("NCX_NSTAGE", "NCX_PP_ALIAS", "NCX_PP_COMPACT", "NCX_PP_GRPCAP", "NCX_SSD_NOSORT", "NCX_SSD_PAR")
         base_names = {e["name"] for e in json.loads(sr.REGISTER.read_text(encoding="utf-8"))["settings"]}
         fork_entries = {e["name"]: e for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
-        for name in ncx_fork:
+        for name in retired_ncx:
             self.assertNotIn(name, base_names)
-            self.assertIn(name, fork_entries)
-            self.assertIn(name, self.engine)
-            self.assertEqual(fork_entries[name]["status"], "opt-in")
-            self.assertTrue(fork_entries[name]["first_commit"].startswith("c1166b04"))
-            self.assertIn("docs/NEMOCHONK_8GB.md", {m.rsplit(":", 1)[0] for m in fork_entries[name]["doc_mentions"]})
+            self.assertNotIn(name, fork_entries)
+            self.assertNotIn(name, self.engine)
         # Upstream NCX_* names stay out of both registers and engine_names()
         self.assertNotIn("NCX_CPU_EXPERTS", base_names)
         self.assertNotIn("NCX_CPU_EXPERTS", fork_entries)

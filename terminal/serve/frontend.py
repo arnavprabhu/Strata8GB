@@ -3101,7 +3101,7 @@ class OutputParser:
         keep = max(_PREFIX_LOOKBACK, len(CALL_END), len(FUNC_END), len(THINK_END))
         cut = len(self.buf) - keep
         if self._rcall_func_end >= 0:
-            lead = 0 if self.rbare else len(CALL_START)
+            lead = 0 if self.rkind == "bare" else len(CALL_START)
             cut = min(cut, lead + self._rcall_func_end - self._rcall_prefix_len)
         if cut < 4096:
             return
@@ -3624,16 +3624,20 @@ class OutputParser:
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rkind in ("bare", "invoke") else len(FUNCTION_CALLS_START) if self.rkind == "fc" else len(CALL_START)
-                self._restore_rcall_body()
-                body = self.buf[lead:]
-                think = body.find(THINK_END)
                 # Claude's `<invoke name="T">...</invoke>` dialect inside the reasoning (bare, `<function_calls>` or `<tool_call>`)
-                s = body.lstrip()
-                m_open = _INVOKE_OPEN.match(s) if self.recover else None
-                is_invoke = self.rkind in ("invoke", "fc") or (
-                    self.rkind == "call" and m_open is not None and s[m_open.end():].lstrip(" \t")[:1] in ("", "\n", "<")
-                )
+                is_invoke = self.rkind in ("invoke", "fc")
+                m_open = None
+                if not is_invoke and self.rkind == "call" and self.recover and not self._rcall_parts:
+                    s = self.buf[lead:].lstrip()
+                    m_open = _INVOKE_OPEN.match(s)
+                    if m_open is not None and s[m_open.end():].lstrip(" \t")[:1] in ("", "\n", "<"):
+                        is_invoke = True
                 if is_invoke:
+                    self._restore_rcall_body()
+                    body = self.buf[lead:]
+                    think = body.find(THINK_END)
+                    if m_open is None and self.recover:
+                        m_open = _INVOKE_OPEN.match(body.lstrip())
                     m_end = _INVOKE_END.search(body)
                     if m_end is not None and (think < 0 or think >= m_end.end()):
                         end, drop = m_end.end(), 0
@@ -3678,10 +3682,41 @@ class OutputParser:
                     else:
                         return out
                     continue
-                end, drop = call_end(body, self._final, hold=False), len(CALL_END)
-                f = function_end(body, final=self._final)               # #4427: as in the answer, a following call opener confirms an omitted closer
-                if f >= 0 and (end < 0 or f < end) and re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", body[f:].lstrip()):
-                    end, drop = f, 0
+                body_start = 0 if self._rcall_parts else lead
+                think = -1
+                t_start = max(body_start, self._rcall_think_checked - len(THINK_END) + 1)
+                t_idx = self.buf.find(THINK_END, t_start)
+                if t_idx >= 0:
+                    think = self._rcall_prefix_len + t_idx - lead
+                else:
+                    self._rcall_think_checked = len(self.buf)
+                end = -1
+                drop = len(CALL_END)
+                if self.rkind != "bare":
+                    c_start = max(body_start, self._rcall_call_end_checked - len(CALL_END) + 1)
+                    if self.buf.find(CALL_END, c_start) >= 0:
+                        self._restore_rcall_body()
+                        end = call_end(self.buf[lead:], self._final, hold=False)
+                        self._rcall_call_end_checked = -1 if end >= 0 else len(self.buf)
+                    else:
+                        self._rcall_call_end_checked = len(self.buf)
+                f = self._rcall_func_end
+                if f < 0:
+                    f_start = max(0 if self._rcall_parts else lead, self._rcall_func_end_checked - len(FUNC_END) + 1)
+                    if self.buf.find(FUNC_END, f_start) >= 0:
+                        self._restore_rcall_body()
+                        f = function_end(self.buf[lead:], final=self._final)
+                        if f >= 0:
+                            self._rcall_func_end = f
+                            self._rcall_func_end_checked = -1
+                        else:
+                            self._rcall_func_end_checked = len(self.buf)
+                    else:
+                        self._rcall_func_end_checked = len(self.buf)
+                if f >= 0 and self.rkind != "bare" and (end < 0 or f < end):
+                    tail = self.buf[lead + f - self._rcall_prefix_len:].lstrip()
+                    if re.match(r"<tool_call>\s*<function=\s*[^<>\s]+\s*>", tail):
+                        end, drop = f, 0
                 if self.rkind == "bare":
                     end, drop = f, 0                 # ... it ends at its own `</function>`
                 if end >= 0 and (think < 0 or think >= end):
@@ -3712,7 +3747,8 @@ class OutputParser:
                     self.buf = body[think:]
                     self.state, self.rkind, self.rfc = "reasoning", "", False
                     self._reset_rcall()
-                elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                elif self._rcall_prefix_len + len(self.buf) - lead > RCALL_MAX:  # a tag in the prose that never closes: stop holding the thinking back
+                    self._restore_rcall_body()
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""

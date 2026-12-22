@@ -378,18 +378,13 @@ class OwnPackFolder(unittest.TestCase):
         self.assertEqual(cfg2[F.DMTP5_CONFIG_KEY], str(own2 / F.DMTP5_FILE))
 
     def test_engine_origin_defaults_to_upstream_prebuilt_and_leaves_ncx_switches_off(self):
-        nv = {"index": 0, "name": "RTX 4070 Laptop", "vram_gb": 8.0, "arch": "89"}
-        with tempfile.TemporaryDirectory(prefix="strata-nemo-origin-") as td:
-            home_dir = Path(td)
-            gguf = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
-            gguf.write_bytes(b"GGUF")
-            a = ns(gguf_dir=str(gguf), models_dir=str(home_dir / "models"), build=False)
-            self.assertEqual(self.run_install(a, nv, 30.0, home_dir), 0)
-            cfg = json.loads((home_dir / "strata-nemochonk-q4_k_m.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg.get("engine_origin"), "upstream_prebuilt")
-            env = cfg.get("env") or {}
-            for sw in ("NCX_PP_COMPACT", "NCX_PP_GRPCAP", "NCX_PP_ALIAS", "NCX_NSTAGE", "NCX_SSD_PAR", "NCX_SSD_NOSORT"):
-                self.assertNotIn(sw, env)
+        cfg, _own, _store, _fetched = self.run_own(
+            beside=(F.TOKENIZER_DIR, F.VISION_FILE), vram=8.0, name="RTX 4070 Laptop", arch="89"
+        )
+        self.assertEqual(cfg.get("engine_origin"), "upstream_prebuilt")
+        env = cfg.get("env") or {}
+        for sw in ("NCX_PP_COMPACT", "NCX_PP_GRPCAP", "NCX_PP_ALIAS", "NCX_NSTAGE", "NCX_SSD_PAR", "NCX_SSD_NOSORT"):
+            self.assertNotIn(sw, env)
 
     def test_opt_in_build_compiles_engine_nemochonk_and_records_fork_local(self):
         from strata_control import fork_profile
@@ -399,9 +394,16 @@ class OwnPackFolder(unittest.TestCase):
             src_root = home_dir / "engine"
             (src_root / "src" / "nemochonk").mkdir(parents=True)
             (src_root / "src" / "nemochonk" / "CMakeLists.txt").write_text("# stub\n", encoding="utf-8")
-            (src_root / "CMakeLists.txt").write_text("project(strata VERSION 0.1.85 LANGUAGES CXX)\n", encoding="utf-8")
-            gguf = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
-            gguf.write_bytes(b"GGUF")
+            (src_root / "CMakeLists.txt").write_text("project(strata VERSION 0.1.89 LANGUAGES CXX)\n", encoding="utf-8")
+            own = home_dir / "predl"
+            own.mkdir()
+            with open(own / F.MODEL_FILES["Compact"], "wb") as f:
+                sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
+            (own / F.TOKENIZER_DIR).mkdir()
+            for t in F.TOKENIZER_NEEDED:
+                (own / F.TOKENIZER_DIR / t).write_text("{}", encoding="utf-8")
+            with open(own / F.VISION_FILE, "wb") as f:
+                sparse_sized(f, F.FILES[F.VISION_FILE][0])
             target_exe = fork_profile.NEMOCHONK_TARGET + (".exe" if strata_setup.WIN else "")
             cmds = []
 
@@ -412,10 +414,10 @@ class OwnPackFolder(unittest.TestCase):
                     bdir.mkdir(parents=True, exist_ok=True)
                     (bdir / target_exe).write_bytes(b"ncx-binary")
 
-            a = ns(gguf_dir=str(gguf), models_dir=str(home_dir / "models"), build=True)
+            a = ns(gguf_dir=str(own), models_dir=str(home_dir / "models"), model="Compact", context=65536, build=True)
             with mock.patch.object(strata_setup, "home", return_value=home_dir), \
                     mock.patch.object(strata_setup, "engine_src", return_value=src_root), \
-                    mock.patch.object(strata_setup, "source_version", return_value="0.1.85"), \
+                    mock.patch.object(strata_setup, "source_version", return_value="0.1.89"), \
                     mock.patch.object(strata_setup, "fork_nemochonk_source_hash", return_value="abcdef0123456789"), \
                     mock.patch.object(strata_setup, "shape_engine_cuda_defs", return_value=["-DCMAKE_CUDA_ARCHITECTURES=89"]), \
                     mock.patch.object(strata_setup, "cuda_lib_dirs", return_value=[]), \
@@ -425,6 +427,9 @@ class OwnPackFolder(unittest.TestCase):
                     mock.patch.object(strata_setup, "data_folder_for", return_value=(home_dir / "data", False)), \
                     mock.patch.object(strata_setup, "free_gb", return_value=900.0), \
                     mock.patch.object(strata_setup, "hy4_pc", return_value=(8.0, 30.0, False)), \
+                    mock.patch.object(strata_setup, "verify_sha256"), \
+                    mock.patch.object(strata_setup, "done", return_value=True), \
+                    mock.patch.object(strata_setup, "own_strata_check"), \
                     mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("cmake", "ninja") else None), \
                     mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
                 self.assertEqual(strata_setup.install_nemochonk(a, F.FAMILY, nv, False, [], 13, [], 8080, 30.0, None), 0)
@@ -438,8 +443,8 @@ class OwnPackFolder(unittest.TestCase):
             self.assertEqual(meta["backend"], "cuda")
             self.assertEqual(meta["target"], "ncx")
             self.assertEqual(meta["src"], "abcdef0123456789")
-            self.assertEqual(meta["version"], "0.1.85")
-            cfg = json.loads((home_dir / "strata-nemochonk-q4_k_m.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["version"], "0.1.89")
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["exe"], str(exe))
             self.assertEqual(cfg["engine_origin"], "fork_local")
             self.assertTrue(any("--target" in c and "ncx" in c for c in cmds))

@@ -46,6 +46,7 @@ NOT_APP_RUN_SITES = {
     "install_build_tools": "compiler and package-manager installs of a source build; never reached in CONTROL mode",
     "cmake_build": "the engine's CMake build (`--build`), refused for CONTROL by setup",
     "build_shape_engine": "compiles a shape engine from source; the app fetches it as a component",
+    "build_nemochonk_engine": "compiles the standalone NemoChonk engine from source (`--build`, never reached in CONTROL mode)",
     "pull_onto_new_history": "git steps of `strata update` in a source checkout",
 }
 #: refusals the install-tests stage may see that are test artefacts, not app paths: (error, first three words of the argv)

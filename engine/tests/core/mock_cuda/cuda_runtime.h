@@ -45,7 +45,10 @@ struct cudaDeviceProp {
     size_t totalGlobalMem;
     int multiProcessorCount;
 };
-enum cudaDeviceAttr { cudaDevAttrMaxSharedMemoryPerBlockOptin = 97 };
+enum cudaDeviceAttr {
+    cudaDevAttrComputeCapabilityMajor = 75,
+    cudaDevAttrMaxSharedMemoryPerBlockOptin = 97,
+};
 
 constexpr unsigned cudaHostAllocDefault = 0x00;
 
@@ -170,6 +173,11 @@ inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int) {
 }
 inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr, int) {
     if (value) *value = 0;
+    return cudaSuccess;
+}
+inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
+    if (free_b) *free_b = 0;
+    if (total_b) *total_b = 0;
     return cudaSuccess;
 }
 inline cudaError_t cudaMallocHost(void** p, size_t bytes) { return cudaHostAlloc(p, bytes, cudaHostAllocDefault); }

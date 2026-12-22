@@ -910,9 +910,9 @@ void dot_iq3_xxs_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
         const uint8_t* xb = x + (size_t)i * 98;
         const uint8_t* yb = y + (size_t)i * 292;
         d2_::prefetch2(xb + 3 * 98);
-        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb) * 0.25f, d2_::iq3_xxs_lanes(xb, yb + 4, use_gather));
+        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * d2_::ldf(yb), d2_::iq3_xxs_lanes(xb, yb + 4, use_gather));
     }
-    *s = d2_::tree8(acc);
+    *s = 0.25f * d2_::tree8(acc);
 }
 
 // ============================================================================================================================================
@@ -2223,11 +2223,6 @@ const DotX4Kernel kX4Table[] = {
     ENTRY_X4(MXFP4, Q8_0, mxfp4_q8_0),
     ENTRY_X4(Q2_K, Q8_K, q2_K_q8_K),
     ENTRY_X4(Q3_K, Q8_K, q3_K_q8_K),
-    ENTRY_X4(Q4_K, Q8_K, q4_K_q8_K),
-    ENTRY_X4(Q6_K, Q8_K, q6_K_q8_K),
-    ENTRY_X4(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
-    ENTRY_X4(IQ3_S, Q8_K, iq3_s_q8_K),
-    ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
 };
 
 const DotMtKernel kMtTable[] = {
