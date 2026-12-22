@@ -9,11 +9,13 @@
 //      S8_K weights with 11-bit mantissa -> 0 quality degradation & ~600+ TFLOPS on sm_120!)
 #include "q4_prefill_bw.hpp"
 #include "q4_bw.hpp"
+#include "q4_bw_headroom.hpp"
 #include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -683,10 +685,50 @@ struct BwPrefillWs {
 };
 
 std::mutex g_bw_pf_mu;
+std::atomic<uint64_t> g_bw_pf_vram_reserve_bytes{0};
+std::atomic<bool> g_bw_pf_has_scratch{false};
 CublasLtApi g_lt_api;
 std::map<int, BwPrefillWs>& bw_pf_map() {
     static std::map<int, BwPrefillWs> m;
     return m;
+}
+
+bool bw_prefill_headroom_ok(uint64_t alloc_bytes, uint64_t reclaim_bytes = 0) {
+    if (alloc_bytes == 0) return true;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return bw::bw_headroom_allows(static_cast<uint64_t>(free_b), alloc_bytes,
+                                  g_bw_pf_vram_reserve_bytes.load(std::memory_order_relaxed),
+                                  reclaim_bytes);
+}
+
+bool ws_has_transient_scratch(const BwPrefillWs& ws) {
+    return ws.part != nullptr || ws.w_f16 != nullptr || ws.x_f16 != nullptr ||
+           ws.sw != nullptr || ws.sx != nullptr;
+}
+
+void ws_free_transient_scratch(BwPrefillWs& ws) {
+    if (ws.part) { cudaFree(ws.part); ws.part = nullptr; }
+    ws.part_cap = 0;
+    if (ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; }
+    ws.w_cap = 0;
+    if (ws.x_f16) { cudaFree(ws.x_f16); ws.x_f16 = nullptr; }
+    ws.x_cap = 0;
+    if (ws.sw) { cudaFree(ws.sw); ws.sw = nullptr; }
+    ws.sw_cap = 0;
+    if (ws.sx) { cudaFree(ws.sx); ws.sx = nullptr; }
+    ws.sx_cap = 0;
+}
+
+void update_has_scratch_locked() {
+    bool any = false;
+    for (const auto& kv : bw_pf_map()) {
+        if (ws_has_transient_scratch(kv.second)) { any = true; break; }
+    }
+    g_bw_pf_has_scratch.store(any, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -733,21 +775,50 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
     if (nz > 1) {
         std::lock_guard<std::mutex> lk(g_bw_pf_mu);
         ws = &bw_pf_map()[dev];
-        const size_t need = static_cast<size_t>(nz) * N * rows;
-        if (need > ws->part_cap) {
-            scratch_epoch_bump();
-            cudaFree(ws->part);
-            ws->part = nullptr;
-            ws->part_cap = 0;
-            if (cudaMalloc(reinterpret_cast<void**>(&ws->part), need * sizeof(float)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
+        uint64_t need_bytes = 0;
+        if (!bw::bw_prefill_part_bytes(nz, N, rows, &need_bytes)) {
+            if (prof.exact) return false;
+            nz = 1;
+            ws = nullptr;
+        } else {
+            const size_t need = static_cast<size_t>(nz) * static_cast<size_t>(N) * static_cast<size_t>(rows);
+            if (need > ws->part_cap) {
+                uint64_t reclaim_bytes = 0;
+                (void)bw::bw_checked_mul(static_cast<uint64_t>(ws->part_cap), sizeof(float), &reclaim_bytes);
+                const bool headroom_ok = bw_prefill_headroom_ok(need_bytes, reclaim_bytes);
+                const auto action = bw::bw_qp_headroom_action(prof.exact, headroom_ok);
+                if (action == bw::BwQpHeadroomAction::FallbackStock) return false;
+                if (action == bw::BwQpHeadroomAction::ClampNzTo1) {
+                    nz = 1;
+                    ws = nullptr;
+                } else {
+                    scratch_epoch_bump();
+                    if (ws->part) {
+                        cudaStreamSynchronize(s);
+                        cudaFree(ws->part);
+                        ws->part = nullptr;
+                        ws->part_cap = 0;
+                    }
+                    if (cudaMalloc(reinterpret_cast<void**>(&ws->part), static_cast<size_t>(need_bytes)) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        ws->part = nullptr;
+                        ws->part_cap = 0;
+                        update_has_scratch_locked();
+                        if (prof.exact) return false;
+                        nz = 1;
+                        ws = nullptr;
+                    } else {
+                        ws->part_cap = need;
+                        g_bw_pf_has_scratch.store(true, std::memory_order_relaxed);
+                    }
+                }
             }
-            ws->part_cap = need;
+            if (nz > 1) {
+                dst = ws->part;
+                stride = rows;
+                zstride = static_cast<size_t>(N) * rows;
+            }
         }
-        dst = ws->part;
-        stride = rows;
-        zstride = static_cast<size_t>(N) * rows;
     }
 
     if (ns >= 2) {
@@ -761,7 +832,7 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
     }
     if (nz > 1) {
         k_bw_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(
-            ws->part, nz, zstride, N, rows, out, out_stride);
+            dst, nz, zstride, N, rows, out, out_stride);
     }
     return true;
 #endif
@@ -786,8 +857,10 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     BwPrefillWs& ws = bw_pf_map()[dev];
     if (!ws.lt) {
         if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return false;
-        ws.lt_ws_bytes = 32ull * 1024 * 1024;
-        if (cudaMalloc(&ws.lt_ws, ws.lt_ws_bytes) != cudaSuccess) {
+        const size_t want_lt_ws = 32ull * 1024 * 1024;
+        if (bw_prefill_headroom_ok(want_lt_ws, 0) && cudaMalloc(&ws.lt_ws, want_lt_ws) == cudaSuccess) {
+            ws.lt_ws_bytes = want_lt_ws;
+        } else {
             (void)cudaGetLastError();
             ws.lt_ws = nullptr;
             ws.lt_ws_bytes = 0;
@@ -796,19 +869,50 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
 
     const size_t w_elems = static_cast<size_t>(rows) * K;
     const size_t x_elems = static_cast<size_t>(N) * K;
-    if (w_elems > ws.w_cap) {
+    const bool need_w = (w_elems > ws.w_cap);
+    const bool need_x = (x_elems > ws.x_cap);
+    if (need_w || need_x) {
+        uint64_t alloc_bytes = 0, reclaim_bytes = 0;
+        uint64_t w_bytes = 0, x_bytes = 0, w_old = 0, x_old = 0;
+        if (need_w) {
+            if (!bw::bw_prefill_f16_bytes(w_elems, &w_bytes) ||
+                !bw::bw_checked_add(alloc_bytes, w_bytes, &alloc_bytes)) return false;
+            (void)bw::bw_prefill_f16_bytes(ws.w_cap, &w_old);
+            (void)bw::bw_checked_add(reclaim_bytes, w_old, &reclaim_bytes);
+        }
+        if (need_x) {
+            if (!bw::bw_prefill_f16_bytes(x_elems, &x_bytes) ||
+                !bw::bw_checked_add(alloc_bytes, x_bytes, &alloc_bytes)) return false;
+            (void)bw::bw_prefill_f16_bytes(ws.x_cap, &x_old);
+            (void)bw::bw_checked_add(reclaim_bytes, x_old, &reclaim_bytes);
+        }
+        if (!bw_prefill_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
         scratch_epoch_bump();
-        cudaFree(ws.w_f16);
-        ws.w_f16 = nullptr; ws.w_cap = 0;
-        if (cudaMalloc(&ws.w_f16, w_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-        ws.w_cap = w_elems;
-    }
-    if (x_elems > ws.x_cap) {
-        scratch_epoch_bump();
-        cudaFree(ws.x_f16);
-        ws.x_f16 = nullptr; ws.x_cap = 0;
-        if (cudaMalloc(&ws.x_f16, x_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-        ws.x_cap = x_elems;
+        if ((need_w && ws.w_f16) || (need_x && ws.x_f16)) cudaStreamSynchronize(s);
+        bool alloc_w_now = false;
+        if (need_w) {
+            if (ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; ws.w_cap = 0; }
+            if (cudaMalloc(&ws.w_f16, static_cast<size_t>(w_bytes)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ws.w_f16 = nullptr; ws.w_cap = 0;
+                update_has_scratch_locked();
+                return false;
+            }
+            ws.w_cap = w_elems;
+            alloc_w_now = true;
+        }
+        if (need_x) {
+            if (ws.x_f16) { cudaFree(ws.x_f16); ws.x_f16 = nullptr; ws.x_cap = 0; }
+            if (cudaMalloc(&ws.x_f16, static_cast<size_t>(x_bytes)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                ws.x_f16 = nullptr; ws.x_cap = 0;
+                if (alloc_w_now && ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; ws.w_cap = 0; }
+                update_has_scratch_locked();
+                return false;
+            }
+            ws.x_cap = x_elems;
+        }
+        g_bw_pf_has_scratch.store(true, std::memory_order_relaxed);
     }
 
     auto get_or_build_plan = [&](bool want_i8) -> const BwPrefillWs::Plan& {
@@ -856,19 +960,52 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     if (try_i8) {
         const BwPrefillWs::Plan& pl_i8 = get_or_build_plan(true);
         if (pl_i8.valid) {
-            if (static_cast<size_t>(rows) > ws.sw_cap) {
-                scratch_epoch_bump();
-                cudaFree(ws.sw); ws.sw = nullptr; ws.sw_cap = 0;
-                if (cudaMalloc(&ws.sw, static_cast<size_t>(rows) * sizeof(float)) == cudaSuccess) ws.sw_cap = rows;
-                else (void)cudaGetLastError();
+            const bool need_sw = (static_cast<size_t>(rows) > ws.sw_cap);
+            const bool need_sx = (static_cast<size_t>(N) > ws.sx_cap);
+            if (need_sw || need_sx) {
+                uint64_t alloc_bytes = 0, reclaim_bytes = 0;
+                uint64_t sw_bytes = 0, sx_bytes = 0, sw_old = 0, sx_old = 0;
+                bool ok_sz = true;
+                if (need_sw) {
+                    ok_sz = ok_sz && bw::bw_prefill_scale_bytes(static_cast<size_t>(rows), &sw_bytes) &&
+                            bw::bw_checked_add(alloc_bytes, sw_bytes, &alloc_bytes);
+                    (void)bw::bw_prefill_scale_bytes(ws.sw_cap, &sw_old);
+                    (void)bw::bw_checked_add(reclaim_bytes, sw_old, &reclaim_bytes);
+                }
+                if (need_sx) {
+                    ok_sz = ok_sz && bw::bw_prefill_scale_bytes(static_cast<size_t>(N), &sx_bytes) &&
+                            bw::bw_checked_add(alloc_bytes, sx_bytes, &alloc_bytes);
+                    (void)bw::bw_prefill_scale_bytes(ws.sx_cap, &sx_old);
+                    (void)bw::bw_checked_add(reclaim_bytes, sx_old, &reclaim_bytes);
+                }
+                if (ok_sz && bw_prefill_headroom_ok(alloc_bytes, reclaim_bytes)) {
+                    scratch_epoch_bump();
+                    if ((need_sw && ws.sw) || (need_sx && ws.sx)) cudaStreamSynchronize(s);
+                    bool alloc_sw_now = false;
+                    if (need_sw) {
+                        if (ws.sw) { cudaFree(ws.sw); ws.sw = nullptr; ws.sw_cap = 0; }
+                        if (cudaMalloc(&ws.sw, static_cast<size_t>(sw_bytes)) == cudaSuccess) {
+                            ws.sw_cap = static_cast<size_t>(rows);
+                            alloc_sw_now = true;
+                        } else {
+                            (void)cudaGetLastError();
+                            ws.sw = nullptr; ws.sw_cap = 0;
+                        }
+                    }
+                    if (need_sx && (!need_sw || ws.sw)) {
+                        if (ws.sx) { cudaFree(ws.sx); ws.sx = nullptr; ws.sx_cap = 0; }
+                        if (cudaMalloc(&ws.sx, static_cast<size_t>(sx_bytes)) == cudaSuccess) {
+                            ws.sx_cap = static_cast<size_t>(N);
+                        } else {
+                            (void)cudaGetLastError();
+                            ws.sx = nullptr; ws.sx_cap = 0;
+                            if (alloc_sw_now && ws.sw) { cudaFree(ws.sw); ws.sw = nullptr; ws.sw_cap = 0; }
+                        }
+                    }
+                    update_has_scratch_locked();
+                }
             }
-            if (static_cast<size_t>(N) > ws.sx_cap) {
-                scratch_epoch_bump();
-                cudaFree(ws.sx); ws.sx = nullptr; ws.sx_cap = 0;
-                if (cudaMalloc(&ws.sx, static_cast<size_t>(N) * sizeof(float)) == cudaSuccess) ws.sx_cap = N;
-                else (void)cudaGetLastError();
-            }
-            if (ws.sw && ws.sx) {
+            if (ws.sw && ws.sx && ws.sw_cap >= static_cast<size_t>(rows) && ws.sx_cap >= static_cast<size_t>(N)) {
                 int8_t* w_i8 = reinterpret_cast<int8_t*>(ws.w_f16);
                 int8_t* x_i8 = reinterpret_cast<int8_t*>(ws.x_f16);
                 if (code == 8 && qp && ep) {
@@ -937,8 +1074,10 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
     BwPrefillWs& ws = bw_pf_map()[dev];
     if (!ws.lt) {
         if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return false;
-        ws.lt_ws_bytes = 32ull * 1024 * 1024;
-        if (cudaMalloc(&ws.lt_ws, ws.lt_ws_bytes) != cudaSuccess) {
+        const size_t want_lt_ws = 32ull * 1024 * 1024;
+        if (bw_prefill_headroom_ok(want_lt_ws, 0) && cudaMalloc(&ws.lt_ws, want_lt_ws) == cudaSuccess) {
+            ws.lt_ws_bytes = want_lt_ws;
+        } else {
             (void)cudaGetLastError();
             ws.lt_ws = nullptr;
             ws.lt_ws_bytes = 0;
@@ -947,11 +1086,25 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
 
     const size_t w_elems = static_cast<size_t>(rows) * K;
     if (w_elems > ws.w_cap) {
+        uint64_t w_bytes = 0, w_old = 0;
+        if (!bw::bw_prefill_f16_bytes(w_elems, &w_bytes)) return false;
+        (void)bw::bw_prefill_f16_bytes(ws.w_cap, &w_old);
+        if (!bw_prefill_headroom_ok(w_bytes, w_old)) return false;
         scratch_epoch_bump();
-        cudaFree(ws.w_f16);
-        ws.w_f16 = nullptr; ws.w_cap = 0;
-        if (cudaMalloc(&ws.w_f16, w_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        if (ws.w_f16) {
+            cudaStreamSynchronize(s);
+            cudaFree(ws.w_f16);
+            ws.w_f16 = nullptr;
+            ws.w_cap = 0;
+        }
+        if (cudaMalloc(&ws.w_f16, static_cast<size_t>(w_bytes)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ws.w_f16 = nullptr; ws.w_cap = 0;
+            update_has_scratch_locked();
+            return false;
+        }
         ws.w_cap = w_elems;
+        g_bw_pf_has_scratch.store(true, std::memory_order_relaxed);
     }
 
     const BwPrefillWs::Key key{rows, K, N, out_stride, 0};
@@ -1007,6 +1160,72 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
         ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, x_f16, pl.lb,
         &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
     return st == 0;
+#endif
+}
+
+void bw_prefill_set_vram_reserve(uint64_t reserve_bytes) {
+#if defined(STRATA_USE_HIP)
+    (void)reserve_bytes;
+#else
+    g_bw_pf_vram_reserve_bytes.store(reserve_bytes, std::memory_order_relaxed);
+#endif
+}
+
+uint64_t bw_prefill_vram_reserve() {
+#if defined(STRATA_USE_HIP)
+    return 0;
+#else
+    return g_bw_pf_vram_reserve_bytes.load(std::memory_order_relaxed);
+#endif
+}
+
+bool bw_prefill_has_scratch() {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    return g_bw_pf_has_scratch.load(std::memory_order_relaxed);
+#endif
+}
+
+void bw_prefill_release_scratch(int dev, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)dev; (void)s;
+#else
+    if (!g_bw_pf_has_scratch.load(std::memory_order_relaxed)) return;
+    bool need_sync = false;
+    {
+        std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+        if (dev >= 0) {
+            auto it = bw_pf_map().find(dev);
+            if (it != bw_pf_map().end() && ws_has_transient_scratch(it->second)) need_sync = true;
+        } else {
+            for (const auto& kv : bw_pf_map()) {
+                if (ws_has_transient_scratch(kv.second)) { need_sync = true; break; }
+            }
+        }
+    }
+    if (!need_sync) return;
+    if (s != nullptr) cudaStreamSynchronize(s);
+    else cudaDeviceSynchronize();
+
+    std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+    bool freed = false;
+    if (dev >= 0) {
+        auto it = bw_pf_map().find(dev);
+        if (it != bw_pf_map().end() && ws_has_transient_scratch(it->second)) {
+            ws_free_transient_scratch(it->second);
+            freed = true;
+        }
+    } else {
+        for (auto& kv : bw_pf_map()) {
+            if (ws_has_transient_scratch(kv.second)) {
+                ws_free_transient_scratch(kv.second);
+                freed = true;
+            }
+        }
+    }
+    if (freed) scratch_epoch_bump();
+    update_has_scratch_locked();
 #endif
 }
 
@@ -1083,6 +1302,7 @@ void bw_prefill_release() {
         if (ws.lt && g_lt_api.destroy) g_lt_api.destroy(ws.lt);
     }
     bw_pf_map().clear();
+    g_bw_pf_has_scratch.store(false, std::memory_order_relaxed);
 #endif
 }
 

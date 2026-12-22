@@ -879,6 +879,9 @@ void Q4Engine::reset() {
     if (I.ple_hist) cudaMemsetAsync(I.ple_hist, 0, sizeof(float) * m_->cfg.hcD() * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram, I.s);
     if (I.mix) { if (I.nslots > 1) I.mix->reset_slot(I.cur); else I.mix->reset(); }   // with batch slots: the current slot only
     cudaStreamSynchronize(I.s);
+#if !defined(STRATA_USE_HIP)
+    if (I.nslots <= 1) gpu::bw_prefill_release_scratch(opt.device, I.s);
+#endif
 }
 
 bool Q4Engine::mm_enabled() const { return p_ && p_->d_mrope != nullptr; }
@@ -967,6 +970,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.spec_off.sync_slabs(*m_);
         I.spec_off.begin_forward();
     }
+#if !defined(STRATA_USE_HIP)
+    // Release transient prefill scratch (part/w_f16/x_f16/sw/sx) before epoch sync, decode / verify graph capture, or LRU init.
+    if ((N < 16 || I.win_req) && I.nslots <= 1 && gpu::bw_prefill_has_scratch()) {
+        gpu::bw_prefill_release_scratch(opt.device, I.s);
+    }
+#endif
     // #8955: after scratch growth or release, warm up eagerly before recapturing.
     I.sync_epoch(gpu::scratch_epoch(), cudaGraphExecDestroy);
 #if !defined(STRATA_USE_HIP)
@@ -2670,6 +2679,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+#if !defined(STRATA_USE_HIP)
+    if (N >= 16 && !I.win_req && n_logits > 0 && I.hint.empty() && I.nslots <= 1 && gpu::bw_prefill_has_scratch()) {
+        gpu::bw_prefill_release_scratch(opt.device, s);
+    }
+#endif
     sec("head_sync");
     // PLE context: the last ngram - 1 tokens of the sequence
     if (I.seg) {   // n consecutive tokens of each segment's slot

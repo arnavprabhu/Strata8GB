@@ -263,6 +263,11 @@ add_executable(q4_qsa_env_math_test ${engine_root}/tests/q4lite/q4_qsa_env_math_
 target_include_directories(q4_qsa_env_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
 
+# Lazy NVIDIA BW/NV prefill and QSA workspace headroom gate math (header only, no GPU)
+add_executable(q4_bw_headroom_test ${engine_root}/tests/q4lite/q4_bw_headroom_test.cpp)
+target_include_directories(q4_bw_headroom_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_bw_headroom_test COMMAND q4_bw_headroom_test)
+
 # Phase 2 PR 2.3: SpecMoEOff++ CPU SIMD parity (all 8 S_K codecs), PLE hash (EOS + image_tok), 72-B IQ4_NL GPU dequant, k(s) solver
 add_executable(q4_specmoeoff_test ${engine_root}/tests/q4lite/q4_specmoeoff_test.cpp)
 target_link_libraries(q4_specmoeoff_test PRIVATE q4lite_gpu)
