@@ -31,7 +31,7 @@
    "doc_mentions": [
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:111",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -75,7 +75,7 @@
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:115",
     "docs/NEMOCHONK_8GB.md:125",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -120,7 +120,7 @@
     "docs/NEMOCHONK_8GB.md:113",
     "docs/NEMOCHONK_8GB.md:114",
     "docs/NEMOCHONK_8GB.md:124",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -164,7 +164,7 @@
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:114",
     "docs/NEMOCHONK_8GB.md:125",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -201,7 +201,7 @@
    "doc_mentions": [
     "docs/FORK_INSTALL.md:33",
     "docs/NEMOCHONK_8GB.md:112",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -259,7 +259,7 @@
     "docs/NEMOCHONK_8GB.md:111",
     "docs/NEMOCHONK_8GB.md:112",
     "docs/NEMOCHONK_8GB.md:123",
-    "README.md:47"
+    "README.md:48"
    ],
    "first_commit": "c1166b04ff",
    "first_date": "2026-12-19",
@@ -294,8 +294,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:899",
-    "docs/QWEN4_8GB.md:100",
+    "docs/FORK_CHANGES.md:38",
+    "docs/QWEN4_8GB.md:103",
     "README.md:43"
    ],
    "first_commit": "fe1fbf601f",
@@ -306,6 +306,42 @@
    "status": "opt-in",
    "owner": "core",
    "note": "opt-in: on Linux, turn on the expert arena's file-cache give-back (drop-behind during the read and the call after it) when available RAM cannot hold both the arena and the file cache (platform::file_cache_keeps) or is unknown, and let a GGUF expert load drop behind its reads; off by default on every device class, and STRATA_UNBUFFERED_LOAD does not turn it on (engine/include/strata/core/page_cache_drop.hpp, engine/src/core/expert_source.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ASYNC_WEIGHT_LOAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/weights.cpp",
+     "line": 138,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:112",
+    "README.md:45"
+   ],
+   "first_commit": "58c5f90dff",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "58c5f90dff",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "opt-in: double-buffered async H2D pipeline with persistent file handles for weight loading; defaults to the 1-slot synchronous path (engine/src/core/weights.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -331,7 +367,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:96",
+    "docs/FORK_CHANGES.md:49",
+    "docs/FORK_CHANGES.md:52",
+    "docs/QWEN4_8GB.md:99",
     "README.md:42"
    ],
    "first_commit": "5eb6212f7b",
@@ -367,9 +405,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1349",
-    "docs/QWEN4_8GB.md:92",
-    "docs/QWEN4_8GB.md:228",
+    "docs/FORK_CHANGES.md:49",
+    "docs/FORK_CHANGES.md:51",
+    "docs/QWEN4_8GB.md:95",
+    "docs/QWEN4_8GB.md:233",
     "README.md:42"
    ],
    "first_commit": "abfd740697",
@@ -412,8 +451,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1350",
-    "docs/QWEN4_8GB.md:105",
+    "docs/FORK_CHANGES.md:54",
+    "docs/QWEN4_8GB.md:108",
     "README.md:44"
    ],
    "first_commit": "59499c1028",
@@ -455,8 +494,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:83",
-    "docs/UNSLOTH_Q4.md:232",
+    "docs/FORK_CHANGES.md:18",
+    "docs/QWEN4_8GB.md:81",
+    "docs/QWEN4_8GB.md:86",
+    "README.md:30",
     "README.md:39"
    ],
    "first_commit": "15ce72186d",
@@ -492,7 +533,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:98",
+    "docs/QWEN4_8GB.md:101",
     "README.md:41"
    ],
    "first_commit": "c376c45c04",
@@ -561,8 +602,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1348",
-    "docs/QWEN4_8GB.md:94",
+    "docs/FORK_CHANGES.md:44",
+    "docs/FORK_CHANGES.md:47",
+    "docs/QWEN4_8GB.md:97",
     "README.md:40"
    ],
    "first_commit": "4d447e1e77",
@@ -598,8 +640,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:107",
-    "README.md:46"
+    "docs/FORK_CHANGES.md:22",
+    "docs/FORK_CHANGES.md:25",
+    "docs/QWEN4_8GB.md:82",
+    "docs/QWEN4_8GB.md:110",
+    "README.md:30",
+    "README.md:47"
    ],
    "first_commit": "a0aaf53706",
    "first_date": "2026-12-15",

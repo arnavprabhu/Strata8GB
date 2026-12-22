@@ -99,3 +99,25 @@ jobs:
             ${{ runner.temp }}/check/*.log
             ${{ runner.temp }}/check/result.json
           retention-days: 7
+
+  fork-isolation:
+    name: Fork isolation gate
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check fork isolation
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: >-
+          python3 tools/check_fork_isolation.py
+          --base "${{ github.event.pull_request.base.sha }}"
+          --head "${{ github.event.pull_request.head.sha }}"
+          --pr-labels "$PR_LABELS"
