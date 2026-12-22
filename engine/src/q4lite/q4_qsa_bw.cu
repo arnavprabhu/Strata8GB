@@ -2,6 +2,7 @@
 #include "q4_qsa_bw.hpp"
 #include "q4_qsa_env_math.hpp"
 #include "q4_bw.hpp"
+#include "q4_bw_headroom.hpp"
 #include "q4_prefill.hpp"
 
 #include "strata/kernels/qsa.hpp"
@@ -9,6 +10,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -525,9 +527,42 @@ struct BwQsaWs {
 };
 
 std::mutex g_bw_qsa_mu;
+std::atomic<uint64_t> g_bw_qsa_vram_reserve_bytes{0};
 std::map<int, BwQsaWs>& bw_qsa_map() {
     static std::map<int, BwQsaWs> m;
     return m;
+}
+
+bool bw_qsa_headroom_ok(uint64_t alloc_bytes, uint64_t reclaim_bytes = 0) {
+    if (alloc_bytes == 0) return true;
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return bw::bw_headroom_allows(static_cast<uint64_t>(free_b), alloc_bytes,
+                                  g_bw_qsa_vram_reserve_bytes.load(std::memory_order_relaxed),
+                                  reclaim_bytes);
+}
+
+void qsa_free_env(BwQsaWs& ws) {
+    if (ws.env_lo) { cudaFree(ws.env_lo); ws.env_lo = nullptr; }
+    if (ws.env_hi) { cudaFree(ws.env_hi); ws.env_hi = nullptr; }
+    if (ws.env_sc) { cudaFree(ws.env_sc); ws.env_sc = nullptr; }
+    ws.env_cap = 0;
+}
+
+void qsa_free_scores(BwQsaWs& ws) {
+    if (ws.env_scores) { cudaFree(ws.env_scores); ws.env_scores = nullptr; }
+    ws.env_sc_cap = 0;
+}
+
+void qsa_free_top(BwQsaWs& ws) {
+    if (ws.top_env_ids) { cudaFree(ws.top_env_ids); ws.top_env_ids = nullptr; }
+    if (ws.top_env_cnt) { cudaFree(ws.top_env_cnt); ws.top_env_cnt = nullptr; }
+    if (ws.max_pruned) { cudaFree(ws.max_pruned); ws.max_pruned = nullptr; }
+    if (ws.pass2_strict_cnt) { cudaFree(ws.pass2_strict_cnt); ws.pass2_strict_cnt = nullptr; }
+    ws.top_q_cap = 0;
 }
 
 }  // namespace
@@ -564,44 +599,81 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
     {
         std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
         ws = &bw_qsa_map()[dev];
-        if (static_cast<size_t>(n_env) > ws->env_cap) {
-            scratch_epoch_bump();
-            cudaFree(ws->env_lo); cudaFree(ws->env_hi); cudaFree(ws->env_sc);
-            ws->env_lo = ws->env_hi = nullptr; ws->env_sc = nullptr; ws->env_cap = 0;
-            const size_t cap = static_cast<size_t>(max_blocks + kEnvGroup - 1) / kEnvGroup;
-            if (cudaMalloc(&ws->env_lo, cap * kIdxDim) != cudaSuccess ||
-                cudaMalloc(&ws->env_hi, cap * kIdxDim) != cudaSuccess ||
-                cudaMalloc(&ws->env_sc, cap * sizeof(uint16_t)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
-            }
-            ws->env_cap = cap;
-        }
+        const bool need_env = (static_cast<size_t>(n_env) > ws->env_cap);
+        const size_t cap = static_cast<size_t>(max_blocks + kEnvGroup - 1) / kEnvGroup;
         const size_t sc_need = static_cast<size_t>(nq) * static_cast<size_t>(n_env);
-        if (sc_need > ws->env_sc_cap) {
-            scratch_epoch_bump();
-            cudaFree(ws->env_scores); ws->env_scores = nullptr; ws->env_sc_cap = 0;
-            if (cudaMalloc(&ws->env_scores, sc_need * sizeof(float)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
+        const bool need_sc = (sc_need > ws->env_sc_cap);
+        const bool need_top = (static_cast<size_t>(nq) > ws->top_q_cap);
+
+        if (need_env || need_sc || need_top) {
+            uint64_t alloc_bytes = 0, reclaim_bytes = 0;
+            uint64_t b = 0, old_b = 0;
+            if (need_env) {
+                if (!bw::bw_qsa_env_bytes(cap, kIdxDim, &b) ||
+                    !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
+                (void)bw::bw_qsa_env_bytes(ws->env_cap, kIdxDim, &old_b);
+                (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
             }
-            ws->env_sc_cap = sc_need;
-        }
-        if (static_cast<size_t>(nq) > ws->top_q_cap) {
-            scratch_epoch_bump();
-            cudaFree(ws->top_env_ids); cudaFree(ws->top_env_cnt);
-            cudaFree(ws->max_pruned); cudaFree(ws->pass2_strict_cnt);
-            ws->top_env_ids = ws->top_env_cnt = nullptr;
-            ws->max_pruned = nullptr; ws->pass2_strict_cnt = nullptr;
-            ws->top_q_cap = 0;
-            if (cudaMalloc(&ws->top_env_ids, static_cast<size_t>(nq) * kTopEnv * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc(&ws->top_env_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess ||
-                cudaMalloc(&ws->max_pruned, static_cast<size_t>(nq) * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&ws->pass2_strict_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
+            if (need_sc) {
+                if (!bw::bw_qsa_scores_bytes(sc_need, &b) ||
+                    !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
+                (void)bw::bw_qsa_scores_bytes(ws->env_sc_cap, &old_b);
+                (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
             }
-            ws->top_q_cap = static_cast<size_t>(nq);
+            if (need_top) {
+                if (!bw::bw_qsa_top_bytes(static_cast<size_t>(nq), kTopEnv, &b) ||
+                    !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
+                (void)bw::bw_qsa_top_bytes(ws->top_q_cap, kTopEnv, &old_b);
+                (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
+            }
+            if (!bw_qsa_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
+
+            scratch_epoch_bump();
+            const bool freeing_existing =
+                (need_env && (ws->env_lo || ws->env_hi || ws->env_sc)) ||
+                (need_sc && ws->env_scores != nullptr) ||
+                (need_top && (ws->top_env_ids || ws->top_env_cnt || ws->max_pruned || ws->pass2_strict_cnt));
+            if (freeing_existing) cudaStreamSynchronize(s);
+
+            bool alloc_env_now = false;
+            bool alloc_sc_now = false;
+            if (need_env) {
+                qsa_free_env(*ws);
+                if (cudaMalloc(&ws->env_lo, cap * kIdxDim) != cudaSuccess ||
+                    cudaMalloc(&ws->env_hi, cap * kIdxDim) != cudaSuccess ||
+                    cudaMalloc(&ws->env_sc, cap * sizeof(uint16_t)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    qsa_free_env(*ws);
+                    return false;
+                }
+                ws->env_cap = cap;
+                alloc_env_now = true;
+            }
+            if (need_sc) {
+                qsa_free_scores(*ws);
+                if (cudaMalloc(&ws->env_scores, sc_need * sizeof(float)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    qsa_free_scores(*ws);
+                    if (alloc_env_now) qsa_free_env(*ws);
+                    return false;
+                }
+                ws->env_sc_cap = sc_need;
+                alloc_sc_now = true;
+            }
+            if (need_top) {
+                qsa_free_top(*ws);
+                if (cudaMalloc(&ws->top_env_ids, static_cast<size_t>(nq) * kTopEnv * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&ws->top_env_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess ||
+                    cudaMalloc(&ws->max_pruned, static_cast<size_t>(nq) * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&ws->pass2_strict_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    qsa_free_top(*ws);
+                    if (alloc_sc_now) qsa_free_scores(*ws);
+                    if (alloc_env_now) qsa_free_env(*ws);
+                    return false;
+                }
+                ws->top_q_cap = static_cast<size_t>(nq);
+            }
         }
     }
 
@@ -639,6 +711,22 @@ bool bw_qsa_two_pass_scores(const float* pooled, const float* dead, const float*
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (!bw::qsa_fp8_on(dev)) return false;
     return bw_qsa_two_pass_scores_unchecked(pooled, dead, q_idx, steps, nq, max_blocks, active_blocks, out_scores, s);
+#endif
+}
+
+void bw_qsa_set_vram_reserve(uint64_t reserve_bytes) {
+#if defined(STRATA_USE_HIP)
+    (void)reserve_bytes;
+#else
+    g_bw_qsa_vram_reserve_bytes.store(reserve_bytes, std::memory_order_relaxed);
+#endif
+}
+
+uint64_t bw_qsa_vram_reserve() {
+#if defined(STRATA_USE_HIP)
+    return 0;
+#else
+    return g_bw_qsa_vram_reserve_bytes.load(std::memory_order_relaxed);
 #endif
 }
 

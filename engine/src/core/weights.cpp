@@ -90,6 +90,141 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     return true;
 }
 
+/// RAII wrapper for a C FILE* handle so no error exit path can leak a file descriptor.
+struct ScopedFile {
+    std::FILE* f = nullptr;
+    ScopedFile() = default;
+    explicit ScopedFile(std::FILE* p) : f(p) {}
+    ScopedFile(const ScopedFile&) = delete;
+    ScopedFile& operator=(const ScopedFile&) = delete;
+    ~ScopedFile() { close(); }
+    void close() {
+        if (f != nullptr) {
+            std::fclose(f);
+            f = nullptr;
+        }
+    }
+    bool open(const std::string& path, const char* mode) {
+        close();
+        f = std::fopen(path.c_str(), mode);
+        return f != nullptr;
+    }
+    explicit operator bool() const { return f != nullptr; }
+};
+
+/// RAII wrapper for a cudaMalloc device buffer so error exit paths release VRAM cleanly.
+struct ScopedDeviceMem {
+    uint8_t* ptr = nullptr;
+    ScopedDeviceMem() = default;
+    ScopedDeviceMem(const ScopedDeviceMem&) = delete;
+    ScopedDeviceMem& operator=(const ScopedDeviceMem&) = delete;
+    ~ScopedDeviceMem() {
+        if (ptr != nullptr) {
+            (void) cudaFree(ptr);
+            ptr = nullptr;
+        }
+    }
+    uint8_t* release() {
+        uint8_t* p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+};
+
+/// Opt-in gate for the 2-slot async H2D staging ring (48 MiB pinned for CHUNK = 8 MiB).
+/// Default is false to preserve the 1-slot synchronous upload path (24 MiB pinned).
+/// Set STRATA_ASYNC_WEIGHT_LOAD=1 to enable async pipelining.
+bool async_weight_load_enabled() {
+    const char* v = std::getenv("STRATA_ASYNC_WEIGHT_LOAD");
+    return v != nullptr && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
+
+/// 2-slot pinned staging ring with a dedicated non-blocking copy stream and timing-disabled completion events.
+/// Defaults to the 1-slot synchronous path unless STRATA_ASYNC_WEIGHT_LOAD is enabled, and falls back cleanly
+/// to the 1-slot synchronous path if allocating the second pinned pair or async primitives fails.
+struct StagingRing {
+    void* buf_a[2] = {nullptr, nullptr};
+    void* buf_b[2] = {nullptr, nullptr};
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done[2] = {nullptr, nullptr};
+    bool busy[2] = {false, false};
+    bool async_mode = false;
+    int slot = 0;
+
+    StagingRing() = default;
+    StagingRing(const StagingRing&) = delete;
+    StagingRing& operator=(const StagingRing&) = delete;
+    ~StagingRing() { release(); }
+
+    bool init(size_t size_a, size_t size_b, bool enable_async = async_weight_load_enabled()) {
+        release();
+        if (cudaHostAlloc(&buf_a[0], size_a, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc(&buf_b[0], size_b, cudaHostAllocDefault) != cudaSuccess) {
+            release();
+            return false;
+        }
+        if (!enable_async) {
+            async_mode = false;
+            slot = 0;
+            return true;
+        }
+        // Try to enable 2-slot async pipelining; on tight pinned-memory hosts, fall back cleanly to 1-slot sync.
+        const bool slot1_ok =
+            cudaHostAlloc(&buf_a[1], size_a, cudaHostAllocDefault) == cudaSuccess &&
+            cudaHostAlloc(&buf_b[1], size_b, cudaHostAllocDefault) == cudaSuccess &&
+            cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) == cudaSuccess;
+        if (slot1_ok) {
+            async_mode = true;
+            slot = 0;
+            return true;
+        }
+        release_async_only();
+        (void) cudaGetLastError();
+        async_mode = false;
+        slot = 0;
+        return true;
+    }
+
+    bool wait_slot(int s) {
+        if (!async_mode || !busy[s]) return true;
+        if (cudaEventSynchronize(done[s]) != cudaSuccess) return false;
+        busy[s] = false;
+        return true;
+    }
+
+    bool sync_all() {
+        if (!async_mode) return true;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        busy[0] = false;
+        busy[1] = false;
+        return true;
+    }
+
+    void release() {
+        if (stream != nullptr && (busy[0] || busy[1])) {
+            (void) cudaStreamSynchronize(stream);
+        }
+        release_async_only();
+        if (buf_a[0] != nullptr) { (void) cudaFreeHost(buf_a[0]); buf_a[0] = nullptr; }
+        if (buf_b[0] != nullptr) { (void) cudaFreeHost(buf_b[0]); buf_b[0] = nullptr; }
+        async_mode = false;
+        slot = 0;
+    }
+
+private:
+    void release_async_only() {
+        for (int i = 0; i < 2; ++i) {
+            if (done[i] != nullptr) { (void) cudaEventDestroy(done[i]); done[i] = nullptr; }
+            busy[i] = false;
+        }
+        if (stream != nullptr) { (void) cudaStreamDestroy(stream); stream = nullptr; }
+        if (buf_a[1] != nullptr) { (void) cudaFreeHost(buf_a[1]); buf_a[1] = nullptr; }
+        if (buf_b[1] != nullptr) { (void) cudaFreeHost(buf_b[1]); buf_b[1] = nullptr; }
+    }
+};
+
 }  // namespace
 
 bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const {
@@ -208,8 +343,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         return false;
     }
 
-    // Two pinned staging buffers, both reused.  Pinned because a 5 GB pageable upload spends its time in the
-    // driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor.
+    // By default uses the 1-slot synchronous staging path (24 MiB pinned for CHUNK = 8 MiB).
+    // When STRATA_ASYNC_WEIGHT_LOAD=1 is set, uses a two-slot pinned staging ring (48 MiB total)
+    // with a non-blocking copy stream so disk reads and host format conversions overlap with PCIe H2D DMA transfers.
+    // Falls back to 1-slot synchronous copies if the second pinned pair cannot be allocated.
     //
     // STAGE_OUT IS NOT OPTIONAL.  The first version of this loop converted the values straight into the
     // destination pointer - which is DEVICE memory - from host code.  A host write to a device address is
@@ -221,18 +358,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // STAGE_OUT IS TWICE STAGE_IN because a conversion can now GROW: widening an fp16 scale plane to f32
     // doubles it.  Sized at CHUNK it would have written 8 MiB past the end of a pinned allocation for every
     // one of the 90 widened tensors - a heap corruption that would have been blamed on whatever ran next.
-    void* stage_in = nullptr;
-    void* stage_out = nullptr;
-    if (cudaHostAlloc(&stage_in, CHUNK, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&stage_out, CHUNK * 2, cudaHostAllocDefault) != cudaSuccess) {
+    StagingRing pipe;
+    if (!pipe.init(CHUNK, CHUNK * 2)) {
         err = "cudaHostAlloc for the staging buffers failed";
-        if (stage_in) cudaFreeHost(stage_in);
-        if (stage_out) cudaFreeHost(stage_out);
         return false;
     }
 
     uint8_t* dst_base = (uint8_t*) arena_base;
-    std::FILE* cur = nullptr;
+    ScopedFile cur;
     int cur_file = -1;
     table_.clear();
     report_ = LoadReport{};
@@ -272,21 +405,18 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
             err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
-            cudaFreeHost(stage_in); cudaFreeHost(stage_out);
             return false;
         }
         if (r.file != cur_file) {
-            if (cur) std::fclose(cur);
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + (fn ? fn : "?");
-            cur = std::fopen(p.c_str(), "rb");
-            if (!cur) { err = "cannot open " + p; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+            if (!cur.open(p, "rb")) { err = "cannot open " + p; return false; }
             cur_file = r.file;
 #if !defined(_WIN32)
             // ask for this file's remaining rows up front so their reads overlap
             for (size_t j = row_i; j < rows.size(); ++j)
                 if (rows[j].file == r.file && !skipped[j])
-                    strata::platform::advise_willneed(fileno(cur), rows[j].src_off, rows[j].src_bytes);
+                    strata::platform::advise_willneed(fileno(cur.f), rows[j].src_off, rows[j].src_bytes);
 #endif
         }
 
@@ -350,14 +480,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = buf;
             bad = true;
         }
-        if (bad) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+        if (bad) return false;
 
         for (int si = 0; si < n_segs; ++si) {
             const Seg& s = segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
             if (widening && (s.src_bytes & 1ull)) {
                 err = r.name + ": an fp16 plane with an odd source byte count";
-                cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                 return false;
             }
             uint64_t done = 0;
@@ -366,11 +495,21 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
                 // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
                 if (widening && (n & 1ull)) {
-                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; return false; }
                     n -= 1;
                 }
-                if (!read_at(cur, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                const int slot = pipe.async_mode ? pipe.slot : 0;
+                if (pipe.async_mode && pipe.busy[slot]) {
+                    const double u0 = now_ms();
+                    if (!pipe.wait_slot(slot)) {
+                        err = "cudaEventSynchronize failed for " + r.name;
+                        return false;
+                    }
+                    upload_ms += now_ms() - u0;
+                }
+                void* stage_in = pipe.buf_a[slot];
+                void* stage_out = pipe.buf_b[slot];
+                if (!read_at(cur.f, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
                     return false;
                 }
                 const uint8_t* src = (const uint8_t*) stage_in;
@@ -431,11 +570,24 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
 
                 const double u0 = now_ms();
-                if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
-                    err = "cudaMemcpy failed for " + r.name;
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
-                    return false;
+                if (pipe.async_mode) {
+                    if (cudaMemcpyAsync(dst_base + r.dst_off + out_at, host_src, out_bytes,
+                                        cudaMemcpyHostToDevice, pipe.stream) != cudaSuccess) {
+                        err = "cudaMemcpyAsync failed for " + r.name;
+                        return false;
+                    }
+                    pipe.busy[slot] = true;
+                    if (cudaEventRecord(pipe.done[slot], pipe.stream) != cudaSuccess) {
+                        err = "cudaEventRecord failed for " + r.name;
+                        return false;
+                    }
+                    pipe.slot = 1 - slot;
+                } else {
+                    if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes,
+                                   cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "cudaMemcpy failed for " + r.name;
+                        return false;
+                    }
                 }
                 upload_ms += now_ms() - u0;
                 done += n;
@@ -471,14 +623,24 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
     }
-    if (cur) std::fclose(cur);
-    cudaFreeHost(stage_in);
-    cudaFreeHost(stage_out);
+    const bool used_async = pipe.async_mode;
+    if (used_async) {
+        const double u0 = now_ms();
+        if (!pipe.sync_all()) {
+            err = "cudaStreamSynchronize after the load failed";
+            return false;
+        }
+        upload_ms += now_ms() - u0;
+    }
+    cur.close();
+    pipe.release();
 
     report_.arena_bytes = pool;
-    report_.read_ms = now_ms() - t_read0 - upload_ms;
+    report_.read_ms = std::max(0.0, now_ms() - t_read0 - upload_ms);
     report_.upload_ms = upload_ms;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    if (!used_async) {
+        if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    }
     return true;
 }
 
@@ -510,62 +672,147 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         todo.push_back(&w);
     }
     if (todo.empty()) return true;
+    // Group pending tensors by (file_id, src_off) so each pack file is opened at most once and read sequentially.
+    std::stable_sort(todo.begin(), todo.end(), [](const WeightRef* a, const WeightRef* b) {
+        if (a->file_id != b->file_id) return a->file_id < b->file_id;
+        return a->src_off < b->src_off;
+    });
     auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
     uint64_t total = 0;
-    for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
-    uint8_t* dev = nullptr;
-    if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
+    uint64_t max_elems = 0;
+    for (const WeightRef* w : todo) {
+        const uint64_t elems = (uint64_t) w->elements;
+        total += al(elems) + al(elems / 32 * 4);
+        max_elems = std::max(max_elems, elems);
+    }
+    ScopedDeviceMem dev_guard;
+    if (cudaMalloc((void**) &dev_guard.ptr, total) != cudaSuccess) {
+        err = "STRATA_HC_REQ8: cudaMalloc failed";
+        return false;
+    }
+    uint8_t* dev = dev_guard.ptr;
+
+    const uint64_t stage_elems = std::max<uint64_t>(32, std::min<uint64_t>(max_elems, CHUNK));
+    const size_t stage_codes_bytes = (size_t) stage_elems;
+    const size_t stage_scales_bytes = (size_t) ((stage_elems / 32) * sizeof(float));
+    StagingRing pipe;
+    if (!pipe.init(stage_codes_bytes, stage_scales_bytes)) {
+        err = "STRATA_HC_REQ8: cudaHostAlloc for staging buffers failed";
+        return false;
+    }
+
+    struct PendingCommit {
+        WeightRef* w = nullptr;
+        uint8_t* codes = nullptr;
+        float* scales = nullptr;
+        uint64_t bytes = 0;
+    };
+    std::vector<PendingCommit> commits;
+    commits.reserve(todo.size());
+
     std::vector<float> src;
-    std::vector<int8_t> q;
-    std::vector<float> sc;
+    std::vector<uint16_t> raw16_buf;
+    ScopedFile cur;
+    int cur_file = -1;
     uint64_t at = 0;
-    for (WeightRef* w : todo) {
-        const char* fn = file_name(w->file_id);
-        const std::string path = pack_dir + "/" + (fn ? fn : "?");
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) { err = "STRATA_HC_REQ8: cannot open " + path; return false; }
-        src.resize((size_t) w->elements);
-        const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
-#if defined(_WIN32)
-        bool ok = _fseeki64(f, (long long) w->src_off, SEEK_SET) == 0;
-#else
-        bool ok = fseeko(f, (off_t) w->src_off, SEEK_SET) == 0;   // 64-bit: a pack's dense file can pass 2 GiB
-#endif
-        if (ok && raw16) {
-            std::vector<uint16_t> h(src.size());
-            ok = std::fread(h.data(), 2, h.size(), f) == h.size();
-            for (size_t i = 0; ok && i < h.size(); ++i) {
-                const uint32_t b = (uint32_t) h[i] << 16;   // bf16 -> f32 is exact
-                std::memcpy(&src[i], &b, 4);
+    for (size_t ti = 0; ti < todo.size(); ++ti) {
+        WeightRef* w = todo[ti];
+        if (w->file_id != cur_file) {
+            const char* fn = file_name(w->file_id);
+            const std::string path = pack_dir + "/" + (fn ? fn : "?");
+            if (!cur.open(path, "rb")) {
+                err = "STRATA_HC_REQ8: cannot open " + path;
+                return false;
             }
-        } else if (ok) {
-            ok = std::fread(src.data(), 4, src.size(), f) == src.size();
+            cur_file = w->file_id;
+#if !defined(_WIN32)
+            for (size_t j = ti; j < todo.size() && todo[j]->file_id == cur_file; ++j)
+                strata::platform::advise_willneed(fileno(cur.f), todo[j]->src_off, todo[j]->src_bytes);
+#endif
         }
-        std::fclose(f);
-        if (!ok) { err = "STRATA_HC_REQ8: cannot read the source bytes"; return false; }
-        const size_t nb = src.size() / 32;
-        q.resize(src.size());
-        sc.resize(nb);
-        for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
-            float amax = 0.f;
-            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32 + j]));
-            const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
-            sc[b] = d;
-            for (int j = 0; j < 32; ++j) q[b * 32 + j] = (int8_t) std::nearbyint(src[b * 32 + j] * id);
-        }
+        const uint64_t elems = (uint64_t) w->elements;
+        const bool raw16 = w->src_bytes == elems * 2;
+        const uint64_t elem_bytes = raw16 ? 2 : 4;
         uint8_t* codes = dev + at;
-        at += al(q.size());
+        at += al(elems);
         float* scales = (float*) (dev + at);
-        at += al(sc.size() * 4);
-        if (cudaMemcpy(codes, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "STRATA_HC_REQ8: upload failed";
-            return false;
+        at += al((elems / 32) * 4);
+
+        uint64_t elem_done = 0;
+        while (elem_done < elems) {
+            const uint64_t chunk_elems = std::min<uint64_t>(stage_elems, elems - elem_done);
+            const size_t nb = (size_t) (chunk_elems / 32);
+            const int slot = pipe.async_mode ? pipe.slot : 0;
+            if (pipe.async_mode && pipe.busy[slot]) {
+                if (!pipe.wait_slot(slot)) {
+                    err = "STRATA_HC_REQ8: cudaEventSynchronize failed";
+                    return false;
+                }
+            }
+            src.resize((size_t) chunk_elems);
+            const uint64_t off = w->src_off + elem_done * elem_bytes;
+            if (raw16) {
+                raw16_buf.resize((size_t) chunk_elems);
+                if (!read_at(cur.f, off, raw16_buf.data(), (size_t) (chunk_elems * 2), err, "STRATA_HC_REQ8")) {
+                    return false;
+                }
+                for (size_t i = 0; i < (size_t) chunk_elems; ++i) {
+                    const uint32_t b = (uint32_t) raw16_buf[i] << 16;   // bf16 -> f32 is exact
+                    std::memcpy(&src[i], &b, 4);
+                }
+            } else {
+                if (!read_at(cur.f, off, src.data(), (size_t) (chunk_elems * 4), err, "STRATA_HC_REQ8")) {
+                    return false;
+                }
+            }
+
+            int8_t* q_out = (int8_t*) pipe.buf_a[slot];
+            float* sc_out = (float*) pipe.buf_b[slot];
+            for (size_t b = 0; b < nb; ++b) {   // Q8_0's rule: d = amax / 127, q = round-to-nearest-even(x / d)
+                float amax = 0.f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32 + j]));
+                const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
+                sc_out[b] = d;
+                for (int j = 0; j < 32; ++j) q_out[b * 32 + j] = (int8_t) std::nearbyint(src[b * 32 + j] * id);
+            }
+
+            if (pipe.async_mode) {
+                if (cudaMemcpyAsync(codes + elem_done, q_out, (size_t) chunk_elems,
+                                    cudaMemcpyHostToDevice, pipe.stream) != cudaSuccess) {
+                    err = "STRATA_HC_REQ8: upload failed";
+                    return false;
+                }
+                pipe.busy[slot] = true;
+                if (cudaMemcpyAsync(scales + elem_done / 32, sc_out, nb * sizeof(float),
+                                    cudaMemcpyHostToDevice, pipe.stream) != cudaSuccess ||
+                    cudaEventRecord(pipe.done[slot], pipe.stream) != cudaSuccess) {
+                    err = "STRATA_HC_REQ8: upload failed";
+                    return false;
+                }
+                pipe.slot = 1 - slot;
+            } else {
+                if (cudaMemcpy(codes + elem_done, q_out, (size_t) chunk_elems, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(scales + elem_done / 32, sc_out, nb * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "STRATA_HC_REQ8: upload failed";
+                    return false;
+                }
+            }
+            elem_done += chunk_elems;
         }
-        w->data = codes;
-        w->q8_scale = scales;
-        w->resident = true;
-        w->bytes = q.size() + sc.size() * 4;
+        commits.push_back(PendingCommit{w, codes, scales, elems + (elems / 32) * 4});
+    }
+    if (pipe.async_mode && !pipe.sync_all()) {
+        err = "STRATA_HC_REQ8: cudaStreamSynchronize failed";
+        return false;
+    }
+    cur.close();
+    pipe.release();
+    (void) dev_guard.release();
+    for (const PendingCommit& c : commits) {
+        c.w->data = c.codes;
+        c.w->q8_scale = c.scales;
+        c.w->resident = true;
+        c.w->bytes = c.bytes;
     }
     bytes = total;
     return true;
