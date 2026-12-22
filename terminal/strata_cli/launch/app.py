@@ -467,6 +467,9 @@ class LaunchApp(App):
             self.ctx.settings = S.LaunchSettings()
         self.ctx.start_own_files = own_files
         self.ctx.picked_in_list = False
+        inv = getattr(self.ctx.catalog, "invalidate_installed_backend", None)
+        if callable(inv):
+            inv()
         self.ctx.invalidate_rows()
         self.current = "model"
         self.show(ModelScreen())
@@ -656,6 +659,9 @@ class LaunchApp(App):
                                        "Nothing is started.", [("stop", "Stop"), ("go", "Keep going")]), done)
 
     def back_to_start(self) -> None:
+        inv = getattr(self.ctx.catalog, "invalidate_installed_backend", None)
+        if callable(inv):
+            inv()
         self.current = "start"
         self.show(StartScreen())
 

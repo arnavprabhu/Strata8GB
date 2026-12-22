@@ -596,7 +596,8 @@ class Strata:
         self._setup = None
         self._setup_tried = False
         self._hw_cache = None
-        self._hw_lock = threading.Lock()                # hardware(): one background refresh at a time (#7183)
+        self._hw_lock = threading.Lock()                # hardware(): single-flight cold/expired probes and background refresh (#7183)
+        self._hw_inflight: dict | None = None
         self._hw_refreshing = False
         self._hw_thread: threading.Thread | None = None
         # tests: the interpreter that runs setup / the server. The app's Control runs the installer on its own Python.
@@ -1790,17 +1791,47 @@ class Strata:
         """The PC, read at most once per HW_TTL_S.  stale_ok (a long-lived screen, `strata launch`): an answer older than that is returned AT ONCE
         and a background thread reads the PC again for the next call, so no key press ever waits for the read (#7183: the first value-changing
         key after ten idle minutes froze the Terminal for 12 s on Windows).  The first read has nothing to return and is waited for; fresh=True
-        always reads now."""
-        cached = self._hw_cache
-        if cached and not fresh and time.time() - cached[0] < self.HW_TTL_S:
-            hw = dict(cached[1])
-        elif cached and not fresh and stale_ok:
+        always reads now.  Concurrent cold-cache or expired-cache callers share one in-flight _hardware() read."""
+        hw = None
+        need_bg = False
+        flight = None
+        leader = False
+        with self._hw_lock:
+            cached = self._hw_cache
+            if cached and not fresh and time.time() - cached[0] < self.HW_TTL_S:
+                hw = dict(cached[1])
+            elif cached and not fresh and stale_ok:
+                hw = dict(cached[1])
+                need_bg = True
+            elif not fresh and self._hw_inflight is not None:
+                flight = self._hw_inflight
+            else:
+                flight = {"event": threading.Event(), "hw": None, "error": None}
+                self._hw_inflight = flight
+                leader = True
+        if need_bg:
             self._refresh_hardware_later()
-            hw = dict(cached[1])
-        else:
-            hw = self._hardware()
-            self._hw_cache = (time.time(), hw)
-            hw = dict(hw)
+        elif flight is not None:
+            if leader:
+                try:
+                    raw = self._hardware()
+                    with self._hw_lock:
+                        self._hw_cache = (time.time(), raw)
+                        flight["hw"] = raw
+                    hw = dict(raw)
+                except BaseException as exc:
+                    flight["error"] = exc
+                    raise
+                finally:
+                    with self._hw_lock:
+                        if self._hw_inflight is flight:
+                            self._hw_inflight = None
+                    flight["event"].set()
+            else:
+                flight["event"].wait()
+                if flight["error"] is not None:
+                    raise flight["error"]
+                hw = dict(flight["hw"])
         hw["disk_free_gb"] = self.disk_free(self.data_dir())
         return hw
 
@@ -1813,11 +1844,14 @@ class Strata:
 
         def work():
             try:
-                self._hw_cache = (time.time(), self._hardware())
+                raw = self._hardware()
+                with self._hw_lock:
+                    self._hw_cache = (time.time(), raw)
             except Exception:                           # noqa: BLE001 - the answer from before stays
                 pass
             finally:
-                self._hw_refreshing = False
+                with self._hw_lock:
+                    self._hw_refreshing = False
         t = threading.Thread(target=work, name="strata-hardware-refresh", daemon=True)
         self._hw_thread = t
         t.start()

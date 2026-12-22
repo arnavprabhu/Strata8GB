@@ -1797,7 +1797,11 @@ void dot_iq1_s_q8_K(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT
 
         const float d = y[i].d * h2f(x[i].d);
         accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accum);
+#if defined(__FMA__) && !defined(_MSC_VER)
+        accum1 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(d), _mm_set_ss((float) sumi1), _mm_set_ss(accum1)));
+#else
         accum1 += d * sumi1;
+#endif
 
     }
 
