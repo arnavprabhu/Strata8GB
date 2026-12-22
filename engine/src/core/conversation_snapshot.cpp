@@ -279,15 +279,84 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
+struct QueuedSyncGuard {
+    bool pending = false;
+    ~QueuedSyncGuard() {
+        if (pending) {
+            (void) conversation_detail::sync_private_stream();
+            (void) cudaGetLastError();
+        }
+    }
+};
+
+bool transfer_queued(void* dst, const void* src, size_t n, bool& queued_any, std::string& error) {
+    if (!n) return true;
+    if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
+    // Default handles both device allocations and device-mapped host pool aliases.
+    const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n, true);
+    if (e != cudaSuccess) {
+        error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+        return false;
+    }
+    queued_any = true;
+    core::progress_beat();   // #2049: each queued segment is progress when parked host buffers are paged out
+    return true;
+}
+
+bool finish_queued(QueuedSyncGuard& guard, std::string& error) {
+    if (!guard.pending) return true;
+    guard.pending = false;
+    const cudaError_t e = conversation_detail::sync_private_stream();
+    if (e == cudaSuccess) return true;
+    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    return false;
+}
+
+// STRATA_PARK_BATCH_SYNC=1 (opt-in, default OFF): batch non-fast_host K/V save/restore CUDA copies onto the
+// thread's private copy stream with a single stream sync, and use resize_for_overwrite() to skip zero-filling.
+// Default OFF preserves zero-filling resize() and per-segment transfer() calls.
+bool park_batch_sync_on() {
+    const char* v = std::getenv("STRATA_PARK_BATCH_SYNC");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
 // STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
 // in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead of
-// zero-filling resize() plus per-segment synchronous CUDA/WDDM copy calls.
+// CUDA copy calls.
 bool park_host_memcpy_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
+}
+
+bool host_range_valid(const void* p, size_t n) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return n == 0 || (p != nullptr && n <= UINTPTR_MAX - a);
+}
+
+// Translate device-alias pointers in st.host.* to CPU-accessible addresses through
+// st.host_cpu_base + (alias - st.host_device_base) (matching conversation_kv_swap_prepare).
+// Returns false to fall back to the batched CUDA copy path if the CPU mapping is absent or out of bounds.
+bool resolve_host_planes(const QsaState& st, const std::array<void*, 5>& aliases,
+                         const std::array<size_t, 5>& sizes, std::array<uint8_t*, 4>& cpu_ptrs) {
+    cpu_ptrs = {};
+    if (!park_host_memcpy_on() || st.kv_mode == 0) return false;
+    if (!st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes) return false;
+    if (!host_range_valid(st.host_cpu_base, st.host_allocation_bytes) ||
+        !host_range_valid(st.host_device_base, st.host_allocation_bytes)) return false;
+    const uintptr_t cpu = reinterpret_cast<uintptr_t>(st.host_cpu_base);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
+    for (size_t i = 0; i < 4; ++i) {
+        if (sizes[i] == 0) continue;
+        if (!aliases[i]) return false;
+        const uintptr_t alias = reinterpret_cast<uintptr_t>(aliases[i]);
+        if (alias < base || alias - base > st.host_allocation_bytes ||
+            sizes[i] > st.host_allocation_bytes - (alias - base)) return false;
+        cpu_ptrs[i] = reinterpret_cast<uint8_t*>(cpu + (alias - base));
+    }
+    return true;
 }
 
 int park_copy_threads() {
@@ -465,8 +534,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
-    const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
+    std::array<uint8_t*, 4> host_cpu{};
+    const bool fast_host = resolve_host_planes(st, src, sizes, host_cpu);
+    const bool batch_sync = park_batch_sync_on();
     std::vector<HostCopySpan> host_spans;
+    QueuedSyncGuard sync_guard;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -474,7 +546,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
-            if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (sizes[i] > keep && host_cpu[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
             const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
@@ -484,7 +556,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                 kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
             }
             if (sizes[i] > keep && !dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({p, static_cast<const uint8_t*>(src[i]) + at, n});
+                    host_spans.push_back({p, host_cpu[i] + at, n});
                     return true;
                 })) return false;
             if (reused_bytes) *reused_bytes += keep;
@@ -492,8 +564,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         }
         {   // STRATA_PARK_VRAM_MIB: with a slot, the whole part goes device to device into it (a restore of this image
             // reads it from there) and the host buffer gets only the bytes past the kept prefix, read from the slot on
-            // the background thread; a part the slot cannot take is copied synchronously - never through the stage,
-            // whose offsets launch would read from the slot
+            // the background thread; a part the slot cannot take is copied through the batched stream - never through
+            // the stage, whose offsets launch would read from the slot
             ParkAsync& a = park_async();
             if (a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
@@ -511,9 +583,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             return true;
                         })) return false;
                 } else {
-                    dst[i]->resize(sizes[i]);
+                    if (batch_sync) dst[i]->resize_for_overwrite(sizes[i]);
+                    else dst[i]->resize(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                            return transfer(p, src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr, n, error);
+                            const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
+                            return batch_sync ? transfer_queued(p, s, n, sync_guard.pending, error)
+                                              : transfer(p, s, n, error);
                         })) return false;
                 }
                 if (reused_bytes) *reused_bytes += keep;
@@ -530,13 +605,15 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                             (st.kv_mode == 0 || on_device(src[i]));
         const auto t1 = tick();
         const long rf0 = trace ? conversation_trace::thread_minflt() : 0;
-        if (staged) dst[i]->resize_for_overwrite(sizes[i]);
+        if (staged || batch_sync) dst[i]->resize_for_overwrite(sizes[i]);
         else dst[i]->resize(sizes[i]);
         const auto t2 = tick();
         if (trace) kv_save_trace().resize_faults += conversation_trace::thread_minflt() - rf0;
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
-                if (!staged) return transfer(p, s, n, error);
+                if (!staged)
+                    return batch_sync ? transfer_queued(p, s, n, sync_guard.pending, error)
+                                      : transfer(p, s, n, error);
                 const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
                 if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
                 a.items.push_back({p, n, a.used});
@@ -558,6 +635,14 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         parallel_host_memcpy(host_spans);
         if (trace)
             kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+    }
+    if (sync_guard.pending) {
+        const bool trace = park_trace_on();
+        const auto ts0 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool synced = finish_queued(sync_guard, error);
+        if (trace)
+            kv_save_trace().copy += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+        if (!synced) return false;
     }
     return true;
 }
@@ -739,31 +824,58 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
+    const bool batch_sync = park_batch_sync_on();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
-        for (size_t i = 0; i < src.size(); ++i)
-            if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        if (batch_sync) {
+            QueuedSyncGuard sync_guard;
+            for (size_t i = 0; i < src.size(); ++i)
+                if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
+                    return false;
+            if (!finish_queued(sync_guard, error)) return false;
+        } else {
+            for (size_t i = 0; i < src.size(); ++i)
+                if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        }
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    std::array<uint8_t*, 4> host_cpu{};
+    if (resolve_host_planes(st, dst, sizes, host_cpu)) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+            if (sizes[i] > 0 && !host_cpu[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    host_spans.push_back({host_cpu[i] + at, p, n});
                     return true;
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
+        if (batch_sync) {
+            QueuedSyncGuard sync_guard;
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer_queued(dst[4] ? static_cast<uint8_t*>(dst[4]) + at : nullptr, p, n, sync_guard.pending, error);
+                })) return false;
+            if (!finish_queued(sync_guard, error)) return false;
+        } else {
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(dst[4] ? static_cast<uint8_t*>(dst[4]) + at : nullptr, p, n, error);
+                })) return false;
+        }
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
-            })) return false;
+    if (batch_sync) {
+        QueuedSyncGuard sync_guard;
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer_queued(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, p, n, sync_guard.pending, error);
+                })) return false;
+        if (!finish_queued(sync_guard, error)) return false;
+    } else {
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, p, n, error);
+                })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 
@@ -806,31 +918,58 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
+    const bool batch_sync = park_batch_sync_on();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
-        for (size_t i = 0; i < src.size(); ++i)
-            if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        if (batch_sync) {
+            QueuedSyncGuard sync_guard;
+            for (size_t i = 0; i < src.size(); ++i)
+                if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
+                    return false;
+            if (!finish_queued(sync_guard, error)) return false;
+        } else {
+            for (size_t i = 0; i < src.size(); ++i)
+                if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        }
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    std::array<uint8_t*, 4> host_cpu{};
+    if (resolve_host_planes(st, dst, sizes, host_cpu)) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
-            if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (sizes[i] > 0 && !host_cpu[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                    host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
+                    host_spans.push_back({host_cpu[i] + at, p, n});
                     return true;
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
-            })) return false;
+        if (batch_sync) {
+            QueuedSyncGuard sync_guard;
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer_queued(dst[4] ? static_cast<uint8_t*>(dst[4]) + at : nullptr, p, n, sync_guard.pending, error);
+                })) return false;
+            if (!finish_queued(sync_guard, error)) return false;
+        } else {
+            if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(dst[4] ? static_cast<uint8_t*>(dst[4]) + at : nullptr, p, n, error);
+                })) return false;
+        }
         return refresh_residency(st, g, upto, error);
     }
-    for (size_t i = 0; i < src.size(); ++i)
-        if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
-                return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
-            })) return false;
+    if (batch_sync) {
+        QueuedSyncGuard sync_guard;
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer_queued(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, p, n, sync_guard.pending, error);
+                })) return false;
+        if (!finish_queued(sync_guard, error)) return false;
+    } else {
+        for (size_t i = 0; i < src.size(); ++i)
+            if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, p, n, error);
+                })) return false;
+    }
     return refresh_residency(st, g, upto, error);
 }
 

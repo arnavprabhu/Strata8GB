@@ -6,6 +6,9 @@
 #include "q4_qsa_env_math.hpp"
 #include "q4_sealkv_bw.hpp"
 #include "q4_sealkv_math.hpp"
+#include "q4_spec.hpp"
+#include "q4_spec_math.hpp"
+#include "q4_tree_bw.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -355,6 +359,122 @@ void test_qsa_mixed_nbid_boundary_case(const char* name, const std::vector<float
     cudaFree(d_out); cudaFree(d_steps); cudaFree(d_q); cudaFree(d_dead); cudaFree(d_pooled);
 }
 
+void test_top1_prob_gpu(std::mt19937& rng) {
+    float* d_out = nullptr;
+    CK(cudaMalloc(&d_out, sizeof(float)));
+
+    auto run_case = [&](const std::vector<float>& host_lg, int n_override, float expected, float tol) {
+        float* d_lg = nullptr;
+        if (!host_lg.empty()) {
+            CK(cudaMalloc(&d_lg, host_lg.size() * sizeof(float)));
+            CK(cudaMemcpy(d_lg, host_lg.data(), host_lg.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        const float sentinel = -77.0f;
+        CK(cudaMemcpy(d_out, &sentinel, sizeof(float), cudaMemcpyHostToDevice));
+        gpu::top1_prob(d_lg, n_override, d_out, 0);
+        CK(cudaDeviceSynchronize());
+        float got = -1.0f;
+        CK(cudaMemcpy(&got, d_out, sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(std::isfinite(got));
+        CHECK(got >= 0.0f && got <= 1.0f);
+        CHECK(std::fabs(got - expected) <= tol);
+        if (d_lg) cudaFree(d_lg);
+    };
+
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+    run_case({}, 0, 0.0f, 0.0f);
+    run_case({}, -5, 0.0f, 0.0f);
+    run_case({ninf, ninf, ninf, ninf}, 4, 0.0f, 0.0f);
+    run_case({1.0f, 2.0f, ninf, 0.5f}, 4, 0.0f, 0.0f);
+    run_case({1.0f, pinf, 2.0f, 0.0f}, 4, 0.0f, 0.0f);
+    run_case({1.0f, qnan, 2.0f, 0.0f}, 4, 0.0f, 0.0f);
+    run_case({42.0f}, 1, 1.0f, 1e-6f);
+    run_case({2.0f, 2.0f, 2.0f, 2.0f}, 4, 0.25f, 1e-5f);
+
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> big(4096);
+    for (float& x : big) x = nd(rng);
+    const float ref_big = q4_top1_prob_row(big.data(), static_cast<int>(big.size()));
+    run_case(big, static_cast<int>(big.size()), ref_big, 1e-4f);
+
+    cudaFree(d_out);
+}
+
+void test_tree16_df2_ndraft_gpu() {
+    gpu::BwTree16Dev tr;
+    CHECK(tr.alloc());
+
+    int32_t *d_anchor = nullptr, *d_tok = nullptr, *d_alt = nullptr, *d_alt2 = nullptr;
+    int32_t *d_chain = nullptr, *d_chain_on = nullptr, *d_suf = nullptr, *d_suf_len = nullptr, *d_suf_ctx = nullptr;
+    float *d_prob = nullptr, *d_alt_prob = nullptr;
+    CK(cudaMalloc(&d_anchor, sizeof(int32_t)));
+    CK(cudaMalloc(&d_tok, 7 * sizeof(int32_t)));
+    CK(cudaMalloc(&d_alt, 7 * sizeof(int32_t)));
+    CK(cudaMalloc(&d_alt2, sizeof(int32_t)));
+    CK(cudaMalloc(&d_chain, 7 * sizeof(int32_t)));
+    CK(cudaMalloc(&d_chain_on, sizeof(int32_t)));
+    CK(cudaMalloc(&d_suf, 16 * sizeof(int32_t)));
+    CK(cudaMalloc(&d_suf_len, sizeof(int32_t)));
+    CK(cudaMalloc(&d_suf_ctx, sizeof(int32_t)));
+    CK(cudaMalloc(&d_prob, 7 * sizeof(float)));
+    CK(cudaMalloc(&d_alt_prob, 7 * sizeof(float)));
+
+    const int32_t h_anchor = 100;
+    const int32_t h_alt2 = 300;
+    int32_t h_suf[16];
+    for (int i = 0; i < 16; ++i) h_suf[i] = 400 + i;
+    CK(cudaMemcpy(d_anchor, &h_anchor, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_alt2, &h_alt2, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_suf, h_suf, 16 * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    for (int ndraft : {1, 2, 3, 5, 7}) {
+        int32_t h_tok[7], h_alt[7], h_chain[7];
+        float h_prob[7], h_alt_prob[7];
+        for (int i = 0; i < 7; ++i) {
+            const bool valid = i < ndraft;
+            h_tok[i] = valid ? (1000 + i) : (99000 + i);
+            h_alt[i] = valid ? (2000 + i) : (99100 + i);
+            h_chain[i] = valid ? (3000 + i) : (99200 + i);
+            h_prob[i] = valid ? 0.9f : 0.0f;
+            h_alt_prob[i] = valid ? 0.05f : 0.0f;
+        }
+        CK(cudaMemcpy(d_tok, h_tok, 7 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_alt, h_alt, 7 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_chain, h_chain, 7 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_prob, h_prob, 7 * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_alt_prob, h_alt_prob, 7 * sizeof(float), cudaMemcpyHostToDevice));
+
+        auto verify_tree = [&](int N, int32_t chain_flag, int32_t suf_l, int32_t suf_c) {
+            CK(cudaMemcpy(d_chain_on, &chain_flag, sizeof(int32_t), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_suf_len, &suf_l, sizeof(int32_t), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_suf_ctx, &suf_c, sizeof(int32_t), cudaMemcpyHostToDevice));
+            gpu::bw_tree16_build_df2_dev(tr, N, d_anchor, d_tok, d_prob, d_alt, d_alt_prob, d_alt2,
+                                         d_chain, d_chain_on, d_suf, d_suf_len, 0, false, 0.35f, d_suf_ctx, ndraft);
+            CK(cudaDeviceSynchronize());
+            int32_t got_tok[16] = {}, got_par[16] = {};
+            CK(cudaMemcpy(got_tok, tr.d_tokens, static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(got_par, tr.d_parent, static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK(got_tok[0] == h_anchor);
+            CHECK(got_par[0] == -1);
+            for (int s = 1; s < N; ++s) {
+                CHECK(got_par[s] >= 0 && got_par[s] < s);
+                CHECK(got_tok[s] < 99000);
+            }
+        };
+
+        verify_tree(8, 0, 0, 0);     // Case C (N <= 8 with confidence pruning enabled)
+        verify_tree(16, 1, 0, 0);    // Case B (2-block chained DFlash2)
+        verify_tree(16, 0, 10, 4);   // Case A (suffix-dominant + DFlash2 graft)
+    }
+
+    cudaFree(d_alt_prob); cudaFree(d_prob); cudaFree(d_suf_ctx); cudaFree(d_suf_len); cudaFree(d_suf);
+    cudaFree(d_chain_on); cudaFree(d_chain); cudaFree(d_alt2); cudaFree(d_alt); cudaFree(d_tok); cudaFree(d_anchor);
+    tr.destroy();
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +570,10 @@ int main() {
         fill_blk(4096, 500.0f);
         test_qsa_mixed_nbid_boundary_case("mixed_nbid_global_env_boundary", pooled, q_mixed);
     }
+
+    // 3. top1_prob_kernel guard & parity and k_tree16_build_df2 ndraft bounding
+    test_top1_prob_gpu(rng);
+    test_tree16_df2_ndraft_gpu();
 
     gpu::bw_qsa_release();
     if (g_bad == 0) std::printf("q4_bw_parity_test: ok\n");

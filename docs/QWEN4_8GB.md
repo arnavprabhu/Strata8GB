@@ -108,6 +108,10 @@ Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_F
    - Opt-in `STRATA_DIRECT_FILE_AIO=1` sends `DirectFile` reads (PLE table, SSD expert tiers) through Linux kernel AIO instead of the `pread` thread pool, and falls back to the pool when `io_setup` fails. A read benchmark only (random 4 KiB reads at queue depth 32 on this laptop's Samsung 990 EVO Plus): 1.8-2.0x the reads per second at about a quarter of the CPU time. Closing a file takes about 24 ms with it on. Not measured in a model run and off by default (see [docs/FORK_CHANGES.md](FORK_CHANGES.md)).
 12. **Pre-carve `--batch` VRAM admission planner (`engine/include/strata/core/batch_vram_budget.hpp`, `engine/src/program/generate.cpp`)**
    - Clamps `--batch` slot counts before `cudaMalloc` using per-stage free VRAM, the Windows WDDM safety floor, late allocations, and downstream drafter/output-head/prefill estimates (leaving `o.batch == 0` unchanged). `STRATA_SLOT_VRAM_RESERVE_MIB=<MiB>` sets a custom reserve floor in MiB, and `STRATA_SLOT_VRAM_RESERVE_MIB=0` disables the pre-carve check.
+13. **Double-buffered async H2D weight loading (`engine/src/core/weights.cpp`)**
+   - Opt-in `STRATA_ASYNC_WEIGHT_LOAD=1` uses a two-slot pinned staging ring (48 MiB total) and persistent file handles to overlap weight file reads with async H2D copies. Off by default (uses the 1-slot synchronous path).
+14. **Batched KV park/restore CUDA syncs (`engine/src/core/conversation_snapshot.cpp`)**
+   - Opt-in `STRATA_PARK_BATCH_SYNC=1` batches non-`fast_host` K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and uses `resize_for_overwrite()` to skip payload zero-fill. Off by default.
 
 ---
 
