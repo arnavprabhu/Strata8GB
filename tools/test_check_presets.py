@@ -59,9 +59,10 @@ class TestCMakePresets(unittest.TestCase):
     def test_gpu_presets_and_q4lite_check_coexist(self):
         """#31's q4lite-sm89-check is kept beside #37's cuda-test/hip-test and #33's sanitizer presets in every section."""
         for section in (self.configure, self.build, self.test):
-            for name in ("q4lite-sm89-check", "cuda-test", "hip-test", "cpu-tsan", "cpu-asan-ubsan",
-                         "cpu-tsan-offload", "cpu-asan-ubsan-offload"):
+            for name in ("q4lite-sm89-check", "cuda-test", "hip-test", "cpu-tsan", "cpu-asan-ubsan"):
                 self.assertIn(name, section)
+            for removed in ("cpu-tsan-offload", "cpu-asan-ubsan-offload"):
+                self.assertNotIn(removed, section)
         self.assertEqual(self.build["q4lite-sm89-check"]["targets"], ["strata", "q4_8gb_budget_parity_test"])
         self.assertEqual(self.test["q4lite-sm89-check"]["filter"]["include"]["name"],
                          "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test")
@@ -78,26 +79,11 @@ class TestCMakePresets(unittest.TestCase):
         merged.update(preset.get("cacheVariables", {}))
         return merged
 
-    def test_offload_sanitizer_and_ple_presets(self):
+    def test_unified_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
-        expected_targets = [
-            "pool_tasks_test",
-            "pool_range_test",
-            "exchange_prefetch_drain_test",
-            "ple_reader_test",
-            "native_arithmetic_parity",
-            "pool_determinism",
-        ]
-        for base_name, c_flag in (("cpu-tsan", "-fsanitize=thread"),
-                                  ("cpu-asan-ubsan", "-fsanitize=address,undefined")):
-            base_cv = self.configure[base_name]["cacheVariables"]
-            self.assertIn(c_flag, base_cv["CMAKE_C_FLAGS"], base_name)
-            self.assertIn(c_flag, base_cv["CMAKE_CXX_FLAGS"], base_name)
-            self.assertEqual(base_cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON", base_name)
-
-        for name, c_flag in (("cpu-tsan-offload", "-fsanitize=thread"),
-                             ("cpu-asan-ubsan-offload", "-fsanitize=address,undefined")):
+        for name, c_flag in (("cpu-tsan", "-fsanitize=thread"),
+                             ("cpu-asan-ubsan", "-fsanitize=address,undefined")):
             cv = self.effective_cache_variables(name)
             self.assertEqual(cv["STRATA_NATIVE_EXPERTS"], "ON", name)
             self.assertEqual(cv["STRATA_PORTABLE"], "ON", name)
@@ -105,8 +91,9 @@ class TestCMakePresets(unittest.TestCase):
             self.assertEqual(cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON", name)
             self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
             self.assertIn(c_flag, cv["CMAKE_CXX_FLAGS"], name)
-            self.assertEqual(self.build[name]["targets"], expected_targets, name)
-            self.assertEqual(self.test[name]["filter"]["include"]["label"], "^offload-sanitizer$", name)
+            self.assertNotIn("targets", self.build[name], name)
+            self.assertEqual(self.test[name]["filter"]["exclude"]["label"], "^sanitizer-slow$", name)
+            self.assertEqual(self.test[name]["execution"]["timeout"], 1500, name)
 
         for release_name in ("cpu-check", "cpu-check-native", "cuda-compile", "hip-compile"):
             cv = self.effective_cache_variables(release_name)
@@ -144,15 +131,22 @@ class TestCMakePresets(unittest.TestCase):
         self.assertRegex(ink_text, r'target_link_libraries\(ink_gguf_quant_cross_test PRIVATE strata_quant\)')
         self.assertRegex(ink_text, r'add_test\(NAME ink_gguf_quant_cross_test COMMAND ink_gguf_quant_cross_test\)')
 
-    def test_cpu_cmake_labels_offload_sanitizer_tests(self):
+    def test_cpu_cmake_uses_sanitizer_slow_exclude_and_keeps_run_serial(self):
         with open(os.path.join(ROOT, "engine", "cmake", "backends", "cpu.cmake"), encoding="utf-8") as f:
             text = f.read()
+        self.assertNotIn("offload-sanitizer", text)
+        self.assertRegex(text, r'add_test\(NAME pool_determinism COMMAND pool_determinism --reps 20\)')
+        self.assertRegex(text, r'set_tests_properties\(pool_determinism PROPERTIES[^)]*LABELS "sanitizer-slow"\)')
         self.assertRegex(text, r'add_test\(NAME pool_determinism_sanitizer COMMAND pool_determinism --reps 2\)')
-        for test_name in ("pool_tasks_test", "pool_tasks_test_dep_off", "pool_range_test",
-                          "exchange_prefetch_drain_test",
-                          "ple_reader_selftest_fast", "ple_reader_selftest_rdna23", "ple_reader_selftest",
-                          "native_arithmetic_parity_mt1", "pool_determinism_sanitizer"):
-            self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*LABELS "offload-sanitizer"\)')
+        for test_name in ("pool_determinism_sanitizer", "pool_tasks_test", "pool_tasks_test_dep_off",
+                          "ple_reader_selftest_fast", "ple_reader_selftest_rdna23",
+                          "ple_reader_selftest_token_madvise", "ple_reader_selftest"):
+            self.assertRegex(text, rf'set_tests_properties\({test_name} PROPERTIES[^)]*RUN_SERIAL TRUE')
+
+    def test_strata_ggml_isolates_ggml_cpu_from_ubsan(self):
+        with open(os.path.join(ROOT, "engine", "cmake", "strata_ggml.cmake"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("target_compile_options(ggml-cpu PRIVATE -fno-sanitize=undefined)", text)
 
 
 class TestCudaHostGuardRegistration(unittest.TestCase):
@@ -523,14 +517,13 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
     # ---- selection with both kinds of opt-in step (#33's sanitizers, #37's GPU steps)
 
     def test_sanitizer_and_gpu_steps_are_both_opt_in(self):
-        self.assertEqual(self.check.SANITIZER_STEPS,
-                         {"cmake-tsan", "cmake-asan-ubsan", "cmake-tsan-offload", "cmake-asan-ubsan-offload"})
+        self.assertEqual(self.check.SANITIZER_STEPS, {"cmake-tsan", "cmake-asan-ubsan"})
         self.assertEqual(self.check.GPU_STEPS, {"cmake-cuda", "cmake-hip"})
         self.assertEqual(self.check.GPU_HOST_STEPS, {"cmake-q4lite-sm89"})
         self.assertEqual(self.check.OPT_IN_STEPS, self.check.SANITIZER_STEPS | self.check.GPU_STEPS | self.check.GPU_HOST_STEPS)
         rc, called = self.run_main(["--strict"], {s: "not run" for s in self.check.OPT_IN_STEPS})
         self.assertEqual((rc, called), (0, self.check.DEFAULT_STEPS))
-        for only in ("cmake-tsan", "cmake-asan-ubsan", "cmake-tsan-offload", "cmake-asan-ubsan-offload", "cmake-q4lite-sm89", "cmake-tsan,cmake-cuda"):
+        for only in ("cmake-tsan", "cmake-asan-ubsan", "cmake-q4lite-sm89", "cmake-tsan,cmake-cuda"):
             rc, called = self.run_main(["--strict", "--only", only], {})
             self.assertEqual((rc, called), (0, only.split(",")), only)
             rc, _ = self.run_main(["--strict", "--only", only], {only.split(",")[0]: "not run"})
@@ -570,55 +563,40 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
         self.assertEqual(ctests[0][r_idx + 1], "^(cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test)$")
         self.assertFalse(self.probed(seen))
 
-    def test_offload_sanitizer_steps_build_targets_and_filter_label(self):
-        expected_targets = [
-            "pool_tasks_test",
-            "pool_range_test",
-            "exchange_prefetch_drain_test",
-            "ple_reader_test",
-            "native_arithmetic_parity",
-            "pool_determinism",
-        ]
+    def test_sanitizer_steps_keep_their_presets_and_options(self):
         with open(PRESETS_PATH, encoding="utf-8") as f:
             presets_data = json.load(f)
+        presets = {p["name"]: p for p in presets_data["configurePresets"]}
         build_presets = {p["name"]: p for p in presets_data["buildPresets"]}
-        for step, preset in (("cmake-tsan-offload", "cpu-tsan-offload"),
-                             ("cmake-asan-ubsan-offload", "cpu-asan-ubsan-offload")):
+        for step, preset in (("cmake-tsan", "cpu-tsan"), ("cmake-asan-ubsan", "cpu-asan-ubsan")):
             seen, fake = self.fake_gpu_run(None)
             with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
                  mock.patch.object(self.check, "run_cmd", side_effect=fake), \
                  mock.patch.object(self.check, "WIN", False):
-                res = self.check.STEP_FUNCS[step](self.ctx(device_tests=False))
+                res = self.check.STEP_FUNCS[step](self.ctx(device_tests=True))
             self.assertEqual(res.status, "passed", step)
             self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
+            self.assertFalse(self.probed(seen))
             build_cmds = [c for c in seen if "--build" in c]
             self.assertEqual(len(build_cmds), 1)
-            t_idx = build_cmds[0].index("--target")
-            self.assertEqual(build_cmds[0][t_idx + 1:], expected_targets)
-            self.assertEqual(build_presets[preset]["targets"], expected_targets, preset)
+            self.assertNotIn("--target", build_cmds[0])
+            self.assertNotIn("targets", build_presets[preset])
             ctest = [c for c in seen if "--output-junit" in c]
             self.assertEqual(len(ctest), 1)
-            self.assertEqual(ctest[0][-2:], ["-L", "^offload-sanitizer$"])
-            self.assertIn("offload-sanitizer tests only", res.reason)
-
-    def test_sanitizer_steps_keep_their_presets_and_options(self):
-        seen, fake = self.fake_gpu_run(None)
-        with mock.patch.object(self.check.shutil, "which", side_effect=lambda tool, **kw: "/usr/bin/" + tool), \
-             mock.patch.object(self.check, "run_cmd", side_effect=fake), \
-             mock.patch.object(self.check, "WIN", False):
-            for step, preset in (("cmake-tsan", "cpu-tsan"), ("cmake-asan-ubsan", "cpu-asan-ubsan")):
-                res = self.check.STEP_FUNCS[step](self.ctx(device_tests=True))
-                self.assertEqual(res.status, "passed", step)
-                self.assertIn(["/usr/bin/cmake", "--preset", preset], [c[:3] for c in seen])
-        self.assertFalse(self.probed(seen))
-        self.assertFalse(any("-L" in c for c in seen if "--output-junit" in c))
-        with open(PRESETS_PATH, encoding="utf-8") as f:
-            presets = {p["name"]: p for p in json.load(f)["configurePresets"]}
+            self.assertNotIn("-L", ctest[0])
+            self.assertEqual(ctest[0][-2:], ["-LE", "^sanitizer-slow$"])
+            t_idx = ctest[0].index("--timeout")
+            self.assertEqual(ctest[0][t_idx + 1], "1500")
+            self.assertIn("excluding sanitizer-slow", res.reason)
         self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
         self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
+        self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_NATIVE_EXPERTS"], "ON")
+        self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_PORTABLE"], "ON")
         self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
         self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
         self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
+        self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_NATIVE_EXPERTS"], "ON")
+        self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_PORTABLE"], "ON")
         self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
 
     def test_py_tools_includes_metal_ckpt_contract(self):

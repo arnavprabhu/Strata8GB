@@ -8,10 +8,11 @@
  * local HTML deliverables right inside the right-hand sidebar.
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readdir as fsReaddir, rm as fsRm, stat as fsStat } from 'node:fs/promises';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { connect as netConnect, isIP, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -87,6 +88,40 @@ export function sweepTempDirs({ baseDir = tmpdir(), maxAgeMs = TEMP_DIR_MAX_AGE_
     } catch { /* in use or already gone */ }
   }
   return swept;
+}
+
+/** Async variant of `sweepTempDirs` so host startup does not block the event loop deleting stale profile folders. */
+export async function sweepTempDirsAsync({ baseDir = tmpdir(), maxAgeMs = TEMP_DIR_MAX_AGE_MS, now = Date.now } = {}) {
+  let swept = 0;
+  let entries = [];
+  try { entries = await fsReaddir(baseDir, { withFileTypes: true }); } catch { return 0; }
+  const cutoff = now() - maxAgeMs;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('strata-vbrowser-')) continue;
+    const full = join(baseDir, entry.name);
+    try {
+      if ((await fsStat(full)).mtimeMs <= cutoff) {
+        await fsRm(full, { recursive: true, force: true });
+        swept++;
+      }
+    } catch { /* in use or already gone */ }
+  }
+  return swept;
+}
+
+function killWindowsProcessTree(pid) {
+  return new Promise((resolvePromise) => {
+    try {
+      execFile(
+        'taskkill',
+        ['/PID', String(pid), '/T', '/F'],
+        { windowsHide: true, timeout: 5000 },
+        () => resolvePromise(),
+      );
+    } catch {
+      resolvePromise();
+    }
+  });
 }
 const BLOCKED_HOSTS = new Set([
   '169.254.169.254',
@@ -1081,7 +1116,7 @@ export function createVisualBrowserManager({
   sweepOnInit = true,
 } = {}) {
   if (sweepOnInit) {
-    try { sweepTempDirs(); } catch { /* best effort */ }
+    void sweepTempDirsAsync().catch(() => { /* best effort */ });
   }
   /** @type {Map<string, any>} */
   const sessions = new Map();
@@ -1200,14 +1235,15 @@ export function createVisualBrowserManager({
         let alive = false;
         try { process.kill(pid, 0); alive = true; } catch { alive = false; }
         if (alive) {
-          try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch {}
+          await killWindowsProcessTree(pid);
         }
       }
     }
     if (profileDir) {
-      try { rmSync(profileDir, { recursive: true, force: true }); } catch {}
-      setTimeout(() => { try { rmSync(profileDir, { recursive: true, force: true }); } catch {} }, 800).unref?.();
-      setTimeout(() => { try { rmSync(profileDir, { recursive: true, force: true }); } catch {} }, 3000).unref?.();
+      const removeProfile = () => fsRm(profileDir, { recursive: true, force: true }).catch(() => {});
+      await removeProfile();
+      setTimeout(() => { void removeProfile(); }, 800).unref?.();
+      setTimeout(() => { void removeProfile(); }, 3000).unref?.();
     }
   }
 

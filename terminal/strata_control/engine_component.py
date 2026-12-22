@@ -579,21 +579,27 @@ def save_backend(value, environ=None) -> Path | None:
         data.pop(SAVED_KEY, None)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    clear_backend_cache()
     return path
 
 
-def detect_backend(environ=None) -> tuple[str | None, str]:
-    """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
-    already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
-    environ = os.environ if environ is None else environ
-    forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
-    if forced:
-        if forced not in BACKEND_MATRIX:
-            raise ComponentProblem(f"{ENV_BACKEND}={forced!r} is not one of {', '.join(sorted(BACKEND_MATRIX))}")
-        return forced, "environment"
-    chosen = saved_backend(environ)
-    if chosen:
-        return chosen, "saved choice"
+_BACKEND_CACHE: tuple[float, tuple, tuple[str | None, str]] | None = None
+BACKEND_CACHE_SECONDS = 30.0     # matches _smi_query(): GPU hardware does not change inside one command
+
+
+def clear_backend_cache() -> None:
+    """Drop the cached hardware GPU backend probe (called when the user updates the saved backend choice)."""
+    global _BACKEND_CACHE
+    _BACKEND_CACHE = None
+
+
+def _detect_backend_probe_key() -> tuple:
+    """Identity of the active platform and probe callables so mocked tests never collide with a cached hardware probe."""
+    return (os.name, host_platform, windows_display_adapters, shutil.which, nvidia_smi_path,
+            subprocess.run, _driver_store_smi, _drm_vendor_backend, _windows_vendor_backend)
+
+
+def _probe_hardware_backend() -> tuple[str | None, str]:
     if host_platform().startswith("macos"):
         return "metal", "platform"
     # Windows: the display adapters are the machine's own statement about which cards it has, so they decide first. A leftover
@@ -632,6 +638,30 @@ def detect_backend(environ=None) -> tuple[str | None, str]:
     if found:
         return found, "sysfs pci vendor" if os.name != "nt" else "display adapters"
     return None, "no GPU tool answered"
+
+
+def detect_backend(environ=None) -> tuple[str | None, str]:
+    """(backend, how) for this machine: the engine family its GPU needs. Bounded, read-only probes of tools that are
+    already installed; ``STRATA_ENGINE_BACKEND`` overrides (the tests and the support desk use it)."""
+    global _BACKEND_CACHE
+    environ = os.environ if environ is None else environ
+    forced = split_backend(environ.get(ENV_BACKEND, ""))[0]      # "hip-rdna2" starts the hip family (the package choice reads the variant)
+    if forced:
+        if forced not in BACKEND_MATRIX:
+            raise ComponentProblem(f"{ENV_BACKEND}={forced!r} is not one of {', '.join(sorted(BACKEND_MATRIX))}")
+        return forced, "environment"
+    chosen = saved_backend(environ)
+    if chosen:
+        return chosen, "saved choice"
+    now = time.monotonic()
+    key = _detect_backend_probe_key()
+    hit = _BACKEND_CACHE
+    if (hit is not None and now - hit[0] < BACKEND_CACHE_SECONDS
+            and hit[1][0] == key[0] and all(a is b for a, b in zip(hit[1][1:], key[1:]))):
+        return hit[2]
+    found = _probe_hardware_backend()
+    _BACKEND_CACHE = (now, key, found)
+    return found
 
 
 def _first_make(makes) -> str:
@@ -1345,20 +1375,22 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None,
+            _scanned: tuple[list[EngineComponent], list[dict]] | None = None,
+            _detected: tuple[str | None, str] | None = None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
     the folder. `full=True` hashes every file of the engine it returns (a start does; the copies it does not pick are only looked at, #7622); the default is the quick check the listings use.
     `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
     one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520)."""
     base = root or components_dir()
     target = target or host_platform()
-    found, problems = scan(base, component_id)
+    found, problems = _scanned if _scanned is not None else scan(base, component_id)
     if not found and not problems:
         raise EngineMissing("the component folder holds no engine package", base)
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
     how = "requested"
     if wanted is None:
-        wanted, how = detect_backend()
+        wanted, how = _detected if _detected is not None else detect_backend()
     if wanted is None:
         # no GPU tool answered: only a CPU engine can be started
         wanted = "cpu"
@@ -1546,10 +1578,12 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
     base = root or components_dir()
     found, problems = scan(base)
     backend = split_backend(backend)[0] or None if backend else backend    # `components engine --backend amd` = the hip family
+    detect_ok = True
     try:
         detected, how = detect_backend()
     except ComponentProblem as exc:
         detected, how = None, str(exc)
+        detect_ok = False
     report = {"schema_version": 1, "components_dir": str(base), "platform": host_platform(),
               "backend": backend or detected, "backend_source": "requested" if backend else how,
               "installed": [item.to_dict() for item in found], "problems": problems,
@@ -1557,7 +1591,8 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
               "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": cached_notice(base),
               "update_available": app_offers(base)}
     try:
-        chosen = resolve(base, backend=backend, full=full)
+        chosen = resolve(base, backend=backend, full=full, _scanned=(found, problems),
+                         _detected=(detected, how) if detect_ok else None)
         report["engine"] = chosen.to_dict()
         report["usable"] = True
     except EngineMissing as exc:
