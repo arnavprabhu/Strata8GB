@@ -83,6 +83,10 @@ int main() {
         CHECK(has_kv(wm, "STRATA_HIP_FAST_DEC", "1"));
         CHECK(!has_kv(ex_lin, "STRATA_VERIFY_DEVICE_HITS", "1"));
         CHECK(gfx11_prefill_share_default(g, false));
+        const auto par = gfx11_discrete_parallel_env(g, 4, false);
+        CHECK(par.size() == 9);
+        CHECK(has_kv(par, "STRATA_SLOT_COPY_DIRECT", "1"));
+        CHECK(has_kv(par, "STRATA_SLOT_COPY_BATCHSYNC", "1"));
     }
 
     // 1b. The cost-aware MTP window (FX-AMD-PERF, #10214): the HIP Qwen4 (q4_lite) build on discrete RDNA3 only; a user's NAME=0 and the off switches win

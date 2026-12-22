@@ -581,6 +581,156 @@ void full_session(int fmt, int mode, int experts) {
 }
 }
 
+namespace {
+void test_unset_env(const char* k) {
+#if defined(_WIN32)
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+void test_put_env(const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
+void test_direct_kv_copy_and_residency() {
+    std::string err;
+    // 1. Opt-in copy_residency (STRATA_KV_COPY_RESIDENT unset -> reset; =1 -> preserved)
+    //    and queued=true conversation_kv_copy for streamed QSA states across FP16, INT8, Q4.
+    for (int fmt : {kKvF16, kKvInt8, kKvQ4}) {
+        Fixture src(fmt, 1), dst(fmt, 1);
+        const int64_t upto = 65;
+        src.fill(23);
+        dst.fill(191);
+        const auto s = qsa_real_shapes();
+        const size_t per = fmt == kKvQ4 ? kv_q4_bytes_per_head((int) src.g.head_dim)
+                                        : (size_t) src.g.head_dim * (fmt == kKvInt8 ? 1 : 2);
+        const size_t slot_bytes = (size_t) src.state.n_slots * s.page_size * src.g.n_head_kv * per;
+        void* src_k_vram = fmt == kKvQ4 ? (void*) src.state.k_q4 : fmt == kKvInt8 ? (void*) src.state.k_q : (void*) src.state.k_pool;
+        void* dst_k_vram = fmt == kKvQ4 ? (void*) dst.state.k_q4 : fmt == kKvInt8 ? (void*) dst.state.k_q : (void*) dst.state.k_pool;
+        std::vector<uint8_t> want_vram(slot_bytes);
+        for (size_t i = 0; i < want_vram.size(); ++i) want_vram[i] = (uint8_t) (53 + i * 11 + fmt * 17);
+        cuda_check(cudaMemcpy(src_k_vram, want_vram.data(), slot_bytes, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemset(dst_k_vram, 0, slot_bytes));
+
+        std::vector<int32_t> want_pt((size_t) src.state.n_pages, -1);
+        std::vector<int32_t> want_sb((size_t) src.state.n_slots, -1);
+        std::vector<int32_t> want_st((size_t) src.state.n_slots, 0);
+        std::vector<int32_t> want_sr((size_t) src.state.n_slots, 0);
+        std::vector<int32_t> want_ctl(4, 0);
+        for (int32_t slot = 0; slot < src.state.n_slots; ++slot) {
+            want_pt[(size_t) slot] = slot;
+            want_sb[(size_t) slot] = slot;
+            want_st[(size_t) slot] = 100 + slot;
+            want_sr[(size_t) slot] = slot & 1;
+        }
+        want_ctl = {7, 2, 1, 0};
+        cuda_check(cudaMemcpy(src.state.map.page_table, want_pt.data(), want_pt.size() * 4, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(src.state.map.slot_block, want_sb.data(), want_sb.size() * 4, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(src.state.map.slot_stamp, want_st.data(), want_st.size() * 4, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(src.state.map.slot_ref, want_sr.data(), want_sr.size() * 4, cudaMemcpyHostToDevice));
+        cuda_check(cudaMemcpy(src.state.map.ctl, want_ctl.data(), want_ctl.size() * 4, cudaMemcpyHostToDevice));
+        kv_stream_reset(dst.state.map, nullptr);
+        cuda_check(cudaDeviceSynchronize());
+
+        ConversationKv want_kv, got_kv;
+        check(conversation_kv_save(want_kv, src.state, src.g, upto, true, err), "save reference QSA KV for direct copy");
+
+        // Unset STRATA_KV_COPY_RESIDENT (default off): residency must fall back to kv_stream_reset (page_table all -1).
+        test_unset_env("STRATA_KV_COPY_RESIDENT");
+        check(conversation_kv_copy(src.state, dst.state, src.g, upto, true, err, /*queued=*/true),
+              "direct queued QSA KV copy with default-off residency");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(got_kv, dst.state, dst.g, upto, true, err) && equal(want_kv, got_kv),
+              "direct queued QSA KV copy with default-off residency matches authoritative bytes");
+        std::vector<int32_t> got_pt(want_pt.size()), got_sb(want_sb.size()), got_st(want_st.size()),
+            got_sr(want_sr.size()), got_ctl(4);
+        std::vector<uint8_t> got_vram(slot_bytes);
+        cuda_check(cudaMemcpy(got_pt.data(), dst.state.map.page_table, got_pt.size() * 4, cudaMemcpyDeviceToHost));
+        check(std::all_of(got_pt.begin(), got_pt.end(), [](int32_t x) { return x == -1; }),
+              "default-off STRATA_KV_COPY_RESIDENT resets streaming residency");
+
+        // Opt-in STRATA_KV_COPY_RESIDENT=1: residency must be preserved without kv_stream_reset.
+        dst.fill(211);
+        test_put_env("STRATA_KV_COPY_RESIDENT", "1");
+        check(conversation_kv_copy(src.state, dst.state, src.g, upto, true, err, /*queued=*/true),
+              "direct queued QSA KV copy with opt-in STRATA_KV_COPY_RESIDENT=1");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(got_kv, dst.state, dst.g, upto, true, err) && equal(want_kv, got_kv),
+              "direct queued QSA KV copy with opt-in residency matches authoritative bytes");
+        cuda_check(cudaMemcpy(got_pt.data(), dst.state.map.page_table, got_pt.size() * 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(got_sb.data(), dst.state.map.slot_block, got_sb.size() * 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(got_st.data(), dst.state.map.slot_stamp, got_st.size() * 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(got_sr.data(), dst.state.map.slot_ref, got_sr.size() * 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(got_ctl.data(), dst.state.map.ctl, got_ctl.size() * 4, cudaMemcpyDeviceToHost));
+        cuda_check(cudaMemcpy(got_vram.data(), dst_k_vram, slot_bytes, cudaMemcpyDeviceToHost));
+        check(got_pt == want_pt && got_sb == want_sb && got_st == want_st && got_sr == want_sr && got_ctl == want_ctl,
+              "opt-in copy_residency preserves streaming map without kv_stream_reset");
+        check(got_vram == want_vram, "opt-in copy_residency copies resident VRAM slot pages");
+
+        // Precondition mismatch (different n_slots) with opt-in enabled: falls back cleanly to refresh_residency.
+        cuda_check(cudaMemcpy(dst.state.map.page_table, want_pt.data(), want_pt.size() * 4, cudaMemcpyHostToDevice));
+        const int64_t saved_n_slots = src.state.n_slots;
+        src.state.n_slots = saved_n_slots - 1;
+        src.state.map.n_slots = (int32_t) src.state.n_slots;
+        check(conversation_kv_copy(src.state, dst.state, src.g, upto, true, err, /*queued=*/true),
+              "copy_residency precondition mismatch falls back cleanly");
+        cuda_check(cudaDeviceSynchronize());
+        cuda_check(cudaMemcpy(got_pt.data(), dst.state.map.page_table, got_pt.size() * 4, cudaMemcpyDeviceToHost));
+        check(std::all_of(got_pt.begin(), got_pt.end(), [](int32_t x) { return x == -1; }),
+              "copy_residency precondition mismatch resets residency");
+        src.state.n_slots = saved_n_slots;
+        src.state.map.n_slots = (int32_t) saved_n_slots;
+        test_unset_env("STRATA_KV_COPY_RESIDENT");
+    }
+
+    // 2. conversation_kv_copy with queued=true for QSA (mode=0) and draft QsaState (mode=0 and mode=2 ring, index=false).
+    for (int fmt : {kKvF16, kKvInt8, kKvQ4}) {
+        for (int mode : {0, 2}) {
+            const bool index = mode == 0;
+            Fixture src(fmt, mode), dst(fmt, mode);
+            const int64_t upto = 65;
+            src.fill(37);
+            dst.fill(203);
+            cuda_check(cudaDeviceSynchronize());
+            ConversationKv want, got;
+            check(conversation_kv_save(want, src.state, src.g, upto, index, err), "save reference KV for queued copy");
+            check(conversation_kv_copy(src.state, dst.state, src.g, upto, index, err, /*queued=*/true),
+                  mode == 2 ? "queued direct copy of draft ring QsaState" : "queued direct copy of resident QSA state");
+            cuda_check(cudaDeviceSynchronize());
+            check(conversation_kv_save(got, dst.state, dst.g, upto, index, err) && equal(want, got),
+                  "queued direct copy matches reference bytes");
+            uint64_t fp = 0;
+            check(conversation_kv_verify(want, dst.state, dst.g, upto, index, fp, err),
+                  "queued direct copy verifies authoritative and resident/ring bytes");
+        }
+    }
+
+    // 3. Partial-failure drain safety: a valid queued copy followed by a failing copy drains cleanly on sync.
+    {
+        Fixture src0(kKvF16, 1), dst0(kKvF16, 1);
+        Fixture src1(kKvInt8, 0), dst1(kKvF16, 0);   // mismatched format forces failure after src0->dst0 is queued
+        src0.fill(41);
+        dst0.fill(109);
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_copy(src0.state, dst0.state, src0.g, 65, true, err, /*queued=*/true),
+              "queue first layer direct copy before simulated partial failure");
+        check(!conversation_kv_copy(src1.state, dst1.state, src1.g, 65, true, err, /*queued=*/true),
+              "mismatched second layer fails direct copy");
+        // Drain queued work on failure (same pattern as generate.cpp direct_slot_copy / copy_from_slot failed()).
+        cuda_check(cudaDeviceSynchronize());
+        ConversationKv want0, got0;
+        check(conversation_kv_save(want0, src0.state, src0.g, 65, true, err) &&
+              conversation_kv_save(got0, dst0.state, dst0.g, 65, true, err) && equal(want0, got0),
+              "draining after partial failure leaves device clean and earlier queued copy complete");
+    }
+}
+}  // namespace
+
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
@@ -692,5 +842,6 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    test_direct_kv_copy_and_residency();
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

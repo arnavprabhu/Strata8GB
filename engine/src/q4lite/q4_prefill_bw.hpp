@@ -29,6 +29,18 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
                                 int rows, int K, const void* x_f16, int N,
                                 float* out, int out_stride, int dev, cudaStream_t s);
 
+// Propagate the active VRAM reserve floor (bytes) from q4_main.cpp so lazy prefill scratch
+// allocations never erode headroom below the configured reserve.
+void bw_prefill_set_vram_reserve(uint64_t reserve_bytes);
+uint64_t bw_prefill_vram_reserve();
+
+// Fast-path check indicating whether any transient prefill scratch buffers are currently allocated.
+bool bw_prefill_has_scratch();
+
+// Stream-safe release of transient prefill scratch buffers (part, w_f16, x_f16, sw, sx) while
+// keeping the cuBLASLt handle, lt_ws workspace, and cached heuristic plans alive for reuse.
+void bw_prefill_release_scratch(int dev = -1, cudaStream_t s = nullptr);
+
 // Eagerly load cublasLt and initialize device workspace during engine init so the first prompt chunk has zero cold-load penalty.
 void bw_prefill_warmup(int dev);
 

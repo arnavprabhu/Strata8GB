@@ -200,6 +200,29 @@ public:
         return false;
     }
 
+    // Per-row mixed output: for each wanted row in `batch` (want_logits[i] != 0):
+    //   - if batch.row_wants_full_logits(i): writes its full [vocab_unpadded] row into `full_logits_out`, packed in order [0..n_full)
+    //   - otherwise: writes its top-kInkCandidates candidates and finite flag into `cand_out` at wanted-row index `wi` [0..n_want)
+    // Backends that do not override this method inherit the default fallback: forward_batch_cand when n_full == 0 and
+    // supports_candidates() is true, otherwise forward_batch for all n_want rows (setting `all_full_out = true`).
+    // Callers must size `full_logits_out` for `n_full * V` when supports_mixed_logits() is true, or `n_want * V` otherwise.
+    virtual bool supports_mixed_logits() const noexcept { return false; }
+    virtual bool forward_batch_mixed(
+        const StepBatch& batch,
+        CandRows& cand_out,
+        float* full_logits_out,
+        bool& all_full_out,
+        std::string& err) {
+        const int n_want = batch.count_logits();
+        const int n_full = batch.count_full_logits();
+        if (n_full == 0 && n_want > 0 && supports_candidates()) {
+            all_full_out = false;
+            return forward_batch_cand(batch, cand_out, err);
+        }
+        all_full_out = (n_want > 0);
+        return forward_batch(batch, n_want > 0 ? full_logits_out : nullptr, nullptr, err);
+    }
+
     // On-device DSpark Block-8 Recurrent Markov drafting for one slot.
     // Returns number of drafted tokens (0..max_draft, typically up to 7); returns 0 if unavailable/disabled.
     virtual int dspark_draft(
