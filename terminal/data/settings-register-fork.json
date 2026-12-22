@@ -2,6 +2,277 @@
  "version": 1,
  "settings": [
   {
+   "name": "NCX_NSTAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1663,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1874,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FORK_INSTALL.md:33",
+    "docs/NEMOCHONK_8GB.md:111",
+    "README.md:47"
+   ],
+   "first_commit": "c1166b04ff",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "c1166b04ff",
+   "last_date": "2026-12-19",
+   "status": "opt-in",
+   "owner": "nemochonk/ncx",
+   "note": "opt-in: override the pinned host staging ring slot count (tier.nstage, clamped 16..NSTAGE_MAX; default 32 when NCX_SSD_PAR > 0) for SSD expert slab reads in ncx; unverified on server/needle/greedy gates, off by default (engine/src/nemochonk/ncx/ncx_main.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "NCX_PP_ALIAS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1554,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1554,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FORK_INSTALL.md:33",
+    "docs/NEMOCHONK_8GB.md:115",
+    "docs/NEMOCHONK_8GB.md:125",
+    "README.md:47"
+   ],
+   "first_commit": "c1166b04ff",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "c1166b04ff",
+   "last_date": "2026-12-19",
+   "status": "opt-in",
+   "owner": "nemochonk/ncx",
+   "note": "opt-in: alias mutually exclusive borrowed-arena prefill scratch buffers in ncx and step chunk size down by 256 above 2048; unverified on server/needle/greedy gates, off by default (engine/src/nemochonk/ncx/ncx_main.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "NCX_PP_COMPACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1552,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1552,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FORK_INSTALL.md:33",
+    "docs/NEMOCHONK_8GB.md:113",
+    "docs/NEMOCHONK_8GB.md:114",
+    "docs/NEMOCHONK_8GB.md:124",
+    "README.md:47"
+   ],
+   "first_commit": "c1166b04ff",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "c1166b04ff",
+   "last_date": "2026-12-19",
+   "status": "opt-in",
+   "owner": "nemochonk/ncx",
+   "note": "opt-in: in borrowed big-chunk prefill with grouped_i8, skip xs.a and size xs.h/aq/as to the group pair cap (NCX_PP_GRPCAP), indexing compactly by [0, np); unverified on server/needle/greedy gates, off by default (engine/src/nemochonk/ncx/ncx_main.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "NCX_PP_GRPCAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1553,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1553,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FORK_INSTALL.md:33",
+    "docs/NEMOCHONK_8GB.md:114",
+    "docs/NEMOCHONK_8GB.md:125",
+    "README.md:47"
+   ],
+   "first_commit": "c1166b04ff",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "c1166b04ff",
+   "last_date": "2026-12-19",
+   "status": "opt-in",
+   "owner": "nemochonk/ncx",
+   "note": "opt-in: group pair cap (min 512, default 2048) for compact grouped_i8 prefill scratch when NCX_PP_COMPACT=1; unverified on server/needle/greedy gates, off by default (engine/src/nemochonk/ncx/ncx_main.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "NCX_SSD_NOSORT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1940,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FORK_INSTALL.md:33",
+    "docs/NEMOCHONK_8GB.md:112",
+    "README.md:47"
+   ],
+   "first_commit": "c1166b04ff",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "c1166b04ff",
+   "last_date": "2026-12-19",
+   "status": "opt-in",
+   "owner": "nemochonk/ncx",
+   "note": "opt-in: disable file-offset sorting of SSD expert slab reads within each NCX_SSD_PAR wave; unverified on server/needle/greedy gates, off by default (engine/src/nemochonk/ncx/ncx_main.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "NCX_SSD_PAR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1664,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1664,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1848,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_main.cu",
+     "line": 1848,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/FORK_INSTALL.md:32",
+    "docs/NEMOCHONK_8GB.md:110",
+    "docs/NEMOCHONK_8GB.md:111",
+    "docs/NEMOCHONK_8GB.md:112",
+    "docs/NEMOCHONK_8GB.md:123",
+    "README.md:47"
+   ],
+   "first_commit": "c1166b04ff",
+   "first_date": "2026-12-19",
+   "since": null,
+   "last_commit": "c1166b04ff",
+   "last_date": "2026-12-19",
+   "status": "opt-in",
+   "owner": "nemochonk/ncx",
+   "note": "opt-in: parallel SSD slab pread worker thread count (0..64, default 0) in ncx pool prefill (pf_issue), queueing pinned-RAM H2D copies first and reading SSD slabs into the h_stage ring; unverified on server/needle/greedy gates, off by default (engine/src/nemochonk/ncx/ncx_main.cu)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ARENA_CACHE_DROP_HEADROOM",
    "backends": [
     "cuda-hip"
@@ -15,7 +286,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -23,9 +294,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:895",
-    "docs/QWEN4_8GB.md:66",
-    "README.md:42"
+    "docs/DETAILS.md:899",
+    "docs/QWEN4_8GB.md:100",
+    "README.md:43"
    ],
    "first_commit": "fe1fbf601f",
    "first_date": "2026-12-13",
@@ -46,7 +317,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 901,
+     "line": 1292,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60,8 +331,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:62",
-    "README.md:41"
+    "docs/QWEN4_8GB.md:96",
+    "README.md:42"
    ],
    "first_commit": "5eb6212f7b",
    "first_date": "2026-12-11",
@@ -96,10 +367,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1345",
-    "docs/QWEN4_8GB.md:58",
-    "docs/QWEN4_8GB.md:175",
-    "README.md:41"
+    "docs/DETAILS.md:1349",
+    "docs/QWEN4_8GB.md:92",
+    "docs/QWEN4_8GB.md:228",
+    "README.md:42"
    ],
    "first_commit": "abfd740697",
    "first_date": "2026-12-07",
@@ -133,7 +404,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -141,9 +412,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1346",
-    "docs/QWEN4_8GB.md:71",
-    "README.md:43"
+    "docs/DETAILS.md:1350",
+    "docs/QWEN4_8GB.md:105",
+    "README.md:44"
    ],
    "first_commit": "59499c1028",
    "first_date": "2026-12-13",
@@ -164,13 +435,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 718,
+     "line": 781,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 865,
+     "line": 936,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -184,9 +455,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:49",
+    "docs/QWEN4_8GB.md:83",
     "docs/UNSLOTH_Q4.md:232",
-    "README.md:38"
+    "README.md:39"
    ],
    "first_commit": "15ce72186d",
    "first_date": "2026-12-13",
@@ -207,7 +478,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 331,
+     "line": 338,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -221,8 +492,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:64",
-    "README.md:40"
+    "docs/QWEN4_8GB.md:98",
+    "README.md:41"
    ],
    "first_commit": "c376c45c04",
    "first_date": "2026-12-12",
@@ -243,7 +514,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/pool.cpp",
-     "line": 351,
+     "line": 365,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -254,35 +525,35 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 278
+     "line": 284
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 278
+     "line": 284
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 306
+     "line": 312
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 323
+     "line": 329
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 323
+     "line": 329
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 356
+     "line": 362
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 367
+     "line": 373
     },
     {
      "file": "engine/src/kernels/cpu/pool_cores_test.cpp",
-     "line": 367
+     "line": 373
     }
    ],
    "engine_defaults": [],
@@ -290,9 +561,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1344",
-    "docs/QWEN4_8GB.md:60",
-    "README.md:39"
+    "docs/DETAILS.md:1348",
+    "docs/QWEN4_8GB.md:94",
+    "README.md:40"
    ],
    "first_commit": "4d447e1e77",
    "first_date": "2026-12-12",
@@ -318,7 +589,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -327,8 +598,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:73",
-    "README.md:45"
+    "docs/QWEN4_8GB.md:107",
+    "README.md:46"
    ],
    "first_commit": "a0aaf53706",
    "first_date": "2026-12-15",

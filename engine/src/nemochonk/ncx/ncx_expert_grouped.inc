@@ -241,7 +241,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                                         ExpertScratch& sc, cudaStream_t st) {
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
-    if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || (g_grouped_i8 <= 0 && sc.a == nullptr)) return false;
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
     if (np > g_gs.cap || need2 > g_gs.cap2) {
         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }

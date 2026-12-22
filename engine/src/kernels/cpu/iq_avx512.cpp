@@ -25,7 +25,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
 
 namespace strata::kernels::cpu {
 namespace {
@@ -431,6 +430,24 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
     }
 }
 
+// Internal-linkage thread-local scratch buffer: avoids emitting weak COMDAT std::vector
+// instantiations compiled with AVX-512 flags (which violates isa_guard_check under ASan/RelWithDebInfo).
+template <typename T>
+struct ScratchBuf {
+    T* p = nullptr;
+    size_t cap = 0;
+    ~ScratchBuf() { std::free(p); }
+    T* ensure(size_t n) {
+        if (n > cap) {
+            std::free(p);
+            p = static_cast<T*>(std::malloc(n * sizeof(T)));
+            if (!p) std::abort();
+            cap = n;
+        }
+        return p;
+    }
+};
+
 // many tokens an expert (the prompt): signed int8 weights decoded once per block, activations as u8 (q8 + 128, once a call),
 // sum(w * q) = sum(w * (q + 128)) - 128 * sum(w) with the second sum once a weight block; tokens in tiles of 16 and rows in
 // groups of 8 so the tile's slice of a block and the group's accumulators stay in L1 (the AVX2 form's layout)
@@ -438,17 +455,17 @@ template <int TY>
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
     constexpr int kTile = 16, kRows = 8;
     const int nb = n / QK_K;
-    static thread_local std::vector<uint8_t> ubuf;
-    static thread_local std::vector<float> accb;
-    ubuf.resize((size_t) (T < kTile ? T : kTile) * n);
-    accb.resize((size_t) kRows * kTile * 8);
+    static thread_local ScratchBuf<uint8_t> ubuf_storage;
+    static thread_local ScratchBuf<float> accb_storage;
+    uint8_t* ubuf = ubuf_storage.ensure((size_t) (T < kTile ? T : kTile) * n);
+    float* accb = accb_storage.ensure((size_t) kRows * kTile * 8);
     const __m512i zero = _mm512_setzero_si512(), one8 = _mm512_set1_epi8(1), flip = _mm512_set1_epi8((char) 0x80);
     for (int t0 = 0; t0 < T; t0 += kTile) {
         const int tt = T - t0 < kTile ? T - t0 : kTile;
         const block_q8_K* y[kTile];
         for (int t = 0; t < tt; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            uint8_t* u = ubuf.data() + (size_t) t * n;
+            uint8_t* u = ubuf + (size_t) t * n;
             for (int i = 0; i < nb; ++i)
                 for (int j = 0; j < 4; ++j)
                     _mm512_storeu_si512((void*) (u + (size_t) i * 256 + 64 * j),
@@ -478,7 +495,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                     const float dx = h2f(u16(blk));
                     float* accq = &accb[(size_t) q * tt * 8];
                     for (int t = 0; t < tt; ++t) {
-                        const uint8_t* u = ubuf.data() + (size_t) t * n + (size_t) i * 256;
+                        const uint8_t* u = ubuf + (size_t) t * n + (size_t) i * 256;
                         __m512i a = zero;
                         for (int j = 0; j < 4; ++j)
                             a = _mm512_dpwssd_epi32(a, _mm512_maddubs_epi16(_mm512_loadu_si512((const void*) (u + 64 * j)), w8[j]), sc[j]);
@@ -589,17 +606,17 @@ void rows_m(const uint8_t* w, size_t rb, int n, const block_q8_K* const* y, cons
 
 void rows_m_nt(int nt, const uint8_t* w, size_t rb, int n, const void* const* act, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
-    static thread_local std::vector<int16_t> pre;
+    static thread_local ScratchBuf<int16_t> pre_storage;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int k = nt - t0 < 6 ? nt - t0 : 6;
         const block_q8_K* y[6];
         const int16_t* P[6];
         float* o[6];
-        pre.resize((size_t) k * n);
+        int16_t* pre = pre_storage.ensure((size_t) k * n);
         for (int t = 0; t < k; ++t) {
             y[t] = (const block_q8_K*) act[t0 + t];
-            iq1m_pre(y[t], nb, pre.data() + (size_t) t * n);
-            P[t] = pre.data() + (size_t) t * n;
+            iq1m_pre(y[t], nb, pre + (size_t) t * n);
+            P[t] = pre + (size_t) t * n;
             o[t] = out[t0 + t];
         }
         switch (k) {
