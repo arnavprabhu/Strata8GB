@@ -61,5 +61,10 @@ macro(strata_ggml_configure_root)
     set(GGML_NATIVE ON CACHE BOOL "" FORCE)
   endif()
   add_subdirectory(${_strata_ggml_root}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
+  if(TARGET ggml-cpu AND (CMAKE_C_FLAGS MATCHES "-fsanitize=([^ ]*,)?undefined" OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=([^ ]*,)?undefined"))
+    # Vendored ggml-cpu has upstream UBSan violations (e.g. signed shift overflow and misaligned loads in arch/x86/quants.c);
+    # isolate only ggml-cpu so ASan/TSan stay active on ggml-cpu and full ASan+UBSan stays active on all Strata targets.
+    target_compile_options(ggml-cpu PRIVATE -fno-sanitize=undefined)
+  endif()
 endmacro()
 

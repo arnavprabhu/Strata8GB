@@ -306,8 +306,10 @@ def check_profile_parity(root: Path, doc: str) -> list[str]:
     return problems
 
 
-def check_fork_settings_docs(root: Path, doc_text: str | None = None, readme_text: str | None = None) -> list[str]:
-    """Verify every non-retired fork setting in terminal/data/settings-register-fork.json appears in docs/QWEN4_8GB.md and README.md."""
+def check_fork_settings_docs(root: Path, doc_text: str | None = None, readme_text: str | None = None,
+                             nemochonk_doc_text: str | None = None) -> list[str]:
+    """Verify every non-retired fork setting in terminal/data/settings-register-fork.json appears in its 8 GB guide
+    (docs/NEMOCHONK_8GB.md for NCX_*, docs/QWEN4_8GB.md for STRATA_*) and README.md."""
     fork_path = root / "terminal" / "data" / "settings-register-fork.json"
     if not fork_path.exists():
         return []
@@ -322,6 +324,9 @@ def check_fork_settings_docs(root: Path, doc_text: str | None = None, readme_tex
     if doc_text is None:
         doc_path = root / "docs" / "QWEN4_8GB.md"
         doc_text = doc_path.read_text(encoding="utf-8") if doc_path.exists() else ""
+    if nemochonk_doc_text is None:
+        nc_path = root / "docs" / "NEMOCHONK_8GB.md"
+        nemochonk_doc_text = nc_path.read_text(encoding="utf-8") if nc_path.exists() else ""
     if readme_text is None:
         readme_path = root / "README.md"
         readme_text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
@@ -334,10 +339,25 @@ def check_fork_settings_docs(root: Path, doc_text: str | None = None, readme_tex
         if not name:
             continue
         pat = re.compile(rf"\b{re.escape(name)}\b")
-        if doc_text and not pat.search(doc_text):
-            problems.append(f"docs/QWEN4_8GB.md: missing fork setting {name} from terminal/data/settings-register-fork.json")
+        if name.startswith("NCX_"):
+            if nemochonk_doc_text and not pat.search(nemochonk_doc_text):
+                problems.append(f"docs/NEMOCHONK_8GB.md: missing fork setting {name} from terminal/data/settings-register-fork.json")
+        else:
+            if doc_text and not pat.search(doc_text):
+                problems.append(f"docs/QWEN4_8GB.md: missing fork setting {name} from terminal/data/settings-register-fork.json")
         if readme_text and not pat.search(readme_text):
             problems.append(f"README.md: missing fork setting {name} from terminal/data/settings-register-fork.json")
+    return problems
+
+
+def check_nemochonk_docs(root: Path) -> list[str]:
+    """Fail if upstream docs/NEMOCHONK.md contains an inline Strata8GB section (fork docs belong in docs/NEMOCHONK_8GB.md)."""
+    problems: list[str] = []
+    upstream_doc = root / "docs" / "NEMOCHONK.md"
+    if upstream_doc.exists():
+        text = upstream_doc.read_text(encoding="utf-8")
+        if re.search(r"^#{1,6}\s+[^\n]*Strata8GB", text, re.M | re.I):
+            problems.append("docs/NEMOCHONK.md: contains an inline Strata8GB section (keep fork docs in docs/NEMOCHONK_8GB.md)")
     return problems
 
 
@@ -369,6 +389,7 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
 
     cmake_path = root / "engine" / "CMakeLists.txt"
     doc_path = root / "docs" / "QWEN4_8GB.md"
+    nemochonk_doc_path = root / "docs" / "NEMOCHONK_8GB.md"
     readme_path = root / "README.md"
     release_path = root / "docs" / "data" / "release.json"
     presets_path = root / "engine" / "CMakePresets.json"
@@ -396,7 +417,7 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
 
     # 2. the version and the upstream commit the Strata8GB pages name
     commits: dict[str, list[str]] = {}
-    for path, label in ((doc_path, "docs/QWEN4_8GB.md"), (readme_path, "README.md")):
+    for path, label in ((doc_path, "docs/QWEN4_8GB.md"), (nemochonk_doc_path, "docs/NEMOCHONK_8GB.md"), (readme_path, "README.md")):
         if not path.exists():
             problems.append(f"{label}: missing")
             continue
@@ -467,7 +488,9 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
         doc_text = ""
 
     readme_text = readme_path.read_text(encoding="utf-8") if readme_path.exists() else ""
-    problems += check_fork_settings_docs(root, doc_text=doc_text, readme_text=readme_text)
+    nemochonk_doc_text = nemochonk_doc_path.read_text(encoding="utf-8") if nemochonk_doc_path.exists() else ""
+    problems += check_nemochonk_docs(root)
+    problems += check_fork_settings_docs(root, doc_text=doc_text, readme_text=readme_text, nemochonk_doc_text=nemochonk_doc_text)
     problems += check_fork_routing_links(root, readme_text=readme_text)
 
     check_repo.notes = notes  # type: ignore[attr-defined]

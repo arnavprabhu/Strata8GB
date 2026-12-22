@@ -62,8 +62,14 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 README = (
     '<a href="#install--update-strata8gb-required-for-8-gb-optimizations">'
     '<img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>\n'
-    "**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `{v}`) with `STRATA_DEMO_FORK=1`.\n"
+    "**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7f7dda380`, source version `{v}`) with `STRATA_DEMO_FORK=1` and `NCX_DEMO_FORK=1`.\n"
     "[Report a bug](https://github.com/arnavprabhu/Strata8GB/issues/new/choose)\n"
+)
+NEMOCHONK_UPSTREAM_DOC = "# Mistral 5 NemoChonk (`strata-nemochonk`)\n\nUpstream doc.\n"
+NEMOCHONK_8GB_DOC = (
+    "# NemoChonk on 8 GB\n"
+    "`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7f7dda380`, source version `{v}`).\n"
+    "Opt-in `NCX_DEMO_FORK=1`.\n"
 )
 ISSUE_CONFIG = (
     "blank_issues_enabled: true\n"
@@ -74,6 +80,7 @@ ISSUE_CONFIG = (
 )
 DEFAULT_FORK_SETTINGS = [
     {"name": "STRATA_DEMO_FORK", "status": "opt-in"},
+    {"name": "NCX_DEMO_FORK", "status": "opt-in"},
     {"name": "STRATA_DEMO_RETIRED", "status": "retired", "retired_in": "0.2.29"},
 ]
 ASSETS = ["strata-control-{v}-linux-aarch64.tar.gz", "strata-control-{v}-linux-x86_64.tar.gz",
@@ -85,7 +92,8 @@ FORK_PROFILE_SRC = (ROOT / "terminal" / "strata_control" / "fork_profile.py").re
 
 def write_repo(r: Path, cmake=V, control=V, asset_v=V, doc_v=V, readme_v=V, doc=DOC, readme=README, parity=True,
                fork_profile_src=FORK_PROFILE_SRC, sm89_131_count=15,
-               fork_settings=DEFAULT_FORK_SETTINGS, issue_config=ISSUE_CONFIG):
+               fork_settings=DEFAULT_FORK_SETTINGS, issue_config=ISSUE_CONFIG,
+               nemochonk_upstream_doc=NEMOCHONK_UPSTREAM_DOC, nemochonk_8gb_doc=NEMOCHONK_8GB_DOC, nemochonk_v=None):
     (r / "engine").mkdir()
     (r / "docs" / "data").mkdir(parents=True)
     (r / "tools").mkdir()
@@ -102,6 +110,10 @@ def write_repo(r: Path, cmake=V, control=V, asset_v=V, doc_v=V, readme_v=V, doc=
         (r / ".github" / "ISSUE_TEMPLATE" / "config.yml").write_text(issue_config, encoding="utf-8")
     (r / "engine" / "CMakeLists.txt").write_text(f"project(strata VERSION {cmake} LANGUAGES CXX)\n", encoding="utf-8")
     (r / "docs" / "QWEN4_8GB.md").write_text(doc.format(v=doc_v), encoding="utf-8")
+    if nemochonk_upstream_doc is not None:
+        (r / "docs" / "NEMOCHONK.md").write_text(nemochonk_upstream_doc, encoding="utf-8")
+    if nemochonk_8gb_doc is not None:
+        (r / "docs" / "NEMOCHONK_8GB.md").write_text(nemochonk_8gb_doc.format(v=doc_v if nemochonk_v is None else nemochonk_v), encoding="utf-8")
     (r / "README.md").write_text(readme.format(v=readme_v), encoding="utf-8")
     (r / "docs" / "data" / "release.json").write_text(json.dumps({
         "control_version": control, "assets": [a.format(v=asset_v) for a in ASSETS]}), encoding="utf-8")
@@ -257,6 +269,25 @@ class Check8GbMetadata(unittest.TestCase):
         bad_cfg = ISSUE_CONFIG.replace("arnavprabhu/Strata8GB", "Niko1221/Strata")
         problems = self.check(issue_config=bad_cfg)
         self.assertTrue(any("ISSUE_TEMPLATE/config.yml" in p for p in problems), problems)
+
+    def test_nemochonk_docs_isolation_and_ncx_parity(self):
+        # 1. Inline Strata8GB section in upstream docs/NEMOCHONK.md -> caught
+        problems = self.check(nemochonk_upstream_doc=NEMOCHONK_UPSTREAM_DOC + "\n## On an 8 GB laptop (Strata8GB)\n")
+        self.assertTrue(any("docs/NEMOCHONK.md: contains an inline Strata8GB section" in p for p in problems), problems)
+
+        # 2. Missing docs/NEMOCHONK_8GB.md -> caught
+        problems = self.check(nemochonk_8gb_doc=None)
+        self.assertTrue(any("docs/NEMOCHONK_8GB.md: missing" in p for p in problems), problems)
+
+        # 3. Active NCX_* fork switch missing from docs/NEMOCHONK_8GB.md -> caught
+        problems = self.check(nemochonk_8gb_doc=NEMOCHONK_8GB_DOC.replace("NCX_DEMO_FORK", "NCX_OTHER"))
+        self.assertTrue(any("docs/NEMOCHONK_8GB.md: missing fork setting NCX_DEMO_FORK" in p for p in problems), problems)
+
+        # 4. Version or commit divergence in docs/NEMOCHONK_8GB.md -> caught
+        problems = self.check(nemochonk_v="0.1.76")
+        self.assertTrue(any("docs/NEMOCHONK_8GB.md documents 0.1.76" in p for p in problems), problems)
+        problems = self.check(nemochonk_8gb_doc=NEMOCHONK_8GB_DOC.replace("7f7dda380", "deadbeef0"))
+        self.assertTrue(any("cite different upstream commits" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

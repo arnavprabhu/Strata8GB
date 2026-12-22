@@ -57,6 +57,36 @@ NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
 CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
 SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
+# Strata8GB fork overlay: scan fork-owned NCX_* reads under engine/src/nemochonk/ while leaving upstream NCX_* out of settings-register.json
+FORK_NCX_DIR = "engine/src/nemochonk"
+NCX_NAME_RE = re.compile(r"NCX_[A-Z0-9_]+")
+NCX_CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(NCX_[A-Z0-9_]+)"')
+# Upstream NCX_* env reads present at upstream 1503ce9f3 (never added to upstream settings-register.json or fork overlay).
+UPSTREAM_NCX_NAMES = frozenset({
+    "NCX_ARCH_CLASS", "NCX_BENCH_DEEP", "NCX_BW", "NCX_BW_BIG", "NCX_BW_X2",
+    "NCX_CPU_ADMIT", "NCX_CPU_CALIB", "NCX_CPU_CALIB_RATIO", "NCX_CPU_E8P_GATHER",
+    "NCX_CPU_EXPERTS", "NCX_CPU_GROUP", "NCX_CPU_INT8", "NCX_CPU_ISA", "NCX_CPU_ITEMS",
+    "NCX_CPU_LINK_GBS", "NCX_CPU_MAPPED", "NCX_CPU_SPIN_US", "NCX_DBG_SKIP", "NCX_DCUT",
+    "NCX_DM_SMEM", "NCX_DOWN_PAR", "NCX_DRAFT", "NCX_EARLY", "NCX_EKV_CHUNK",
+    "NCX_EKV_LOG", "NCX_EKV_MEMSET", "NCX_ELASTIC_KV", "NCX_ERR_TRACE",
+    "NCX_EXPERT_INT8", "NCX_EXP_I8", "NCX_F16_TRUNK", "NCX_FUSE2", "NCX_FWD_TIME",
+    "NCX_GB_MB", "NCX_GDP_FUSE", "NCX_GEMV_RW", "NCX_GRAPH_MAX_T", "NCX_GROUPED",
+    "NCX_GROUPED_F16", "NCX_GROUPED_I8", "NCX_HEAD_SPLIT", "NCX_HT", "NCX_I8_NT",
+    "NCX_KBENCH_BW", "NCX_KV_FILL", "NCX_MISS_STC", "NCX_MTP_TOPK", "NCX_NO_FUSED",
+    "NCX_NO_GRAPH", "NCX_NO_GROUPED", "NCX_NO_UMA_AVAIL", "NCX_NO_WY", "NCX_OVERLAP",
+    "NCX_OVERLAP_GRAPH", "NCX_PDL", "NCX_PEER_DIRECT", "NCX_PEER_STAGED",
+    "NCX_PEER_TIME", "NCX_PF", "NCX_PF_BLOCKS", "NCX_PF_MIN_MB", "NCX_PF_MODE",
+    "NCX_PF_PTX", "NCX_POOL_FUSE", "NCX_POOL_HEAT", "NCX_POOL_OVERLAP", "NCX_PP_CHUNK",
+    "NCX_PP_DEFER", "NCX_PP_FRAC", "NCX_PP_NOCOPY", "NCX_PP_STAGE", "NCX_PP_TRUNK",
+    "NCX_PP_X16", "NCX_PROF", "NCX_RAM_KEEP_GIB", "NCX_RESERVE_GIB", "NCX_SCHED",
+    "NCX_SCRATCH_DIV", "NCX_SCRATCH_MAX", "NCX_SH_EARLY", "NCX_SPEC_DEBUG",
+    "NCX_SPEC_MARGIN", "NCX_SPEC_MAXT", "NCX_SPEC_MTP", "NCX_SPEC_MTPGATE",
+    "NCX_SPEC_MTPMARGIN", "NCX_SPEC_PROBE", "NCX_SPEC_RHO", "NCX_SPEC_TAIL", "NCX_SPIN",
+    "NCX_STALE_ERR_TRACE", "NCX_TL", "NCX_TMAX", "NCX_TOPK_WARP", "NCX_TRUNK_DP",
+    "NCX_UMA_CAP", "NCX_UMA_RAM_TIER", "NCX_W1R", "NCX_W2P", "NCX_WMMA_GEMM", "NCX_WY",
+    "NCX_WY_CHECK", "NCX_WY_JW", "NCX_WY_NW", "NCX_WY_PROF", "NCX_WY_SEQ",
+    "NCX_WY_SUB", "NCX_WY_V2", "NCX_X_SKIP",
+})
 # the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
 ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
@@ -280,7 +310,7 @@ def _analyze(lines, i, name, fn, col):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'getenv\(\s*"STRATA_', text[len(first.split(name, 1)[0]) + len(name):])
+    cut = re.search(r'getenv\(\s*"(?:STRATA|NCX)_', text[len(first.split(name, 1)[0]) + len(name):])
     if cut:
         text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
@@ -333,13 +363,24 @@ def scan_engine():
     for p in _files(ENGINE_DIRS):
         rel = _rel(p)
         lines = _read_lines(p)
-        if not any("STRATA_" in l for l in lines):
+        is_ncx = rel == FORK_NCX_DIR or rel.startswith(FORK_NCX_DIR + "/")
+        has_strata = any("STRATA_" in l for l in lines)
+        has_ncx = is_ncx and any("NCX_" in l for l in lines)
+        if not has_strata and not has_ncx:
             continue
         states = None
         for i, l in enumerate(lines):
-            if "STRATA_" not in l:
+            line_matches = []
+            if has_strata and "STRATA_" in l:
+                line_matches.extend(CALL_RE.finditer(l))
+                line_matches.extend(SECOND_RE.finditer(l))
+            if has_ncx and "NCX_" in l:
+                for m in NCX_CALL_RE.finditer(l):
+                    if m.group(2) not in UPSTREAM_NCX_NAMES:
+                        line_matches.append(m)
+            if not line_matches:
                 continue
-            for m in [*CALL_RE.finditer(l), *SECOND_RE.finditer(l)]:
+            for m in line_matches:
                 fn, name = m.group(1), m.group(2)
                 if states is None:
                     states = _pp_states(lines)
@@ -385,6 +426,7 @@ def scan_launch(names):
     sets = collections.defaultdict(list)
     reads = collections.defaultdict(list)
     named = collections.defaultdict(set)
+    has_ncx = any(n.startswith("NCX_") for n in names)
     for p in _files(LAUNCH_PATHS, LAUNCH_EXT):
         rel = _rel(p)
         if _is_test(rel):
@@ -395,11 +437,11 @@ def scan_launch(names):
             was_doc = in_doc
             if p.suffix == ".py" and l.count('"""') % 2 == 1:
                 in_doc = not in_doc
-            if "STRATA_" not in l:
+            if "STRATA_" not in l and not (has_ncx and "NCX_" in l):
                 continue
             stripped = l.strip()
             is_comment = stripped.startswith(("#", "//", "*", "/*")) or was_doc or (in_doc and not was_doc and '"""' in l and False)
-            for nm in set(re.findall(r"STRATA_[A-Z0-9_]+(?![A-Z0-9_])", l)):
+            for nm in set(re.findall(r"(?:STRATA|NCX)_[A-Z0-9_]+(?![A-Z0-9_])", l)):
                 if nm not in names:
                     continue
                 named[nm].add(rel)
@@ -466,14 +508,15 @@ def scan_engine_defaults(names):
 
 def scan_docs(names):
     out = collections.defaultdict(list)
+    has_ncx = any(n.startswith("NCX_") for n in names)
     for p in _files(DOC_PATHS, (".md",)):
         rel = _rel(p)
         if rel == SETTINGS_PAGE:   # the generated page lists the names itself; it is not a source of documentation
             continue
         for i, l in enumerate(_read_lines(p)):
-            if "STRATA_" not in l:
+            if "STRATA_" not in l and not (has_ncx and "NCX_" in l):
                 continue
-            for nm in set(re.findall(r"STRATA_[A-Z0-9_]+(?![A-Z0-9_])", l)):
+            for nm in set(re.findall(r"(?:STRATA|NCX)_[A-Z0-9_]+(?![A-Z0-9_])", l)):
                 if nm in names:
                     out[nm].append(f"{rel}:{i + 1}")
     return out
@@ -501,22 +544,29 @@ def _tag_of_commits():
 
 def scan_git(names):
     """first and last commit that adds or removes a line holding the name, in the engine directories."""
-    out = _git("log", "--reverse", "--no-color", "-U0", "--format=@@C %H %cs", "-G", "STRATA_[A-Z0-9_]+", "-p", "--", *ENGINE_DIRS)
     tagmap = _tag_of_commits()
     first, last = {}, {}
-    cur = None
-    for line in out.split("\n"):
-        if line.startswith("@@C "):
-            _, h, d = line.split(" ", 2)
-            cur = (h, d)
-            continue
-        if cur is None or not line or line[0] not in "+-" or line.startswith(("+++", "---")):
-            continue
-        for nm in set(NAME_RE.findall(line)):
-            if nm in names:
-                if line[0] == "+" and nm not in first:
-                    first[nm] = cur
-                last[nm] = cur
+
+    def _scan_log(pattern: str, rx, dirs):
+        out = _git("log", "--reverse", "--no-color", "-U0", "--format=@@C %H %cs", "-G", pattern, "-p", "--", *dirs)
+        cur = None
+        for line in out.split("\n"):
+            if line.startswith("@@C "):
+                _, h, d = line.split(" ", 2)
+                cur = (h, d)
+                continue
+            if cur is None or not line or line[0] not in "+-" or line.startswith(("+++", "---")):
+                continue
+            for nm in set(rx.findall(line)):
+                if nm in names:
+                    if line[0] == "+" and nm not in first:
+                        first[nm] = cur
+                    last[nm] = cur
+
+    if any(n.startswith("STRATA_") for n in names):
+        _scan_log("STRATA_[A-Z0-9_]+", NAME_RE, ENGINE_DIRS)
+    if any(n.startswith("NCX_") for n in names):
+        _scan_log("NCX_[A-Z0-9_]+", NCX_NAME_RE, (FORK_NCX_DIR,))
     res = {}
     for nm in names:
         f, l = first.get(nm), last.get(nm)
@@ -864,11 +914,11 @@ def write(doc, path: Path | None = None):
 
 
 def build_fork_doc(full_doc: dict) -> dict:
-    """Extract fork-only settings (entries not in REGISTER or already in FORK_REGISTER) into a fork overlay doc."""
+    """Extract fork-only settings (entries not in REGISTER, already in FORK_REGISTER, or NCX_*) into a fork overlay doc."""
     base_names = {e["name"] for e in _load_json(REGISTER).get("settings", [])}
     fork_doc_old = _load_json(FORK_REGISTER)
     fork_names = {e["name"] for e in fork_doc_old.get("settings", [])}
-    entries = [e for e in full_doc["settings"] if e["name"] in fork_names or e["name"] not in base_names]
+    entries = [e for e in full_doc["settings"] if e["name"] in fork_names or e["name"] not in base_names or e["name"].startswith("NCX_")]
     doc = {"version": 1, "settings": entries}
     fork_launch = list(fork_doc_old.get(LAUNCH_KEY) or [])
     if fork_launch:

@@ -60,6 +60,21 @@ FORK_AUTO_BUILDS: tuple[str, ...] = (QWEN4_8GB_MODEL,)
 FORK_ENGINE_AUTO_BUILDS: dict[str, tuple[str, ...]] = {
     QWEN36_8GB_FAMILY: (QWEN36_8GB_MODEL,),
 }
+#: NemoChonk standalone local fork build (opt-in --build on CUDA only; default stays signed upstream prebuilt).
+NEMOCHONK_SHAPE = "nemochonk"
+NEMOCHONK_TARGET = "ncx"
+NEMOCHONK_ENGINE_DIR_NAME = f"engine-{NEMOCHONK_SHAPE}"
+NEMOCHONK_SOURCES: tuple[str, ...] = (
+    "CMakeLists.txt",
+    "src/nemochonk",
+    "src/quant/sk_codecs_base.cpp",
+    "src/quant/x86/sk_codecs_avx2.cpp",
+    "src/quant/sk_codecs.cpp",
+    "src/spec/suffix_drafter.cpp",
+    "include",
+    "third_party/zstd-dec",
+    "third_party/stb",
+)
 #: Run config key recording whether the model starts a locally compiled fork engine or an upstream prebuilt binary.
 ENGINE_ORIGIN_KEY = "engine_origin"
 ENGINE_ORIGIN_FORK_LOCAL = "fork_local"
@@ -231,6 +246,21 @@ def engine_local_build_mode(a: Any, gpu: dict[str, Any] | None, *, family: str |
     if fam in FORK_ENGINE_AUTO_BUILDS and str(build or "").strip() in FORK_ENGINE_AUTO_BUILDS[fam]:
         if is_8gb_cuda_gpu(gpu, hip=hip, platform_name=platform_name):
             return "auto"
+    return None
+
+
+def nemochonk_local_build_mode(a: Any, *, backend: str = "cuda", control: bool = False) -> str | None:
+    """How setup gets the NemoChonk engine: "explicit" (`--build` on CUDA outside CONTROL and without `--use-upstream-prebuilt`),
+    or None (the signed upstream `strata-nemochonk` component, the default).
+
+    HIP, SYCL, and Metal local fork builds are out of scope; default without `--build` stays upstream prebuilt until full
+    validation gates pass for the opt-in `NCX_*` prefill switches."""
+    if control or use_upstream_prebuilt_requested(a):
+        return None
+    if str(backend or "").strip().lower() != "cuda":
+        return None
+    if getattr(a, "build", False):
+        return "explicit"
     return None
 
 
