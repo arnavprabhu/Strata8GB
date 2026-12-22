@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { api } from '../lib/client';
 import { useNative } from '../lib/native';
-import { useStore } from '../lib/store';
+import { useMonitor } from '../lib/store';
 import { PcFitCard, type PcLive } from './PcFitCard';
 
 const tenth = (n: number | null | undefined) => typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 10) / 10 : null;
@@ -16,11 +16,11 @@ export function PcComputer(props: Omit<React.ComponentProps<typeof PcFitCard>, '
   const nativeVramUsed = useNative(n => bytesGb(n?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware?.gpu_mem_used));
   const nativeRamUsed = useNative(n => bytesGb(n?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware?.ram_used));
   const nativeVramTotal = useNative(n => bytesGb(n?.instances.find(i => i.metrics?.hardware)?.metrics?.hardware?.gpu_mem_total));
-  const hostVramUsed = useStore(s => tenth(s.monitor?.hardware?.vramUsedGb));
-  const hostRamUsed = useStore(s => tenth(s.monitor?.hardware?.ramUsedGb));
+  const hostVramUsed = useMonitor(m => tenth(m?.hardware?.vramUsedGb));
+  const hostRamUsed = useMonitor(m => tenth(m?.hardware?.ramUsedGb));
   const vramUsed = nativeVramUsed ?? hostVramUsed;
   const ramUsed = nativeRamUsed ?? hostRamUsed;
-  const diskRead = useStore(s => tenth(s.monitor?.hardware?.diskReadGbs));
+  const diskRead = useMonitor(m => tenth(m?.hardware?.diskReadGbs));
   useEffect(() => {
     const ask = () => { if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void api.get('/api/monitor').catch(() => undefined); };
     ask();

@@ -144,6 +144,11 @@ export interface AppState {
   remoteModel: RemoteModelSelection | null;
   engine: EngineConfig | null;
   serving: ServingState | null;
+  /**
+   * Latest merged monitor telemetry. Updated via a dedicated `monitorListeners` channel without
+   * notifying global `useStore` listeners — UI components MUST subscribe with `useMonitor(...)`
+   * instead of `useStore(s => s.monitor...)`. Non-subscribing callers may read `getState().monitor`.
+   */
   monitor: MonitorState | null;
   setup: SetupState | null;
   skills: Skill[];
@@ -451,6 +456,31 @@ let state: AppState = {
 };
 
 const listeners = new Set<() => void>();
+const monitorListeners = new Set<() => void>();
+
+function subscribeMonitor(l: () => void) {
+  monitorListeners.add(l);
+  return () => { monitorListeners.delete(l); };
+}
+
+function notifyMonitor() {
+  for (const l of monitorListeners) l();
+}
+
+const identityMonitor = <T,>(m: MonitorState | null): T => m as unknown as T;
+
+/**
+ * Focused subscription for live 1 Hz monitor telemetry.
+ * Any component reading `s.monitor` MUST use `useMonitor` instead of `useStore`,
+ * because monitor updates notify only `monitorListeners` and bypass the global `listeners` Set.
+ */
+export function useMonitor<T = MonitorState | null>(selector: (m: MonitorState | null) => T = identityMonitor): T {
+  return useSyncExternalStore(
+    subscribeMonitor,
+    () => selector(state.monitor),
+    () => selector(state.monitor),
+  );
+}
 
 /** Chats with a turn in flight: the abort handle, and whether the host is running it as an agent turn. */
 const liveTurns = new Map<string, { abort: AbortController; agent: boolean }>();
@@ -751,6 +781,10 @@ export function lifecycleAvailable(): boolean {
   return result.allowed;
 }
 
+/**
+ * Subscribe to global app state. Do NOT read `s.monitor` here — monitor updates bypass
+ * global listeners; use `useMonitor(...)` for live telemetry subscriptions.
+ */
 export function useStore<T>(selector: (s: AppState) => T): T {
   return useSyncExternalStore(
     subscribe,
@@ -1350,8 +1384,13 @@ export function mergeMonitorFrame(prev: MonitorState | null, next: MonitorFrame)
   };
 }
 
+function applyMonitorFrame(frame: MonitorFrame) {
+  state.monitor = mergeMonitorFrame(state.monitor, frame);
+  notifyMonitor();
+}
+
 export function setMonitorSnapshot(snapshot: MonitorState) {
-  set((s) => ({ monitor: mergeMonitorFrame(s.monitor, snapshot) }));
+  applyMonitorFrame(snapshot);
 }
 
 /* --------------------------------------------------------------- transport */
@@ -1360,7 +1399,7 @@ function applyEvent(e: StreamEvent) {
   const data = e.data as Record<string, unknown>;
   switch (e.event) {
     case 'monitor':
-      set((s) => ({ monitor: mergeMonitorFrame(s.monitor, data as unknown as MonitorFrame) }));
+      applyMonitorFrame(data as unknown as MonitorFrame);
       break;
     case 'skills':
       set({ skills: data as unknown as Skill[] });
