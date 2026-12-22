@@ -136,6 +136,37 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("STRATA_DF2_MAPPED_RING", self.registered)
         self.assertIn("STRATA_PLE_TOKEN_MADVISE", self.registered)
 
+    def test_fork_ncx_switches_are_in_fork_overlay_only(self):
+        ncx_fork = ("NCX_NSTAGE", "NCX_PP_ALIAS", "NCX_PP_COMPACT", "NCX_PP_GRPCAP", "NCX_SSD_NOSORT", "NCX_SSD_PAR")
+        base_names = {e["name"] for e in json.loads(sr.REGISTER.read_text(encoding="utf-8"))["settings"]}
+        fork_entries = {e["name"]: e for e in json.loads(sr.FORK_REGISTER.read_text(encoding="utf-8"))["settings"]}
+        for name in ncx_fork:
+            self.assertNotIn(name, base_names)
+            self.assertIn(name, fork_entries)
+            self.assertIn(name, self.engine)
+            self.assertEqual(fork_entries[name]["status"], "opt-in")
+            self.assertTrue(fork_entries[name]["first_commit"].startswith("c1166b04"))
+            self.assertIn("docs/NEMOCHONK_8GB.md", {m.rsplit(":", 1)[0] for m in fork_entries[name]["doc_mentions"]})
+        # Upstream NCX_* names stay out of both registers and engine_names()
+        self.assertNotIn("NCX_CPU_EXPERTS", base_names)
+        self.assertNotIn("NCX_CPU_EXPERTS", fork_entries)
+        self.assertNotIn("NCX_CPU_EXPERTS", self.engine)
+
+    def test_unregistered_ncx_read_in_nemochonk_is_caught(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ncx_file = root / "engine" / "src" / "nemochonk" / "ncx" / "ncx_main.cu"
+            ncx_file.parent.mkdir(parents=True)
+            ncx_file.write_text(
+                'const bool up = std::getenv("NCX_CPU_EXPERTS") != nullptr;\n'
+                'const bool extra = std::getenv("NCX_UNREGISTERED_TEST") != nullptr;\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(sr, "ROOT", root), mock.patch.object(sr, "ENGINE_DIRS", ("engine/src/nemochonk",)):
+                reads, _ = sr.scan_engine()
+            self.assertIn("NCX_UNREGISTERED_TEST", reads)
+            self.assertNotIn("NCX_CPU_EXPERTS", reads)
+
     def test_settings_page_is_up_to_date(self):
         self.assertEqual(sr.settings_page_problems(self.entries), [])
         with tempfile.TemporaryDirectory() as tmp:

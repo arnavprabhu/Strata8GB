@@ -196,6 +196,126 @@ class Install(unittest.TestCase):
                 self.assertNotIn("--mtp", cfg["args"])
                 self.assertEqual(F.DMTP5_CONFIG_KEY in cfg, want, mtp)
 
+    def test_engine_origin_defaults_to_upstream_prebuilt_and_leaves_ncx_switches_off(self):
+        nv = {"index": 0, "name": "RTX 4070 Laptop", "vram_gb": 8.0, "arch": "89"}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-origin-") as td:
+            home_dir = Path(td)
+            gguf = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
+            gguf.write_bytes(b"GGUF")
+            a = ns(gguf_dir=str(gguf), models_dir=str(home_dir / "models"), build=False)
+            self.assertEqual(self.run_install(a, nv, 30.0, home_dir), 0)
+            cfg = json.loads((home_dir / "strata-nemochonk-q4_k_m.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg.get("engine_origin"), "upstream_prebuilt")
+            env = cfg.get("env") or {}
+            for sw in ("NCX_PP_COMPACT", "NCX_PP_GRPCAP", "NCX_PP_ALIAS", "NCX_NSTAGE", "NCX_SSD_PAR", "NCX_SSD_NOSORT"):
+                self.assertNotIn(sw, env)
+
+    def test_opt_in_build_compiles_engine_nemochonk_and_records_fork_local(self):
+        from strata_control import fork_profile
+        nv = {"index": 0, "name": "RTX 4070 Laptop", "vram_gb": 8.0, "arch": 89, "archs": [89]}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-build-") as td:
+            home_dir = Path(td)
+            src_root = home_dir / "engine"
+            (src_root / "src" / "nemochonk").mkdir(parents=True)
+            (src_root / "src" / "nemochonk" / "CMakeLists.txt").write_text("# stub\n", encoding="utf-8")
+            (src_root / "CMakeLists.txt").write_text("project(strata VERSION 0.1.85 LANGUAGES CXX)\n", encoding="utf-8")
+            gguf = home_dir / "NemoChonk-Nano-95B-Q4_K_M.gguf"
+            gguf.write_bytes(b"GGUF")
+            target_exe = fork_profile.NEMOCHONK_TARGET + (".exe" if strata_setup.WIN else "")
+            cmds = []
+
+            def fake_run(cmd, *args, **kwargs):
+                cmds.append(list(cmd))
+                if "--build" in cmd:
+                    bdir = Path(cmd[cmd.index("--build") + 1])
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    (bdir / target_exe).write_bytes(b"ncx-binary")
+
+            a = ns(gguf_dir=str(gguf), models_dir=str(home_dir / "models"), build=True)
+            with mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "engine_src", return_value=src_root), \
+                    mock.patch.object(strata_setup, "source_version", return_value="0.1.85"), \
+                    mock.patch.object(strata_setup, "fork_nemochonk_source_hash", return_value="abcdef0123456789"), \
+                    mock.patch.object(strata_setup, "shape_engine_cuda_defs", return_value=["-DCMAKE_CUDA_ARCHITECTURES=89"]), \
+                    mock.patch.object(strata_setup, "cuda_lib_dirs", return_value=[]), \
+                    mock.patch.object(strata_setup, "llama_cpp_if_here", return_value=None), \
+                    mock.patch.object(strata_setup, "pip_install"), \
+                    mock.patch.object(strata_setup, "run", side_effect=fake_run), \
+                    mock.patch.object(strata_setup, "data_folder_for", return_value=(home_dir / "data", False)), \
+                    mock.patch.object(strata_setup, "free_gb", return_value=900.0), \
+                    mock.patch.object(strata_setup, "hy4_pc", return_value=(8.0, 30.0, False)), \
+                    mock.patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("cmake", "ninja") else None), \
+                    mock.patch("builtins.input", side_effect=AssertionError("input() must not be called with --yes")):
+                self.assertEqual(strata_setup.install_nemochonk(a, F.FAMILY, nv, False, [], 13, [], 8080, 30.0, None), 0)
+
+            eng_dir = home_dir / "engine-nemochonk"
+            exe = eng_dir / F.EXE
+            self.assertTrue(exe.is_file())
+            meta = json.loads((eng_dir / "BUILD.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["source"], "local")
+            self.assertEqual(meta["shape"], "nemochonk")
+            self.assertEqual(meta["backend"], "cuda")
+            self.assertEqual(meta["target"], "ncx")
+            self.assertEqual(meta["src"], "abcdef0123456789")
+            self.assertEqual(meta["version"], "0.1.85")
+            cfg = json.loads((home_dir / "strata-nemochonk-q4_k_m.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["exe"], str(exe))
+            self.assertEqual(cfg["engine_origin"], "fork_local")
+            self.assertTrue(any("--target" in c and "ncx" in c for c in cmds))
+
+    def test_nemochonk_local_build_mode_skips_hip_and_sycl(self):
+        from strata_control import fork_profile
+        self.assertEqual(fork_profile.nemochonk_local_build_mode(ns(build=True), backend="cuda"), "explicit")
+        self.assertIsNone(fork_profile.nemochonk_local_build_mode(ns(build=False), backend="cuda"))
+        self.assertIsNone(fork_profile.nemochonk_local_build_mode(ns(build=True), backend="hip"))
+        self.assertIsNone(fork_profile.nemochonk_local_build_mode(ns(build=True), backend="sycl"))
+        self.assertIsNone(fork_profile.nemochonk_local_build_mode(ns(build=True), backend="cuda", control=True))
+
+    def test_update_skips_when_unused_and_rebuilds_when_stale_without_installing_tools(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-upd-") as td:
+            home_dir = Path(td)
+            eng_dir = home_dir / "engine-nemochonk"
+            eng_dir.mkdir()
+            exe = eng_dir / F.EXE
+            exe.write_bytes(b"old-bin")
+            (eng_dir / "BUILD.json").write_text(json.dumps({
+                "version": "0.1.85", "backend": "cuda", "source": "local",
+                "shape": "nemochonk", "entrypoint": F.EXE, "src": "oldhash",
+            }), encoding="utf-8")
+
+            # 1. Config pointing to upstream component -> skips rebuild entirely
+            upstream_cfg = home_dir / "strata-nemochonk-compact.json"
+            upstream_cfg.write_text(json.dumps({"exe": "component:strata-nemochonk"}), encoding="utf-8")
+            with mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "fork_nemochonk_try_build") as try_build:
+                self.assertEqual(strata_setup.fork_nemochonk_update([upstream_cfg], ns(build=False)), [])
+                try_build.assert_not_called()
+
+            # 2. Config pointing to engine-nemochonk/ with stale source hash -> rebuilds with install_tools=False
+            local_cfg = home_dir / "strata-nemochonk-compact.json"
+            local_cfg.write_text(json.dumps({"exe": str(exe)}), encoding="utf-8")
+            with mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "fork_nemochonk_source_hash", return_value="newhash"), \
+                    mock.patch.object(strata_setup, "source_version", return_value="0.1.85"), \
+                    mock.patch.object(strata_setup, "update_engine_gpu", return_value={"name": "RTX 4070", "arch": 89}), \
+                    mock.patch.object(strata_setup, "fork_q4_lite_missing_tools", return_value=[]), \
+                    mock.patch.object(strata_setup, "fork_nemochonk_try_build", return_value=(eng_dir, "")) as try_build:
+                self.assertEqual(strata_setup.fork_nemochonk_update([local_cfg], ns(build=False)), [])
+                try_build.assert_called_once()
+                self.assertFalse(try_build.call_args.kwargs.get("install_tools", True))
+
+            # 3. Missing build tools during --update -> reports problem without calling build
+            with mock.patch.object(strata_setup, "home", return_value=home_dir), \
+                    mock.patch.object(strata_setup, "fork_nemochonk_source_hash", return_value="newhash"), \
+                    mock.patch.object(strata_setup, "source_version", return_value="0.1.85"), \
+                    mock.patch.object(strata_setup, "update_engine_gpu", return_value={"name": "RTX 4070", "arch": 89}), \
+                    mock.patch.object(strata_setup, "fork_q4_lite_missing_tools", return_value=["cmake"]), \
+                    mock.patch.object(strata_setup, "fork_nemochonk_try_build") as try_build:
+                probs = strata_setup.fork_nemochonk_update([local_cfg], ns(build=False))
+                self.assertEqual(len(probs), 1)
+                self.assertIn("cmake", probs[0])
+                try_build.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
