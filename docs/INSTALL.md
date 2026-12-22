@@ -1,7 +1,5 @@
 # Install Strata
 
-> **Strata8GB fork notice:** The upstream `Niko1221/Strata` desktop app and one-line installers described on this page omit Strata8GB's 8 GB engine patches. To install or update Strata8GB with local 8 GB optimizations, follow **[docs/FORK_INSTALL.md](FORK_INSTALL.md)**.
-
 This page is for anyone installing or updating Strata (version 0.2.35). Use the **desktop app** for a graphical
 interface, or the **Terminal** for `strata launch` and coding tools. Both use released engine packages. A normal
 install does not need a source checkout or a startup `.bat` file.

@@ -792,7 +792,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
     if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
       setImmediate(() => {
-        void cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd }).catch(() => { /* consolidation is best-effort */ });
+        void cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd, blockedFolders: agentTools.profileView().blockedFolders ?? [] }).catch(() => { /* consolidation is best-effort */ });
       });
     }
   };
@@ -803,7 +803,7 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
     if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !agent.sessionOf(chatId)) {
       try {
-        const recalled = await cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
+        const recalled = await cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd, blockedFolders: agentTools.profileView().blockedFolders ?? [] });
         if (recalled.block) {
           message = `${message}\n\n${recalled.block}`;
           write({ type: 'memories-used', memories: recalled.memories });
@@ -1361,9 +1361,10 @@ async function api(req, res, path, method, url) {
     const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     const query = url.searchParams.get('query') ?? '';
+    const blockedFolders = agentTools.profileView().blockedFolders ?? [];
     const items = query.trim()
-      ? await cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
-      : await cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+      ? await cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false, blockedFolders })
+      : await cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50), blockedFolders });
     return json(res, 200, { memories: items });
   }
   if (path === '/api/memory' && method === 'POST') {
@@ -1379,6 +1380,7 @@ async function api(req, res, path, method, url) {
         workspacePath: wsPath,
         tags: body.tags ?? [],
         citedFiles: body.citedFiles ?? [],
+        blockedFolders: agentTools.profileView().blockedFolders ?? [],
         source: 'user',
       });
       return json(res, 201, out);
@@ -3271,13 +3273,16 @@ const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
     await step('services', () => Promise.allSettled([
       () => localShare.stop(), () => cloudflare.stop(), () => native.close(), () => agent.close(), () => visualBrowser.close(),
     ].map(stop => Promise.resolve().then(stop))));
-    await step('cognitiveMemoryStore.close', async () => {
-      try { await cognitiveMemoryStore.close(); } catch (err) { console.error('[strata] cognitive memory close failed during shutdown:', err?.message ?? err); }
-    });
-    // A workspace index that cannot close is logged and, as before, does not change the exit status.
-    await step('workspaceIndexManager.close', async () => {
-      try { await workspaceIndexManager.close(); } catch (err) { console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err); }
-    });
+    // Close cognitive memory and workspace index workers in parallel so their close timeouts do not stack against the shutdown deadline.
+    // A store that cannot close is logged and, as before, does not change the exit status.
+    await step('stores.close', () => Promise.allSettled([
+      Promise.resolve().then(() => cognitiveMemoryStore.close()).catch(err => {
+        console.error('[strata] cognitive memory close failed during shutdown:', err?.message ?? err);
+      }),
+      Promise.resolve().then(() => workspaceIndexManager.close()).catch(err => {
+        console.error('[strata] workspace index close failed during shutdown:', err?.message ?? err);
+      }),
+    ]));
     await step('chat drain (final)', () => drainChatStore(chatStore, { timeoutMs: 1000 }));
   },
 });

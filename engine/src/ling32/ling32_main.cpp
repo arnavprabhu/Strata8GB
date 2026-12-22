@@ -257,7 +257,7 @@ std::vector<int> parse_ids(const std::string& s) {
 // ---- device defaults (the same rule for every backend; each flag stays an override)
 // MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
 int default_mla_prefill_kernel(int device) {
-#if defined(STRATA_USE_HIP)
+#if !defined(LING32_HAVE_CUDA) || defined(STRATA_USE_HIP)
     (void)device;
     return 1;
 #else
@@ -272,6 +272,10 @@ int default_mla_prefill_kernel(int device) {
 // more than the scratch of the AMD WMMA kernels is sized for (1024 tokens, ling32_wmma2.inc / w2_reserve) and, on a Windows integrated GPU, never more than the real allocatable memory
 // allows: the runtime reports 108 GiB there while a process can allocate about 63 (the planner probes the cap; here the visible size is not trusted).
 int default_prefill_chunk(int device) {
+#ifndef LING32_HAVE_CUDA
+    (void)device;
+    return 1024;
+#else
     cudaDeviceProp dp{};
     double gib = 24.0;
     if (cudaGetDeviceProperties(&dp, device) == cudaSuccess) gib = static_cast<double>(dp.totalGlobalMem) / 1073741824.0;
@@ -286,6 +290,7 @@ int default_prefill_chunk(int device) {
     }
 #endif
     return chunk;
+#endif
 }
 
 uint64_t host_ram_available() {
@@ -302,6 +307,10 @@ uint64_t host_ram_available() {
 // Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
 // Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
 uint64_t probe_gpu_alloc_cap(int device) {
+#ifndef LING32_HAVE_CUDA
+    (void)device;
+    return 0;
+#else
     cudaSetDevice(device);
     constexpr size_t kGiB = 1ull << 30;
     {   // what the runtime says before anything is allocated (diagnosis of the Windows iGPU stall); STRATA_L32_GPU_CAP_GIB=N: use N GiB and skip the allocate-and-free probe
@@ -334,6 +343,7 @@ uint64_t probe_gpu_alloc_cap(int device) {
         l32::trace("probe: freed; cudaMemGetInfo free %.2f GiB of %.2f GiB", fr / double(kGiB), tot / double(kGiB));
     }
     return static_cast<uint64_t>(v.size()) * kGiB;
+#endif
 }
 
 constexpr double kGiB = 1073741824.0;
@@ -1701,11 +1711,16 @@ int main(int argc, char** argv) {
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s\n", LING32_VERSION); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
     if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
+#ifdef LING32_HAVE_CUDA
         const uint64_t cap = probe_gpu_alloc_cap(0);
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
         std::printf("gpu_alloc_cap_gib=%.1f runtime_total_gib=%.1f\n", cap / 1073741824.0, tot / 1073741824.0);
         return 0;
+#else
+        std::fprintf(stderr, "strata-ling32: built without GPU support\n");
+        return 1;
+#endif
     }
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
@@ -1740,7 +1755,14 @@ int main(int argc, char** argv) {
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-fuse-router") o.fuse_router = false;
-        else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
+        else if (a == "--kda-chunk") {
+            const int v = std::atoi(nx().c_str());
+#ifdef LING32_HAVE_CUDA
+            gpu::g_kda_chunk_force = v;   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
+#else
+            (void)v;
+#endif
+        }
         else if (a == "--no-kda-par") o.kda_par = false;
         else if (a == "--fuse-experts") o.fuse_experts = true;
         else if (a == "--pdl") o.pdl = true;

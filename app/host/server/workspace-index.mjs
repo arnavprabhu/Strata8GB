@@ -17,11 +17,17 @@ import { normalizeWorkspaceKey } from './cognitive-memory.mjs';
 export { chunkSourceFile, extractSymbolsAndScopes } from './workspace-index-worker.mjs';
 
 const WORKER_URL = new URL('./workspace-index-worker.mjs', import.meta.url);
+const DEFAULT_CLOSE_TIMEOUT_MS = 3000;
 
-export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
+export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4, closeTimeoutMs = DEFAULT_CLOSE_TIMEOUT_MS }) {
+  const effectiveCloseTimeoutMs = Number.isFinite(closeTimeoutMs) && closeTimeoutMs >= 0
+    ? closeTimeoutMs
+    : DEFAULT_CLOSE_TIMEOUT_MS;
   let worker = null;
   let nextId = 1;
   let openCount = 0;
+  let closing = false;
+  let closed = false;
   let closingPromise = null;
   const pending = new Map();
   const inFlightSyncs = new Map();
@@ -60,6 +66,9 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
   }
 
   function ensureWorker() {
+    if (closing || closed) {
+      throw new Error('Workspace index manager is closed.');
+    }
     if (worker) return worker;
     const w = new Worker(WORKER_URL, {
       workerData: { dataDir, maxOpenDbs },
@@ -98,6 +107,9 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
   }
 
   function callWorker(op, payload, targetWorker = null) {
+    if (!targetWorker && (closing || closed)) {
+      return Promise.reject(new Error('Workspace index manager is closed.'));
+    }
     const w = targetWorker ?? ensureWorker();
     const id = nextId++;
     return new Promise((resolvePromise, rejectPromise) => {
@@ -114,6 +126,9 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
   }
 
   function syncWorkspace(workspacePath, options = {}) {
+    if (closing || closed) {
+      return Promise.reject(new Error('Workspace index manager is closed.'));
+    }
     const wsKey = normalizeWorkspaceKey(workspacePath);
     if (!wsKey) {
       return Promise.reject(new Error('A valid workspace folder is required for workspace_search.'));
@@ -152,25 +167,37 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
 
   async function close() {
     if (closingPromise) return closingPromise;
+    if (closed) return;
+    closing = true;
     const w = worker;
-    if (!w) {
-      openCount = 0;
-      inFlightSyncs.clear();
-      return;
-    }
     worker = null;
     openCount = 0;
     inFlightSyncs.clear();
+    if (!w) {
+      closing = false;
+      closed = true;
+      return;
+    }
 
     closingPromise = (async () => {
-      const keepAlive = setTimeout(() => {}, 60_000);
+      const keepAlive = setTimeout(() => {}, Math.max(5_000, effectiveCloseTimeoutMs + 5_000));
+      let closeTimer = null;
       try {
-        await callWorker('close', null, w);
+        await Promise.race([
+          callWorker('close', null, w).catch(() => {}),
+          new Promise(resolveTimeout => {
+            closeTimer = setTimeout(resolveTimeout, effectiveCloseTimeoutMs);
+            closeTimer.unref?.();
+          }),
+        ]);
       } catch {
         // Worker may have already exited
       } finally {
+        if (closeTimer) clearTimeout(closeTimer);
         try { await w.terminate(); } catch { /* ignore */ }
         clearTimeout(keepAlive);
+        closing = false;
+        closed = true;
         closingPromise = null;
       }
     })();
