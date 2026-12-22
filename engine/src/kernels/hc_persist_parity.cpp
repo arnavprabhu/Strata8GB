@@ -150,7 +150,9 @@ int main(int argc, char** argv) {
         if (!ok) ++bad;
     }
     if (off) std::printf("%s: STRATA_HC_PERSIST unset, the persistent read never ran\n", bad ? "FAIL" : "PASS");
-    else if (ran == 0) std::printf("SKIP: the persistent read is not used on this card\n");
-    else std::printf("%s: %d token counts checked\n", bad ? "FAIL" : "PASS", ran);
+    else if (ran == 0) {
+        std::printf("SKIP: the persistent read is not used on this card\n");
+        return 77;
+    } else std::printf("%s: %d token counts checked\n", bad ? "FAIL" : "PASS", ran);
     return bad ? 1 : 0;
 }
