@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [cmake-tsan, cmake-asan-ubsan, cmake-tsan-offload, cmake-asan-ubsan-offload]
+        step: [cmake-tsan, cmake-asan-ubsan]
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 1G

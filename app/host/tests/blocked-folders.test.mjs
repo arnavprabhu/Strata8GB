@@ -543,3 +543,110 @@ test('percent-encoded file:// URIs, localhost file URIs, symlinks, Windows drive
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('non-existent files, nested directories, commands, file:// URIs, and globs under symlinked blocked folders are denied across all modes', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'strata-symlink-ancestor-'));
+  try {
+    const blockedDir = resolve(wsDir, 'blocked_target');
+    const publicDir = resolve(wsDir, 'public');
+    mkdirSync(blockedDir);
+    mkdirSync(publicDir);
+    const existingBlockedFile = join(blockedDir, 'existing.txt');
+    writeFileSync(existingBlockedFile, 'secret');
+
+    const realWorkspace = realpathSync(wsDir);
+    const realBlockedDir = realpathSync(blockedDir);
+    const blocked = blockedForms([realBlockedDir]);
+
+    const escapeLink = join(realWorkspace, 'escape');
+    const publicLink = join(realWorkspace, 'public-alias');
+    try {
+      symlinkSync(realBlockedDir, escapeLink, 'dir');
+      symlinkSync(realpathSync(publicDir), publicLink, 'dir');
+    } catch {
+      // Symlink creation may require elevated privileges on some Windows setups.
+      return;
+    }
+
+    const newFileUri = pathToFileURL(join(escapeLink, 'new-file.txt')).href;
+    const nestedFileUri = pathToFileURL(join(escapeLink, 'newsub', 'deep', 'new-file.txt')).href;
+    const publicNewFileUri = pathToFileURL(join(publicLink, 'new-file.txt')).href;
+
+    const blockedCalls = [
+      { name: 'write', arguments: { path: 'escape/new-file.txt', content: 'marker' } },
+      { name: 'write', arguments: { path: 'escape/newsub/new-file.txt', content: 'marker' } },
+      { name: 'write', arguments: { path: 'escape/existing.txt/child.txt', content: 'marker' } },
+      { name: 'bash', arguments: { command: 'touch escape/new-file.txt' } },
+      { name: 'bash', arguments: { command: 'mkdir -p escape/newsub && touch escape/newsub/new-file.txt' } },
+      { name: 'mcp__strata-visual-browser__browser_open', arguments: { url: newFileUri } },
+      { name: 'mcp__strata-visual-browser__browser_open', arguments: { url: nestedFileUri } },
+      { name: 'glob', arguments: { pattern: 'escape/newsub/*.txt' } },
+    ];
+
+    // Direct blockedFolderIn checks with cwd
+    for (const exec of blockedCalls) {
+      assert.equal(blockedFolderIn(exec, blocked, realWorkspace), realBlockedDir, `with cwd must deny: ${JSON.stringify(exec)}`);
+    }
+
+    // Absolute arguments and globs when cwd is absent (null)
+    for (const exec of [
+      call('write', { path: join(escapeLink, 'new-file.txt'), content: 'marker' }),
+      call('write', { path: join(escapeLink, 'newsub', 'new-file.txt'), content: 'marker' }),
+      call('bash', { command: `touch "${join(escapeLink, 'new-file.txt')}"` }),
+      call('mcp__strata-visual-browser__browser_open', { url: newFileUri }),
+      call('glob', { pattern: `${escapeLink}/newsub/*.txt` }),
+    ]) {
+      assert.equal(blockedFolderIn(exec, blocked, null), realBlockedDir, `without cwd must deny: ${JSON.stringify(exec)}`);
+    }
+
+    // Non-blocked new files and nested non-existent paths (direct and via non-blocked symlink) stay allowed
+    for (const exec of [
+      call('write', { path: 'public/new-file.txt', content: 'ok' }),
+      call('write', { path: 'public/newsub/new-file.txt', content: 'ok' }),
+      call('write', { path: 'public-alias/new-file.txt', content: 'ok' }),
+      call('bash', { command: 'touch public-alias/new-file.txt' }),
+      call('mcp__strata-visual-browser__browser_open', { url: publicNewFileUri }),
+      call('glob', { pattern: 'public-alias/newsub/*.txt' }),
+    ]) {
+      assert.equal(blockedFolderIn(exec, blocked, realWorkspace), null, `must allow non-blocked: ${JSON.stringify(exec)}`);
+    }
+
+    // Symlink loop (ELOOP) must not throw or hang
+    const loopLink = join(realWorkspace, 'loop');
+    try {
+      symlinkSync(loopLink, loopLink, 'dir');
+      assert.equal(blockedFolderIn(call('write', { path: 'loop/new-file.txt', content: 'x' }), blocked, realWorkspace), null);
+    } catch {
+      // Ignore if platform rejects self-referential symlink creation.
+    }
+
+    // Full tools/pre-execute hook verification across strata-plan, strata-manual, and strata-bypass modes
+    const session = { header: { cwd: realWorkspace }, append: () => {} };
+    for (const preset of ['strata-plan', 'strata-manual', 'strata-bypass']) {
+      let preExecuteHook = null;
+      apply({
+        on: (name, fn) => { if (name === 'tools/pre-execute') preExecuteHook = fn; },
+        inject: () => {},
+        sessions: { get: () => null },
+        permissionPresets: { current: () => preset },
+        approval: { overrideOf: () => null },
+        workingDirectory: { get: () => realWorkspace },
+      }, { blocked });
+      let ran = false;
+      const next = async () => { ran = true; return { kind: 'allow' }; };
+      for (const exec of blockedCalls) {
+        const res = await preExecuteHook({ ...exec, agent: { session } }, next);
+        assert.equal(res?.kind, 'deny', `${preset}: must deny ${JSON.stringify(exec)}`);
+      }
+      assert.equal(ran, false, `${preset}: denied calls must never reach next()`);
+
+      const allowed = await preExecuteHook(
+        { name: 'write', arguments: { path: 'public/new-file.txt', content: 'ok' }, agent: { session } },
+        next,
+      );
+      assert.notEqual(allowed?.kind, 'deny', `${preset}: non-blocked new file must stay allowed`);
+    }
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+});

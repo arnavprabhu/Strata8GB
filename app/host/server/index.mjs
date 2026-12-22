@@ -46,8 +46,8 @@ import { createFatalShutdown } from './fatal-handlers.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { access as fsAccess } from 'node:fs/promises';
+import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { access as fsAccess, mkdir as fsMkdir, readdir as fsReaddir, readFile as fsReadFile, realpath as fsRealpath, stat as fsStat, writeFile as fsWriteFile } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -476,13 +476,31 @@ for the choice being made.`,
   const extra = [];
   skillFolders.clear();
   for (const [dir, source, prefix] of [[CREATED_SKILLS, 'created', 'my-'], [join(WORKSPACE, 'skills'), 'workspace', 'ws-']]) {
-    if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+    let realDir;
+    try {
+      if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+      realDir = realpathSync(dir);
+    } catch { continue; }
     for (const name of readdirSync(dir)) {
       const full = join(dir, name);
-      try { if (!statSync(full).isDirectory()) continue; } catch { continue; }
+      let realFull;
+      try {
+        const fullStat = lstatSync(full);
+        if (fullStat.isSymbolicLink() || !fullStat.isDirectory()) continue;
+        realFull = realpathSync(full);
+      } catch { continue; }
+      if (!isInside(realDir, realFull) || realFull === realDir) continue;
       let text = '', sizeKb = 1;
       const md = join(full, 'SKILL.md');
-      try { text = readFileSync(md, 'utf8'); sizeKb = Math.max(0.1, statSync(md).size / 1024); } catch { /* a folder with no SKILL.md is listed but has nothing to show */ }
+      let mdStat = null;
+      try { mdStat = lstatSync(md); } catch { /* a folder with no SKILL.md is listed but has nothing to show */ }
+      if (mdStat) {
+        if (mdStat.isSymbolicLink() || !mdStat.isFile()) continue;
+        let realMd;
+        try { realMd = realpathSync(md); } catch { continue; }
+        if (!isInside(realFull, realMd) || realMd === realFull) continue;
+        try { text = readFileSync(realMd, 'utf8'); sizeKb = Math.max(0.1, mdStat.size / 1024); } catch { continue; }
+      }
       const parsed = parseSkillFile(text);
       skillFolders.set(`${prefix}${name}`, full);
       extra.push({
@@ -643,36 +661,53 @@ function saveWorkspaces() {
 }
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.npm-cache', '.strata', '.shots', 'dist', '.vite', '__pycache__', '.cache']);
+const WORKSPACE_LIST_CONCURRENCY = 16;
 
-function workspaceListing(root = WORKSPACE) {
+async function workspaceListing(root = WORKSPACE) {
   const entries = [];
-  const walk = (dir, prefix = '', depth = 0) => {
+  let active = 0;
+  const waiting = [];
+  const runLimited = (fn) => new Promise((resolvePromise, rejectPromise) => {
+    const start = () => {
+      active++;
+      Promise.resolve().then(fn).then(resolvePromise, rejectPromise).finally(() => {
+        active--;
+        if (waiting.length > 0) waiting.shift()();
+      });
+    };
+    if (active < WORKSPACE_LIST_CONCURRENCY) start();
+    else waiting.push(start);
+  });
+
+  const walk = async (dir, prefix = '', depth = 0) => {
     if (depth > 2) return;
-    let names = [];
+    let names;
     try {
-      names = readdirSync(dir);
+      names = await runLimited(() => fsReaddir(dir));
     } catch {
       return;
     }
-    for (const name of names.slice(0, 60)) {
-      if (SKIP_DIRS.has(name) || name.startsWith('.DS')) continue;
+    const candidates = names.slice(0, 60).filter((name) => !SKIP_DIRS.has(name) && !name.startsWith('.DS'));
+    await Promise.all(candidates.map(async (name) => {
       const full = join(dir, name);
       let st;
       try {
-        st = statSync(full);
+        st = await runLimited(() => fsStat(full));
       } catch {
-        continue;
+        return;
       }
       const rel = prefix ? `${prefix}/${name}` : name;
       if (st.isDirectory()) {
         entries.push({ path: rel, kind: 'dir' });
-        walk(full, rel, depth + 1);
+        if (depth < 2) {
+          await walk(full, rel, depth + 1);
+        }
       } else {
         entries.push({ path: rel, kind: 'file', sizeKb: st.size / 1024, updatedAt: st.mtime.toISOString() });
       }
-    }
+    }));
   };
-  walk(root);
+  await walk(root);
   entries.sort((a, b) =>
     a.kind === b.kind ? a.path.localeCompare(b.path) : a.kind === 'dir' ? -1 : 1,
   );
@@ -1410,10 +1445,10 @@ async function api(req, res, path, method, url) {
    const lines=[`Strata diagnostics ${new Date().toISOString()}`,`Version ${native.state().version??'unknown'}`,'','== Engine messages =='];
    for(const l of native.logs())lines.push(`${l.at} ${l.instanceId}: ${l.line}`);
    lines.push('','== Operations ==');for(const j of native.state().jobs)lines.push(`${j.startedAt} ${j.kind} ${j.state}${j.error?`: ${j.error}`:''}${j.details?`${NL}  ${j.details}`:''}`);
-   try{const logs=join(dirname(componentsDirectory()),'logs');const names=readdirSync(logs).filter(n=>/^desktop-.*\.log$/.test(n)).sort();const crash=names.filter(n=>n.startsWith('desktop-crash-')).slice(-3).reverse();const runs=names.filter(n=>!n.startsWith('desktop-crash-')).slice(-2).reverse();lines.push('',`== Desktop shell: window crash logs (${crash.length} newest) ==`);for(const n of crash)lines.push('',`-- ${n}`,readFileSync(join(logs,n),'utf8'));lines.push('',`== Desktop shell: last lines of the newest ${runs.length} run logs ==`);for(const n of runs)lines.push('',`-- ${n}`,...readFileSync(join(logs,n),'utf8').split(NL).slice(-300));}catch{/* no desktop logs (not the Linux app, or no crash) */}
-   try{const runtime=process.env.STRATA_RUNTIME_DIR??join(dirname(componentsDirectory()),'runtime');for(const name of readdirSync(runtime).filter(n=>n.endsWith('.server.log'))){lines.push('',`== ${name} (last lines) ==`,...readFileSync(join(runtime,name),'utf8').split(NL).slice(-200));}}catch{/* no server logs yet */}
-   const folder=join(process.env.USERPROFILE??process.env.HOME??homedir(),'Downloads');mkdirSync(folder,{recursive:true});
-   const file=join(folder,`strata-diagnostics-${new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)}.txt`);writeFileSync(file,lines.join(NL),'utf8');
+   try{const logs=join(dirname(componentsDirectory()),'logs');const names=(await fsReaddir(logs)).filter(n=>/^desktop-.*\.log$/.test(n)).sort();const crash=names.filter(n=>n.startsWith('desktop-crash-')).slice(-3).reverse();const runs=names.filter(n=>!n.startsWith('desktop-crash-')).slice(-2).reverse();lines.push('',`== Desktop shell: window crash logs (${crash.length} newest) ==`);for(const n of crash)lines.push('',`-- ${n}`,await fsReadFile(join(logs,n),'utf8'));lines.push('',`== Desktop shell: last lines of the newest ${runs.length} run logs ==`);for(const n of runs)lines.push('',`-- ${n}`,...(await fsReadFile(join(logs,n),'utf8')).split(NL).slice(-300));}catch{/* no desktop logs (not the Linux app, or no crash) */}
+   try{const runtime=process.env.STRATA_RUNTIME_DIR??join(dirname(componentsDirectory()),'runtime');for(const name of (await fsReaddir(runtime)).filter(n=>n.endsWith('.server.log'))){lines.push('',`== ${name} (last lines) ==`,...(await fsReadFile(join(runtime,name),'utf8')).split(NL).slice(-200));}}catch{/* no server logs yet */}
+   const folder=join(process.env.USERPROFILE??process.env.HOME??homedir(),'Downloads');await fsMkdir(folder,{recursive:true});
+   const file=join(folder,`strata-diagnostics-${new Date().toISOString().replace(/[:.]/g,'-').slice(0,19)}.txt`);await fsWriteFile(file,lines.join(NL),'utf8');
    return json(res,200,{path:file});}
   if(path==='/api/native/local/preview'&&method==='POST'){
    /* "Use a local GGUF": pick (or type) the folder or file (.gguf / .strata), and Control says what is in it. Nothing is copied or changed. */
@@ -2145,7 +2180,7 @@ async function api(req, res, path, method, url) {
     const found = root ? workspaces.find((w) => w.id === root) : null;
     // A stale id from a saved session falls back to the primary root rather than
     // erroring, so a removed folder cannot break the app.
-    return json(res, 200, workspaceListing(found?.path ?? WORKSPACE));
+    return json(res, 200, await workspaceListing(found?.path ?? WORKSPACE));
   }
 
   // --- workspaces ---------------------------------------------------------
@@ -2162,13 +2197,13 @@ async function api(req, res, path, method, url) {
     }
     let realTarget;
     try {
-      realTarget = realpathSync(target);
+      realTarget = await fsRealpath(target);
     } catch {
       return error(res, 404, "That file doesn't exist any more.");
     }
     let realRoot;
     try {
-      realRoot = realpathSync(root);
+      realRoot = await fsRealpath(root);
     } catch {
       realRoot = resolve(root);
     }
@@ -2177,7 +2212,7 @@ async function api(req, res, path, method, url) {
     }
     let st;
     try {
-      st = statSync(realTarget);
+      st = await fsStat(realTarget);
     } catch {
       return error(res, 404, "That file doesn't exist any more.");
     }
@@ -2188,7 +2223,7 @@ async function api(req, res, path, method, url) {
     }
     let text = '';
     try {
-      text = readFileSync(realTarget, 'utf8');
+      text = await fsReadFile(realTarget, 'utf8');
     } catch {
       return json(res, 200, { path: rel, binary: true, sizeKb: st.size / 1024, text: '' });
     }
@@ -2229,7 +2264,7 @@ async function api(req, res, path, method, url) {
     const sid = url.searchParams.get('sessionId') ?? '';
     if (!sid) return error(res, 400, 'sessionId is required');
     try { const body = await readRaw(req); return json(res, 200, { files: uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name') }) }); }
-    catch (e) { return error(res, e.code === 'too-big' ? 413 : 400, e.message); }
+    catch (e) { return error(res, e.code === 'too-big' ? 413 : e.code === 'outside' ? 403 : 400, e.message); }
   }
   const uploadGet = /^\/api\/chat\/upload\/([0-9a-f-]{36})$/.exec(path);
   if (uploadGet && method === 'GET') {
@@ -2336,14 +2371,41 @@ async function api(req, res, path, method, url) {
       const picked = typed ? { path: typed } : await chooseFolder('Choose a skill folder (it should contain SKILL.md)');
       if (picked.unavailable) {const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
       if (picked.cancelled) return json(res, 200, { cancelled: true });
-      const chosen = picked.path;
+      const chosen = resolve(picked.path);
+      let chosenStat, realChosen;
+      try {
+        chosenStat = lstatSync(chosen);
+        if (chosenStat.isSymbolicLink() || !chosenStat.isDirectory()) {
+          return error(res, 400, `That path must be a regular skill folder, not a symbolic link.`);
+        }
+        realChosen = realpathSync(chosen);
+      } catch {
+        return error(res, 400, `That folder could not be read.`);
+      }
       const base = basename(chosen);
       const mdPath = join(chosen, 'SKILL.md');
-      if (!existsSync(mdPath)) {
+      let mdStat;
+      try {
+        mdStat = lstatSync(mdPath);
+      } catch {
         return error(res, 400, `That folder has no SKILL.md, so there is nothing for the model to read. A skill folder holds a SKILL.md with its instructions.`);
       }
+      if (mdStat.isSymbolicLink() || !mdStat.isFile()) {
+        return error(res, 400, `SKILL.md must be a regular file inside the skill folder, not a symbolic link.`);
+      }
+      let realMd;
+      try { realMd = realpathSync(mdPath); } catch {
+        return error(res, 400, `SKILL.md could not be read safely.`);
+      }
+      if (!isInside(realChosen, realMd) || realMd === realChosen) {
+        return error(res, 400, `SKILL.md must stay inside the skill folder.`);
+      }
       const dest = join(WORKSPACE, 'skills', base);
-      if (existsSync(dest)) {
+      let destExists = existsSync(dest);
+      if (!destExists) {
+        try { lstatSync(dest); destExists = true; } catch { /* does not exist */ }
+      }
+      if (destExists) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -132,6 +133,139 @@ class DialectTest(unittest.TestCase):
 
     def test_view_text(self):
         self.assertEqual(D.translate("[THINK]t[/THINK]a"), "<think>t</think>a")
+
+    def test_scan_balanced_helper_compatibility(self):
+        self.assertEqual(D._scan_balanced('  {"a": 1}tail', "{", "}"), 10)
+        self.assertEqual(D._scan_balanced('  [{"a": "\\"}]" }]tail', "[", "]"), 18)
+        self.assertEqual(D._scan_balanced("   ", "{", "}"), -1)
+        self.assertEqual(D._scan_balanced('{"a": 1', "{", "}"), -1)
+        self.assertEqual(D._scan_balanced("  not_json", "{", "}"), -2)
+        self.assertEqual(D._scan_balanced("{]", "{", "}"), -2)
+        self.assertEqual(D._scan_balanced("[}", "[", "]"), -2)
+
+    def test_leading_whitespace_before_object_and_array(self):
+        args_text = '[TOOL_CALLS]f[ARGS]   \n\t  {"k": "v"}after'
+        want_args = [("content", whole("f", '{"k": "v"}')), ("content", "after")]
+        for size in (None, 1, 2, 4):
+            self.assertEqual(chunks(args_text, size), want_args, size)
+
+        arr_head = '[TOOL_CALLS]  \n\t [{'
+        arr_tail = '"name": "a", "arguments": {"x": 1}}]after'
+        want_arr = [("content", whole("a", '{"x": 1}')), ("content", "after")]
+        self.assertEqual(chunks(arr_head + arr_tail), want_arr)
+        for size in (1, 2, 4):
+            d = D.NemochonkDialect()
+            out = d.feed_channels(arr_head)
+            for i in range(0, len(arr_tail), size):
+                out += d.feed_channels(arr_tail[i:i + size])
+            out += d.feed_channels("", final=True)
+            self.assertEqual(merge(out), want_arr, size)
+
+    def test_escaped_quotes_and_backslashes_across_chunk_boundaries(self):
+        raw = r'{"a": "quote\"here", "b": "backslash\\", "c": "both\\\"}"}'
+        text = "[TOOL_CALLS]esc[ARGS]" + raw + "tail"
+        want = [("content", whole("esc", raw)), ("content", "tail")]
+        for size in (None, 1, 2, 3):
+            self.assertEqual(chunks(text, size), want, size)
+        # Split right after each backslash to exercise esc state across chunks.
+        for cut in range(1, len(text)):
+            d = D.NemochonkDialect()
+            got = merge(d.feed_channels(text[:cut]) + d.feed_channels(text[cut:]) + d.feed_channels("", final=True))
+            self.assertEqual(got, want, cut)
+
+    def test_mismatched_closing_delimiters_abort_to_text(self):
+        for size in (None, 1, 2):
+            self.assertEqual(chunks("[TOOL_CALLS]f[ARGS]{]rest", size), [("content", "[TOOL_CALLS]f[ARGS]{]rest")], size)
+            self.assertEqual(chunks('[TOOL_CALLS][{"a": 1}}rest', size), [("content", '[TOOL_CALLS][{"a": 1}}rest')], size)
+
+    def test_partial_followup_tags_after_args(self):
+        # Partial tag completes into a real follow-up tag -> empty args call + next tag parsed
+        text = '[TOOL_CALLS]ping[ARGS]   [TOOL_CALLS]pong[ARGS]{"ok": true}'
+        want = [("content", whole("ping", "{}")), ("content", whole("pong", '{"ok": true}'))]
+        for size in (None, 1, 2, 3):
+            self.assertEqual(chunks(text, size), want, size)
+
+        # Partial tag turns out not to be a tag -> aborts to plain text
+        bad = "[TOOL_CALLS]ping[ARGS]   [TOOL_NOT_A_TAG]tail"
+        for size in (None, 1, 2, 3):
+            self.assertEqual(chunks(bad, size), [("content", bad)], size)
+
+    def test_max_gap_chars_and_max_args_chars_limits(self):
+        # Exceeding MAX_GAP_CHARS of whitespace after [ARGS] emits {} before final=True
+        d = D.NemochonkDialect()
+        out = d.feed_channels("[TOOL_CALLS]ping[ARGS]")
+        self.assertEqual(out, [])
+        out = d.feed_channels(" " * (D.MAX_GAP_CHARS + 1))
+        self.assertEqual(out, [("content", whole("ping", "{}"))])
+        self.assertEqual(d.feed_channels("tail", final=True), [("content", "tail")])
+
+        # Exceeding max_args_chars in [ARGS] aborts to plain text
+        d = D.NemochonkDialect(max_args_chars=16)
+        long_args = '{"k": "' + ("x" * 20) + '"}'
+        out = []
+        for i in range(0, len(long_args), 4):
+            out += d.feed_channels(("[TOOL_CALLS]f[ARGS]" if i == 0 else "") + long_args[i:i + 4])
+        out += d.feed_channels("", final=True)
+        self.assertEqual(merge(out), [("content", "[TOOL_CALLS]f[ARGS]" + long_args)])
+        self.assertEqual(d.calls, 0)
+
+        # Exceeding max_args_chars in array form aborts to plain text
+        d = D.NemochonkDialect(max_args_chars=20)
+        long_arr = '[{"name": "f", "arguments": {"k": "' + ("x" * 20) + '"}}]'
+        out = []
+        for i in range(0, len(long_arr), 4):
+            out += d.feed_channels(("[TOOL_CALLS]" if i == 0 else "") + long_arr[i:i + 4])
+        out += d.feed_channels("", final=True)
+        self.assertEqual(merge(out), [("content", "[TOOL_CALLS]" + long_arr)])
+        self.assertEqual(d.calls, 0)
+
+    def test_consecutive_calls_and_aborts_reset_scanner_state(self):
+        text = (
+            '[TOOL_CALLS]bad[ARGS]{]'
+            '[TOOL_CALLS]first[ARGS]  {"a": 1}'
+            '[TOOL_CALLS][{"name": "second", "arguments": {"b": [2, 3]}}]'
+            '[TOOL_CALLS]third[ARGS]{"c": "ok"}'
+        )
+        want = [
+            ("content", "[TOOL_CALLS]bad[ARGS]{]"),
+            ("content", whole("first", '{"a": 1}')),
+            ("content", whole("second", '{"b": [2, 3]}')),
+            ("content", whole("third", '{"c": "ok"}')),
+        ]
+        for size in (None, 1, 4):
+            self.assertEqual(chunks(text, size), want, size)
+
+    def test_final_truncation_in_args_and_array_states(self):
+        for size in (None, 1, 3):
+            self.assertEqual(chunks("[TOOL_CALLS]empty[ARGS]   ", size), [("content", whole("empty", "{}"))], size)
+            self.assertEqual(chunks('[TOOL_CALLS]cut[ARGS]  {"a": 1', size), [("content", '[TOOL_CALLS]cut[ARGS]  {"a": 1')], size)
+            self.assertEqual(chunks('[TOOL_CALLS][{"name": "a", "arguments": {"x": 1', size),
+                             [("content", '[TOOL_CALLS][{"name": "a", "arguments": {"x": 1')], size)
+
+    def test_incremental_scanning_scales_linearly(self):
+        def measure(text: str) -> float:
+            d = D.NemochonkDialect()
+            t0 = time.perf_counter()
+            out = []
+            for i in range(0, len(text), 4):
+                out += d.feed_channels(text[i:i + 4])
+            out += d.feed_channels("", final=True)
+            dt = time.perf_counter() - t0
+            self.assertEqual(d.calls, 1)
+            self.assertEqual(len(out), 1)
+            return dt
+
+        for kind in ("args", "array"):
+            if kind == "args":
+                small = '[TOOL_CALLS]write_file[ARGS]{"content": "' + ("a" * 16384) + '"}'
+                large = '[TOOL_CALLS]write_file[ARGS]{"content": "' + ("a" * 65536) + '"}'
+            else:
+                small = '[TOOL_CALLS][{"name": "write_file", "arguments": {"content": "' + ("a" * 16384) + '"}}]'
+                large = '[TOOL_CALLS][{"name": "write_file", "arguments": {"content": "' + ("a" * 65536) + '"}}]'
+            t_small = measure(small)
+            t_large = measure(large)
+            ratio = t_large / max(t_small, 1e-6)
+            self.assertLess(ratio, 8.0, f"{kind}: 64KB ({t_large*1000:.2f}ms) / 16KB ({t_small*1000:.2f}ms) = {ratio:.2f}x")
 
 
 class ParserTest(unittest.TestCase):
