@@ -43,6 +43,7 @@
 #include <functional>
 #include <numeric>
 #include <sstream>
+#include <tuple>
 #include <string>
 // sp-mega 12-19: the early shared expert / parallel down projection default ON for NVIDIA; OFF for HIP (only a syntax compile ran there, and HIP had an early-path regression before)
 #if defined(STRATA_USE_HIP)
@@ -208,10 +209,11 @@ struct Tier {
     uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
     std::vector<float> heat;        // decayed use count per expert (seeded from the pack prior): admission into the pool (NCX_POOL_HEAT)
     std::vector<uint8_t> miss_heat;  // consecutive CPU-served misses per expert (promotion into VRAM at cpu_admit)
-    static constexpr int NSTAGE = 16;  // pinned staging ring for slabs that are not in the pinned RAM tier
+    static constexpr int NSTAGE_MAX = 64;  // max pinned staging ring slots for slabs that are not in the pinned RAM tier
+    int nstage = 16;  // upstream default 16; raised when NCX_SSD_PAR > 0 (or NCX_NSTAGE)
     uint8_t* h_stage = nullptr;
-    cudaEvent_t stage_ev[NSTAGE] = {};
-    bool stage_used[NSTAGE] = {};
+    cudaEvent_t stage_ev[NSTAGE_MAX] = {};
+    bool stage_used[NSTAGE_MAX] = {};
     int stage_cur = 0;
 };
 
@@ -305,6 +307,9 @@ struct Engine {
     bool pp_defer = []() { const char* v = std::getenv("NCX_PP_DEFER"); return v == nullptr || std::atoi(v) != 0; }();
 #endif  // prefill chunks of pool-mode cards: ids to the host before the mixer, copies start behind it
     int pp_T = 0, Tcap = 0;
+    bool pp_compact = false;
+    int pp_grp_cap = 0, pp_alloc_compact = 0;
+    bool pp_alloc_alias = false;
     std::vector<void*> pp_saved;
     struct PPEvict { int slot; int g; uint64_t last; };
     std::vector<PPEvict> pp_ev;
@@ -1171,8 +1176,14 @@ void Engine::alloc_row_scratch(size_t T) {
     d_ffn_out = dalloc<bf16>(T * H);
     d_shared_out = dalloc<bf16>(T * H);
     d_routed_out = dalloc<bf16>(T * H);
+    const bool do_alias = pp_alloc_alias && dmode != 0;
+    const size_t u_base = do_alias ? arena_used : 0;
+    size_t u_peak = u_base;
+    if (do_alias) arena_used = u_base;
     d_shared_inter = dalloc<bf16>(T * IDIM);
+    if (do_alias) { u_peak = std::max(u_peak, arena_used); arena_used = u_base; }
     d_dense_inter = dalloc<bf16>(T * 12288);
+    if (do_alias) { u_peak = std::max(u_peak, arena_used); arena_used = u_base; }
     d_gdp_fused = dalloc<bf16>(T * GDP_FUSED);
     d_gdp_q = dalloc<bf16>(T * DQ);
     d_gdp_k = dalloc<bf16>(T * DK);
@@ -1185,6 +1196,7 @@ void Engine::alloc_row_scratch(size_t T) {
     d_gdp_beta = dalloc<bf16>(T * DB);
     d_gdp_o = dalloc<bf16>(T * DG);
     d_gdp_onorm = dalloc<bf16>(T * DG);
+    if (do_alias) { u_peak = std::max(u_peak, arena_used); arena_used = u_base; }
     d_dsa_q = dalloc<bf16>(T * ATT_HEADS * ATT_HD);
     d_dsa_k = dalloc<bf16>(T * ATT_HD);
     d_dsa_v = dalloc<bf16>(T * ATT_HD);
@@ -1198,6 +1210,7 @@ void Engine::alloc_row_scratch(size_t T) {
     const size_t split_slots = std::max<size_t>(T, 256);  // nc-fastmtp: a decode window of up to 8 rows runs 32 splits each
     d_split_o = dalloc<float>(split_slots * ATT_HEADS * ATT_HD);
     d_split_ml = dalloc<float>(split_slots * ATT_HEADS * 2);
+    if (do_alias) { u_peak = std::max(u_peak, arena_used); arena_used = u_peak; }
     d_router = dalloc<float>(T * NEXP);
     d_topk_ids = dalloc<int32_t>(T * TOPK);
     d_topk_wts = dalloc<float>(T * TOPK);
@@ -1206,11 +1219,27 @@ void Engine::alloc_row_scratch(size_t T) {
     d_znorm = dalloc<bf16>(T * LAT);
     xs.zp = dalloc<float>(T * LAT);
     xs.zh = dalloc<float>(T * LAT);
-    xs.h = dalloc<float>(T * TOPK * IDIM);
-    xs.a = dalloc<float>(T * TOPK * IDIM);
-    xs.y = dalloc<float>(T * TOPK * LAT);
-    xs.aq = dalloc<int8_t>((size_t)T * TOPK * 8192);
-    xs.as = dalloc<float>((size_t)T * TOPK * 32);
+    if (pp_alloc_compact > 0) {
+        const size_t P = (size_t)pp_alloc_compact;
+        xs.h = dalloc<float>(P * IDIM);
+        xs.a = nullptr;
+        xs.aq = dalloc<int8_t>(P * 8192);
+        xs.as = dalloc<float>(P * 32);
+    } else {
+        xs.h = dalloc<float>(T * TOPK * IDIM);
+        xs.a = dalloc<float>(T * TOPK * IDIM);
+        xs.aq = dalloc<int8_t>((size_t)T * TOPK * 8192);
+        xs.as = dalloc<float>((size_t)T * TOPK * 32);
+    }
+    if (do_alias) {
+        // Re-align non-aliased tail after u_peak, then put xs.y into the union at u_base.
+        const size_t tail_end = arena_used;
+        arena_used = u_base;
+        xs.y = dalloc<float>(T * TOPK * LAT);
+        arena_used = std::max(tail_end, std::max(u_peak, arena_used));
+    } else {
+        xs.y = dalloc<float>(T * TOPK * LAT);
+    }
     d_final_h = dalloc<bf16>(T * H);
     d_pairs = dalloc<int>(T * TOPK);
 }
@@ -1520,6 +1549,11 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(pp_max, n_tokens);
     size_t need = 0;
+    const bool want_compact = std::getenv("NCX_PP_COMPACT") && std::atoi(std::getenv("NCX_PP_COMPACT")) != 0 && acfg.grouped_prefill && acfg.grouped_i8 > 0 && !f16tc;
+    const int grp_cap = want_compact ? (std::getenv("NCX_PP_GRPCAP") ? std::max(512, std::atoi(std::getenv("NCX_PP_GRPCAP"))) : 2048) : 0;
+    const bool want_alias = std::getenv("NCX_PP_ALIAS") && std::atoi(std::getenv("NCX_PP_ALIAS")) != 0;
+    pp_alloc_compact = grp_cap;
+    pp_alloc_alias = want_alias;
     pp_saved.clear();
     row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });  // the counting pass below assigns nullptr to the members: put the real ones back right after it
     for (;;) {
@@ -1528,10 +1562,10 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         dmode = 0;
         need = arena_used + 512 + extra;
         if ((double)need <= frac * (double)hot_end || T <= 2 * tmax) break;
-        T = std::max(2 * tmax, (T * 3 / 4) & ~63);
+        T = (want_alias && T > 2048) ? std::max(2 * tmax, (T - 256) & ~63) : std::max(2 * tmax, (T * 3 / 4) & ~63);
     }
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
-    if (T <= tmax || (double)need > frac * (double)hot_end) return tmax;
+    if (T <= tmax || (double)need > frac * (double)hot_end) { pp_alloc_compact = 0; pp_alloc_alias = false; return tmax; }
     int k = tier.nhot - 1;  // evict the tail slots [k, nhot): the largest k whose tail holds the arena
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
@@ -1561,6 +1595,11 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     dmode = 2;
     alloc_row_scratch((size_t)T);
     dmode = 0;
+    pp_alloc_compact = 0;
+    pp_alloc_alias = false;
+    pp_compact = want_compact;
+    pp_grp_cap = grp_cap;
+    xs.compact = want_compact;
     pp_arena_bytes = arena_used;
     pp_on = true;
     pp_T = T;
@@ -1568,8 +1607,8 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     pp_t_begin = now_s();
     pp_fb0 = tier.fetch_bytes;
     pp_miss0 = (long)tier.misses;
-    std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode chunk %d): %.2f GiB of row scratch borrowed from %d hot slots (%d experts evicted, %.0f%% of the hot region), %.0f ms\n", T, tmax,
-                 pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(), 100.0 * (double)(hot_end - start) / (double)hot_end, 1e3 * (now_s() - t0));
+    std::fprintf(stderr, "[pp-pool] prefill chunk %d (decode chunk %d)%s: %.2f GiB of row scratch borrowed from %d hot slots (%d experts evicted, %.0f%% of the hot region), %.0f ms\n", T, tmax,
+                 pp_compact ? " [compact]" : "", pp_arena_bytes / 1073741824.0, pp_evicted, (int)pp_ev.size(), 100.0 * (double)(hot_end - start) / (double)hot_end, 1e3 * (now_s() - t0));
     std::fprintf(stderr, "[pp-pool] + %d staging slots (%.2f GiB), scratch region now %d slots\n", std::max(0, stage_n), (double)extra / 1073741824.0, tier.nscratch);
     return T;
 }
@@ -1585,6 +1624,9 @@ void Engine::pp_end() {
     row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; });
     d_arena = nullptr;
     pp_on = false;
+    pp_compact = false;
+    pp_grp_cap = 0;
+    xs.compact = false;
     Tcap = Tmax;
     CK(cudaStreamSynchronize(stc));
     tier.slot_off.resize((size_t)pp_old_nslots);
@@ -1618,12 +1660,13 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
         // not in the pinned RAM tier: read the slab from the pack (page cache or SSD) through a pinned staging ring
         ++tier.ssd_reads;
         if (!tier.h_stage) {
-            tier.h_stage = (uint8_t*)nullptr;
-            CK(cudaMallocHost(&tier.h_stage, (size_t)Tier::NSTAGE * tier.slot_bytes));
-            for (int i = 0; i < Tier::NSTAGE; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
+            if (const char* ns = std::getenv("NCX_NSTAGE")) tier.nstage = std::max(16, std::min(Tier::NSTAGE_MAX, std::atoi(ns)));
+            else if (std::getenv("NCX_SSD_PAR") && std::atoi(std::getenv("NCX_SSD_PAR")) > 0) tier.nstage = 32;
+            CK(cudaMallocHost(&tier.h_stage, (size_t)tier.nstage * tier.slot_bytes));
+            for (int i = 0; i < tier.nstage; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
         }
         const int si = tier.stage_cur;
-        tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
+        tier.stage_cur = (tier.stage_cur + 1) % tier.nstage;
         if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
         uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
         if (!pack.pread_all(hb, x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
@@ -1682,6 +1725,35 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
         tab[(size_t)e] = d;
         for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
+    }
+    if (pp_on && pp_compact && !ring && pp_grp_cap > 0) {
+        // Compact grouped-i8 mode: xs.h/aq/as hold at most pp_grp_cap pairs per launch.
+        std::vector<ncx::ExpDesc> tab_sub((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        std::vector<int> pairs_sub;
+        pairs_sub.reserve((size_t)pp_grp_cap);
+        auto flush = [&]() {
+            if (pairs_sub.empty()) return;
+            CK(cudaMemcpyAsync(d_tab, tab_sub.data(), (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_pairs, pairs_sub.data(), pairs_sub.size() * 4, cudaMemcpyHostToDevice, st));
+            ncx::set_expert_rows(T);
+            ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, (int)pairs_sub.size(), TOPK, CLAMP, d_e8p, xs, st);
+            pairs_sub.clear();
+            std::fill(tab_sub.begin(), tab_sub.end(), ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+        };
+        for (int e : experts) {
+            const int g = base_g + e;
+            ncx::ExpDesc d = h_tab_meta[(size_t)g];
+            d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
+            const auto& plist = by_e[(size_t)e];
+            if (!pairs_sub.empty() && pairs_sub.size() + plist.size() > (size_t)pp_grp_cap) flush();
+            for (size_t idx = 0; idx < plist.size(); ++idx) {
+                tab_sub[(size_t)e] = d;
+                pairs_sub.push_back(plist[idx]);
+                if (pairs_sub.size() == (size_t)pp_grp_cap) flush();
+            }
+        }
+        flush();
+        return;
     }
     if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
@@ -1773,17 +1845,127 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (pf_next >= missing.size()) { pf_grp[h].clear(); ++pf_gi; return; }
         if (pf_gi >= 2) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));  // the compute of group pf_gi-2 has finished reading this half
         pf_grp[h].clear();
+        static const int ssd_par = std::getenv("NCX_SSD_PAR") ? std::max(0, std::min(64, std::atoi(std::getenv("NCX_SSD_PAR")))) : 0;
+        static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;  // timing probe only (wrong tokens): the prefill expert uploads are skipped = the compute-only bound
+        std::vector<std::pair<int, int>> batch_ram, batch_ssd;
         for (int n = 0; pf_next < missing.size() && n < pf_half; ++n) {
             const int e = missing[pf_next++];
             const int g = base_g + e;
             const int s = pf_sbase + h * pf_half + n;
-            static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;  // timing probe only (wrong tokens): the prefill expert uploads are skipped = the compute-only bound
-            if (!nocopy) fetch_expert(g, s, stc);
+            if (!nocopy) {
+                if (ssd_par > 0) {
+                    if (tier.pin_off[(size_t)g] >= 0) batch_ram.emplace_back(g, s);
+                    else batch_ssd.emplace_back(g, s);
+                } else {
+                    fetch_expert(g, s, stc);
+                }
+            }
             tier.res[(size_t)g] = s;
             tier.slot_g[(size_t)s] = g;
             ++tier.misses;
             ++tier.scratch_fetch;
             pf_grp[h].push_back(e);
+        }
+        if (!nocopy && ssd_par > 0) {
+            // Queue pinned-RAM H2D copies first so the PCIe copy engine runs while the CPU reads SSD slabs in parallel.
+            for (const auto& gs : batch_ram) fetch_expert(gs.first, gs.second, stc);
+            if (!batch_ssd.empty()) {
+                if (!tier.h_stage) {
+                    if (const char* ns = std::getenv("NCX_NSTAGE")) tier.nstage = std::max(16, std::min(Tier::NSTAGE_MAX, std::atoi(ns)));
+                    else tier.nstage = 32;
+                    CK(cudaMallocHost(&tier.h_stage, (size_t)tier.nstage * tier.slot_bytes));
+                    for (int i = 0; i < tier.nstage; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
+                }
+                // Persistent parallel pread worker helper (reads up to tier.nstage slabs per wave)
+                struct SsdPool {
+                    std::vector<std::thread> th;
+                    std::mutex mu;
+                    std::condition_variable cv_go, cv_done;
+                    uint64_t gen = 0, done = 0;
+                    bool stop = false;
+                    const ncx::Pack* pk = nullptr;
+                    const std::vector<std::tuple<int, int, int>>* jobs = nullptr;
+                    uint8_t* h_stage = nullptr;
+                    size_t slot_bytes = 0;
+                    std::atomic<size_t> next{0};
+                    std::atomic<bool> ok{true};
+                    explicit SsdPool(int n) {
+                        for (int i = 0; i < n; ++i) th.emplace_back([this]() {
+                            uint64_t seen = 0;
+                            for (;;) {
+                                std::unique_lock<std::mutex> lk(mu);
+                                cv_go.wait(lk, [&]() { return gen != seen || stop; });
+                                if (stop) return;
+                                seen = gen;
+                                const ncx::Pack* p = pk;
+                                const auto* jb = jobs;
+                                uint8_t* hs = h_stage;
+                                const size_t sb = slot_bytes;
+                                lk.unlock();
+                                for (;;) {
+                                    const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+                                    if (k >= jb->size()) break;
+                                    const int g = std::get<0>((*jb)[k]);
+                                    const int si = std::get<2>((*jb)[k]);
+                                    const ncx::Expert& x = p->experts[(size_t)g];
+                                    if (!p->pread_all(hs + (size_t)si * sb, x.off, x.bytes)) ok.store(false, std::memory_order_relaxed);
+                                }
+                                lk.lock();
+                                ++done;
+                                if (done == th.size()) cv_done.notify_one();
+                            }
+                        });
+                    }
+                    void run(const ncx::Pack* p, const std::vector<std::tuple<int, int, int>>& jb, uint8_t* hs, size_t sb) {
+                        next.store(0, std::memory_order_relaxed);
+                        ok.store(true, std::memory_order_relaxed);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            pk = p; jobs = &jb; h_stage = hs; slot_bytes = sb;
+                            done = 0; ++gen;
+                        }
+                        cv_go.notify_all();
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_done.wait(lk, [&]() { return done == th.size(); });
+                        if (!ok.load()) { std::fprintf(stderr, "parallel expert read failed\n"); std::exit(8); }
+                    }
+                    ~SsdPool() {
+                        { std::lock_guard<std::mutex> lk(mu); stop = true; }
+                        cv_go.notify_all();
+                        for (auto& t : th) t.join();
+                    }
+                };
+                static SsdPool sp(ssd_par);
+                // Sort SSD reads by file offset to reduce NVMe seek/FTL churn within the wave.
+                static const bool sort_off = !std::getenv("NCX_SSD_NOSORT");
+                if (sort_off && batch_ssd.size() > 1) {
+                    std::sort(batch_ssd.begin(), batch_ssd.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                        return pack.experts[(size_t)a.first].off < pack.experts[(size_t)b.first].off;
+                    });
+                }
+                for (size_t b0 = 0; b0 < batch_ssd.size(); b0 += (size_t)tier.nstage) {
+                    const size_t bn = std::min<size_t>((size_t)tier.nstage, batch_ssd.size() - b0);
+                    std::vector<std::tuple<int, int, int>> jobs;
+                    jobs.reserve(bn);
+                    for (size_t k = 0; k < bn; ++k) {
+                        const int si = tier.stage_cur;
+                        tier.stage_cur = (tier.stage_cur + 1) % tier.nstage;
+                        if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
+                        jobs.emplace_back(batch_ssd[b0 + k].first, batch_ssd[b0 + k].second, si);
+                    }
+                    sp.run(&pack, jobs, tier.h_stage, tier.slot_bytes);
+                    for (const auto& jb : jobs) {
+                        const int g = std::get<0>(jb), s = std::get<1>(jb), si = std::get<2>(jb);
+                        const ncx::Expert& x = pack.experts[(size_t)g];
+                        uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
+                        CK(cudaMemcpyAsync(tier.d_pool + tier.slot_off[(size_t)s], hb, x.bytes, cudaMemcpyHostToDevice, stc));
+                        CK(cudaEventRecord(tier.stage_ev[si], stc));
+                        tier.stage_used[si] = true;
+                        tier.fetch_bytes += x.bytes;
+                        ++tier.ssd_reads;
+                    }
+                }
+            }
         }
         CK(cudaEventRecord(ev_cp[h], stc));
         ++pf_gi;

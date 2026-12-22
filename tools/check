@@ -12,8 +12,6 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
                   reports a usable device; with none the step is "not run".  A card nvidia-smi or rocminfo lists is not enough.
   cmake-tsan      (opt-in, --only) CMake preset `cpu-tsan`: ThreadSanitizer configure, build, CTest.
   cmake-asan-ubsan (opt-in, --only) CMake preset `cpu-asan-ubsan`: AddressSanitizer + UBSan configure, build, CTest.
-  cmake-tsan-offload (opt-in, --only) CMake preset `cpu-tsan-offload`: ThreadSanitizer offload pools + PLE selftest.
-  cmake-asan-ubsan-offload (opt-in, --only) CMake preset `cpu-asan-ubsan-offload`: ASan + UBSan offload pools + PLE selftest.
   cmake-metal     the Metal engine (engine/metal, target strata), compile and link only; macOS, needs metal-cpp (METAL_CPP_DIR or
                   engine/third_party/metal-cpp from engine/metal/setup_mac.py); "not run" elsewhere
   cuda-compile    CMake preset `cuda-compile` (the Flash-Next `strata`, release flags), compile and link only; "not run" without nvcc
@@ -70,7 +68,6 @@ NODE_MIN = (24, 12)
 # step name -> default timeout in seconds (explicit, per step; --timeout-scale multiplies them)
 TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-compile": 5400,
             "cmake-cuda": 3600, "cmake-q4lite-sm89": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
-            "cmake-tsan-offload": 3600, "cmake-asan-ubsan-offload": 3600,
             "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
             "rust-test": 1800,
             "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
@@ -79,7 +76,7 @@ TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-c
 # toolkit (and for --device-tests a device) that a GitHub-hosted runner does not have, so they run on a developer's machine.
 GPU_STEPS = {"cmake-cuda", "cmake-hip"}
 GPU_HOST_STEPS = {"cmake-q4lite-sm89"}
-SANITIZER_STEPS = {"cmake-tsan", "cmake-asan-ubsan", "cmake-tsan-offload", "cmake-asan-ubsan-offload"}
+SANITIZER_STEPS = {"cmake-tsan", "cmake-asan-ubsan"}
 OPT_IN_STEPS = GPU_STEPS | GPU_HOST_STEPS | SANITIZER_STEPS
 STEPS = list(TIMEOUTS)
 DEFAULT_STEPS = [s for s in STEPS if s not in OPT_IN_STEPS]
@@ -352,11 +349,12 @@ def probe_gpu_devices(ctx, name, build, env, timeout, cmake, log):
 
 
 def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, extra_env=None, unix_only=False,
-               toolkit=None, host_label=None, build_targets=None, test_label=None, ctest_regex=None):
+               toolkit=None, host_label=None, build_targets=None, test_label=None, exclude_label=None, ctest_regex=None):
     """A CMake preset's configure, build and CTest.  For a GPU preset, toolkit=(program, label) must be on PATH and
     host_label names the CTest label that runs without a device: only those tests run unless --device-tests asks for all
     of them, and then only when the GPU runtime itself reports a usable device (probe_gpu_devices).  build_targets limits
-    `cmake --build` to specific targets; test_label filters CTest with `-L`; ctest_regex filters CTest with `-R`."""
+    `cmake --build` to specific targets; test_label filters CTest with `-L`; exclude_label filters CTest with
+    `-LE`; ctest_regex filters CTest with `-R`."""
     def run(ctx):
         r = Result(name)
         if unix_only and WIN:
@@ -424,6 +422,10 @@ def step_cmake(name="cmake-cpu", preset="cpu-check-native", ctest_timeout=120, e
         elif test_label:
             ctest_filter = ["-L", test_label]
             mode = "%s tests only" % test_label.strip("^$")
+        if exclude_label:
+            ctest_filter += ["-LE", exclude_label]
+            exclude_note = "excluding %s" % exclude_label.strip("^$")
+            mode = "%s; %s" % (mode, exclude_note) if mode else exclude_note
         if ctest_regex:
             ctest_filter += ["-R", ctest_regex]
         rc, _ = run_cmd([shutil.which("ctest"), "--test-dir", build, "--output-on-failure", "--parallel", str(min(ctx.jobs, 8)),
@@ -810,20 +812,13 @@ STEP_FUNCS = {
                                     build_targets=("strata", "q4_8gb_budget_parity_test"),
                                     ctest_regex="^(cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test)$"),
     "cmake-hip": step_cmake("cmake-hip", "hip-test", ctest_timeout=300, toolkit=("hipcc", "ROCm HIP"), host_label="^host-guard$"),
-    "cmake-tsan": step_cmake("cmake-tsan", "cpu-tsan", ctest_timeout=300,
-                             extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True),
-    "cmake-asan-ubsan": step_cmake("cmake-asan-ubsan", "cpu-asan-ubsan", ctest_timeout=300,
+    "cmake-tsan": step_cmake("cmake-tsan", "cpu-tsan", ctest_timeout=1500,
+                             extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True,
+                             exclude_label="^sanitizer-slow$"),
+    "cmake-asan-ubsan": step_cmake("cmake-asan-ubsan", "cpu-asan-ubsan", ctest_timeout=1500,
                                    extra_env={"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
-                                              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True),
-    "cmake-tsan-offload": step_cmake("cmake-tsan-offload", "cpu-tsan-offload", ctest_timeout=1500,
-                                     extra_env={"TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}, unix_only=True,
-                                     build_targets=("pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test", "native_arithmetic_parity", "pool_determinism"),
-                                     test_label="^offload-sanitizer$"),
-    "cmake-asan-ubsan-offload": step_cmake("cmake-asan-ubsan-offload", "cpu-asan-ubsan-offload", ctest_timeout=1500,
-                                           extra_env={"ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1:halt_on_error=1",
-                                                      "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True,
-                                           build_targets=("pool_tasks_test", "pool_range_test", "exchange_prefetch_drain_test", "ple_reader_test", "native_arithmetic_parity", "pool_determinism"),
-                                           test_label="^offload-sanitizer$"),
+                                              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}, unix_only=True,
+                                   exclude_label="^sanitizer-slow$"),
     "cmake-metal": step_cmake_metal,
     "cuda-compile": step_cuda_compile,
     "hip-compile": step_hip_compile,

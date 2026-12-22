@@ -23,6 +23,7 @@ struct ExpertScratch {
     float* y = nullptr;   // [P,768]
     int8_t* aq = nullptr; // [P,8192] activation planes of the second matrix (Ampere int8 expert path, ncx_sm86_experts.cuh)
     float* as = nullptr;  // [P,32] its per-128 scales
+    bool compact = false; // opt-in NCX_PP_COMPACT=1: h/aq/as indexed by compact group slot [0,np) instead of global pair id
 };
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,

@@ -413,6 +413,7 @@ class Catalog:
         self._hardware_override = hardware
         self._engine_report: dict | None = None       # the last engine_component.status(), kept until the components folder says otherwise (engine_report below)
         self._engine_world: tuple | None = None       # what that report was read from (engine_world below)
+        self._engine_exe_sig: tuple[str, tuple[int, int, int] | None] | None = None  # resolved entrypoint stat so in-place edits invalidate immediately
 
     # ---- the computer
     def hardware(self, fresh: bool = False) -> dict:
@@ -477,18 +478,32 @@ class Catalog:
     # report is read from, the rule #7614 already uses for `strata update` (strata_control/updater.py:638-664) - and
     # fresh=True asks now.
 
+    @staticmethod
+    def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def invalidate_installed_backend(self) -> None:
+        """Drop the cached engine report so the next lookup re-checks disk."""
+        self._engine_report = None
+        self._engine_world = None
+        self._engine_exe_sig = None
+
     def engine_world(self) -> tuple:
         """A cheap fingerprint of everything `engine_component.status()` reads: every engine package's folder name and
         manifest content, the engines of every model shape, the update state file (the pin it honours and the cached
-        "update available" notice live in it), and the backend this computer was read as. Small reads only, never an
-        engine's own files: on the AMD Windows PC this was measured on, 15 small reads and folder listings for the
-        6,375 manifest entries those same packages make `status()` walk. A package's manifest is only rewritten when the
-        package is built or replaced, so this notices an install, an update, a rollback and a new model shape's engine;
-        files swapped inside an installed package while the wizard is open are not noticed (a start verifies them anyway).
+        "update available" notice live in it), the settings file (saved backend choice), `STRATA_ENGINE_BACKEND`, and
+        the backend this computer was read as. Small reads only, never an engine's own files: on the AMD Windows PC
+        this was measured on, 15 small reads and folder listings for the 6,375 manifest entries those same packages
+        make `status()` walk. A package's manifest is only rewritten when the package is built or replaced, so this
+        notices an install, an update, a rollback and a new model shape's engine.
         The same shape as `_engine_world` in strata_control/updater.py (#7614), widened to the model shapes the wizard asks about."""
         from strata_control import engine_component as ec
         root = ec.components_dir()
-        world: list = [(str(root), str(self.hardware().get("backend") or ""))]
+        world: list = [(str(root), str(self.hardware().get("backend") or ""), os.environ.get(ec.ENV_BACKEND, ""))]
         folders: list[tuple[str, Path]] = [("", ec.engine_dir(root))]
         try:
             from strata_control import shape_engine
@@ -513,6 +528,11 @@ class Catalog:
             world.append((info.st_mtime_ns, info.st_size))
         except OSError:
             world.append(None)
+        try:
+            from strata_control import discovery
+            world.append(self._stat_sig(discovery.own_settings_file()))
+        except Exception:                                    # noqa: BLE001
+            world.append(None)
         return tuple(world)
 
     def engine_report(self, fresh: bool = False) -> dict:
@@ -523,7 +543,9 @@ class Catalog:
             world = self.engine_world()
         except Exception:                                    # noqa: BLE001 - nothing to compare against: ask, and ask again next time
             world = None
-        if self._engine_report is not None and world is not None and world == self._engine_world and not fresh:
+        exe_sig = getattr(self, "_engine_exe_sig", None)
+        exe_ok = exe_sig is None or self._stat_sig(Path(exe_sig[0])) == exe_sig[1]
+        if self._engine_report is not None and world is not None and world == self._engine_world and exe_ok and not fresh:
             return copy.deepcopy(self._engine_report)
         try:
             from strata_control import engine_component as ec
@@ -532,7 +554,10 @@ class Catalog:
             return {}
         if not isinstance(rep, dict):                        # a stand-in that answers with something else: same, ask again next time
             return {}
-        self._engine_report, self._engine_world = rep, world
+        exe = (rep.get("engine") or {}).get("exe") if isinstance(rep.get("engine"), dict) else None
+        self._engine_report = rep
+        self._engine_world = world
+        self._engine_exe_sig = (str(exe), self._stat_sig(Path(str(exe)))) if exe else None
         return copy.deepcopy(rep)
 
     def installed_backend(self) -> str | None:
