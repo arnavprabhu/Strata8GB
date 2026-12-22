@@ -426,7 +426,7 @@ __device__ __forceinline__ int find_child(const int32_t* toks, const int32_t* pa
 }
 
 __global__ void k_tree16_build_df2(
-    int N_max, bool adaptive, float draft_conf,
+    int N_max, int ndraft, bool adaptive, float draft_conf,
     const int32_t* __restrict__ d_anchor,
     const int32_t* __restrict__ d_df2_tok, const float* __restrict__ d_df2_prob,
     const int32_t* __restrict__ d_df2_alt, const float* __restrict__ d_df2_alt_prob,
@@ -441,6 +441,8 @@ __global__ void k_tree16_build_df2(
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     if (N_max < 2) N_max = 2;
     if (N_max > 16) N_max = 16;
+    if (ndraft < 1) ndraft = 1;
+    if (ndraft > 7) ndraft = 7;
 
     const int suf_l = (d_suf_tok && d_suf_len) ? min(15, max(0, *d_suf_len)) : 0;
     const int suf_ctx = d_suf_ctx_len ? *d_suf_ctx_len : (suf_l > 0 ? 3 : 0);
@@ -473,13 +475,13 @@ __global__ void k_tree16_build_df2(
         if (cnt < N && d_df2_tok) {
             int cur = 0;
             int di = 0;
-            while (di < 7) {
+            while (di < ndraft) {
                 const int ch = find_child(tokens, parent, cnt, cur, d_df2_tok[di]);
                 if (ch < 0) break;
                 cur = ch;
                 ++di;
             }
-            while (di < 7 && cnt < N) {
+            while (di < ndraft && cnt < N) {
                 tokens[cnt] = d_df2_tok[di];
                 parent[cnt] = cur;
                 cur = cnt;
@@ -498,13 +500,13 @@ __global__ void k_tree16_build_df2(
 
     // Case B: High-confidence 2-block chained DFlash2 (K=14 + root fork/suffix -> N=16)
     if (chain_ok && N >= 12) {
-        const int n_prim = min(7, N - 1);
+        const int n_prim = min(ndraft, N - 1);
         for (int i = 0; i < n_prim; ++i) {
             tokens[cnt] = d_df2_tok[i];
             parent[cnt] = cnt - 1;
             ++cnt;
         }
-        const int n_ch = min(7, N - cnt);
+        const int n_ch = min(ndraft, N - cnt);
         for (int i = 0; i < n_ch; ++i) {
             tokens[cnt] = d_chain_tok[i];
             parent[cnt] = cnt - 1;
@@ -516,13 +518,18 @@ __global__ void k_tree16_build_df2(
             parent[cnt] = 0;
             ++cnt;
         }
+        while (cnt < N) {
+            tokens[cnt] = tokens[cnt - 1];
+            parent[cnt] = cnt - 1;
+            ++cnt;
+        }
         finalize_tree_meta_single(parent, N, depth, causal_mask, anc, gdn_save, gdn_load);
         return;
     }
 
     // Case C: Confidence-pruned primary DFlash2 chain + runner-up forks + GPU SuffixIndex graft
     // When N <= 8 and draft_conf > 0, prune dead tail slots (p < draft_conf & low reach) so high-gain forks fit inside N=8!
-    int n_prim = min(7, N - 1);
+    int n_prim = min(ndraft, N - 1);
     if (N <= 8 && draft_conf > 0.0f && d_df2_prob && d_df2_alt) {
         float cp = 1.0f;
         int keep_p = 0;
@@ -532,7 +539,7 @@ __global__ void k_tree16_build_df2(
             cp *= p;
             ++keep_p;
         }
-        n_prim = max(3, keep_p);
+        n_prim = min(n_prim, max(3, keep_p));
     }
     for (int i = 0; i < n_prim; ++i) {
         tokens[cnt] = d_df2_tok[i];
@@ -1209,10 +1216,11 @@ void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              cudaStream_t s,
                              bool adaptive,
                              float draft_conf,
-                             const int32_t* d_suf_ctx_len) {
+                             const int32_t* d_suf_ctx_len,
+                             int ndraft) {
     if (!tr.arena || N < 2 || N > 16) return;
     k_tree16_build_df2<<<1, 32, 0, s>>>(
-        N, adaptive, draft_conf, d_anchor, d_df2_tok, d_df2_prob, d_df2_alt, d_df2_alt_prob, d_df2_alt2_0,
+        N, ndraft, adaptive, draft_conf, d_anchor, d_df2_tok, d_df2_prob, d_df2_alt, d_df2_alt_prob, d_df2_alt2_0,
         d_chain_tok, d_chain_active, d_suf_tok, d_suf_len, d_suf_ctx_len,
         tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load,
         tr.d_next_n);
