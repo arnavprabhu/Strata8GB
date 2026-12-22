@@ -294,7 +294,8 @@ uint64_t host_ram_available() {
     ms.dwLength = sizeof ms;
     return GlobalMemoryStatusEx(&ms) ? static_cast<uint64_t>(ms.ullAvailPhys) : 0;
 #else
-    return probe_linux_host_ram_available();
+    return probe_linux_host_ram_available("/proc/meminfo", "/proc/self/cgroup", "/sys/fs/cgroup",
+                                          cgroup_ram_limit_env());
 #endif
 }
 
@@ -875,7 +876,7 @@ int cmd_run(const RunOpts& o_in) {
         if (tiered && !win_discrete_cuda_headroom) {
             const char* e = std::getenv("STRATA_L32_ALLOC_MARGIN_MB");
             if (e && e[0]) runtime_vram_reserve = static_cast<uint64_t>(std::max(0, std::atoi(e))) << 20;
-            else runtime_vram_reserve = plan.vram_reserve;
+            else if (safe_low_vram_reserve_env()) runtime_vram_reserve = plan.vram_reserve;
         }
     }
     l32::trace("main: plan done, loading the model (%s)", tiered ? "tiered" : "tier A");

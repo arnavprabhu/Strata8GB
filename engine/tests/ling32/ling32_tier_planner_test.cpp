@@ -235,27 +235,39 @@ int main(int argc, char** argv) {
         hw8.vram_bytes = 8 * GiB;
         hw8.ram_bytes = 30 * GiB;
         TierRequestOpts rq_auto;
-        const TierPlan p8 = plan_tier(hw8, rq_auto, rt, sz);
         TierRequestOpts rq_nopool;
         rq_nopool.pool = 0;
         const TierPlan p8_nopool = plan_tier(hw8, rq_nopool, rt, sz);
+
+        // Default (opt-in OFF): preserves prior tight-pool defaults on 8 GB cards (256 MiB reserve, fixed - 512 MiB)
+        const TierPlan p8_default = plan_tier(hw8, rq_auto, rt, sz);
+        CHECK(p8_default.ok && p8_default.pool_mode && p8_default.vram_ranks == 0);
+        CHECK(p8_default.vram_reserve == 256 * MiB);
+        CHECK(p8_default.vram_budget == 8 * GiB - 256 * MiB);
+        CHECK(p8_default.vram_fixed + 512 * MiB == p8_nopool.vram_fixed);
+
+        // Opt-in (safe_low_vram_reserve = true): keeps the 600 MiB safety reserve and full vram_fixed
+        TierRequestOpts rq_safe;
+        rq_safe.safe_low_vram_reserve = true;
+        const TierPlan p8 = plan_tier(hw8, rq_safe, rt, sz);
         CHECK(p8.ok && p8.pool_mode && p8.vram_ranks == 0);
         CHECK(p8.vram_reserve == 600 * MiB);
         CHECK(p8.vram_budget == 8 * GiB - 600 * MiB);
-        CHECK(p8.vram_fixed == p8_nopool.vram_fixed);   // 8 GB must not drop 512 MiB from vram_fixed
+        CHECK(p8.vram_fixed == p8_nopool.vram_fixed);   // opt-in 8 GB must not drop 512 MiB from vram_fixed
         CHECK(p8.vram_total_planned <= p8.vram_budget);
 
-        // Emulating an 8 GB card via --vram-budget-gib 8 on a larger card also retains the 600 MiB reserve
+        // Emulating an 8 GB card via --vram-budget-gib 8 with opt-in also retains the 600 MiB reserve
         TierHardware hw24;
         hw24.vram_bytes = 24 * GiB;
         hw24.ram_bytes = 128 * GiB;
         TierRequestOpts rq_emul8;
         rq_emul8.vram_budget = 8 * GiB;
+        rq_emul8.safe_low_vram_reserve = true;
         const TierPlan pe8 = plan_tier(hw24, rq_emul8, rt, sz);
         CHECK(pe8.ok && pe8.pool_mode && pe8.vram_reserve == 600 * MiB && pe8.vram_fixed == p8_nopool.vram_fixed);
 
-        // 12 GB and 24 GB cards retain tight-pool behavior (256 MiB reserve)
-        const TierPlan p24 = plan_tier(hw24, rq_auto, rt, sz);
+        // 12 GB and 24 GB cards retain tight-pool behavior (256 MiB reserve) even with opt-in
+        const TierPlan p24 = plan_tier(hw24, rq_safe, rt, sz);
         CHECK(p24.ok && p24.pool_mode && p24.vram_reserve == 256 * MiB && p24.vram_fixed + 512 * MiB == p8_nopool.vram_fixed);
 
         // Guardrail 2: Synthetic 30 GiB Linux cgroup v2 and v1 fixtures on a 128 GiB host clamp host RAM and plan_tier
@@ -292,7 +304,11 @@ int main(int argc, char** argv) {
                        "file_mapped 0\n"
                        "file_dirty 0\n"
                        "file_writeback 0\n");
-            const uint64_t avail = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string());
+            // Default (use_cgroup = false): ignores cgroup limit and returns host MemAvailable (96 GiB)
+            const uint64_t avail_default = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string());
+            CHECK(avail_default == 96ull * GiB);
+            // Opt-in (use_cgroup = true): clamps to cgroup v2 available headroom (28 GiB)
+            const uint64_t avail = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string(), /*use_cgroup=*/true);
             CHECK(avail == 28ull * GiB);
             TierHardware hw_cg;
             hw_cg.vram_bytes = 8 * GiB;
@@ -314,7 +330,7 @@ int main(int argc, char** argv) {
             write_text(cg_root / "memory/docker/ling32_30g/memory.limit_in_bytes", std::to_string(30ull * GiB) + "\n");
             write_text(cg_root / "memory/docker/ling32_30g/memory.usage_in_bytes", std::to_string(2ull * GiB) + "\n");
             write_text(cg_root / "memory/docker/ling32_30g/memory.stat", "total_inactive_file 0\ntotal_mapped_file 0\n");
-            const uint64_t avail = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string());
+            const uint64_t avail = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string(), /*use_cgroup=*/true);
             CHECK(avail == 28ull * GiB);
             TierHardware hw_cg;
             hw_cg.vram_bytes = 8 * GiB;
@@ -332,7 +348,7 @@ int main(int argc, char** argv) {
             const fs::path self_cg = tmp / "self_cg_unlim";
             write_text(self_cg, "0::/user.slice\n");
             write_text(cg_root / "user.slice/memory.max", "max\n");
-            const uint64_t avail = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string());
+            const uint64_t avail = probe_linux_host_ram_available(meminfo.string(), self_cg.string(), cg_root.string(), /*use_cgroup=*/true);
             CHECK(avail == 96ull * GiB);
         }
 

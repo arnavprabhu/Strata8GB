@@ -393,8 +393,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_KV_PREFETCH` | number | NVIDIA and AMD, Intel Arc | [KV_PREFETCH.md](KV_PREFETCH.md), [README.md](bench-results/README.md), [README.md](bench-results/2026-10-06-community-rtx4090-opt-ins/README.md) |
 | `STRATA_KV_ROT` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [SPLIT_SERVE.md](SPLIT_SERVE.md) |
 | `STRATA_KV_STREAM_FAST` | number | NVIDIA and AMD | - |
+| `STRATA_L32_CGROUP_RAM_LIMIT` | on / off | Linux | Opt-in: clamp Ling-3.2-Air host RAM probe to cgroup v2/v1 available headroom |
 | `STRATA_L32_KDA_SEQ` | number | Intel Arc | - |
 | `STRATA_L32_MTP_ONLINE` | on / off | NVIDIA and AMD | - |
+| `STRATA_L32_SAFE_LOW_VRAM` | on / off | NVIDIA and AMD | Opt-in: keep 600 MiB reserve, full `vram_fixed`, and 2.5% margin on <= 9 GiB cards |
 | `STRATA_L32_SEGMENTED` | on / off | NVIDIA and AMD | - |
 | `STRATA_L32_SKIP_TAU` | number | NVIDIA and AMD | - |
 | `STRATA_L3_PF` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
