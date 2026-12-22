@@ -117,6 +117,33 @@ strata components add-build terminal/engine-q4_lite
 
 ---
 
+## Building and publishing Docker images (maintainers)
+
+Strata8GB does not run an automated GHCR publishing workflow (`docker-images.yml` is upstream-only). Maintainers build and publish release images manually from a release's signed engine packages using [tools/docker/publish.sh](../tools/docker/publish.sh):
+
+1. Make the release first (its `strata-feed.json`, `strata-feed.json.sig`, and engine archives must be on the GitHub release, or in a local release folder passed via `--source`).
+2. Run a dry run first without `--push` so every flavor is verified and built locally without publishing:
+   ```bash
+   tools/docker/publish.sh --release-tag v0.2.20 --image ghcr.io/<owner>/strata
+   ```
+   Omit `--flavors` to build every flavor the release has a package for, or pass `--flavors cuda13,cuda12` to select specific flavors.
+3. Log in to the registry (`docker login ghcr.io`) and run `tools/docker/publish.sh` again with `--push` to publish `ghcr.io/<owner>/strata:0.2.20-<flavor>` and `latest-<flavor>`. Pass `--no-latest` for a pre-release.
+4. On the first push, change each package's visibility to Public in repository Packages settings and verify it is linked to the repository.
+5. Check a pull from an unauthenticated host: `docker pull ghcr.io/<owner>/strata:0.2.20-cuda13`.
+
+For each flavor, the script runs [tools/docker/fetch-engines.py](../tools/docker/fetch-engines.py) to verify archive size, SHA-256, manifest hash, signature, and file hashes before calling [tools/docker/build.sh](../tools/docker/build.sh) and smoke-checking the built image.
+
+---
+
+## Related fork documentation
+
+- **[docs/FORK_CHANGES.md](FORK_CHANGES.md)** — summary of all Strata8GB behavioral differences over upstream `Niko1221/Strata`.
+- **[docs/SETTINGS_FORK.md](SETTINGS_FORK.md)** — generated reference of all non-retired fork environment settings and default overrides.
+- **[docs/QWEN4_8GB.md](QWEN4_8GB.md)** — Qwen4-35B-A3B 8 GB benchmarks, build preset, and `iq4-256k` launch settings.
+- **[docs/NEMOCHONK_8GB.md](NEMOCHONK_8GB.md)** — NemoChonk 8 GB notes and opt-in `NCX_*` switches.
+
+---
+
 ## Reporting Strata8GB issues
 
 Please report bugs or regressions in Strata8GB at [arnavprabhu/Strata8GB/issues](https://github.com/arnavprabhu/Strata8GB/issues) (rather than upstream `Niko1221/Strata`). Include your `engine_origin` value from `strata-<model>.json` and your GPU/RAM specs.

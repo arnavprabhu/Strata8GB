@@ -10,22 +10,15 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (738)
+## Switches you can turn on (726)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
-| `NCX_NSTAGE` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
-| `NCX_PP_ALIAS` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
-| `NCX_PP_COMPACT` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
-| `NCX_PP_GRPCAP` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
-| `NCX_SSD_NOSORT` | on / off | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
-| `NCX_SSD_PAR` | number | NVIDIA and AMD | [FORK_INSTALL.md](FORK_INSTALL.md), [NEMOCHONK_8GB.md](NEMOCHONK_8GB.md), [README.md](../README.md) |
 | `STRATA_ADAPT_FETCH_MIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_ADAPT_OVERLAP` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_AMD_COMMUNITY_TUNING` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
-| `STRATA_ARENA_CACHE_DROP_HEADROOM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_ARENA_COPY_REGISTER` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_ARENA_FALLBACK_RESIDENT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_ARENA_MMAP` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-03-community-2x-mi50/README.md) |
@@ -86,12 +79,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DF2_BATCH_AUTO` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_GEMM_TC` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_KV_FUSE` | on / off | NVIDIA and AMD | - |
-| `STRATA_DF2_MAPPED_RING` | on / off | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_DF2_MAX_ACTIVE_SLOTS` | text | NVIDIA and AMD | - |
-| `STRATA_DF2_MAX_DRAFTS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_DF2_OVERLAP_CTX` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_SM120_GEMM` | on / off | NVIDIA and AMD | - |
-| `STRATA_DIRECT_FILE_AIO` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_DISJOINT_ADAPT` | number | NVIDIA and AMD, Intel Arc | [DISJOINT_EXPERT_CACHE.md](DISJOINT_EXPERT_CACHE.md), [README.md](bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md) |
 | `STRATA_DMA_BATCH` | number | NVIDIA and AMD | [BATCHED_DMA.md](BATCHED_DMA.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_DOWN_WS` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
@@ -520,9 +510,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md) |
-| `STRATA_PLE_TOKEN_MADVISE` | number | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
-| `STRATA_POOL_HYBRID_WORKERS` | on / off | CPU | [DETAILS.md](DETAILS.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PP890_LOG` | text | NVIDIA and AMD | - |
 | `STRATA_PREFILL_ALWAYS_BORROW` | on / off | NVIDIA and AMD | - |
@@ -559,7 +547,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q36_CKPT_EVERY` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_CKPT_N` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_FIXED_SLOTS` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
-| `STRATA_Q36_MTP_SAMPLED` | on / off | NVIDIA and AMD | [QWEN36.md](QWEN36.md) |
+| `STRATA_Q36_MTP_SAMPLED` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_PEER_FIXED` | on / off | NVIDIA and AMD | - |
 | `STRATA_Q36_PEER_SWAPS` | number | NVIDIA and AMD | - |
 | `STRATA_Q36_PEER_SWAP_MIB` | number | NVIDIA and AMD | - |
@@ -755,7 +743,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (282)
+## Switches that go back to earlier behaviour (281)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -887,7 +875,6 @@ version made it the default.
 | `STRATA_KQP_B70` | on / off | Intel Arc | v0.2.34 | - |
 | `STRATA_KQP_CUDA` | text | NVIDIA and AMD | v0.2.34 | - |
 | `STRATA_KQP_PARALLEL` | text | NVIDIA and AMD | v0.2.34 | - |
-| `STRATA_KV_AUTO_RESIDENT` | on / off | AMD | - | - |
 | `STRATA_KV_HOST_DMA` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | `STRATA_L32_BIGSLOTS` | on / off | NVIDIA and AMD | v0.2.25 | - |
 | `STRATA_L32_BUFFERED` | on / off | NVIDIA and AMD | v0.2.25 | - |

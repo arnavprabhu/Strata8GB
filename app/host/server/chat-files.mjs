@@ -14,9 +14,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path
 import { pathToFileURL } from 'node:url';
 import { externalEnvironment } from './external-env.mjs';
 
-/** A folder no chat may use as its project: the top of a drive, or the system's own folders. */
-export function refusedFolder(dir) {
-  const p = resolve(dir);
+function refusedPath(p) {
   if (dirname(p) === p) return 'Choose a folder inside a drive, not the whole drive.';
   if (process.platform === 'win32') {
     const win = (process.env.SystemRoot ?? 'C:\\Windows').toLowerCase();
@@ -24,6 +22,28 @@ export function refusedFolder(dir) {
     if (q === win || q.startsWith(win + sep) || /^[a-z]:\\(program files( \(x86\))?|programdata)(\\|$)/.test(q)) return 'That is a system folder. Choose one of your own folders.';
   } else if (/^\/(bin|boot|dev|etc|lib|lib64|proc|root|run|sbin|sys|usr|var)(\/|$)/.test(p) && !/^\/run\/media\/[^/]+\/./.test(p)) return 'That is a system folder. Choose one of your own folders.';
   return null;
+}
+
+/** A folder no chat may use as its project: the top of a drive, or the system's own folders. */
+export function refusedFolder(dir) {
+  const p = resolve(dir);
+  const direct = refusedPath(p);
+  if (direct) return direct;
+  let real = p;
+  try { real = realpathSync(p); } catch { return null; }
+  return real === p ? null : refusedPath(real);
+}
+
+function usableFolder(p) {
+  if (typeof p !== 'string' || !p) return null;
+  try {
+    if (!statSync(p).isDirectory()) return null;
+    const real = realpathSync(p);
+    if (refusedFolder(p) || refusedFolder(real)) return null;
+    return real;
+  } catch {
+    return null;
+  }
 }
 
 export const isInside = (root, target) => {
@@ -38,20 +58,20 @@ export function createChatFolders({ file }) {
   const save = () => {
     try { mkdirSync(dirname(file), { recursive: true }); const tmp = file + '.tmp'; writeFileSync(tmp, JSON.stringify(table, null, 2)); renameSync(tmp, file); } catch { /* kept in memory */ }
   };
-  const alive = p => { try { return statSync(p).isDirectory(); } catch { return false; } };
   return {
     /** The folder of a chat, or null (none chosen, or it was deleted: then the chat falls back to the default). */
-    get(chatId) { const p = table[chatId]; return typeof p === 'string' && alive(p) ? p : null; },
-    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: alive(p) } : null; },
+    get(chatId) { return usableFolder(table[chatId]); },
+    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: !!usableFolder(p) } : null; },
     set(chatId, dir) {
       const target = resolve(String(dir ?? '').trim());
       if (!String(dir ?? '').trim() || !isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
       let st; try { st = statSync(target); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
       if (!st.isDirectory()) throw Object.assign(new Error("That's a file, not a folder."), { code: 'folder-missing' });
-      const why = refusedFolder(target);
+      let realTarget; try { realTarget = realpathSync(target); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
+      const why = refusedFolder(target) ?? refusedFolder(realTarget);
       if (why) throw Object.assign(new Error(why), { code: 'folder-refused' });
-      table[chatId] = target; save();
-      return { path: target, name: basename(target) || target, exists: true };
+      table[chatId] = realTarget; save();
+      return { path: realTarget, name: basename(realTarget) || realTarget, exists: true };
     },
     clear(chatId) { delete table[chatId]; save(); },
   };
@@ -65,9 +85,11 @@ export function createChatFolders({ file }) {
  * A folder that no longer exists is skipped. Never null while the default exists, so a chat with no chosen folder can still open its files.
  */
 export function chatRootOf({ chosen = null, used = null, fallback = null } = {}) {
-  const alive = p => { try { return !!p && statSync(p).isDirectory(); } catch { return false; } };
-  for (const p of [chosen, used, fallback]) if (alive(p)) return resolve(p);
-  return fallback ? resolve(fallback) : null;
+  for (const p of [chosen, used, fallback]) {
+    const real = usableFolder(p);
+    if (real) return real;
+  }
+  return fallback && !refusedFolder(fallback) ? resolve(fallback) : null;
 }
 
 /** The real path of a file the chat may touch, or throws a plain sentence. Symbolic links are followed before the check. */

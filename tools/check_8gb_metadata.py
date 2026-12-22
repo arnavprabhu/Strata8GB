@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PRESET = "q4lite-sm89-check"
 VERSION = r"([0-9]+(?:\.[0-9]+)+)"
 CONTROL_ASSET_RE = re.compile(r"^strata-control-" + VERSION + r"-[A-Za-z0-9_]+-[A-Za-z0-9_]+\.(?:tar\.gz|zip)$")
+# Narrow allowlist of upstream docs/ files permitted to differ from the cited upstream commit while tracked separately.
+UPSTREAM_DOCS_ALLOWLIST: frozenset[str] = frozenset({"docs/NEMOCHONK.md"})
 
 # version claims about the upstream / source tree on the Strata8GB pages
 DOC_VERSION_PATTERNS = (
@@ -361,6 +363,48 @@ def check_nemochonk_docs(root: Path) -> list[str]:
     return problems
 
 
+def check_upstream_docs_isolation(root: Path, commit: str,
+                                  allowlist: frozenset[str] = UPSTREAM_DOCS_ALLOWLIST) -> tuple[list[str], str | None]:
+    """Verify no upstream file under docs/ differs from `commit` unless explicitly listed in `allowlist`.
+
+    Returns (problems, note). When git is missing or `commit` is not in the local git object store
+    (e.g. shallow clone), returns ([], note) so callers can report it or fail with --require-upstream.
+    """
+    git = shutil.which("git")
+    if not git:
+        return [], "git is not installed"
+    try:
+        verify = subprocess.run([git, "-C", str(root), "cat-file", "-e", f"{commit}^{{commit}}"],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [], f"git failed ({e})"
+    if verify.returncode != 0:
+        return [], f"commit {commit} is not in this clone"
+
+    try:
+        ls = subprocess.run([git, "-C", str(root), "ls-tree", "-r", "--name-only", commit, "--", "docs/"],
+                            capture_output=True, text=True, timeout=30)
+        diff = subprocess.run([git, "-C", str(root), "diff", "--name-only", commit, "--", "docs/"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [], f"git failed ({e})"
+    if ls.returncode != 0 or diff.returncode != 0:
+        return [], f"git failed inspecting {commit}:docs/"
+
+    upstream_docs = {line.strip() for line in ls.stdout.splitlines() if line.strip()}
+    changed_docs = sorted(line.strip() for line in diff.stdout.splitlines() if line.strip())
+    problems: list[str] = []
+    for rel in changed_docs:
+        if rel not in upstream_docs or rel in allowlist:
+            continue
+        problems.append(
+            f"{rel}: modified upstream doc relative to {commit} "
+            f"(keep fork docs in fork-owned files such as docs/FORK_CHANGES.md, docs/FORK_INSTALL.md, "
+            f"docs/QWEN4_8GB.md, docs/SETTINGS_FORK.md, or docs/NEMOCHONK_8GB.md)"
+        )
+    return problems, None
+
+
 def check_fork_routing_links(root: Path, readme_text: str | None = None) -> list[str]:
     """Reject upstream Niko1221/Strata release/issue routing URLs on Strata8GB entry points."""
     problems: list[str] = []
@@ -447,6 +491,15 @@ def check_repo(root: Path = ROOT, require_upstream: bool = False) -> list[str]:
                 notes.append(msg + "; not checked")
         elif up != cmake_ver:
             problems.append(f"version mismatch: the cited upstream {commit} is {up}, engine/CMakeLists.txt says {cmake_ver}")
+
+        iso_probs, iso_note = check_upstream_docs_isolation(root, commit)
+        problems.extend(iso_probs)
+        if iso_note is not None:
+            msg = f"upstream {commit}: cannot check docs/ isolation ({iso_note})"
+            if require_upstream:
+                problems.append(msg)
+            else:
+                notes.append(msg + "; not checked")
 
     # 3. the presets and the documented commands
     presets = json.loads(presets_path.read_text(encoding="utf-8"))

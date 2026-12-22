@@ -335,6 +335,13 @@ class OverHttp(unittest.TestCase):
         serialized = json.dumps(activity)
         for secret in (prompt, "inference-secret", "read-secret", "</think>"):
             self.assertNotIn(secret, serialized)
+        overview_block = body.get("overview")
+        self.assertIsInstance(overview_block, dict)
+        self.assertIn("live", overview_block)
+        self.assertLessEqual(len(overview_block.get("requests") or []), 6)
+        overview_serialized = json.dumps(overview_block)
+        for secret in (prompt, "inference-secret", "read-secret", "</think>"):
+            self.assertNotIn(secret, overview_serialized)
         with self.svc.status_lock:
             for i in range(140):
                 self.svc._terminal_event_locked(f"{i:012x}", "queued")
