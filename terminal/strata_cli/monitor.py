@@ -117,7 +117,11 @@ class MonitorApp(App):
         self.connection_state = ("telemetry_unavailable" if self.has_snapshot and
                                  (self.latest.get("quality") or {}).get("telemetry") == "unavailable" else
                                  "connected" if self.has_snapshot else "connecting")
-        self.metrics_model = None            # the Overview's numbers, from /metrics (None: an older server; the earlier Overview is drawn)
+        self.metrics_model = None            # the Overview's numbers, from /v1/telemetry["overview"] or /metrics (None: an older server; the earlier Overview is drawn)
+        self._metrics_stale = False
+        if snapshot is not None and isinstance(snapshot.get("overview"), dict):
+            from strata_cli import overview
+            self.metrics_model = overview.build(snapshot["overview"])
         self.connect_enabled = False         # launch's monitor adds a Connect view (key 7)
         self.interval = interval
         self.requests = requests
@@ -271,12 +275,50 @@ class MonitorApp(App):
             self.next_age_repaint = now + 1.0
             self._paint()
 
+    def _overview_visible(self, size=None) -> bool:
+        if self.view != 0 or self.frozen:
+            return False
+        if size is None:
+            if not self.is_mounted:
+                return False
+            size = self.screen.size
+        return size.width >= 78 and size.height >= 23
+
+    def _maybe_refresh_overview(self, size=None) -> None:
+        if not self._overview_visible(size) or not self.has_snapshot or not self._metrics_stale:
+            return
+        if self.latest.get("source") == "status-only":
+            return
+        embedded = self.latest.get("overview")
+        if isinstance(embedded, dict):
+            from strata_cli import overview
+            self.metrics_model = overview.build(embedded)
+            self._metrics_stale = False
+            return
+        if getattr(self.endpoint, "get", None) is not None and self.connection_state == "connected":
+            self._schedule_poll(force=True)
+
     async def _poll(self) -> None:
         try:
             fresh = with_aggregate_rate(self.rate_previous or {},
                                         await asyncio.to_thread(self.endpoint.snapshot))
             self.latest = fresh
-            await self._poll_metrics()
+            embedded = fresh.get("overview")
+            if isinstance(embedded, dict):
+                if not self.frozen:
+                    from strata_cli import overview
+                    self.metrics_model = overview.build(embedded)
+                    self._metrics_stale = False
+                else:
+                    self._metrics_stale = True
+            elif fresh.get("source") == "status-only":
+                self.metrics_model = None
+                self._metrics_stale = False
+            elif self._overview_visible():
+                await self._poll_metrics()
+                self._metrics_stale = False
+            else:
+                self._metrics_stale = True
             self.rate_previous = fresh if _fresh_rate_sample(fresh) else None
             self.activity_continuity.add(fresh)
             if not self.frozen:
@@ -337,6 +379,7 @@ class MonitorApp(App):
         self._paint()
 
     def on_resize(self, event) -> None:
+        self._maybe_refresh_overview(event.size)
         self._paint(event.size)
 
     def action_quit(self) -> None:
@@ -347,6 +390,7 @@ class MonitorApp(App):
         self.frozen = not self.frozen
         if not self.frozen:
             self._show_snapshot(self.latest)
+            self._maybe_refresh_overview()
         self._paint()
 
     @staticmethod
@@ -565,6 +609,7 @@ class MonitorApp(App):
         self.detail = False
         self.selection_notice = None
         self.help_until = 0.0
+        self._maybe_refresh_overview()
         self._paint()
 
     def action_view_0(self) -> None:

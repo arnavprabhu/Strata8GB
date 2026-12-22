@@ -40,6 +40,9 @@ public:
     /// Maps chunks [lo, hi) that are not mapped yet, each to `take()` or, when that returns 0, to a new chunk.
     /// Readable and writable when it returns; false: out of memory (what was mapped stays mapped).
     template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
+    /// Maps caller-owned chunk handles onto unmapped slots in [lo, hi) atomically without freeing handles on error.
+    /// If map_one or set_access fails partway through, all newly mapped slots are unmapped and false is returned.
+    bool map_range_atomic(int64_t lo, int64_t hi, const VmmChunk* chunks, std::size_t count);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
 
@@ -73,6 +76,49 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
         if (run < 0) run = i;
     }
     return run < 0 || commit_run(run, hi);
+}
+
+inline bool VmmRange::map_range_atomic(int64_t lo, int64_t hi, const VmmChunk* handles, std::size_t count) {
+    if (lo < 0 || hi < lo || hi > chunks()) return false;
+    int64_t need = 0;
+    for (int64_t i = lo; i < hi; ++i) {
+        if (!mapped(i)) ++need;
+    }
+    if (need == 0) return true;
+    if (handles == nullptr || count < static_cast<std::size_t>(need)) return false;
+    for (int64_t i = 0; i < need; ++i) {
+        if (handles[static_cast<std::size_t>(i)] == 0) return false;
+    }
+    std::vector<int64_t> newly_mapped;
+    newly_mapped.reserve(static_cast<std::size_t>(need));
+    auto rollback = [&] {
+        for (auto it = newly_mapped.rbegin(); it != newly_mapped.rend(); ++it) {
+            (void) unmap(*it);
+        }
+    };
+    std::size_t idx = 0;
+    int64_t run = -1;
+    for (int64_t i = lo; i < hi; ++i) {
+        if (mapped(i)) {
+            if (run >= 0 && !set_access(run, i)) {
+                rollback();
+                return false;
+            }
+            run = -1;
+            continue;
+        }
+        if (!map_one(i, handles[idx++])) {
+            rollback();
+            return false;
+        }
+        newly_mapped.push_back(i);
+        if (run < 0) run = i;
+    }
+    if (run >= 0 && !set_access(run, hi)) {
+        rollback();
+        return false;
+    }
+    return true;
 }
 
 }  // namespace strata::core

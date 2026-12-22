@@ -76,7 +76,10 @@ The long decode panel and every prefill length are the same within run-to-run no
 
 ## What `Strata8GB` Changes on Top of Upstream `main`
 
-All changes are either bit-exact or opt-in behind environment variables, so upstream results are unchanged:
+Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_FORK.md](SETTINGS_FORK.md) and [docs/FORK_CHANGES.md](FORK_CHANGES.md)), with **two default-on engine behaviors** relative to upstream `1503ce9f3` — each has a `=0` opt-out:
+
+- **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): multi-token AVX2 kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU experts are enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`, bit-exact with ggml's per-token dot); set **`STRATA_KQ256=0`** to restore the per-token `dot_x4`/`dot` path.
+- **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs with `o.batch == 0` are unchanged); set **`STRATA_SLOT_VRAM_RESERVE_MIB=0`** to disable the pre-carve check.
 
 1. **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels (`engine/src/quant/x86/dot_avx2.cpp`, `engine/src/kernels/cpu/kq_dots_avx2.cpp`, `engine/src/kernels/cpu/kq_avx2.cpp`, `engine/src/kernels/cpu/native_expert.cpp`)**
    - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` single-token CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
@@ -97,14 +100,18 @@ All changes are either bit-exact or opt-in behind environment variables, so upst
 8. **Per-token PLE `madvise` opt-in (`engine/src/kernels/ngram.cpp`)**
    - Opt-in `STRATA_PLE_TOKEN_MADVISE=1` issues POSIX `madvise(..., MADV_WILLNEED)` for a single token's 16 PLE rows in `prefetch_rows`/`issue`/`gather` (mmap/ram tables). Unmeasured and off by default.
 9. **Low-RAM arena & GGUF file-cache drop-behind (`engine/include/strata/core/page_cache_drop.hpp`, `engine/src/core/expert_source.cpp`)**
-   - Linux opt-in `STRATA_ARENA_CACHE_DROP_HEADROOM=1` drops model file-cache pages behind reads during expert arena and GGUF expert loads when available RAM cannot hold both the arena and the file cache (or is unknown), and releases each file's cache afterward (`STRATA_NO_ARENA_CACHE_DROP=1` still wins). Unmeasured and off by default (see [docs/DETAILS.md](DETAILS.md)).
+   - Linux opt-in `STRATA_ARENA_CACHE_DROP_HEADROOM=1` drops model file-cache pages behind reads during expert arena and GGUF expert loads when available RAM cannot hold both the arena and the file cache (or is unknown), and releases each file's cache afterward (`STRATA_NO_ARENA_CACHE_DROP=1` still wins). Unmeasured and off by default (see [docs/FORK_CHANGES.md](FORK_CHANGES.md)).
 10. **Qwen3.6 `k8v4` KV streaming & sampled MTP (`engine/src/qwen35/q36_engine.cu`)**
-   - Adds Qwen3.6 host pin-budget accounting, multi-slot GDN accounting, `--kv k8v4` KV format, and `--kv-resident` streaming on `main`, plus opt-in `STRATA_Q36_MTP_SAMPLED=1` for exact host-verified MTP drafts on sampled (`temperature > 0`) and penalized requests (solo `--mtp` and `--batch-mtp`; see [docs/QWEN36.md](QWEN36.md)).
+   - Adds Qwen3.6 host pin-budget accounting, multi-slot GDN accounting, `--kv k8v4` KV format, and `--kv-resident` streaming on `main`, plus opt-in `STRATA_Q36_MTP_SAMPLED=1` for exact host-verified MTP drafts on sampled (`temperature > 0`) and penalized requests (solo `--mtp` and `--batch-mtp`; see [docs/FORK_CHANGES.md](FORK_CHANGES.md)).
 
 11. **Linux kernel AIO for unbuffered reads (`engine/src/platform/direct_file.cpp`)**
-   - Opt-in `STRATA_DIRECT_FILE_AIO=1` sends `DirectFile` reads (PLE table, SSD expert tiers) through Linux kernel AIO instead of the `pread` thread pool, and falls back to the pool when `io_setup` fails. A read benchmark only (random 4 KiB reads at queue depth 32 on this laptop's Samsung 990 EVO Plus): 1.8-2.0x the reads per second at about a quarter of the CPU time. Closing a file takes about 24 ms with it on. Not measured in a model run and off by default (see [docs/DETAILS.md](DETAILS.md)).
+   - Opt-in `STRATA_DIRECT_FILE_AIO=1` sends `DirectFile` reads (PLE table, SSD expert tiers) through Linux kernel AIO instead of the `pread` thread pool, and falls back to the pool when `io_setup` fails. A read benchmark only (random 4 KiB reads at queue depth 32 on this laptop's Samsung 990 EVO Plus): 1.8-2.0x the reads per second at about a quarter of the CPU time. Closing a file takes about 24 ms with it on. Not measured in a model run and off by default (see [docs/FORK_CHANGES.md](FORK_CHANGES.md)).
 12. **Pre-carve `--batch` VRAM admission planner (`engine/include/strata/core/batch_vram_budget.hpp`, `engine/src/program/generate.cpp`)**
    - Clamps `--batch` slot counts before `cudaMalloc` using per-stage free VRAM, the Windows WDDM safety floor, late allocations, and downstream drafter/output-head/prefill estimates (leaving `o.batch == 0` unchanged). `STRATA_SLOT_VRAM_RESERVE_MIB=<MiB>` sets a custom reserve floor in MiB, and `STRATA_SLOT_VRAM_RESERVE_MIB=0` disables the pre-carve check.
+13. **Double-buffered async H2D weight loading (`engine/src/core/weights.cpp`)**
+   - Opt-in `STRATA_ASYNC_WEIGHT_LOAD=1` uses a two-slot pinned staging ring (48 MiB total) and persistent file handles to overlap weight file reads with async H2D copies. Off by default (uses the 1-slot synchronous path).
+14. **Batched KV park/restore CUDA syncs (`engine/src/core/conversation_snapshot.cpp`)**
+   - Opt-in `STRATA_PARK_BATCH_SYNC=1` batches non-`fast_host` K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and uses `resize_for_overwrite()` to skip payload zero-fill. Off by default.
 
 ---
 

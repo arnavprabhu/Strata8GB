@@ -102,3 +102,62 @@ test('a chat with no chosen folder still has a folder: the one its agent worked 
     assert.equal(chatRootOf({}), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('symlinks to system folders or drive roots are refused, and legitimate symlinks are stored canonically', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-sym-'));
+  try {
+    const sysTarget = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:' + BS + 'Windows') : '/etc';
+    const rootTarget = process.platform === 'win32' ? 'C:' + BS : '/';
+    const linkSys = join(dir, 'link-sys');
+    const linkRoot = join(dir, 'link-root');
+    const realProj = join(dir, 'real-proj'); mkdirSync(realProj);
+    const linkProj = join(dir, 'link-proj');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    try {
+      symlinkSync(sysTarget, linkSys, linkType);
+      symlinkSync(rootTarget, linkRoot, linkType);
+      symlinkSync(realProj, linkProj, linkType);
+    } catch {
+      t.skip('symlink creation is not permitted on this system');
+      return;
+    }
+
+    // refusedFolder resolves symlinks before checking system/drive rules
+    assert.match(refusedFolder(linkSys), /system folder/);
+    assert.match(refusedFolder(linkRoot), /whole drive/);
+    assert.equal(refusedFolder(linkProj), null);
+
+    // createChatFolders().set rejects refused symlink targets and canonicalizes allowed symlinks
+    const file = join(dir, 'folders.json');
+    const folders = createChatFolders({ file });
+    assert.throws(() => folders.set('c1', linkSys), /system folder/);
+    assert.throws(() => folders.set('c1', linkRoot), /whole drive/);
+    const setRes = folders.set('c2', linkProj);
+    assert.equal(setRes.path, realProj);
+    assert.equal(setRes.name, 'real-proj');
+    assert.equal(folders.get('c2'), realProj);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).c2, realProj, 'persisted path is canonical');
+
+    // createChatFolders().get ignores pre-existing persisted symlinks targeting refused folders
+    writeFileSync(file, JSON.stringify({ persistedSys: linkSys, persistedRoot: linkRoot, persistedOk: linkProj }));
+    const reloaded = createChatFolders({ file });
+    assert.equal(reloaded.get('persistedSys'), null);
+    assert.equal(reloaded.info('persistedSys').exists, false);
+    assert.equal(reloaded.get('persistedRoot'), null);
+    assert.equal(reloaded.get('persistedOk'), realProj);
+
+    // a valid folder replaced with a symlink to a refused folder after selection is ignored on read
+    const swapped = join(dir, 'swapped'); mkdirSync(swapped);
+    reloaded.set('c3', swapped);
+    assert.equal(reloaded.get('c3'), swapped);
+    rmSync(swapped, { recursive: true });
+    symlinkSync(sysTarget, swapped, linkType);
+    assert.equal(reloaded.get('c3'), null);
+    assert.equal(reloaded.info('c3').exists, false);
+
+    // chatRootOf skips candidates pointing to refused folders and falls back to a valid folder
+    assert.equal(chatRootOf({ chosen: linkSys, used: linkRoot, fallback: realProj }), realProj);
+    assert.equal(chatRootOf({ chosen: null, used: linkSys, fallback: realProj }), realProj);
+    assert.equal(chatRootOf({ chosen: linkSys, used: null, fallback: linkRoot }), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

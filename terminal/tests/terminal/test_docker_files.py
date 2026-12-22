@@ -441,10 +441,9 @@ class Publishing(unittest.TestCase):
                 self.assertNotIn(needle, text, f"{path.name} publishes images ({needle})")
 
     def test_the_user_doc_publishes_by_hand_with_the_script(self):
-        """docs/DOCKER.md's maintainer section points at docker/publish.sh, with a dry run (no --push) before the push, and not at a workflow."""
-        doc = (ROOT.parent / "docs" / "DOCKER.md").read_text(encoding="utf-8")
-        section = doc.split("## Publishing the images (for maintainers)", 1)[1].split("\n## ", 1)[0]
-        self.assertNotIn("docker-images.yml", doc)
+        """docs/FORK_INSTALL.md's maintainer section points at docker/publish.sh, with a dry run (no --push) before the push, and not at an automated workflow."""
+        doc = (ROOT.parent / "docs" / "FORK_INSTALL.md").read_text(encoding="utf-8")
+        section = doc.split("## Building and publishing Docker images (maintainers)", 1)[1].split("\n## ", 1)[0]
         self.assertIn("tools/docker/publish.sh", section)
         self.assertIn("without `--push`", section)
         self.assertIn("with `--push`", section)

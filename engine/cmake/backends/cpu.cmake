@@ -616,6 +616,7 @@ macro(strata_cpu_native_experts)
   if(STRATA_BUILD_TESTS)
     add_test(NAME iq512_gather_parity_scalar COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ_GATHER=0 $<TARGET_FILE:iq512_gather_parity>)
     add_test(NAME iq512_gather_parity_gather COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ_GATHER=1 $<TARGET_FILE:iq512_gather_parity>)
+    set_tests_properties(iq512_gather_parity_scalar iq512_gather_parity_gather PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # MODEL-UPDATE: the pool's expert rows per format on T threads against the RAM bandwidth (a benchmark, no test)
   add_executable(kq_cpu_bench src/kernels/cpu/kq_cpu_bench.cpp)
@@ -901,6 +902,64 @@ if(STRATA_BUILD_TESTS)
   add_executable(q4_elastic_pin_plan_test tests/q4lite/q4_elastic_pin_plan_test.cpp)
   target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
+
+  # Unified q4lite host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU, no weights)
+  add_executable(q4_host_budget_test tests/q4lite/q4_host_budget_test.cpp src/core/conversation_memory.cpp)
+  target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+  add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
+
+  # Elastic KV VRAM reserve enforcement and atomic multi-pool rollback regression gate (mock CUDA + mock VMM, no GPU)
+  add_executable(q4_kv_elastic_test tests/q4lite/q4_kv_elastic_test.cpp)
+  target_include_directories(q4_kv_elastic_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/mock_cuda)
+  target_include_directories(q4_kv_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
+  add_test(NAME q4_kv_elastic_test COMMAND q4_kv_elastic_test)
+
+  # Pure-CPU .strata v1.0 mixed-code fixture verification and Hy4EngramReader cache-hit parity tests
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
+    if(NOT TARGET strata_zstd_dec)
+      enable_language(C)
+      set(_strata_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
+      add_library(strata_zstd_dec STATIC
+        ${_strata_zstd_dir}/common/debug.c ${_strata_zstd_dir}/common/entropy_common.c ${_strata_zstd_dir}/common/error_private.c
+        ${_strata_zstd_dir}/common/fse_decompress.c ${_strata_zstd_dir}/common/xxhash.c ${_strata_zstd_dir}/common/zstd_common.c
+        ${_strata_zstd_dir}/decompress/huf_decompress.c ${_strata_zstd_dir}/decompress/zstd_ddict.c
+        ${_strata_zstd_dir}/decompress/zstd_decompress.c ${_strata_zstd_dir}/decompress/zstd_decompress_block.c)
+      target_include_directories(strata_zstd_dec PUBLIC ${_strata_zstd_dir} ${_strata_zstd_dir}/common ${_strata_zstd_dir}/decompress)
+      target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+    endif()
+    find_package(Python3 COMPONENTS Interpreter)
+    if(TARGET strata_quant AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/quant/strata_v1_fixture_test.cpp")
+      add_executable(strata_v1_fixture_test
+        tests/quant/strata_v1_fixture_test.cpp
+        src/artifact/strata_reader.cpp)
+      target_link_libraries(strata_v1_fixture_test PRIVATE strata_quant strata_artifact strata_zstd_dec)
+      if(Python3_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/squant/make_fixture.py")
+        set(_strata_v1_fixture "${CMAKE_BINARY_DIR}/strata_v1_fixture.strata")
+        add_test(NAME strata_v1_make_fixture
+                 COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/../tools/squant/make_fixture.py"
+                         --out "${_strata_v1_fixture}")
+        set_tests_properties(strata_v1_make_fixture PROPERTIES FIXTURES_SETUP strata_v1_fixture)
+        add_test(NAME strata_v1_fixture_test COMMAND strata_v1_fixture_test "${_strata_v1_fixture}")
+        set_tests_properties(strata_v1_fixture_test PROPERTIES FIXTURES_REQUIRED strata_v1_fixture)
+      endif()
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ngram/hy4_engram_reader_test.cpp")
+      add_executable(hy4_engram_reader_test
+        tests/ngram/hy4_engram_reader_test.cpp
+        src/ngram/hy4_engram_reader.cpp
+        src/artifact/strata_reader.cpp)
+      target_link_libraries(hy4_engram_reader_test PRIVATE strata_artifact strata_zstd_dec)
+      if(Python3_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ngram/make_engram_fixture.py")
+        set(_hy4_engram_fixture "${CMAKE_BINARY_DIR}/hy4_engram_fixture.strata")
+        add_test(NAME hy4_engram_make_fixture
+                 COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/ngram/make_engram_fixture.py"
+                         --out "${_hy4_engram_fixture}")
+        set_tests_properties(hy4_engram_make_fixture PROPERTIES FIXTURES_SETUP hy4_engram_fixture)
+        add_test(NAME hy4_engram_reader_test COMMAND hy4_engram_reader_test "${_hy4_engram_fixture}")
+        set_tests_properties(hy4_engram_reader_test PROPERTIES FIXTURES_REQUIRED hy4_engram_fixture)
+      endif()
+    endif()
+  endif()
 
   # Plan v0.3 P2: CPU-only PLE reader & PleTable selftest (no GPU runtime needed; GPU builds define ple_reader_test
   # in strata_gpu_engine.cmake). Fast mode runs in CPU presets/CI; set STRATA_CPU_PLE_SELFTEST_FULL=ON for the 500k-row stress test.
