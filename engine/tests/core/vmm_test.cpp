@@ -65,6 +65,28 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     CHECK(f1 >= f0 + 8 * G);   // 7 + 2 chunks went back (the driver may round)
+    // map_range_atomic: maps caller-owned handles without freeing them on error
+    {
+        VmmRange c;
+        CHECK(c.reserve(4 * G));
+        const VmmChunk h0 = strata::core::vmm_chunk_new();
+        const VmmChunk h1 = strata::core::vmm_chunk_new();
+        const VmmChunk h2 = strata::core::vmm_chunk_new();
+        CHECK(h0 != 0 && h1 != 0 && h2 != 0);
+        const VmmChunk pair[2] = {h0, h1};
+        CHECK(c.map_range_atomic(0, 2, pair, 2));
+        CHECK(c.mapped_count() == 2 && c.mapped(0) && c.mapped(1) && !c.mapped(2));
+        CHECK(cudaMemset(c.base(), 3, 2 * G) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+        // Failing call (second handle is 0) must not map h2 or free h2
+        const VmmChunk bad_pair[2] = {h2, 0};
+        CHECK(!c.map_range_atomic(2, 4, bad_pair, 2));
+        CHECK(c.mapped_count() == 2 && !c.mapped(2) && !c.mapped(3));
+        // h2 must still be valid and usable afterwards
+        CHECK(c.map_range_atomic(2, 3, &h2, 1));
+        CHECK(c.mapped_count() == 3 && c.mapped(2));
+        CHECK(cudaMemset(c.base() + 2 * G, 5, G) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+        c.release();
+    }
     CHECK(cudaGetLastError() == cudaSuccess);
     std::printf("vmm_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
