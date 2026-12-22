@@ -325,6 +325,7 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(weights_async_pipeline_test
       tests/core/weights_async_pipeline_test.cpp
       src/core/weights.cpp
+      src/core/weights_index.cpp
       src/platform/memory.cpp)
     target_include_directories(weights_async_pipeline_test PRIVATE tests/core/mock_cuda include)
     target_compile_features(weights_async_pipeline_test PRIVATE cxx_std_17)
