@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
             printf("FAIL %-8s dispatch: unexpected AVX2 x4 kernel %s\n", t.name, dk4->name);
             ++fail;
         }
-        long bad = 0, bad_x4 = 0, bad_val = 0, nx4 = 0;
+        long bad = 0, bad_x4 = 0, bad_val = 0, nval = 0, nx4 = 0;
         double worst_rel = 0;
         static const int kLargeNb[] = {16, 17, 32, 33, 64};
         for (long it = 0; it < rows; ++it) {
@@ -171,13 +171,18 @@ int main(int argc, char** argv) {
                     }
                 }
             // activation
-            const bool real = (it & 1) == 0 && t.st != Type::Q8_0 && t.st != Type::Q2_0 && t.st != Type::MXFP4 && t.st != Type::Q4_0 && t.st != Type::Q4_1 &&
-                              t.st != Type::Q5_0 && t.st != Type::Q5_1 && t.st != Type::IQ4_NL;
+            const bool real = (it & 1) == 0;
             if (real) {
                 std::vector<float> x(n);
                 std::normal_distribution<float> nd(0.f, (rng() % 4 == 0) ? 1e-3f : 1.f);
                 for (auto& v : x) v = nd(rng);
-                quantize_q8_K_ref(x.data(), a.data(), n);
+                if (t.st == Type::Q2_0 || t.st == Type::Q4_0 || t.st == Type::Q5_0 || t.st == Type::Q8_0 || t.st == Type::IQ4_NL || t.st == Type::MXFP4) {
+                    quantize_q8_0_ref(x.data(), a.data(), n);
+                } else if (t.st == Type::Q4_1 || t.st == Type::Q5_1) {
+                    quantize_q8_1_ref(x.data(), a.data(), n);
+                } else {
+                    quantize_q8_K_ref(x.data(), a.data(), n);
+                }
             } else {
                 for (int b = 0; b < nb; ++b) {
                     uint8_t* p = &a[(size_t)b * t.ab];
@@ -242,7 +247,7 @@ int main(int argc, char** argv) {
                 }
             }
             // float64 sanity: |opt - V| <= 2^-20 * sum |terms|, V from the exact integer lanes (types with a lane model)
-            if (t.pt != PQ8_0 && t.st != Type::IQ1_M && t.st != Type::IQ3_S && real) {
+            if (t.pt != PQ8_0 && t.pt != PQ5_1 && t.st != Type::IQ1_M && t.st != Type::IQ3_S && real) {
                 ProbeType pt{t.name, t.pt, strata::quant::Type::Q8_0, t.elems, t.wb, t.ab};
                 ProbeRow row(pt, nb);
                 std::memcpy(row.w.data(), w.data(), (size_t)nb * t.wb);
@@ -272,6 +277,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {   // outside the subnormal / overflow ranges the relative bound is meaningful
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -300,6 +306,135 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::Q4_0) {
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 18];
+                    const uint8_t* yb = &a[(size_t)b * 34];
+                    const double d = (double)fp16_to_fp32(get_half(xb)) * (double)fp16_to_fp32(get_half(yb));
+                    const uint8_t* qs = xb + 2;
+                    const int8_t* qy = (const int8_t*)(yb + 2);
+                    int lane[8] = {};
+                    for (int j = 0; j < 16; ++j) {
+                        const int q4_lo = (int)(qs[j] & 0x0f) - 8;
+                        const int q4_hi = (int)(qs[j] >> 4) - 8;
+                        const int ax_lo = q4_lo < 0 ? -q4_lo : q4_lo;
+                        const int sy_lo = (int)(int8_t)(q4_lo < 0 ? -(int)qy[j] : (int)qy[j]);
+                        const int ax_hi = q4_hi < 0 ? -q4_hi : q4_hi;
+                        const int sy_hi = (int)(int8_t)(q4_hi < 0 ? -(int)qy[16 + j] : (int)qy[16 + j]);
+                        lane[j / 4] += ax_lo * sy_lo;
+                        lane[4 + j / 4] += ax_hi * sy_hi;
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot;
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::Q4_1) {
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 20];
+                    const uint8_t* yb = &a[(size_t)b * 36];
+                    const double d = (double)fp16_to_fp32(get_half(xb)) * (double)fp16_to_fp32(get_half(yb));
+                    const double ms = (double)fp16_to_fp32(get_half(xb + 2)) * (double)fp16_to_fp32(get_half(yb + 2));
+                    const uint8_t* qs = xb + 4;
+                    const int8_t* qy = (const int8_t*)(yb + 4);
+                    int lane[8] = {};
+                    for (int j = 0; j < 16; ++j) {
+                        const int u_lo = (int)(qs[j] & 0x0f);
+                        const int u_hi = (int)(qs[j] >> 4);
+                        lane[j / 4] += u_lo * (int)qy[j];
+                        lane[4 + j / 4] += u_hi * (int)qy[16 + j];
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot + ms;
+                    S += std::fabs(ms);
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::Q5_0) {
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 22];
+                    const uint8_t* yb = &a[(size_t)b * 34];
+                    const double d = (double)fp16_to_fp32(get_half(xb)) * (double)fp16_to_fp32(get_half(yb));
+                    uint32_t qh = 0;
+                    std::memcpy(&qh, xb + 2, 4);
+                    const uint8_t* qs = xb + 6;
+                    const int8_t* qy = (const int8_t*)(yb + 2);
+                    int lane[8] = {};
+                    for (int j = 0; j < 16; ++j) {
+                        const int q5_lo = ((int)(qs[j] & 0x0f) | (int)(((qh >> j) & 1u) << 4)) - 16;
+                        const int q5_hi = ((int)(qs[j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4)) - 16;
+                        const int ax_lo = q5_lo < 0 ? -q5_lo : q5_lo;
+                        const int sy_lo = (int)(int8_t)(q5_lo < 0 ? -(int)qy[j] : (int)qy[j]);
+                        const int ax_hi = q5_hi < 0 ? -q5_hi : q5_hi;
+                        const int sy_hi = (int)(int8_t)(q5_hi < 0 ? -(int)qy[16 + j] : (int)qy[16 + j]);
+                        lane[j / 4] += ax_lo * sy_lo;
+                        lane[4 + j / 4] += ax_hi * sy_hi;
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot;
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::Q5_1) {
+                double V = 0, S = 0;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 24];
+                    const uint8_t* yb = &a[(size_t)b * 36];
+                    const double d = (double)fp16_to_fp32(get_half(xb)) * (double)fp16_to_fp32(get_half(yb));
+                    const double ms = (double)fp16_to_fp32(get_half(xb + 2)) * (double)fp16_to_fp32(get_half(yb + 2));
+                    uint32_t qh = 0;
+                    std::memcpy(&qh, xb + 4, 4);
+                    const uint8_t* qs = xb + 8;
+                    const int8_t* qy = (const int8_t*)(yb + 4);
+                    int lane[8] = {};
+                    for (int j = 0; j < 16; ++j) {
+                        const int u_lo = (int)(qs[j] & 0x0f) | (int)(((qh >> j) & 1u) << 4);
+                        const int u_hi = (int)(qs[j] >> 4) | (int)(((qh >> (j + 16)) & 1u) << 4);
+                        lane[j / 4] += u_lo * (int)qy[j];
+                        lane[4 + j / 4] += u_hi * (int)qy[16 + j];
+                    }
+                    int tot = 0;
+                    for (int l = 0; l < 8; ++l) {
+                        tot += lane[l];
+                        S += std::fabs(d * (double)lane[l]);
+                    }
+                    V += d * (double)tot + ms;
+                    S += std::fabs(ms);
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -327,6 +462,51 @@ int main(int argc, char** argv) {
                     V += d0 * d1 * (double)tot;
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
+                    const double rel = std::fabs((double)ro - V) / S;
+                    if (rel > worst_rel) worst_rel = rel;
+                    if (rel > std::ldexp(1.0, -20)) ++bad_val;
+                }
+            } else if (t.st == Type::IQ4_NL) {
+                double V = 0, S = 0;
+                const int nb_even = nb & ~1;
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t* xb = &w[(size_t)b * 18];
+                    const uint8_t* yb = &a[(size_t)b * 34];
+                    const double d = (double)fp16_to_fp32(get_half(yb)) * (double)fp16_to_fp32(get_half(xb));
+                    const uint8_t* qs = xb + 2;
+                    const int8_t* qy = (const int8_t*)(yb + 2);
+                    if (b < nb_even) {
+                        int lane[8] = {};
+                        for (int j = 0; j < 16; ++j) {
+                            const int q4_lo = kKV[qs[j] & 0x0f];
+                            const int q4_hi = kKV[qs[j] >> 4];
+                            const int ax_lo = q4_lo < 0 ? -q4_lo : q4_lo;
+                            const int sy_lo = (int)(int8_t)(q4_lo < 0 ? -(int)qy[j] : (int)qy[j]);
+                            const int ax_hi = q4_hi < 0 ? -q4_hi : q4_hi;
+                            const int sy_hi = (int)(int8_t)(q4_hi < 0 ? -(int)qy[16 + j] : (int)qy[16 + j]);
+                            lane[j / 4] += ax_lo * sy_lo;
+                            lane[4 + j / 4] += ax_hi * sy_hi;
+                        }
+                        int tot = 0;
+                        for (int l = 0; l < 8; ++l) {
+                            tot += lane[l];
+                            S += std::fabs(d * (double)lane[l]);
+                        }
+                        V += d * (double)tot;
+                    } else {
+                        int sumi = 0;
+                        for (int j = 0; j < 16; ++j) {
+                            sumi += (int)qy[j] * kKV[qs[j] & 0x0f];
+                            sumi += (int)qy[16 + j] * kKV[qs[j] >> 4];
+                        }
+                        const double term = d * (double)sumi;
+                        V += term;
+                        S += std::fabs(term);
+                    }
+                }
+                if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -375,6 +555,7 @@ int main(int argc, char** argv) {
                     V += d * ((double)tot1 + 0.125 * (double)tot2);
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -418,6 +599,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -456,6 +638,7 @@ int main(int argc, char** argv) {
                     V += d * (double)tot;
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -497,6 +680,7 @@ int main(int argc, char** argv) {
                     V += d * (double)tot;
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
@@ -542,15 +726,16 @@ int main(int argc, char** argv) {
                     V += d * (double)tot;
                 }
                 if (S > 1e-20 && S < 1e30 && std::isfinite(ro)) {
+                    ++nval;
                     const double rel = std::fabs((double)ro - V) / S;
                     if (rel > worst_rel) worst_rel = rel;
                     if (rel > std::ldexp(1.0, -20)) ++bad_val;
                 }
             }
         }
-        const bool ok = bad == 0 && bad_x4 == 0 && bad_val == 0;
-        printf("%s %-8s rows %ld: opt vs plain mismatches %ld, x4 vs one-row %ld/%ld, float64 bound violations %ld (worst %.3g of 2^-20)\n", ok ? "ok  " : "FAIL", t.name, rows, bad,
-               bad_x4, nx4, bad_val, worst_rel / std::ldexp(1.0, -20));
+        const bool ok = bad == 0 && bad_x4 == 0 && bad_val == 0 && nval > 0;
+        printf("%s %-8s rows %ld: opt vs plain mismatches %ld, x4 vs one-row %ld/%ld, float64 bound violations %ld/%ld (worst %.3g of 2^-20)\n", ok ? "ok  " : "FAIL", t.name, rows, bad,
+               bad_x4, nx4, bad_val, nval, worst_rel / std::ldexp(1.0, -20));
         if (!ok) ++fail;
     }
     printf("%s\n", fail ? "FAILED" : "PASSED");

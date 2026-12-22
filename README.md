@@ -32,7 +32,7 @@
 | Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **114.4–116.9 tok/s** *(64-tok; 108.1–111.1 2K)* | **76.8–86.2 tok/s** *(207K; 93.2 on 0.1.75.0)* | **2,095 / 2,328 tok/s** *(207K; 2,624 @ 24K)* | **2,035 slots** (19.9%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
-| **NemoChonk-Nano-95B-A7B Compact** (`.strata`, upstream engine; part read from the SSD) | **65,536** · `bf16` *(128K works, slower)* | **13.3 tok/s** *(64K; 11.4–12.1 at 128K)* | — | **~90 tok/s** *(5.4K–62K)* | **347 slots** *(64K; 156 at 128K)* | [docs/NEMOCHONK.md](docs/NEMOCHONK.md#on-an-8-gb-laptop-strata8gb) |
+| **NemoChonk-Nano-95B-A7B Compact** (`.strata`, upstream prebuilt default; `--build` for local `ncx` opt-in switches) | **65,536** · `bf16` *(128K works, slower)* | **13.3 tok/s** *(64K; 11.4–12.1 at 128K)* | — | **~90 tok/s** *(5.4K–62K; opt-in `ncx bench` up to 467.8)* | **347 slots** *(64K; 156 at 128K)* | [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md) |
 | **Qwen3.6-35B-A3B `UD-Q4_K_XL`** (`main` `k8v4` + `STRATA_Q36_MTP_SAMPLED`; 200K report on [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb)) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [docs/QWEN36.md](docs/QWEN36.md) · [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
 
 **What's added on `main` (over upstream `1503ce9f3`):**
@@ -44,6 +44,7 @@
 - **Linux kernel AIO for unbuffered reads** (opt-in `STRATA_DIRECT_FILE_AIO=1` in `direct_file.cpp`) — reads the PLE table and the SSD expert tiers through `io_submit` instead of the 16-thread `pread` pool, falling back to the pool when `io_setup` fails. In a read benchmark only (random 4 KiB, queue depth 32, i9-13900H + Samsung 990 EVO Plus) it read 1.8-2.0x as fast at about a quarter of the CPU time; not measured in a model run (see [docs/DETAILS.md](docs/DETAILS.md)).
 - **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
 - **Pre-carve `--batch` VRAM admission planner** (`batch_vram_budget.hpp`/`generate.cpp`, override `STRATA_SLOT_VRAM_RESERVE_MIB`) — reserves the WDDM safety floor, late allocations, and downstream drafter/head/prefill budgets before carving `--batch` slots so multi-session startups clamp cleanly instead of OOMing or paging (`0` disables; single-session runs unchanged).
+- **NemoChonk `ncx` opt-in parallel SSD prefill & compact/aliased scratch** (`engine/src/nemochonk/ncx/`, opt-in `NCX_SSD_PAR`, `NCX_NSTAGE`, `NCX_SSD_NOSORT`, `NCX_PP_COMPACT`, `NCX_PP_GRPCAP`, `NCX_PP_ALIAS`) — off by default and unverified on the full server/needle/greedy gates; NemoChonk setup defaults to the signed upstream prebuilt binary unless `--build` is passed on CUDA (see [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md)).
 
 ### Install & Update Strata8GB (Required for 8 GB Optimizations)
 
