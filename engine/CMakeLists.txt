@@ -722,6 +722,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(q4_bw_headroom_test tests/q4lite/q4_bw_headroom_test.cpp)
   target_include_directories(q4_bw_headroom_test PRIVATE src/q4lite)
   add_test(NAME q4_bw_headroom_test COMMAND q4_bw_headroom_test)
+  add_executable(q4_mixed_logits_test tests/q4lite/q4_mixed_logits_test.cpp)
+  target_include_directories(q4_mixed_logits_test PRIVATE src/q4lite)
+  add_test(NAME q4_mixed_logits_test COMMAND q4_mixed_logits_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
@@ -1385,6 +1388,13 @@ option(STRATA_BUILD_INKLING "Build strata-inkling: Inkling-2-Mini (.strata v1.1)
 option(STRATA_BUILD_INKLING2 "Build strata-inkling: Inkling-2-Mini (.strata v1.1) looped MoE engine + Vision + 1..64 continuous batching" ON)
 if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/inkling2/CMakeLists.txt")
   add_subdirectory(src/inkling2)
+  if(STRATA_BUILD_TESTS AND TARGET strata_inkling_core)
+    # Per-row selective logit output for mixed batches (mock InkBackend + run_serve_loop parity & exact packed row counts, no GPU)
+    add_executable(ink_mixed_logits_test tests/core/ink_mixed_logits_test.cpp)
+    target_include_directories(ink_mixed_logits_test PRIVATE include src/inkling2)
+    target_link_libraries(ink_mixed_logits_test PRIVATE strata_inkling_core Threads::Threads)
+    add_test(NAME ink_mixed_logits_test COMMAND ink_mixed_logits_test)
+  endif()
 endif()
 
 # CUDA release kernels must not spill or keep a per-thread array in local memory: every access there is a round trip
