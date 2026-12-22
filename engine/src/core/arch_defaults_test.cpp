@@ -1,5 +1,6 @@
 // src/core/arch_defaults_test.cpp - the per-architecture default table (no GPU needed).
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/slot_copy_defaults.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
@@ -67,6 +68,34 @@ int main() {
         for (const auto& kv : cuda) unset(kv.first.c_str());
         CHECK(apply_parallel_defaults_cuda(true, 1).empty());
         CHECK(std::getenv("STRATA_QSA_SLOTS") == nullptr);
+    }
+    // Regression: direct slot copy, batch sync, turn-checkpoint direct KV copy, and streamed KV residency copy
+    // must remain opt-in (default OFF) globally; architecture default tables set them explicitly where qualified.
+    {
+        struct SlotCopySwitch {
+            const char* name;
+            bool (*resolve)(const char*) noexcept;
+            bool (*from_env)() noexcept;
+        };
+        const SlotCopySwitch switches[] = {
+            {"STRATA_SLOT_COPY_DIRECT",    slot_copy_direct_resolve,    slot_copy_direct_env},
+            {"STRATA_SLOT_COPY_BATCHSYNC", slot_copy_batchsync_resolve, slot_copy_batchsync_env_default},
+            {"STRATA_SLOT_CKPT_KV_DIRECT", slot_ckpt_kv_direct_resolve, slot_ckpt_kv_direct_env},
+            {"STRATA_KV_COPY_RESIDENT",    kv_copy_resident_resolve,    kv_copy_resident_env},
+        };
+        for (const auto& sw : switches) {
+            CHECK(!sw.resolve(nullptr));
+            CHECK(!sw.resolve(""));
+            CHECK(!sw.resolve("0"));
+            CHECK(sw.resolve("1"));
+            unset(sw.name);
+            CHECK(!sw.from_env());
+            put(sw.name, "0");
+            CHECK(!sw.from_env());
+            put(sw.name, "1");
+            CHECK(sw.from_env());
+            unset(sw.name);
+        }
     }
     // QUAL-GDN on Linux CUDA
     CHECK(gdn_default_env_cuda(true).size() == 2);
