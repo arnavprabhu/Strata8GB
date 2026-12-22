@@ -1,7 +1,9 @@
 // src/q4lite/q4_spec.cu - see q4_spec.hpp.  Plain float32 / int32 kernels, no tensor cores, no PTX.
 #include "q4_spec.hpp"
+#include "q4_spec_math.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace strata::q4lite::gpu {
@@ -103,20 +105,48 @@ __global__ void pack_report_kernel(const int* keep, const int* am, const int* dr
 }
 // out = the largest softmax probability of one logits row of n values (the draft head's confidence in its argmax); one block of 1024 threads
 __global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
+    if (n <= 0 || lg == nullptr) {
+        if (threadIdx.x == 0) *out = 0.0f;
+        return;
+    }
     __shared__ float sh[32];
-    float mx = -3.0e38f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, lg[i]);
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
+    __shared__ int sh_bad[32];
+    float mx = -INFINITY;
+    int bad = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float x = lg[i];
+        if (!q4_spec_is_finite(x)) bad = 1;
+        else mx = fmaxf(mx, x);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        bad |= __shfl_xor_sync(0xffffffffu, bad, o);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        sh[threadIdx.x >> 5] = mx;
+        sh_bad[threadIdx.x >> 5] = bad;
+    }
     __syncthreads();
     if (threadIdx.x < 32) {
-        float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : -3.0e38f;
-        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-        if (threadIdx.x == 0) sh[0] = v;
+        float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : -INFINITY;
+        int vb = threadIdx.x < (blockDim.x >> 5) ? sh_bad[threadIdx.x] : 0;
+        for (int o = 16; o > 0; o >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+            vb |= __shfl_xor_sync(0xffffffffu, vb, o);
+        }
+        if (threadIdx.x == 0) {
+            sh[0] = v;
+            sh_bad[0] = vb;
+        }
     }
     __syncthreads();
     mx = sh[0];
+    const bool any_nonfinite = (sh_bad[0] != 0) || !q4_spec_is_finite(mx);
     __syncthreads();
+    if (any_nonfinite) {
+        if (threadIdx.x == 0) *out = 0.0f;
+        return;
+    }
     float sum = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf(lg[i] - mx);
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -125,7 +155,7 @@ __global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __r
     if (threadIdx.x == 0) {
         float t = 0.f;
         for (int w = 0; w < (blockDim.x >> 5); ++w) t += sh[w];
-        *out = 1.0f / t;
+        *out = q4_top1_prob_from_sum(n, t, false);
     }
 }
 // the drafter's tail refresh: of the `*keep` kept rows of an N-row window only the last T are fed to the drafter (--mtp-tail).  grid (ceil(HD / 256), T).

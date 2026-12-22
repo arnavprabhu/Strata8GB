@@ -84,15 +84,15 @@ public:
     int slot() const;
     bool select_slot(int k);
     int slot_pos(int k) const;
-    // one decode step of B sequences: row r = ids[r] in slot slots[r] (distinct) at that slot's next position; logits [B][V] and / or the greedy token of each row
-    bool forward_batch(const int* slots, const int* ids, int B, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    // one decode step of B sequences: row r = ids[r] in slot slots[r] (distinct) at that slot's next position; logits [B][V] (or packed [n_copy][V] when logits_copy_mask != nullptr) and / or the greedy token of each row
+    bool forward_batch(const int* slots, const int* ids, int B, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr, const uint8_t* logits_copy_mask = nullptr);
     // the joint read of several prompts: segment j = lens[j] consecutive tokens of slot slots[j] (distinct) from that slot's position (ids = the segments one after the other, at most max_tokens in all);
     // the logits of the last token of each segment with want[j] != 0 come back in `logits` [n][V]
     bool forward_segments(const int* slots, const int* lens, const int* want, int nseg, const int* ids, std::vector<float>* logits, std::string& err);
     int vocab() const { return m_ ? m_->cfg.V : 0; }
-    // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
+    // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V] (or packed [n_copy][V] for rows with logits_copy_mask[r] != 0).
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
-    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr, const uint8_t* logits_copy_mask = nullptr);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).

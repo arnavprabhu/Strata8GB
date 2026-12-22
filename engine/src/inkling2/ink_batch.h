@@ -478,6 +478,7 @@ struct StepBatch {
     std::vector<int32_t> img_embed_idx; // [n_tokens] -1 for text token, else row index in img_embeds
     const float* img_embeds = nullptr;  // [n_img_rows, hidden] (bypasses embed_norm!)
     std::vector<uint8_t> want_logits; // [n_tokens] 1 if logits row should be written to logits_out
+    std::vector<uint8_t> want_full_logits; // [n_tokens] 1 if this wanted row needs full-vocabulary logits (e.g. penalties enabled)
     bool capture_taps = false;        // 1 to capture DSpark taps [5, 23, 41, 48] into slot state
     // 1 when a wanted row belongs to a request that samples (temperature > 0, with top-k / top-p / min-p): its candidates must come from
     // the exact full-vocabulary logits. A backend with an approximate screen (HIP R9700 FAST: Q4 unembed screen) uses the screen only
@@ -491,23 +492,38 @@ struct StepBatch {
         token_ids.clear();
         img_embed_idx.clear();
         want_logits.clear();
+        want_full_logits.clear();
         img_embeds = nullptr;
         capture_taps = false;
         sampled_rows = false;
     }
 
-    void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1) {
+    void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1, bool full_logits = false) {
         slot_ids.push_back(slot);
         pos.push_back(position);
         token_ids.push_back(tok);
         img_embed_idx.push_back(img_idx);
         want_logits.push_back(logits ? 1 : 0);
+        want_full_logits.push_back((logits && full_logits) ? 1 : 0);
         ++n_tokens;
     }
 
     int count_logits() const noexcept {
         int n = 0;
         for (uint8_t w : want_logits) n += (w != 0);
+        return n;
+    }
+
+    bool row_wants_full_logits(int i) const noexcept {
+        return i >= 0 &&
+               i < static_cast<int>(want_logits.size()) && want_logits[static_cast<size_t>(i)] != 0 &&
+               i < static_cast<int>(want_full_logits.size()) && want_full_logits[static_cast<size_t>(i)] != 0;
+    }
+
+    int count_full_logits() const noexcept {
+        int n = 0;
+        const size_t m = std::min(want_logits.size(), want_full_logits.size());
+        for (size_t i = 0; i < m; ++i) n += (want_logits[i] != 0 && want_full_logits[i] != 0);
         return n;
     }
 };

@@ -21,6 +21,8 @@
 #include "q4_engine.hpp"
 #include "q4_bw.hpp"
 #include "q4_dflash2_bw.hpp"
+#include "q4_prefill_bw.hpp"
+#include "q4_qsa_bw.hpp"
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
@@ -28,6 +30,8 @@
 #include "q4_batch.hpp"
 #include "q4_serve_batch.hpp"
 #include "q4_elastic.hpp"
+#include "q4_host_budget.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
 #include "strata/platform/memory.hpp"
@@ -156,14 +160,8 @@ std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
-// The RAM the engine may pin for experts and the PLE table: the physical RAM less what the system keeps.  The owner's rule (12-04) is RAM before the drive: the reserve is 2 GiB, or what the app asks for
-// with --ram-reserve-mib (20 % of the RAM when the user picks "leave room for my work"); 0 (no limit) only when the RAM is unknown.
+// Reserve kept for the OS when computing the automatic host RAM budget (--ram-reserve-mib, default 2048 MiB).
 uint64_t g_ram_reserve_mib = 2048;
-uint64_t auto_ram_budget(uint64_t phys) {
-    if (phys == 0) return 0;
-    const uint64_t reserve = g_ram_reserve_mib << 20;
-    return phys > reserve + (1ull << 30) ? phys - reserve : (1ull << 30);
-}
 
 bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
@@ -595,6 +593,9 @@ int main(int argc, char** argv) {
         }
     }
     lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && auto_embed_host);   // 12 GB partial-VRAM cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
+    strata::core::HostMemoryReading host_reading{};
+    const bool host_reading_ok = strata::core::sample_host_memory(host_reading, strata::core::HostMemoryPolicy::Startup);
+    const uint64_t host_phys_bytes = strata::platform::total_physical_memory();
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     if (halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_PLE_SEED", false) && !model.load_ple_hot_seed(f, err)) {
         std::fprintf(stderr, "PLE hot seed: %s (continuing without GPU hot seed)\n", err.c_str());
@@ -632,9 +633,19 @@ int main(int argc, char** argv) {
     }
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
-    if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
+    if (el_mode) {
+        kv_el.set_reserve_bytes(o.vram_reserve_mb * (1ull << 20));
+        eo.kv_elastic = &kv_el;
+        eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells;   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
+    }
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
-    if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
+    if (el_mode && slots_asked > 1) {
+        for (int k = 1; k < slots_asked; ++k) {
+            kv_els.emplace_back(new KvElastic);
+            kv_els.back()->set_reserve_bytes(o.vram_reserve_mb * (1ull << 20));
+            eo.kv_elastic_more.push_back(kv_els.back().get());
+        }
+    }
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
@@ -645,6 +656,9 @@ int main(int argc, char** argv) {
         eo.loop_file = o.loop_file;
         eo.loop_coda = o.loop_coda == "auto" ? (tier.find("compact") != std::string::npos ? "compact" : "universal") : o.loop_coda;
     }
+    const uint64_t bw_reserve_bytes = o.vram_reserve_mb * (1ull << 20);
+    gpu::bw_prefill_set_vram_reserve(bw_reserve_bytes);
+    gpu::bw_qsa_set_vram_reserve(bw_reserve_bytes);
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
     if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
@@ -672,10 +686,9 @@ int main(int argc, char** argv) {
         eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
-        if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
-        else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
-            eopt.ram_budget_bytes = auto_ram_budget(strata::platform::total_physical_memory());
-        }
+        const HostRamPlan host_plan = plan_host_ram_budget(
+            host_reading, host_reading_ok, host_phys_bytes, o.ram_budget_mib, g_ram_reserve_mib, model.embed_host_bytes);
+        eopt.ram_budget_bytes = elastic_budget_arg(host_plan);
         if (o.vram_budget_gb >= 0.0) eopt.vram_cap_bytes = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, eopt.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
@@ -696,6 +709,9 @@ int main(int argc, char** argv) {
         ExpertPlan plan;
         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
+        const HostRamPlan host_plan = plan_host_ram_budget(
+            host_reading, host_reading_ok, host_phys_bytes, o.ram_budget_mib, g_ram_reserve_mib, model.embed_host_bytes);
+        plan.host_ram_budget = non_elastic_budget_arg(host_plan);
         plan.vram_frac = o.expert_frac;
         std::string how = "expert id order";
         if (o.expert_order != "id" && !expert_hot_order(f, plan.order, how)) { std::fprintf(stderr, "expert order: %s\n", how.c_str()); return 1; }
@@ -711,10 +727,13 @@ int main(int argc, char** argv) {
     // ---- the PLE (engram) table: RAM before the drive.  The experts took their share of the RAM budget first (they are read hundreds of times a token, the table 16 rows); when the table fits what is
     // left it is locked in RAM, otherwise its rows are read from the drive (4 KiB direct reads with a row cache).
     if (!o.ple.empty() && o.ple_io != "direct") {
-        const uint64_t phys = strata::platform::total_physical_memory();
-        const uint64_t cap = o.ram_budget_mib > 0 ? static_cast<uint64_t>(o.ram_budget_mib) << 20 : auto_ram_budget(phys);
-        const uint64_t pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
-        const uint64_t room = cap > pinned ? cap - pinned : 0;
+        const uint64_t phys = host_phys_bytes;
+        const uint64_t experts_pinned = el_mode == 1 ? el_experts.pinned_bytes() : model.expert_host_bytes;
+        const uint64_t pinned = experts_pinned + model.embed_host_bytes;
+        const PleRamRoom ple_room = plan_ple_ram_room(
+            host_reading, host_reading_ok, phys, o.ram_budget_mib, g_ram_reserve_mib, pinned);
+        const uint64_t cap = ple_room.cap_bytes;
+        const uint64_t room = ple_room.room_bytes;
         const uint64_t need = ple.table_bytes();
         const bool halo_mmap_ple = halo != 0 && o.ple_io == "auto" &&
 #ifdef _WIN32

@@ -16,7 +16,7 @@
 // initializing CUDA or deliberately poisoning a real device context. This is
 // host-backend fault injection, not a claim of hardware-failure recovery.
 namespace {
-int copy_calls = 0, sync_calls = 0, fail_copy = 0, fail_sync = 0;
+int copy_calls = 0, sync_calls = 0, stream_sync_calls = 0, fail_copy = 0, fail_sync = 0, fail_stream_sync = 0;
 size_t copied_bytes = 0;
 }
 extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) {
@@ -33,7 +33,9 @@ extern "C" cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* s, unsigne
 extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind, cudaStream_t) {
     return __wrap_cudaMemcpy(dst, src, n, cudaMemcpyDefault);
 }
-extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) {
+    return ++stream_sync_calls == fail_stream_sync ? cudaErrorUnknown : cudaSuccess;
+}
 extern "C" cudaError_t __wrap_cudaDeviceSynchronize() {
     return ++sync_calls == fail_sync ? cudaErrorUnknown : cudaSuccess;
 }
@@ -469,9 +471,231 @@ void swap_transfer_failure() {
     fail_copy=0;
 }
 #endif
+#if defined(CONVERSATION_TEST_TRANSFERS)
+void batched_kv_transfer() {
+#if defined(__linux__)
+    setenv("STRATA_PARK_TRACE", "1", 0);
+#endif
+    const char* prev_batch_env = std::getenv("STRATA_PARK_BATCH_SYNC");
+    const std::string saved_batch_env = prev_batch_env ? prev_batch_env : "";
+    const bool had_batch_env = prev_batch_env != nullptr;
+    auto restore_batch_env = [&] {
+#if defined(_WIN32)
+        _putenv_s("STRATA_PARK_BATCH_SYNC", had_batch_env ? saved_batch_env.c_str() : "");
+#else
+        if (had_batch_env) setenv("STRATA_PARK_BATCH_SYNC", saved_batch_env.c_str(), 1);
+        else unsetenv("STRATA_PARK_BATCH_SYNC");
+#endif
+    };
+    auto set_batch_env = [](const char* v) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_PARK_BATCH_SYNC", v ? v : "");
+#else
+        if (v) setenv("STRATA_PARK_BATCH_SYNC", v, 1);
+        else unsetenv("STRATA_PARK_BATCH_SYNC");
+#endif
+    };
+
+    ModelGeometry g;
+    g.n_layers = 4; g.n_expert = 256; g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
+    g.n_head_kv = 4; g.head_dim = 64; g.idx_key_dim = 8;
+    // 40960 cells * 4 heads * 64 dim * 2 bytes (FP16) = 20 MiB per K/V plane (> 16 MiB segment_bytes => 2 segments each).
+    constexpr int64_t kCells = 40960;
+    const size_t plane_bytes = (size_t) kCells * (size_t) g.n_head_kv * (size_t) g.head_dim * 2;
+    const int64_t pooled_rows = kCells / 4 + 1;
+    const size_t pooled_bytes = (size_t) pooled_rows * (size_t) g.idx_key_dim * 4;
+    std::vector<uint8_t> k_buf(plane_bytes), v_buf(plane_bytes), pooled_buf(pooled_bytes);
+    for (size_t i = 0; i < plane_bytes; i += 4096) {
+        k_buf[i] = (uint8_t) ((i / 4096) * 13 + 7);
+        v_buf[i] = (uint8_t) ((i / 4096) * 29 + 11);
+    }
+    k_buf.back() = 0x5a; v_buf.back() = 0xa5;
+    for (size_t i = 0; i < pooled_bytes; i += 256) pooled_buf[i] = (uint8_t) ((i / 256) * 17 + 3);
+    pooled_buf.back() = 0x3c;
+
+    QsaState st;
+    st.kv_mode = 0;
+    st.max_cells = kCells;
+    st.n_pages = st.n_slots = kCells / 4;
+    st.idx_pooled_rows = pooled_rows;
+    st.k_pool = reinterpret_cast<uint16_t*>(k_buf.data());
+    st.v_pool = reinterpret_cast<uint16_t*>(v_buf.data());
+    st.idx_pooled = reinterpret_cast<float*>(pooled_buf.data());
+
+    std::string error;
+    std::vector<uint8_t> k_orig = k_buf, v_orig = v_buf, p_orig = pooled_buf;
+
+    // Default path (STRATA_PARK_BATCH_SYNC unset): preserves per-segment syncs and zero-filling resize().
+    set_batch_env(nullptr);
+    {
+        ConversationKv def_image;
+        copy_calls = sync_calls = stream_sync_calls = fail_copy = fail_sync = fail_stream_sync = 0;
+        check(conversation_kv_save(def_image, st, g, kCells, true, error), "default multi-segment kv_mode=0 save succeeds");
+        check(copy_calls >= 5 && stream_sync_calls == copy_calls,
+              "default save keeps per-segment stream syncs");
+        std::fill(k_buf.begin(), k_buf.end(), 0);
+        std::fill(v_buf.begin(), v_buf.end(), 0);
+        std::fill(pooled_buf.begin(), pooled_buf.end(), 0);
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        check(conversation_kv_restore(def_image, st, g, kCells, true, error), "default multi-segment kv_mode=0 restore succeeds");
+        check(copy_calls >= 5 && stream_sync_calls == copy_calls,
+              "default restore keeps per-segment stream syncs");
+        check(k_buf == k_orig && v_buf == v_orig && pooled_buf == p_orig, "default restore reproduces exact bytes");
+    }
+
+    // Opt-in batched path (STRATA_PARK_BATCH_SYNC=1): uses resize_for_overwrite() and one stream sync per call.
+    set_batch_env("1");
+    ConversationKv image;
+    conversation_park_async_begin(0);   // resets kv_save_trace()
+    copy_calls = sync_calls = stream_sync_calls = fail_copy = fail_sync = fail_stream_sync = 0;
+    check(conversation_kv_save(image, st, g, kCells, true, error), "multi-segment kv_mode=0 save succeeds");
+    check(image.k.segment_count() >= 2 && image.v.segment_count() >= 2, "save spans multiple 16 MiB segments per plane");
+    check(copy_calls >= 5 && stream_sync_calls <= 1 && stream_sync_calls == 1,
+          "multi-segment save batches copies into one stream sync");
+    // resize_for_overwrite skips payload zero-fill (only ~1 minor fault per mmap segment for allocator headers,
+    // vs ~10,240 faults for 40 MiB zero-fill on 4 KiB pages). Sanitizers fault shadow memory on allocation.
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    check(conversation_kv_save_trace_faults() <= 16, "resize_for_overwrite avoids payload zero-fill page faults");
+#endif
+
+    // Verify multi-segment restore and prefix restore each use at most one stream sync.
+    std::fill(k_buf.begin(), k_buf.end(), 0);
+    std::fill(v_buf.begin(), v_buf.end(), 0);
+    std::fill(pooled_buf.begin(), pooled_buf.end(), 0);
+    copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+    check(conversation_kv_restore(image, st, g, kCells, true, error), "multi-segment kv_mode=0 restore succeeds");
+    check(copy_calls >= 5 && stream_sync_calls == 1, "multi-segment restore batches copies into one stream sync");
+    check(k_buf == k_orig && v_buf == v_orig && pooled_buf == p_orig, "multi-segment restore reproduces exact bytes");
+
+    std::fill(k_buf.begin(), k_buf.end(), 0);
+    std::fill(v_buf.begin(), v_buf.end(), 0);
+    std::fill(pooled_buf.begin(), pooled_buf.end(), 0);
+    copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+    check(conversation_kv_restore_prefix(image, st, g, kCells, kCells, true, error),
+          "multi-segment kv_mode=0 prefix restore succeeds");
+    check(copy_calls >= 5 && stream_sync_calls == 1, "multi-segment prefix restore batches copies into one stream sync");
+    check(k_buf == k_orig && v_buf == v_orig && pooled_buf == p_orig, "multi-segment prefix restore reproduces exact bytes");
+
+    // Mid-loop copy failure must synchronize the private stream before returning false.
+    ConversationKv failed_save;
+    copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+    fail_copy = 2;
+    check(!conversation_kv_save(failed_save, st, g, kCells, true, error), "mid-loop save copy failure returns false");
+    check(stream_sync_calls == 1, "mid-loop save copy failure drains private stream before returning");
+
+    copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+    fail_copy = 2;
+    check(!conversation_kv_restore(image, st, g, kCells, true, error), "mid-loop restore copy failure returns false");
+    check(stream_sync_calls == 1, "mid-loop restore copy failure drains private stream before returning");
+
+    copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+    fail_stream_sync = 1;
+    check(!conversation_kv_restore(image, st, g, kCells, true, error), "stream sync failure returns false");
+    fail_copy = fail_stream_sync = 0;
+
+    // kv_mode != 0: opt-in parallel host memcpy (STRATA_PARK_HOST_MEMCPY=1) translates st.host.* through host_cpu_base
+    // even when host_cpu_base != host_device_base (unmapped device alias), without CUDA copy calls for planes 0..3.
+    const char* host_env = std::getenv("STRATA_PARK_HOST_MEMCPY");
+    const bool host_memcpy_on = host_env != nullptr && host_env[0] != '\0' && host_env[0] != '0';
+    if (host_memcpy_on) {
+        ModelGeometry hg = g;
+        hg.n_head_kv = 1; hg.head_dim = 64; hg.idx_key_dim = 8;
+        Pools pool(hg, 1);   // INT8: uses planes 0, 1, 2, 3 + pooled plane 4
+        QsaState hst = pool.st;
+        hst.kv_mode = 1; hst.n_slots = 4;
+        std::vector<int32_t> page(24), block(4), stamp(4), ref(4), miss_block(4), miss_slot(4), ctl(32);
+        hst.page_table = page.data(); hst.map.page_table = page.data(); hst.map.n_blocks = 24; hst.map.n_slots = 4;
+        hst.map.slot_block = block.data(); hst.map.slot_stamp = stamp.data(); hst.map.slot_ref = ref.data();
+        hst.map.miss_block = miss_block.data(); hst.map.miss_slot = miss_slot.data(); hst.map.ctl = ctl.data();
+        const size_t total_host = pool.data[0].size() + pool.data[1].size() + pool.data[2].size() + pool.data[3].size();
+        std::vector<uint8_t> mapped(total_host);
+        for (size_t i = 0; i < mapped.size(); ++i) mapped[i] = (uint8_t) ((i * 37 + 19) & 0xff);
+        const uintptr_t alias = static_cast<uintptr_t>(0x100000000ull);
+        hst.host_cpu_base = mapped.data();
+        hst.host_device_base = reinterpret_cast<uint8_t*>(alias);
+        hst.host_allocation_bytes = mapped.size();
+        size_t at = 0;
+        hst.host.k_q = reinterpret_cast<int8_t*>(alias + at); at += pool.data[0].size();
+        hst.host.v_q = reinterpret_cast<int8_t*>(alias + at); at += pool.data[1].size();
+        hst.host.k_scale = reinterpret_cast<uint16_t*>(alias + at); at += pool.data[2].size();
+        hst.host.v_scale = reinterpret_cast<uint16_t*>(alias + at);
+
+        ConversationKv host_img_no_idx;
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        check(conversation_kv_save(host_img_no_idx, hst, hg, 96, false, error),
+              "kv_mode=1 save (no index) succeeds with distinct host_cpu_base/host_device_base");
+        check(copy_calls == 0 && stream_sync_calls == 0,
+              "kv_mode=1 save copies planes 0..3 with zero CUDA copy or sync calls");
+        std::vector<uint8_t> roundtrip(total_host);
+        size_t off = 0;
+        check(host_img_no_idx.k.read(roundtrip.data() + off, 0, pool.data[0].size()), "read saved K"); off += pool.data[0].size();
+        check(host_img_no_idx.v.read(roundtrip.data() + off, 0, pool.data[1].size()), "read saved V"); off += pool.data[1].size();
+        check(host_img_no_idx.k_scale.read(roundtrip.data() + off, 0, pool.data[2].size()), "read saved K scale"); off += pool.data[2].size();
+        check(host_img_no_idx.v_scale.read(roundtrip.data() + off, 0, pool.data[3].size()), "read saved V scale");
+        check(roundtrip == mapped, "kv_mode=1 host save copied exact translated bytes for planes 0..3");
+
+        ConversationKv host_img_idx;
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        check(conversation_kv_save(host_img_idx, hst, hg, 96, true, error),
+              "kv_mode=1 save (with index) succeeds with distinct host_cpu_base/host_device_base");
+        check(copy_calls == 1 && stream_sync_calls == 1,
+              "kv_mode=1 save uses CUDA copy only for device plane 4 (idx_pooled)");
+
+        // Restore planes 0..3 via host memcpy; inject failure on plane 4 before refresh_residency() launches any kernel.
+        std::fill(mapped.begin(), mapped.end(), 0);
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        fail_copy = 1;
+        check(!conversation_kv_restore(host_img_idx, hst, hg, 96, true, error),
+              "kv_mode=1 restore stops on injected plane-4 failure before residency kernel");
+        check(copy_calls == 1 && stream_sync_calls == 0 && mapped == roundtrip,
+              "kv_mode=1 restore translated planes 0..3 via host_cpu_base with zero CUDA copies for planes 0..3");
+
+        std::fill(mapped.begin(), mapped.end(), 0);
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        fail_copy = 1;
+        check(!conversation_kv_restore_prefix(host_img_idx, hst, hg, 96, 96, true, error),
+              "kv_mode=1 prefix restore stops on injected plane-4 failure before residency kernel");
+        check(copy_calls == 1 && stream_sync_calls == 0 && mapped == roundtrip,
+              "kv_mode=1 prefix restore translated planes 0..3 via host_cpu_base with zero CUDA copies for planes 0..3");
+        fail_copy = 0;
+
+        // Fallback to batched CUDA copy when host_cpu_base is null or alias is out of bounds.
+        hst.host_cpu_base = nullptr;
+        hst.host_device_base = nullptr;
+        hst.host_allocation_bytes = 0;
+        hst.host.k_q = reinterpret_cast<int8_t*>(mapped.data());
+        hst.host.v_q = reinterpret_cast<int8_t*>(mapped.data() + pool.data[0].size());
+        hst.host.k_scale = reinterpret_cast<uint16_t*>(mapped.data() + pool.data[0].size() + pool.data[1].size());
+        hst.host.v_scale = reinterpret_cast<uint16_t*>(mapped.data() + pool.data[0].size() + pool.data[1].size() + pool.data[2].size());
+        ConversationKv fallback_img;
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        check(conversation_kv_save(fallback_img, hst, hg, 96, false, error),
+              "kv_mode=1 save falls back to batched CUDA copy when host_cpu_base is null");
+        check(copy_calls == 4 && stream_sync_calls == 1,
+              "null host_cpu_base fallback uses batched CUDA copies with one stream sync");
+        check(fallback_img.k == host_img_no_idx.k && fallback_img.v == host_img_no_idx.v &&
+              fallback_img.k_scale == host_img_no_idx.k_scale && fallback_img.v_scale == host_img_no_idx.v_scale,
+              "null host_cpu_base fallback produces identical bytes");
+
+        hst.host_cpu_base = mapped.data();
+        hst.host_device_base = mapped.data();
+        hst.host_allocation_bytes = 16;   // out of bounds
+        ConversationKv oob_img;
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        check(conversation_kv_save(oob_img, hst, hg, 96, false, error),
+              "kv_mode=1 save falls back to batched CUDA copy when host_allocation_bytes is out of bounds");
+        check(copy_calls == 4 && stream_sync_calls == 1,
+              "out-of-bounds host_allocation_bytes fallback uses batched CUDA copies with one stream sync");
+    }
+    restore_batch_env();
+}
+#endif
 }
 
 int main() {
+#if defined(CONVERSATION_TEST_TRANSFERS)
+    batched_kv_transfer();
+#endif
 #if defined(CONVERSATION_TEST_TRANSFERS) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     swap_transfer_failure();
 #endif
