@@ -476,6 +476,26 @@ void batched_kv_transfer() {
 #if defined(__linux__)
     setenv("STRATA_PARK_TRACE", "1", 0);
 #endif
+    const char* prev_batch_env = std::getenv("STRATA_PARK_BATCH_SYNC");
+    const std::string saved_batch_env = prev_batch_env ? prev_batch_env : "";
+    const bool had_batch_env = prev_batch_env != nullptr;
+    auto restore_batch_env = [&] {
+#if defined(_WIN32)
+        _putenv_s("STRATA_PARK_BATCH_SYNC", had_batch_env ? saved_batch_env.c_str() : "");
+#else
+        if (had_batch_env) setenv("STRATA_PARK_BATCH_SYNC", saved_batch_env.c_str(), 1);
+        else unsetenv("STRATA_PARK_BATCH_SYNC");
+#endif
+    };
+    auto set_batch_env = [](const char* v) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_PARK_BATCH_SYNC", v ? v : "");
+#else
+        if (v) setenv("STRATA_PARK_BATCH_SYNC", v, 1);
+        else unsetenv("STRATA_PARK_BATCH_SYNC");
+#endif
+    };
+
     ModelGeometry g;
     g.n_layers = 4; g.n_expert = 256; g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
     g.n_head_kv = 4; g.head_dim = 64; g.idx_key_dim = 8;
@@ -503,6 +523,28 @@ void batched_kv_transfer() {
     st.idx_pooled = reinterpret_cast<float*>(pooled_buf.data());
 
     std::string error;
+    std::vector<uint8_t> k_orig = k_buf, v_orig = v_buf, p_orig = pooled_buf;
+
+    // Default path (STRATA_PARK_BATCH_SYNC unset): preserves per-segment syncs and zero-filling resize().
+    set_batch_env(nullptr);
+    {
+        ConversationKv def_image;
+        copy_calls = sync_calls = stream_sync_calls = fail_copy = fail_sync = fail_stream_sync = 0;
+        check(conversation_kv_save(def_image, st, g, kCells, true, error), "default multi-segment kv_mode=0 save succeeds");
+        check(copy_calls >= 5 && stream_sync_calls == copy_calls,
+              "default save keeps per-segment stream syncs");
+        std::fill(k_buf.begin(), k_buf.end(), 0);
+        std::fill(v_buf.begin(), v_buf.end(), 0);
+        std::fill(pooled_buf.begin(), pooled_buf.end(), 0);
+        copy_calls = stream_sync_calls = fail_copy = fail_stream_sync = 0;
+        check(conversation_kv_restore(def_image, st, g, kCells, true, error), "default multi-segment kv_mode=0 restore succeeds");
+        check(copy_calls >= 5 && stream_sync_calls == copy_calls,
+              "default restore keeps per-segment stream syncs");
+        check(k_buf == k_orig && v_buf == v_orig && pooled_buf == p_orig, "default restore reproduces exact bytes");
+    }
+
+    // Opt-in batched path (STRATA_PARK_BATCH_SYNC=1): uses resize_for_overwrite() and one stream sync per call.
+    set_batch_env("1");
     ConversationKv image;
     conversation_park_async_begin(0);   // resets kv_save_trace()
     copy_calls = sync_calls = stream_sync_calls = fail_copy = fail_sync = fail_stream_sync = 0;
@@ -517,7 +559,6 @@ void batched_kv_transfer() {
 #endif
 
     // Verify multi-segment restore and prefix restore each use at most one stream sync.
-    std::vector<uint8_t> k_orig = k_buf, v_orig = v_buf, p_orig = pooled_buf;
     std::fill(k_buf.begin(), k_buf.end(), 0);
     std::fill(v_buf.begin(), v_buf.end(), 0);
     std::fill(pooled_buf.begin(), pooled_buf.end(), 0);
@@ -646,6 +687,7 @@ void batched_kv_transfer() {
         check(copy_calls == 4 && stream_sync_calls == 1,
               "out-of-bounds host_allocation_bytes fallback uses batched CUDA copies with one stream sync");
     }
+    restore_batch_env();
 }
 #endif
 }
