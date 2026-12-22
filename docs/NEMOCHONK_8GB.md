@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B-A7B on an 8 GB Laptop (`Strata8GB`)
 
-`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `1503ce9f3`, source version `0.1.85` in `engine/CMakeLists.txt`). Upstream engine documentation lives in [docs/NEMOCHONK.md](NEMOCHONK.md); this page covers 8 GB laptop measurements, the default upstream engine vs. opt-in local fork `--build`, and the opt-in `NCX_*` prefill switches added in commit `c1166b04f`.
+`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7c98495a3`, source version `0.1.89` in `engine/CMakeLists.txt`). Upstream engine documentation lives in [docs/NEMOCHONK.md](NEMOCHONK.md); this page covers 8 GB laptop measurements, the default upstream engine vs. opt-in local fork `--build`, and the retirement of commit `c1166b04f`'s experimental `NCX_*` switches in favor of upstream `51bf0d33c`.
 
 ---
 
@@ -84,14 +84,17 @@ measured.
 
 ---
 
-## Opt-In Local Fork Build (`--build`) & `NCX_*` Prefill Switches
+## Opt-In Local Fork Build (`--build`) & Retirement of `c1166b04f`
 
-Commit `c1166b04f` adds six opt-in `NCX_*` environment switches to `engine/src/nemochonk/ncx/` for parallel SSD prefill reads and compact/aliased borrowed-arena prefill scratch.
+During the upstream `v0.2.37` (`7c98495a3`) merge, the six experimental `NCX_*` switches previously added in fork commit `c1166b04f` (`NCX_SSD_PAR`, `NCX_NSTAGE`, `NCX_SSD_NOSORT`, `NCX_PP_COMPACT`, `NCX_PP_GRPCAP`, `NCX_PP_ALIAS`) were **retired** in `engine/src/nemochonk/ncx/` in favor of upstream commit `51bf0d33c`'s native 8 GB prefill architecture:
 
-> **Unverified gate status:** Commit `c1166b04f` was measured only with `ncx bench` on CUDA (`sm_89`). The server harness, 32K/62K needle gate, greedy token diff vs. baseline, HIP/SYCL builds, and Qwen4 check were **not run**. Because those validation gates have not passed yet:
-> - `setup.sh` keeps the signed upstream `strata-nemochonk` binary (`"engine_origin": "upstream_prebuilt"`) as the default unless `--build` is passed.
-> - All six `NCX_*` switches stay **opt-in and off by default** and are never written into generated NemoChonk run configs.
-> - Local NemoChonk fork builds are **CUDA-only** (HIP and SYCL local builds are out of scope).
+- **`PPReadPool` & `NCX_PP_READAHEAD=1`** — multi-threaded prefill SSD read pool with native readahead.
+- **`d_row_buf` aliasing & `NCX_PP_TILE=1`** — upstream prefill scratch reuse and tiled prefill.
+- **CUDA VMM elastic KV & `wy_sub()=256`** — upstream VRAM-adaptive KV and sub-batch sizing.
+
+Because `engine/src/nemochonk/ncx/` now tracks upstream `51bf0d33c` / `7c98495a3` directly:
+- `setup.sh` continues to default to the signed upstream `strata-nemochonk` binary (`"engine_origin": "upstream_prebuilt"`) unless `--build` is passed.
+- Local NemoChonk fork builds remain **CUDA-only** (HIP and SYCL local builds are out of scope).
 
 ### Building the local fork binary
 
@@ -103,20 +106,9 @@ Pass `--build` to compile `engine/src/nemochonk/CMakeLists.txt` (target `ncx`, i
 
 When an installed NemoChonk run config points to `engine-nemochonk/`, `./setup.sh --update` checks `engine/src/nemochonk/` and rebuilds `engine-nemochonk/` only when sources changed (or when `--build` is passed), without installing build tools automatically. If no installed config points to `engine-nemochonk/`, `--update` skips rebuilding it.
 
-### Opt-in `NCX_*` switches (`engine/src/nemochonk/ncx/ncx_main.cu`)
+### Historical `ncx bench` measurements (`c1166b04f`, retired)
 
-| Switch | Type / Default | Effect |
-| --- | --- | --- |
-| `NCX_SSD_PAR` | int, off (`0`, range `0..64`) | Worker thread count for parallel SSD slab `pread`s in pool prefill (`pf_issue`); queues pinned-RAM H2D copies first, then reads SSD-resident slabs in parallel into the pinned staging ring (`h_stage`). |
-| `NCX_NSTAGE` | int, unset (`32` when `NCX_SSD_PAR > 0`, clamped `16..NSTAGE_MAX`) | Overrides the pinned host staging ring slot count (`tier.nstage`) used for SSD expert slab reads. |
-| `NCX_SSD_NOSORT` | flag, off (unset = sort on) | Disables file-offset sorting of SSD prefill reads within each `NCX_SSD_PAR` wave (sorting is enabled by default when `NCX_SSD_PAR > 0` to reduce NVMe seek/FTL churn). |
-| `NCX_PP_COMPACT` | flag, off (`0`) | With borrowed big-chunk prefill (`NCX_PP_CHUNK`) and `grouped_i8`, skips `xs.a` and sizes `xs.h`/`aq`/`as` to the group pair cap, indexing compactly by `[0, np)`. |
-| `NCX_PP_GRPCAP` | int, `2048` (min `512`, used when `NCX_PP_COMPACT=1`) | Group pair cap for compact `grouped_i8` prefill scratch allocation. |
-| `NCX_PP_ALIAS` | flag, off (`0`) | Aliases mutually exclusive borrowed-arena prefill scratch buffers (`d_shared_inter`, `d_dense_inter`, `d_gdp_*`, `d_dsa_*/d_idx_*/d_split_*`, `xs.y`) and steps chunk size down by 256 above 2048. |
-
-### Preliminary `ncx bench` measurements (`c1166b04f`, unverified gates)
-
-Measured on the same RTX 4070 Laptop 8 GB (`sm_89`, i9-13900H, 30 GiB RAM, Samsung 990 EVO Plus, Compact `.strata`, `CTX=65536`, `--ram-gib 21.5`, cold page cache, `ncx bench` only):
+The archived fork commit `c1166b04f` (prior to upstream `51bf0d33c`) was measured on the same RTX 4070 Laptop 8 GB (`sm_89`, i9-13900H, 30 GiB RAM, Samsung 990 EVO Plus, Compact `.strata`, `CTX=65536`, `--ram-gib 21.5`, cold page cache, `ncx bench` only):
 
 - 4K prefill baseline (`Tmax=512`, QD1): `79.6–84.1 tok/s` (`48.73–51.45 s`)
 - `+ NCX_PP_CHUNK=1024 NCX_PP_STAGE=16 NCX_PP_FRAC=0.95`: `126.2–134.5 tok/s`

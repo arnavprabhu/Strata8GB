@@ -136,6 +136,11 @@ void verify_x4_type(Type wt, Type at, int n) {
                 } else if (wt == Type::Q4_1 || wt == Type::Q5_1) {
                     make_half(bp);
                     make_half(bp + 2);
+                } else if (wt == Type::Q2_K) {
+                    make_half(bp + 80);
+                    make_half(bp + 82);
+                } else if (wt == Type::Q3_K) {
+                    make_half(bp + 108);
                 } else if (wt == Type::Q4_K || wt == Type::Q5_K) {
                     make_half(bp);
                     make_half(bp + 2);
@@ -243,6 +248,8 @@ int main() {
         {Type::IQ4_NL,  Type::Q8_0},
         {Type::Q8_0,    Type::Q8_0},
         {Type::MXFP4,   Type::Q8_0},
+        {Type::Q2_K,    Type::Q8_K},
+        {Type::Q3_K,    Type::Q8_K},
         {Type::Q4_K,    Type::Q8_K},
         {Type::Q5_K,    Type::Q8_K},
         {Type::Q6_K,    Type::Q8_K},

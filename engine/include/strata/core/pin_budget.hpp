@@ -228,6 +228,11 @@ inline void host_free_tracked(void* p) {
     pin_detail::free_locked(s, p);
 }
 
+/// Paired free for buffers obtained from `host_alloc_guarded` (uncharges the simulated pin budget).
+inline void host_free_guarded(void* p) {
+    host_free_tracked(p);
+}
+
 /// The sentence every hard failure ends with, so the app can recognise it in the log.
 inline std::string pin_exhausted_hint() {
     auto& s = pin_detail::st();

@@ -39,7 +39,7 @@ REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 FORK_REGISTER = ROOT / "terminal" / "data" / "settings-register-fork.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
-ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
+ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src", "engine/sycl/include")
 LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "app/host/server", "serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
@@ -53,46 +53,55 @@ REGISTER_KEYS = frozenset({"version", "scanned", "launch", "statuses", "settings
 FORK_REGISTER_KEYS = frozenset({"version", "settings", LAUNCH_KEY})
 
 NAME_RE = re.compile(r"STRATA_[A-Z0-9_]+")
-# a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag ...
-CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
+# a call whose first argument is the name literal: getenv, env_on, env_int, pipe_dbg_env, il_env_on, kva_env_flag, RuntimeConfig::value ...
+CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*|q4_arch_flag|q4_arch_int|sub_on|sub_exact|RuntimeConfig::value)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # q4lite's sub_on(name, exact_name) (q4_arch_switches.hpp) reads both names
 SECOND_RE = re.compile(r'(\bsub_on\s*\(\s*)"STRATA_[A-Z0-9_]+"\s*,\s*"(STRATA_[A-Z0-9_]+)"')
+# RuntimeConfig::resolve (runtime_config.hpp) reads settings through local lookup/flag/number/truthy lambdas
+RUNTIME_CFG_RE = re.compile(r'\b((?:lookup|flag|number|truthy)\s*\(\s*)"(STRATA_[A-Z0-9_]+)"')
 # Strata8GB fork overlay: scan fork-owned NCX_* reads under engine/src/nemochonk/ while leaving upstream NCX_* out of settings-register.json
 FORK_NCX_DIR = "engine/src/nemochonk"
 NCX_NAME_RE = re.compile(r"NCX_[A-Z0-9_]+")
 NCX_CALL_RE = re.compile(r'(\w*(?:getenv|env\w*|\w*_env\w*)\s*\(\s*)"(NCX_[A-Z0-9_]+)"')
-# Upstream NCX_* env reads present at upstream 1503ce9f3 (never added to upstream settings-register.json or fork overlay).
+# Upstream NCX_* env reads present at upstream 7c98495a3 (never added to upstream settings-register.json or fork overlay).
 UPSTREAM_NCX_NAMES = frozenset({
-    "NCX_ARCH_CLASS", "NCX_BENCH_DEEP", "NCX_BW", "NCX_BW_BIG", "NCX_BW_X2",
-    "NCX_CPU_ADMIT", "NCX_CPU_CALIB", "NCX_CPU_CALIB_RATIO", "NCX_CPU_E8P_GATHER",
-    "NCX_CPU_EXPERTS", "NCX_CPU_GROUP", "NCX_CPU_INT8", "NCX_CPU_ISA", "NCX_CPU_ITEMS",
-    "NCX_CPU_LINK_GBS", "NCX_CPU_MAPPED", "NCX_CPU_SPIN_US", "NCX_DBG_SKIP", "NCX_DCUT",
-    "NCX_DM_SMEM", "NCX_DOWN_PAR", "NCX_DRAFT", "NCX_EARLY", "NCX_EKV_CHUNK",
-    "NCX_EKV_LOG", "NCX_EKV_MEMSET", "NCX_ELASTIC_KV", "NCX_ERR_TRACE",
-    "NCX_EXPERT_INT8", "NCX_EXP_I8", "NCX_F16_TRUNK", "NCX_FUSE2", "NCX_FWD_TIME",
-    "NCX_GB_MB", "NCX_GDP_FUSE", "NCX_GEMV_RW", "NCX_GRAPH_MAX_T", "NCX_GROUPED",
-    "NCX_GROUPED_F16", "NCX_GROUPED_I8", "NCX_HEAD_SPLIT", "NCX_HT", "NCX_I8_NT",
-    "NCX_KBENCH_BW", "NCX_KV_FILL", "NCX_MISS_STC", "NCX_MTP_TOPK", "NCX_NO_FUSED",
-    "NCX_NO_GRAPH", "NCX_NO_GROUPED", "NCX_NO_UMA_AVAIL", "NCX_NO_WY", "NCX_OVERLAP",
-    "NCX_OVERLAP_GRAPH", "NCX_PDL", "NCX_PEER_DIRECT", "NCX_PEER_STAGED",
-    "NCX_PEER_TIME", "NCX_PF", "NCX_PF_BLOCKS", "NCX_PF_MIN_MB", "NCX_PF_MODE",
+    "NCX_ADMIT_MARGIN", "NCX_ARCH_CLASS", "NCX_ASYNC_PROMO", "NCX_BENCH_DEEP", "NCX_BF16_F32",
+    "NCX_BW", "NCX_BW_BIG", "NCX_BW_X2", "NCX_CPU_ADMIT", "NCX_CPU_CALIB", "NCX_CPU_CALIB_RATIO",
+    "NCX_CPU_E8P_GATHER", "NCX_CPU_EXPERTS", "NCX_CPU_GROUP", "NCX_CPU_INT8", "NCX_CPU_ISA",
+    "NCX_CPU_ITEMS", "NCX_CPU_LINK_GBS", "NCX_CPU_MAPPED", "NCX_CPU_MAX_PAGEABLE",
+    "NCX_CPU_MAX_PINNED", "NCX_CPU_SPIN_US", "NCX_DBG_SKIP", "NCX_DCUT", "NCX_DIRECT_PIN",
+    "NCX_DMA_BATCH", "NCX_DM_SMEM", "NCX_DOWN_PAR", "NCX_DRAFT", "NCX_EARLY", "NCX_EKV_CHUNK",
+    "NCX_EKV_LOG", "NCX_EKV_MEMSET", "NCX_ELASTIC_KV", "NCX_ERR_TRACE", "NCX_EXPERT_INT8",
+    "NCX_EXP_I8", "NCX_F16_TRUNK", "NCX_FUSE2", "NCX_FWD_TIME", "NCX_GB_MB", "NCX_GDP_FAST",
+    "NCX_GDP_FUSE", "NCX_GDP_SCAN", "NCX_GEMV_RW", "NCX_GRAPH_MAX_T", "NCX_GROUPED",
+    "NCX_GROUPED_DP4A", "NCX_GROUPED_F16", "NCX_GROUPED_I8", "NCX_HEAD_SPLIT", "NCX_HIP_BUCKET",
+    "NCX_HIP_DEDUP", "NCX_HIP_GPC", "NCX_HIP_LDS_RW", "NCX_HIP_LDS_TB", "NCX_HIP_LDS_X16",
+    "NCX_HT", "NCX_I8_NT", "NCX_IDX_FAST", "NCX_KBENCH_BW", "NCX_KV_FILL", "NCX_KV_TYPE",
+    "NCX_LAYER_WEIGHT", "NCX_MISS_STC", "NCX_MQA_WR", "NCX_MTP_DEPTH", "NCX_MTP_DUAL",
+    "NCX_MTP_GRAPH", "NCX_MTP_HOT_EXPERTS", "NCX_MTP_NO_DUAL", "NCX_MTP_NO_GRAPH",
+    "NCX_MTP_ROUTER_MODE", "NCX_MTP_TOPK", "NCX_MTP_WINDOW", "NCX_NO_FUSED", "NCX_NO_GRAPH",
+    "NCX_NO_GROUPED", "NCX_NO_UMA_AVAIL", "NCX_NO_WY", "NCX_OVERLAP", "NCX_OVERLAP_GRAPH",
+    "NCX_PAGEABLE_RAM_GIB", "NCX_PDL", "NCX_PEER_DIRECT", "NCX_PEER_POOL", "NCX_PEER_STAGED",
+    "NCX_PEER_STRICT", "NCX_PEER_TIME", "NCX_PF", "NCX_PF_BLOCKS", "NCX_PF_MIN_MB", "NCX_PF_MODE",
     "NCX_PF_PTX", "NCX_POOL_FUSE", "NCX_POOL_HEAT", "NCX_POOL_OVERLAP", "NCX_PP_CHUNK",
-    "NCX_PP_DEFER", "NCX_PP_FRAC", "NCX_PP_NOCOPY", "NCX_PP_STAGE", "NCX_PP_TRUNK",
-    "NCX_PP_X16", "NCX_PROF", "NCX_RAM_KEEP_GIB", "NCX_RESERVE_GIB", "NCX_SCHED",
-    "NCX_SCRATCH_DIV", "NCX_SCRATCH_MAX", "NCX_SH_EARLY", "NCX_SPEC_DEBUG",
-    "NCX_SPEC_MARGIN", "NCX_SPEC_MAXT", "NCX_SPEC_MTP", "NCX_SPEC_MTPGATE",
-    "NCX_SPEC_MTPMARGIN", "NCX_SPEC_PROBE", "NCX_SPEC_RHO", "NCX_SPEC_TAIL", "NCX_SPIN",
-    "NCX_STALE_ERR_TRACE", "NCX_TL", "NCX_TMAX", "NCX_TOPK_WARP", "NCX_TRUNK_DP",
-    "NCX_UMA_CAP", "NCX_UMA_RAM_TIER", "NCX_W1R", "NCX_W2P", "NCX_WMMA_GEMM", "NCX_WY",
-    "NCX_WY_CHECK", "NCX_WY_JW", "NCX_WY_NW", "NCX_WY_PROF", "NCX_WY_SEQ",
-    "NCX_WY_SUB", "NCX_WY_V2", "NCX_X_SKIP",
+    "NCX_PP_DEFER", "NCX_PP_DP4A", "NCX_PP_FRAC", "NCX_PP_LM", "NCX_PP_LM_FRAC", "NCX_PP_LM_MAX",
+    "NCX_PP_NOCOPY", "NCX_PP_READAHEAD", "NCX_PP_SM86", "NCX_PP_STAGE", "NCX_PP_TILE",
+    "NCX_PP_TRUNK", "NCX_PP_X16", "NCX_PROF", "NCX_PROMO_BUDGET", "NCX_R2_SDOT4",
+    "NCX_RAM_KEEP_GIB", "NCX_RAM_TOTAL_GIB", "NCX_RESERVE_GIB", "NCX_SCHED", "NCX_SCRATCH_DIV",
+    "NCX_SCRATCH_MAX", "NCX_SH_EARLY", "NCX_SORT_DENSITY", "NCX_SPEC_CPU", "NCX_SPEC_DEBUG",
+    "NCX_SPEC_MARGIN", "NCX_SPEC_MAXT", "NCX_SPEC_MTP", "NCX_SPEC_MTPGATE", "NCX_SPEC_MTPMARGIN",
+    "NCX_SPEC_PROBE", "NCX_SPEC_RHO", "NCX_SPEC_TAIL", "NCX_SPIN", "NCX_STALE_ERR_TRACE",
+    "NCX_TL", "NCX_TMAX", "NCX_TOPK_FAST", "NCX_TOPK_WARP", "NCX_TRUNK_DP", "NCX_UMA_CAP",
+    "NCX_UMA_RAM_TIER", "NCX_W1R", "NCX_W2P", "NCX_WDDM_RESERVE_MIB", "NCX_WIDE_CLUSTER",
+    "NCX_WIDE_STEP", "NCX_WMMA_GEMM", "NCX_WY", "NCX_WY_CHECK", "NCX_WY_JW", "NCX_WY_NW",
+    "NCX_WY_PROF", "NCX_WY_SEQ", "NCX_WY_SUB", "NCX_WY_V2", "NCX_X_SKIP",
 })
 # the architecture switches (strata/core/q4_arch_switch.hpp, q4lite/q4_arch_switches.hpp): unset follows STRATA_Q4_ARCH (=1 turns them on)
 ARCH_FNS = {"q4_arch_flag", "q4_arch_int", "sub_on", "sub_exact"}
 WRITE_FN_RE = re.compile(r"put|set_env|unset|setenv")
 
-FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri"}
-INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env"}
+FLAG_FNS = {"env_on", "env_flag", "il_env_on", "kva_env_flag", "env_tri", "flag", "truthy"}
+INT_FNS = {"env_int", "env_int_or", "kva_env_i64", "a_env", "env_count", "lanes_env", "number"}
 FLOAT_FNS = {"env_num", "env_f"}
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
@@ -291,13 +300,19 @@ def _analyze(lines, i, name, fn, col):
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
             return "flag", "on", "set to 0 turns it off"
-        if short in ("env_on", "env_flag"):
+        if short in ("env_on", "env_flag", "truthy"):
             return "flag", "off", "unset is off"
+        if short == "flag":
+            d = "off" if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
+            return "flag", d, arg or "false"
         if short == "kva_env_flag":
             d = None if arg is None else ("on" if arg in ("true", "1") else "off" if arg in ("false", "0") else None)
             return "flag", d, arg
         if short == "env_tri":
             return "flag", None, "unset / 0 / non-zero"
+        if short == "number":
+            vo = re.search(r"\.value_or\(\s*(" + _NUM + r")\s*\)", first)
+            return "int", None, (_num_clean(vo.group(1)) if vo else None)
         if short in INT_FNS:
             return "int", None, (_num_clean(arg) if arg else None)
         if short in FLOAT_FNS:
@@ -310,7 +325,7 @@ def _analyze(lines, i, name, fn, col):
         if i + k < len(lines):
             win.append(lines[i + k])
     text = "\n".join(win)
-    cut = re.search(r'getenv\(\s*"(?:STRATA|NCX)_', text[len(first.split(name, 1)[0]) + len(name):])
+    cut = re.search(r'(?:getenv|RuntimeConfig::value|lookup)\(\s*"(?:STRATA|NCX)_', text[len(first.split(name, 1)[0]) + len(name):])
     if cut:
         text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
@@ -343,7 +358,7 @@ def _analyze(lines, i, name, fn, col):
             default_state = "off"
         elif not on and not off:
             # presence only: getenv("X") != nullptr (set = on) / == nullptr (set = off)
-            pres = re.match(r'getenv\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
+            pres = re.match(r'(?:getenv|RuntimeConfig::value|lookup)\("' + re.escape(name) + r'"\)\s*(!=|==)\s*(?:nullptr|NULL)\b(?!\s*&&)', t)
             if pres:
                 default_state = "off" if pres.group(1) == "!=" else "on"
     elif kind in ("int", "float"):
@@ -374,6 +389,8 @@ def scan_engine():
             if has_strata and "STRATA_" in l:
                 line_matches.extend(CALL_RE.finditer(l))
                 line_matches.extend(SECOND_RE.finditer(l))
+                if rel == "engine/include/strata/program/runtime_config.hpp":
+                    line_matches.extend(RUNTIME_CFG_RE.finditer(l))
             if has_ncx and "NCX_" in l:
                 for m in NCX_CALL_RE.finditer(l):
                     if m.group(2) not in UPSTREAM_NCX_NAMES:

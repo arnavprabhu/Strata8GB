@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B at 256K Context on an 8 GB GPU (`Strata8GB`)
 
-`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `1503ce9f3`, source tree version `0.1.85` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.35` metadata) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
+`Strata8GB` tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`main` at `7c98495a3`, source tree version `0.1.89` in `engine/CMakeLists.txt`; `docs/data/release.json` tracks upstream `v0.2.37` metadata) and adds 8 GB-VRAM / heterogeneous-CPU optimizations measured on an **NVIDIA GeForce RTX 4070 Laptop GPU (8 GB, `sm_89`) + Intel Core i9-13900H (6P + 8E, AVX2) + 30.5 GiB RAM**.
 
 Qwen3.6 `k8v4` KV streaming (`--kv k8v4`, `--kv-resident`) and opt-in `STRATA_Q36_MTP_SAMPLED=1` are merged on `main` (see [docs/QWEN36.md](QWEN36.md)); for the earlier Qwen3.6-35B-A3B 200K benchmark writeup on the same machine, see the [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) branch.
 
@@ -47,7 +47,7 @@ Measured on the same machine (`RTX 4070 Laptop 8 GB`, NVIDIA driver `595.112.07`
 
 ### Upstream `0.1.85` merge check (2026-12-19)
 
-`main` merged upstream `1503ce9f3` (`v0.2.35`, source version `0.1.85`) on 2026-12-19. To check that Qwen4 did not get slower, the `q4lite-sm89-check` build of the last `main` before the merge (`89763e3b3`) and of the merged `main` ran in turn (before, after, after, before) on the same machine, with the `iq4-256k` profile, `UD-IQ4_XS` and DFlash2:
+`main` merged upstream `1503ce9f3` (`v0.2.35`, engine `0.1.85`) on 2026-12-19. To check that Qwen4 did not get slower, the `q4lite-sm89-check` build of the last `main` before the merge (`89763e3b3`) and of the merged `main` ran in turn (before, after, after, before) on the same machine, with the `iq4-256k` profile, `UD-IQ4_XS` and DFlash2:
 
 | Metric | Before the merge | After the merge |
 | --- | ---: | ---: |
@@ -231,7 +231,7 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 - **Tier 1 (offline, no GPU, no weights):** checks the 256K `int8` KV sizing (`262,144` cells, `--kv-resident 16384`:
   10 pinned host allocations of 276,825,088 bytes, 51,203,728 bytes of QSA state per layer), the 8 GB VRAM reserve
-  math (`7,807 MiB` allocatable, `7,743 MiB` ceiling) and the `0.1.85` version metadata (the source version, the
+  math (`7,807 MiB` allocatable, `7,743 MiB` ceiling) and the `0.1.89` version metadata (the source version, the
   Control packages of the release and the cited upstream commit must agree):
   ```bash
   python tools/check --only cmake-cpu,docs
@@ -261,6 +261,6 @@ STRATA_PREFILL_CPU_SHARE_NT=256
 
 - Measured on one Linux laptop (`RTX 4070 Laptop 8 GB` + `i9-13900H` + `30.5 GiB RAM`); HIP, SYCL, Metal, Windows, and multi-GPU were not tested for these patches.
 - Concurrent multi-slot serving (`--parallel > 1`) and multimodal/vision throughput were not benchmarked.
-- The source version is `0.1.85`, the version of upstream `1503ce9f3` and of the `v0.2.35` Control packages (merged into `main` on 2026-12-19; before that `main` tracked upstream `7f7dda380`, version `0.1.75.2`). The top headline table is from the `0.1.75.0` binary (full 8-prompt 2K decode panel + 133K/239K prefill); the `0.1.75.2` `main` (`82d5a57bb`) table directly below it was measured with `python tools/exp_runner.py --mode screen` and `--mode gate-256k` on the same 8 GB `sm_89` machine (note `nvidia-smi` reported `8,021.5 MiB` on driver `595.112.07`, failing the `<= 7,743 MiB` VRAM threshold while all decode, prefill, RSS, slot, and 207K needle checks passed).
+- The source version is `0.1.89`, the version of upstream `7c98495a3` and of the `v0.2.37` Control packages (merged into `main` on 2026-12-21; before that `main` tracked upstream `1503ce9f3`, version `0.1.85`, and earlier `7f7dda380`, version `0.1.75.2`). The top headline table is from the `0.1.75.0` binary (full 8-prompt 2K decode panel + 133K/239K prefill); the `0.1.75.2` `main` (`82d5a57bb`) table directly below it was measured with `python tools/exp_runner.py --mode screen` and `--mode gate-256k` on the same 8 GB `sm_89` machine (note `nvidia-smi` reported `8,021.5 MiB` on driver `595.112.07`, failing the `<= 7,743 MiB` VRAM threshold while all decode, prefill, RSS, slot, and 207K needle checks passed).
 - `cuda_spill_guard` was checked with CUDA 13.1.115 only (GCC 13.4, `sm_89`, on the 4070 Laptop machine; no GPU used). The 15 kernels listed for 13.1.115 are inherited from `main`, not fixed: 10 in `libstrata_kernels.a`, 1 in `libstrata_prefill.a`, 4 in `libstrata_qwen35.a` (`k_attn_prep_k8v4` came with #30; all 15 were measured on `main` `90d8b1760` and `34ffbf956`, the other 14 also on `main` `73dd2dc95`). Each still needs a fix or a measured allowance. On builds without `sm_120`/`sm_121`, `engine/cmake/backends/cuda.cmake` skips targets marked `STRATA_NO_SASS`, so the host-only FP4 stub library is excluded from `cuda_spill_guard` and cannot turn the check into a skip. Other CUDA releases (13.2 included) are not tested here and get no allowance from that list. Only the `q4lite-sm89-check` preset (`q4_lite` geometry) was measured; `flash_next` and the other geometries were not, and may fail the guard with further real violations.
 - The Tier 2 runner reads engine processes through Linux `/proc` and samples NVIDIA cards with `nvidia-smi`. On other systems the engine RSS is not observed, so the gate fails rather than passing without it.

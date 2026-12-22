@@ -27,15 +27,15 @@
 
 ## Strata8GB — High-Speed 256K Local Inference on 8 GB GPUs
 
-**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`1503ce9f3`, source version `0.1.85`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
+**Strata8GB** tracks upstream [Niko1221/Strata](https://github.com/Niko1221/Strata) (`7c98495a3`, source version `0.1.89`) with opt-in & bit-exact optimizations tuned for **8 GB VRAM laptops** (measured on RTX 4070 Laptop 8 GB `sm_89` + i9-13900H + 30 GB RAM).
 
 | Model / Branch | Context & KV | Short Decode | Deep (~200K) Decode | Cold 4K / ~200K+ Prefill | VRAM Experts | Guide |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
 | **Qwen4-35B-A3B `UD-IQ4_XS`** (`main`, DFlash2) | **262,144** · `int8` | **114.4–116.9 tok/s** *(64-tok; 108.1–111.1 2K)* | **76.8–86.2 tok/s** *(207K; 93.2 on 0.1.75.0)* | **2,095 / 2,328 tok/s** *(207K; 2,624 @ 24K)* | **2,035 slots** (19.9%) | [docs/QWEN4_8GB.md](docs/QWEN4_8GB.md) |
-| **NemoChonk-Nano-95B-A7B Compact** (`.strata`, upstream prebuilt default; `--build` for local `ncx` opt-in switches) | **65,536** · `bf16` *(128K works, slower)* | **13.3 tok/s** *(64K; 11.4–12.1 at 128K)* | — | **~90 tok/s** *(5.4K–62K; opt-in `ncx bench` up to 467.8)* | **347 slots** *(64K; 156 at 128K)* | [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md) |
+| **NemoChonk-Nano-95B-A7B Compact** (`.strata`, upstream prebuilt default; `--build` for local CUDA `ncx` build) | **65,536** · `bf16` *(128K works, slower)* | **13.3 tok/s** *(64K; 11.4–12.1 at 128K)* | — | **~90 tok/s** *(5.4K–62K; 0.1.85 baseline)* | **347 slots** *(64K; 156 at 128K)* | [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md) |
 | **Qwen3.6-35B-A3B `UD-Q4_K_XL`** (`main` `k8v4` + `STRATA_Q36_MTP_SAMPLED`; 200K report on [`qwen36-8gb`](https://github.com/arnavprabhu/Strata8GB/tree/qwen36-8gb)) | **204,800** · `k8v4` | **81.4 tok/s** *(76.6 sampled)* | **42.4 tok/s** *(189K)* | **990 / 481 tok/s** *(192K)* | **680 slots** (6.6%) | [docs/QWEN36.md](docs/QWEN36.md) · [QWEN36_8GB.md](https://github.com/arnavprabhu/Strata8GB/blob/qwen36-8gb/docs/QWEN36_8GB.md) |
 
-**What's added on `main` (over upstream `1503ce9f3`):**
+**What's added on `main` (over upstream `7c98495a3`):**
 - **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels** (`dot_avx2.cpp`, `kq_dots_avx2.cpp`, `kq_avx2.cpp`, `native_expert.cpp`) — eliminates store-forwarding stalls on `IQ4_XS`/`Q4_K`/`Q5_K` single-token CPU experts and adds register-tiled `NT=1..4` multi-token AVX2 kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` experts, on from 2 tokens per expert (`STRATA_KQ256_MIN`; `STRATA_KQ256=0` turns them off; bit-exact). `kq_cpu_bench` on an i9-13900H, one thread: 1.1-1.4x the expert-row throughput at 2 tokens, 1.1-1.75x at 4.
 - **Decoupled shared-L3 prefetch & hybrid worker opt-in** (`STRATA_POOL_STATIC=0` + `STRATA_L3_PF=1`, opt-in `STRATA_POOL_HYBRID_WORKERS=1` in `pool.cpp`/`pool_plan.hpp`/`generate.cpp`) — prevents P-cores from stalling behind E-cores on heterogeneous Intel CPUs and optionally counts all non-LP E-cores.
 - **Serve-loop DFlash2 PLE prefetch overlap, partial-hit reuse & token `madvise`** (`ngram.cpp`/`generate.cpp`, opt-in `STRATA_PLE_TOKEN_MADVISE=1`) — matches `draft_conf` product, overlaps anchor NVMe reads with the GPU draft pass (`1.95 → 0.47 ms/window`), and adds opt-in POSIX per-token `MADV_WILLNEED`.
@@ -44,7 +44,7 @@
 - **Linux kernel AIO for unbuffered reads** (opt-in `STRATA_DIRECT_FILE_AIO=1` in `direct_file.cpp`) — reads the PLE table and the SSD expert tiers through `io_submit` instead of the 16-thread `pread` pool, falling back to the pool when `io_setup` fails. In a read benchmark only (random 4 KiB, queue depth 32, i9-13900H + Samsung 990 EVO Plus) it read 1.8-2.0x as fast at about a quarter of the CPU time; not measured in a model run (see [docs/DETAILS.md](docs/DETAILS.md)).
 - **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
 - **Pre-carve `--batch` VRAM admission planner** (`batch_vram_budget.hpp`/`generate.cpp`, override `STRATA_SLOT_VRAM_RESERVE_MIB`) — reserves the WDDM safety floor, late allocations, and downstream drafter/head/prefill budgets before carving `--batch` slots so multi-session startups clamp cleanly instead of OOMing or paging (`0` disables; single-session runs unchanged).
-- **NemoChonk `ncx` opt-in parallel SSD prefill & compact/aliased scratch** (`engine/src/nemochonk/ncx/`, opt-in `NCX_SSD_PAR`, `NCX_NSTAGE`, `NCX_SSD_NOSORT`, `NCX_PP_COMPACT`, `NCX_PP_GRPCAP`, `NCX_PP_ALIAS`) — off by default and unverified on the full server/needle/greedy gates; NemoChonk setup defaults to the signed upstream prebuilt binary unless `--build` is passed on CUDA (see [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md)).
+- **NemoChonk `ncx` local `--build` support** (`setup.sh` / `terminal/`) — upstream `51bf0d33c` superseded fork commit `c1166b04f`'s experimental `NCX_*` switches with native 8 GB prefill (`PPReadPool`, `NCX_PP_READAHEAD=1`, `d_row_buf` aliasing, CUDA VMM elastic KV, `NCX_PP_TILE=1`); NemoChonk setup defaults to the signed upstream prebuilt binary unless `--build` is passed on CUDA (see [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md)).
 
 ### Install & Update Strata8GB (Required for 8 GB Optimizations)
 
@@ -63,7 +63,21 @@
 
 ## Models
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+<details>
+<summary><img src="docs/media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
+
+| Pack | Size | Made for |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | Full quality (47 GiB VRAM + RAM) |
+| **Strata Compact** | 35.53 GiB | Smaller setups (40 GiB VRAM + RAM) |
+
+Optional sidecars: **DMTP-5 drafter** (1.00 GiB) and **Vision** (1.62 GiB).
+
+Starts on an 8 GiB graphics card with RAM or SSD overflow, and runs faster with more memory.
+
+[Strata packs on Hugging Face](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [Engine guide](docs/NEMOCHONK.md)
+
+</details>
 
 <details>
 <summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
@@ -112,6 +126,21 @@ The number in the name is the RAM the pack is made for.
 </details>
 
 <details>
+<summary><img src="docs/media/models/ling.svg" width="22" alt="" align="middle"> &nbsp;<b>Ling 3.2 Air</b></summary>
+
+| Pack | Size | Made for |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB+ RAM or 128 GiB unified memory |
+
+Optional sidecars: **MTP drafter** (0.92 GiB) and **Vision** (0.81 GiB).
+
+One pack runs on every supported computer, placing experts on the graphics card, in RAM, or on the SSD as needed.
+
+[Ling-3.2-Air packs on Hugging Face](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
+
+</details>
+
+<details>
 <summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
 
 **Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
@@ -152,7 +181,7 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.35-windows-x64-setup.exe` · `Strata-0.2.35-linux-x86_64.AppImage` · `Strata-0.2.35-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.37-windows-x64-setup.exe` · `Strata-0.2.37-linux-x86_64.AppImage` · `Strata-0.2.37-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
@@ -205,13 +234,14 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 | Supported hardware | Guide |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** · Windows & Linux | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows & Linux | [Older NVIDIA GPUs](docs/OLDER_GPUS.md) · [V100](docs/NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD setup](docs/AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo setup](docs/STRIX_HALO.md) |
+| **Intel Arc Pro B70 / B-Series** · Windows & Linux | [Intel setup](docs/INTEL_ARC.md) |
+| **Apple Silicon · M1 or newer** · macOS | [Mac setup](docs/MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
@@ -260,6 +290,7 @@ Thank you to everyone who supports Strata.
 <a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
 <a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
 <a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
+<a href="https://github.com/dronemapper-io"><img src="https://images.weserv.nl/?url=github.com/dronemapper-io.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="dronemapper-io" title="dronemapper-io"></a>
 
 <a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
 <a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
@@ -275,6 +306,16 @@ Thank you to everyone who supports Strata.
 <a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
 <a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
 <a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
+<a href="https://github.com/gladkos"><img src="https://images.weserv.nl/?url=github.com/gladkos.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="gladkos" title="gladkos"></a>
+<a href="https://github.com/rafaelcpalmeida"><img src="https://images.weserv.nl/?url=github.com/rafaelcpalmeida.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rafaelcpalmeida" title="rafaelcpalmeida"></a>
+<a href="https://github.com/sourcy"><img src="https://images.weserv.nl/?url=github.com/sourcy.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="sourcy" title="sourcy"></a>
+<a href="https://github.com/Airton2Junior"><img src="https://images.weserv.nl/?url=github.com/Airton2Junior.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Airton2Junior" title="Airton2Junior"></a>
+<a href="https://github.com/Pyros32"><img src="https://images.weserv.nl/?url=github.com/Pyros32.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Pyros32" title="Pyros32"></a>
+<a href="https://github.com/estokes"><img src="https://images.weserv.nl/?url=github.com/estokes.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="estokes" title="estokes"></a>
+<a href="https://github.com/dauphinas365"><img src="https://images.weserv.nl/?url=github.com/dauphinas365.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dauphinas365" title="dauphinas365"></a>
+<a href="https://github.com/deepthinker2001"><img src="https://images.weserv.nl/?url=github.com/deepthinker2001.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="deepthinker2001" title="deepthinker2001"></a>
+<a href="https://github.com/Baztan64"><img src="https://images.weserv.nl/?url=github.com/Baztan64.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Baztan64" title="Baztan64"></a>
+<a href="https://github.com/GillesN-68"><img src="https://images.weserv.nl/?url=github.com/GillesN-68.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="GillesN-68" title="GillesN-68"></a>
 <!-- supporters:end -->
 
 All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
