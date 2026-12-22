@@ -26,7 +26,7 @@ int main() {
     ggml_cpu_init();
     if (!cpu::cpu_avx512_ok()) {
         std::printf("iq512_gather_parity: SKIP (no AVX-512)\n");
-        return 0;
+        return 77;
     }
     std::printf("iq512_gather_parity: gather %d\n", (int) cpu::iq512_gather_on());
     constexpr int n = 2560, rows = 96, ntmax = 4;

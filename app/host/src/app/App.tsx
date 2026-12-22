@@ -4,7 +4,7 @@ import { useNative } from '../lib/native';
 import { Component, Suspense, useDeferredValue, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useSurfaceFocus } from '../lib/focus';
 import { closeSettings, useLocation } from '../lib/router';
-import { bootOnce, bootstrap, getState, markAutoUpdateChecked, setNavOpen, setFocus, useStore, } from '../lib/store';
+import { bootOnce, bootstrap, getState, markAutoUpdateChecked, setNavOpen, setFocus, useMonitor, useStore, } from '../lib/store';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../lib/update-check';
 import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
 import { Sidebar } from './Sidebar';
@@ -184,7 +184,7 @@ function FocusBar() {
     const [focusId, focusLabel, focusStatus, focusPhase, focusTps] = focusKey ? focusKey.split('|') : ['', '', '', '', ''];
     const nativeCurrent = focusId ? { id: focusId, label: focusLabel, status: focusStatus, phase: focusPhase, tok_s: Number(focusTps) || 0 } : undefined;
     const library = useStore((s) => s.library);
-    const monitor = useStore((s) => s.monitor);
+    const monitor = useMonitor();
     const model = library?.variants.find((v) => v.id === library.loaded) ?? null;
     const phase = nativeCurrent ? nativeCurrent.phase : monitor?.phase ?? 'idle';
     const state = ['error', 'unavailable'].includes(phase) ? 'idle' : phase === 'generating' || phase === 'reading' || phase === 'thinking' ? 'busy' : model || nativeCurrent ? 'ready' : 'idle';
