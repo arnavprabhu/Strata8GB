@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """The settings register: every STRATA_* environment setting the engine reads, in one file (terminal/data/settings-register.json).
 
-    python tools/settings_register.py             # regenerate terminal/data/settings-register.json (keeps the hand-kept fields)
+    python tools/settings_register.py             # regenerate terminal/data/settings-register-fork.json when the fork overlay exists (else settings-register.json)
+    python tools/settings_register.py --fork      # regenerate only terminal/data/settings-register-fork.json (explicit fork-only mode)
+    python tools/settings_register.py --upstream  # regenerate terminal/data/settings-register.json (use only during an upstream sync)
     python tools/settings_register.py --check     # scan only; print what is missing from / extra in the register; exit 1 on a difference
     python tools/settings_register.py --names     # print the names the engine reads, one per line
     python tools/settings_register.py --no-git    # regenerate without the git history fields (fast)
@@ -848,7 +850,10 @@ def build(with_git=True):
             "doc_mentions": docs.get(nm, []),
         }
         if with_git:
-            e.update(git.get(nm, {}))
+            ginfo = dict(git.get(nm, {}))
+            if ginfo.get("since") is None and nm in old and old[nm].get("since"):
+                ginfo["since"] = old[nm]["since"]
+            e.update(ginfo)
         elif nm in old:
             for k in ("first_commit", "first_date", "since", "last_commit", "last_date"):
                 if k in old[nm]:
@@ -931,9 +936,12 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--names", action="store_true")
     ap.add_argument("--no-git", action="store_true")
-    ap.add_argument("--fork", action="store_true", help="regenerate only terminal/data/settings-register-fork.json for fork-only entries")
+    ap.add_argument("--fork", action="store_true", help="regenerate only terminal/data/settings-register-fork.json for fork-only entries (default when the fork overlay exists)")
+    ap.add_argument("--upstream", action="store_true", help="allow rewriting terminal/data/settings-register.json (use only during an upstream sync)")
     ap.add_argument("--docs", action="store_true", help="write docs/SETTINGS.md from the register (opt-in and rollback entries)")
     a = ap.parse_args(argv)
+    if a.fork and a.upstream:
+        ap.error("--fork and --upstream cannot be used together")
     if a.names:
         print("\n".join(sorted(engine_names())))
         return 0
@@ -968,7 +976,7 @@ def main(argv=None):
         (ROOT / SETTINGS_PAGE).write_text(render_page(entries), encoding="utf-8", newline="\n")
         print(f"wrote {ROOT / SETTINGS_PAGE}")
         return 0
-    if a.fork:
+    if a.fork or (not a.upstream and FORK_REGISTER.exists()):
         doc = build(with_git=not a.no_git)
         fdoc = build_fork_doc(doc)
         write(fdoc, FORK_REGISTER)
