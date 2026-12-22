@@ -227,5 +227,293 @@ class InTheMonitor(unittest.TestCase):
         asyncio.run(go())
 
 
+class EmbeddedOverviewTelemetry(unittest.TestCase):
+    def _multi_gpu_metrics(self, state="generating"):
+        m = metrics(state)
+        m["hardware"]["gpus"] = [
+            {"index": 0, "name": "RTX 4090", "util": 92, "mem_used": 18 * GIB, "mem_total": 24 * GIB,
+             "temp": 68, "power": 310, "power_limit": 450,
+             "pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16, "pcie_width_max": 16},
+            {"index": 1, "name": "RTX 4090", "util": 75, "mem_used": 16 * GIB, "mem_total": 24 * GIB,
+             "temp": 63, "power": 280, "power_limit": 450,
+             "pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 8, "pcie_width_max": 16},
+        ]
+        m["hardware_static"]["gpu_count"] = 2
+        return m
+
+    def test_sanitize_overview_bounds_and_redacts_secrets(self):
+        from strata_cli.client import sanitize_overview, sanitize_telemetry
+
+        m = metrics("generating")
+        m["engine"]["secret_key"] = "sk-do-not-leak"
+        m["engine"]["error"] = "internal prompt text"
+        m["history"]["tok_s"] = list(range(120)) + [float("nan"), float("inf"), True, None]
+        m["history"]["extra_secret_series"] = [1, 2, 3]
+        m["hardware"]["gpus"] = [{"index": i, "name": f"GPU-{i}\x1b[31m", "util": i, "secret": "x"} for i in range(25)]
+        m["requests"] = [
+            {"time": 100.0 + i, "prompt": "SECRET_PROMPT", "input": "SECRET_INPUT", "output": "SECRET_OUTPUT",
+             "error": "sensitive error" if i == 0 else None, "finish_reason": "stop", "prompt_tokens": 10,
+             "reused": 0, "output_tokens": 20, "decode_ms": 500.0, "duration_s": 1.0}
+            for i in range(12)
+        ]
+
+        clean = sanitize_telemetry({"schema_version": 1, "source": "server-v1", "overview": m})
+        self.assertEqual(clean["schema_version"], 1)
+        ov = clean["overview"]
+        self.assertEqual(len(ov["history"]["tok_s"]), 60)
+        self.assertNotIn("extra_secret_series", ov["history"])
+        self.assertEqual(ov["history"]["tok_s"][-4:], [None, None, None, None])
+        self.assertEqual(len(ov["hardware"]["gpus"]), 16)
+        self.assertNotIn("\x1b", ov["hardware"]["gpus"][0]["name"])
+        self.assertEqual(len(ov["requests"]), 6)
+        self.assertIs(ov["engine"]["error"], True)
+        self.assertIs(ov["requests"][0]["error"], True)
+        self.assertIs(ov["requests"][1]["error"], False)
+        import json
+        dumped = json.dumps(ov)
+        for secret in ("sk-do-not-leak", "SECRET_PROMPT", "SECRET_INPUT", "SECRET_OUTPUT", "sensitive error", "internal prompt text"):
+            self.assertNotIn(secret, dumped)
+
+        # Missing or invalid overview is omitted cleanly
+        self.assertNotIn("overview", sanitize_telemetry({"schema_version": 1}))
+        self.assertNotIn("overview", sanitize_telemetry({"schema_version": 1, "overview": {"engine": {}}}))
+        self.assertIsNone(sanitize_overview(None))
+
+    def test_embedded_overview_matches_metrics_across_states_and_multi_gpu(self):
+        from strata_cli.client import sanitize_overview
+
+        cases = [
+            ("single-idle", metrics("idle")),
+            ("single-reading", metrics("reading")),
+            ("single-generating", metrics("generating")),
+            ("single-queued", metrics("idle", live={"state": "idle", "queued": 3})),
+            ("single-error", metrics("idle", engine={"model": "IQ3_S", "error": "boom"})),
+            ("multi-generating", self._multi_gpu_metrics("generating")),
+            ("multi-idle", self._multi_gpu_metrics("idle")),
+        ]
+        for label, raw in cases:
+            with self.subTest(case=label):
+                from_metrics = overview.build(raw)
+                from_embedded = overview.build(sanitize_overview(raw))
+                self.assertEqual(from_embedded, from_metrics)
+                self.assertEqual(draw(from_embedded), draw(from_metrics))
+
+    def test_updated_server_polls_telemetry_once_and_zero_metrics_across_all_views(self):
+        import http.server
+        import threading
+        from serve import server as srv
+        from strata_cli.client import Endpoint
+        from strata_cli.launch.monitor_ext import LaunchMonitor
+
+        class _FakeTok:
+            control_tokens = ()
+
+            def encode(self, *_a, **_kw):
+                return []
+
+        class _FakeEngine:
+            model = "IQ3_S"
+            info = {"expert_slots": 1644, "experts": 5120, "expert_cache_mib": 3280}
+            progress = None
+            prefill_tok_s_mean = 820.0
+            reused = 0
+            gen = 1
+            log_path = None
+            log_start = None
+            batch = 0
+
+            def alive(self):
+                return True
+
+        class _FakeTel:
+            def snapshot(self):
+                m = metrics("generating")
+                return {"now": m["hardware"], "static": m["hardware_static"], "history": m["history"]}
+
+        svc = srv.Service(_FakeEngine(), _FakeTok(), None, model_name="IQ3_S")
+        svc.telemetry = _FakeTel()
+        svc.api_key = "inference-secret"
+        svc.telemetry_key = "read-only-secret"
+        svc.history.append({"id": "a", "time": time.time() - 5, "duration_s": 4.0,
+                            "finish_reason": "stop", "prompt_tokens": 500, "reused": 0,
+                            "output_tokens": 100, "decode_ms": 2000.0})
+        svc.totals.update(requests=1, prompt_tokens=500, reused=0, output_tokens=100, decode_ms=2000.0)
+
+        metrics_calls = 0
+        orig_metrics = svc.metrics
+
+        def counted_metrics(*a, **kw):
+            nonlocal metrics_calls
+            metrics_calls += 1
+            return orig_metrics(*a, **kw)
+
+        svc.metrics = counted_metrics
+
+        seen: list[tuple[str, int]] = []
+        base_handler = srv.make_handler(svc)
+
+        class RecordingHandler(base_handler):
+            def send_response(self, code, message=None):
+                seen.append((self.path.split("?")[0], code))
+                return super().send_response(code, message)
+
+            def log_message(self, *_a):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_port}"
+            endpoint = Endpoint(url, credential="read-only-secret")
+
+            async def exercise(app_cls, views, extra_kw):
+                nonlocal metrics_calls
+                seen.clear()
+                metrics_calls = 0
+                app = app_cls(endpoint, None, interval=60.0, **extra_kw)
+                async with app.run_test(size=(120, 36)) as pilot:
+                    await pilot.pause(0.3)
+                    shown = "\n".join(s.text for s in app.screen._compositor.render_strips())
+                    self.assertIn("Model state", shown)
+                    self.assertIsNotNone(app.metrics_model)
+                    seen.clear()
+                    metrics_calls = 0
+                    for v in views:
+                        app._set_view(v)
+                        await app._poll()
+                    self.assertEqual([p for p, _ in seen], ["/v1/telemetry"] * len(views))
+                    self.assertTrue(all(code == 200 for _, code in seen), seen)
+                    self.assertEqual(metrics_calls, len(views))
+
+            asyncio.run(exercise(MonitorApp, range(6), {}))
+            info = {"url": url, "urls": [url], "key": "", "model": "IQ3_S", "profile": None, "name": None}
+            asyncio.run(exercise(LaunchMonitor, range(7), {"info": info, "ask_quit": False}))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
+    def test_older_server_without_overview_fetches_metrics_only_on_visible_unfrozen_overview(self):
+        calls: list[str] = []
+
+        class OlderSource:
+            root = "http://127.0.0.1:8095"
+            base_url = root
+
+            def get(self, path):
+                calls.append(path)
+                if path == "/metrics":
+                    return metrics("generating")
+                raise AssertionError(path)
+
+            def snapshot(self):
+                calls.append("/v1/telemetry")
+                return {"source": "server-v1", "sampled_at": time.time(), "schema_version": 1,
+                        "instance": {"id": "old"}, "model": {"id": "IQ3_S", "loaded": True},
+                        "work": {}, "rates": {}, "devices": [], "recent": [], "totals": {},
+                        "topology": {}, "quality": {}}
+
+        async def go():
+            app = MonitorApp(OlderSource(), None, interval=60.0)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.3)
+                self.assertEqual(calls, ["/v1/telemetry", "/metrics"])
+                self.assertIsNotNone(app.metrics_model)
+
+                # Views 1..5 skip /metrics
+                calls.clear()
+                for v in range(1, 6):
+                    app._set_view(v)
+                    await app._poll()
+                self.assertEqual(calls, ["/v1/telemetry"] * 5)
+
+                # Switching back to view 0 triggers immediate refresh
+                calls.clear()
+                app._set_view(0)
+                await pilot.pause(0.3)
+                self.assertEqual(calls, ["/v1/telemetry", "/metrics"])
+
+                # Frozen view 0 skips /metrics; unfreezing triggers immediate refresh
+                calls.clear()
+                app.action_freeze()
+                await app._poll()
+                self.assertEqual(calls, ["/v1/telemetry"])
+                calls.clear()
+                app.action_freeze()
+                await pilot.pause(0.3)
+                self.assertEqual(calls, ["/v1/telemetry", "/metrics"])
+
+            # Starting small (< 78x23) skips /metrics; resizing into >= 78x23 triggers immediate refresh
+            calls.clear()
+            small_app = MonitorApp(OlderSource(), None, interval=60.0)
+            async with small_app.run_test(size=(60, 20)) as pilot:
+                await pilot.pause(0.3)
+                self.assertEqual(calls, ["/v1/telemetry"])
+                self.assertIsNone(small_app.metrics_model)
+                calls.clear()
+                await pilot.resize_terminal(120, 36)
+                await pilot.pause(0.3)
+                self.assertEqual(calls, ["/v1/telemetry", "/metrics"])
+                self.assertIsNotNone(small_app.metrics_model)
+
+        asyncio.run(go())
+
+    def test_legacy_404_server_fetches_metrics_at_most_once_per_tick(self):
+        import http.server
+        import json
+        import threading
+        from strata_cli.client import Endpoint
+
+        paths: list[str] = []
+        raw_metrics = metrics("generating")
+        raw_status = {"service": "strata", "model": "IQ3_S", "loaded": True, "started": 1_790_000_000}
+
+        class LegacyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                if self.path == "/v1/telemetry":
+                    self.send_error(404)
+                    return
+                if self.path == "/metrics":
+                    payload = raw_metrics
+                elif self.path == "/v1/status":
+                    payload = raw_status
+                else:
+                    self.send_error(404)
+                    return
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_a):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LegacyHandler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = Endpoint(f"http://127.0.0.1:{httpd.server_port}")
+
+            async def go():
+                app = MonitorApp(endpoint, None, interval=60.0)
+                async with app.run_test(size=(120, 36)) as pilot:
+                    await pilot.pause(0.3)
+                    self.assertEqual(paths, ["/v1/telemetry", "/metrics", "/v1/status"])
+                    self.assertIsNotNone(app.metrics_model)
+                    paths.clear()
+                    await app._poll()
+                    self.assertEqual(paths, ["/v1/telemetry", "/metrics", "/v1/status"])
+
+            asyncio.run(go())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=2)
+
+
 if __name__ == "__main__":
     unittest.main()
