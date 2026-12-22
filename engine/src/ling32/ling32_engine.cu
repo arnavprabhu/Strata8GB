@@ -1,5 +1,6 @@
 // src/ling32/ling32_engine.cu - see ling32_engine.hpp
 #include "ling32_engine.hpp"
+#include "strata/ling32/ling32_kv_grow.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -483,23 +484,34 @@ struct Ling32Engine::StageCtx {
         if (E.provider_) E.provider_->grow_bytes(~static_cast<size_t>(0));
     }
 
-    // lazy KV / scratch regrow: before an allocation, make room in the pool if the card has less than BYTES + a margin free (STRATA_L32_ALLOC_MARGIN_MB, default 0 = off: only STRATA_L32_REGROW_TRACE=1 prints the checks): the store releases whole chunks of pool
+    // Runtime VRAM headroom floor: STRATA_L32_ALLOC_MARGIN_MB explicitly overrides when set; otherwise enforce the propagated floor (E.opt.vram_reserve_bytes).
+    size_t effective_vram_reserve() const {
+        const char* e = std::getenv("STRATA_L32_ALLOC_MARGIN_MB");
+        if (e && e[0]) return static_cast<size_t>(std::max(0, std::atoi(e))) * 1048576ull;
+        return static_cast<size_t>(E.opt.vram_reserve_bytes);
+    }
+
+    // lazy KV / scratch regrow: before an allocation, make room in the pool if the card has less than BYTES + margin free: the store releases whole chunks of pool
     // slots for the shortfall.  Waiting for cudaMalloc to fail is not enough where the driver over-commits (Windows WDDM pages the allocation to shared system memory instead of failing, and the kernels then
     // read it over PCIe: a 33K-token prompt took 600 s instead of 100 s on a 12 GB card); the failure retry below stays as the backstop.
-    void make_room(size_t bytes) {
-        if (!E.provider_ || E.opt.kv_init_ctx <= 0) return;
-        static const size_t margin = [] { const char* e = std::getenv("STRATA_L32_ALLOC_MARGIN_MB"); return static_cast<size_t>(e && e[0] ? std::max(0, std::atoi(e)) : 0) * 1048576ull; }();
+    size_t make_room(size_t bytes) {
+        if (!E.provider_ || E.opt.kv_init_ctx <= 0) return 0;
+        const size_t margin = effective_vram_reserve();
         static const bool trace = [] { const char* f = std::getenv("STRATA_L32_REGROW_TRACE"); return f && f[0] == '1'; }();
-        if (margin == 0 && !trace) return;   // default: off, exactly the old behaviour (the failure retry below is the only release; a margin of 256 MiB cost 1-3 % of prefill and decode on a Linux 5070 and never fired on Windows, where the planner headroom is the fix)
+        if (margin == 0 && !trace) return 0;
         static int n_print = 0;   // the first checks of a process are always printed (one short line each, at most 4): the numbers cudaMemGetInfo gives are what decides whether the pool makes room
+        size_t released = 0;
         for (int t = 0; t < 64; ++t) {
             size_t fr = 0, tot = 0;
-            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); return; }
-            const bool low = fr < bytes + margin;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); return released; }
+            const bool low = !kv_grow_fits(fr, margin, bytes);
             if ((trace && bytes >= (8u << 20)) || (n_print < 4 && bytes >= (8u << 20))) { ++n_print; std::printf("[make_room] alloc %.1f MiB, card free %.0f of %.0f MiB, margin %.0f MiB: %s\n", bytes / 1048576.0, fr / 1048576.0, tot / 1048576.0, margin / 1048576.0, low ? "releasing pool chunks" : "room"); }
-            if (!low) return;
-            if (E.provider_->release_bytes(bytes + margin - fr) == 0) { if (trace) std::printf("[make_room] the pool has nothing more to give\n"); return; }
+            if (!low) return released;
+            const size_t rel = E.provider_->release_bytes(kv_grow_shortfall(fr, margin, bytes));
+            released += rel;
+            if (rel == 0) { if (trace) std::printf("[make_room] the pool has nothing more to give\n"); return released; }
         }
+        return released;
     }
 
     // one cudaMalloc; with a tier store attached (lazy KV / scratch regrow) a failure makes the store release whole chunks of pool slots and the allocation is tried again
@@ -704,7 +716,7 @@ struct Ling32Engine::StageCtx {
         cudaDeviceSynchronize();
     }
 
-    // lazy latent KV: capacity for NEED rows.  Per cache: a new buffer of the doubled size (the pool slots of the tier store are given back when the card has no room), the old rows copied, the old buffer freed.
+    // lazy latent KV: capacity for NEED rows with pre-flight headroom admission and atomic staged rollback across all MLA layers.
     // The kernels keep getting max_ctx as their plan bound (the split plan, hence the bits, do not depend on the capacity); they read only rows below the position (+ at most one tile, inside the margin the caller adds).
     bool grow_kv(int need, std::string& err) {
         need = std::min(need, E.opt.max_ctx);
@@ -718,36 +730,36 @@ struct Ling32Engine::StageCtx {
         cudaStreamSynchronize(st);
         for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);   // captured steps hold the old cache pointers: captured again at their next use
         graphs.clear();
-        const size_t nbytes = latent_layer_bytes(E.opt.latent, ncap, c.kv_lora, c.rope);
+        const size_t row_bytes = latent_row_bytes(E.opt.latent, c.kv_lora, c.rope);
+        const size_t floor_bytes = effective_vram_reserve();
         static const bool force_release = [] { const char* f = std::getenv("STRATA_L32_KV_FORCE_RELEASE"); return f && f[0] == '1'; }();   // tests: give one chunk of pool slots back at every growth step even when the card has room
-        if (force_release && E.provider_) E.provider_->release_bytes(1);
-        for (size_t il = 0; il < cache.size(); ++il) {
-            if (!cache[il] || kv_cap_l[il] >= ncap) continue;
-            void* nb = nullptr;
-            make_room(nbytes);
-            cudaError_t e = cudaMalloc(&nb, nbytes);
-            for (int t = 0; e != cudaSuccess && E.provider_ && t < 64; ++t) {
-                (void)cudaGetLastError();
-                if (E.provider_->release_bytes(nbytes) == 0) break;
-                e = cudaMalloc(&nb, nbytes);
-            }
-            if (e != cudaSuccess) {
-                (void)cudaGetLastError();
-                err = "context needs " + std::to_string(ncap) + " positions of latent cache and the card has no more memory for it (" + cudaGetErrorString(e) + ")";
-                kv_cap = E.opt.max_ctx;
-                for (size_t j = 0; j < cache.size(); ++j) if (cache[j] && kv_cap_l[j] < kv_cap) kv_cap = kv_cap_l[j];
-                return false;
-            }
-            const size_t old = latent_layer_bytes(E.opt.latent, kv_cap_l[il], c.kv_lora, c.rope);
-            cudaMemcpyAsync(nb, cache[il], old, cudaMemcpyDeviceToDevice, st);
-            cudaMemsetAsync(static_cast<char*>(nb) + old, 0, nbytes - old, st);
-            cudaStreamSynchronize(st);
-            cudaFree(cache[il]);
-            cache[il] = nb;
-            kv_cap_l[il] = ncap;
-        }
-        kv_cap = E.opt.max_ctx;
-        for (size_t j = 0; j < cache.size(); ++j) if (cache[j] && kv_cap_l[j] < kv_cap) kv_cap = kv_cap_l[j];
+        const size_t initial_released = (force_release && E.provider_) ? E.provider_->release_bytes(1) : 0;
+        const bool ok = kv_grow_staged(
+            cache, kv_cap_l, kv_cap, ncap, E.opt.max_ctx, row_bytes, floor_bytes, initial_released,
+            [](size_t& fr, size_t& tot) -> bool {
+                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                return true;
+            },
+            [this](size_t bytes) -> size_t { return make_room(bytes); },
+            [](void** pp, size_t bytes, std::string& aerr) -> bool {
+                const cudaError_t e = cudaMalloc(pp, bytes);
+                if (e != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    aerr = cudaGetErrorString(e);
+                    return false;
+                }
+                return true;
+            },
+            [](void* p) { if (p) cudaFree(p); },
+            [this](void* dst, const void* src, size_t old_b, size_t zero_b) {
+                if (old_b) cudaMemcpyAsync(dst, src, old_b, cudaMemcpyDeviceToDevice, st);
+                if (zero_b) cudaMemsetAsync(static_cast<char*>(dst) + old_b, 0, zero_b, st);
+            },
+            [this]() { cudaStreamSynchronize(st); },
+            [this](size_t bytes) -> size_t { return E.provider_ ? E.provider_->release_bytes(bytes) : 0; },
+            [this](size_t max_bytes) -> size_t { return E.provider_ ? E.provider_->grow_bytes(max_bytes) : 0; },
+            err);
+        if (!ok) return false;
         std::printf("latent KV cache: %d of %d rows (lazy: grown with the conversation)\n", kv_cap, E.opt.max_ctx);
         return true;
     }

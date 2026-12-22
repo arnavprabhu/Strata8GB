@@ -69,6 +69,7 @@ struct EngineOptions {
     bool lookahead_stats = true;  // log prediction vs truth (off in a tier run unless asked: it costs host time per layer)
     bool lookahead = false;        // evaluate the Section 2 lookahead routers (needs LoadOptions::load_lookahead) and log prediction vs truth
     bool capture = false;          // keep every layer's input / output residual and routing on the host (tests)
+    uint64_t vram_reserve_bytes = 0;   // runtime VRAM headroom floor enforced by make_room and grow_kv (STRATA_L32_ALLOC_MARGIN_MB overrides when set)
     int device = 0;
 };
 
