@@ -28,6 +28,7 @@ public:
     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
+    void set_reserve_bytes(uint64_t bytes) { reserve_bytes_ = bytes; }
 
     uint8_t* pool(int i) const;
     int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)
@@ -43,6 +44,7 @@ private:
     struct Impl;
     Impl* p_ = nullptr;
     ChunkPool* src_ = nullptr;
+    uint64_t reserve_bytes_ = 0;
 };
 
 }  // namespace strata::q4lite

@@ -633,9 +633,19 @@ int main(int argc, char** argv) {
     }
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
-    if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
+    if (el_mode) {
+        kv_el.set_reserve_bytes(o.vram_reserve_mb * (1ull << 20));
+        eo.kv_elastic = &kv_el;
+        eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells;   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context
+    }
     std::vector<std::unique_ptr<KvElastic>> kv_els;   // --parallel with elastic KV: one KvElastic per extra slot (its own virtual pools)
-    if (el_mode && slots_asked > 1) for (int k = 1; k < slots_asked; ++k) { kv_els.emplace_back(new KvElastic); eo.kv_elastic_more.push_back(kv_els.back().get()); }
+    if (el_mode && slots_asked > 1) {
+        for (int k = 1; k < slots_asked; ++k) {
+            kv_els.emplace_back(new KvElastic);
+            kv_els.back()->set_reserve_bytes(o.vram_reserve_mb * (1ull << 20));
+            eo.kv_elastic_more.push_back(kv_els.back().get());
+        }
+    }
     if (!o.loop_file.empty() && o.loop_passes == 0) o.loop_passes = 2;   // --loop-adapter FILE alone: the default 2 steps
     if (o.loop_passes >= 2) {   // the owner's Loop; CUDA graphs and MTP are off while it runs
         if (o.loop_file.empty()) { std::fprintf(stderr, "--loop %d needs --loop-file Qwen4-35B-A3B-Loop.safetensors\n", o.loop_passes); return 2; }
