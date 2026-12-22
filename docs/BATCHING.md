@@ -132,17 +132,14 @@ as fit in VRAM and at most 8 per group, 16 in a HIP build (`INFO batch_slots=N`;
 doubled by the proposals). Nothing changes for 8 slots or fewer. Every slot of a 16-slot pipelined batch decodes
 exactly the tokens it decodes alone (`terminal/tools/batch_test.py --n 16`, which now takes up to 32 prompts).
 
-**Admission and decode switches** (environment of the engine, i.e. `"env"` in the config). The four slot-copy and
-residency switches below are **on by default** on all CUDA and HIP builds (`=0` opts out); the remaining switches are
-opt-in unless enabled by an architecture default table. Each one changes how the work is scheduled or copied, not what
-is computed; `terminal/tools/batch_test.py` checks that every slot decodes the tokens it decodes alone.
+**Opt-in switches** (environment of the engine, i.e. `"env"` in the config; none is on by default). Each one changes
+how the work is scheduled or copied, not what is computed; `terminal/tools/batch_test.py` checks that every slot decodes the tokens it
+decodes alone.
 
 | Switch | What it does |
 |---|---|
-| `STRATA_SLOT_COPY_DIRECT` (default on; `=0` to disable) | an admission (and a slot's resume, including `--batch-mtp` draft KV) copies the running state and the QSA K/V device to device, instead of through host images |
-| `STRATA_SLOT_COPY_BATCHSYNC` (default on; `=0` to disable) | with direct slot copy: queue the ~116 copies on each device's private copy stream and synchronize each device once |
-| `STRATA_SLOT_CKPT_KV_DIRECT` (default on; `=0` to disable) | with direct slot copy: a turn-checkpoint hand-back copies QSA K/V straight from the slot's pools (queued when batch sync is on) instead of through a host image |
-| `STRATA_KV_COPY_RESIDENT` (default on; `=0` to disable) | with direct slot copy on streamed K/V (`--kv-resident`): carry the source's VRAM slot pages and residency map along instead of calling `kv_stream_reset` |
+| `STRATA_SLOT_COPY_DIRECT=1` | an admission (and a slot's resume) copies the running state and the QSA K/V device to device, instead of through host images |
+| `STRATA_SLOT_COPY_BATCHSYNC=1` | with the above: queue the ~116 copies and synchronize each device once |
 | `STRATA_SLOT_CKPT_MOVE=1` | the admission's turn checkpoint moves into the slot (no 112 MB copy); it also keeps the dropped checkpoints' storage, as `STRATA_CKPT_POOL` does; a session SAVE or parked conversation taken right after an admission lacks the moved checkpoint (the slot holds it) |
 | `STRATA_CKPT_POOL=1`, `STRATA_CKPT_THREADS=1` | a checkpoint is saved into the vectors of a dropped one; a split's stage parts are saved at once |
 | `STRATA_ADMIT_MERGE_FIRST=1` | an admission reads its last prompt tokens and its first token in one window (all experts resident only) |

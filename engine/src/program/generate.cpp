@@ -811,7 +811,7 @@ bool slot_ckpt_move_env() {
     }();
     return on;
 }
-// STRATA_SLOT_COPY_BATCHSYNC (read once; on by default, =0 to disable): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
+// STRATA_SLOT_COPY_BATCHSYNC=1 (read once; off by default): the direct slot copy (STRATA_SLOT_COPY_DIRECT) only queues
 // its copies on each device's private copy stream and synchronizes every device once at the end, instead of waiting
 // for each of its ~116 copies.  A streamed K/V state's residency refresh waits for its copies through an event.  The
 // same copies in the same order on one stream, so the slot holds the same bytes
@@ -20677,7 +20677,7 @@ int main(int argc, char** argv) {
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
         // a slot copy can go device to device (the same bytes into the same places as the checkpoint/K-V image
         // round trip through host memory, which costs ~40-90 ms per admission on a 4-card split); each device is
-        // synchronized once before and once after.  On by default; STRATA_SLOT_COPY_DIRECT=0 restores the host path.
+        // synchronized once before and once after.  Opt-in: STRATA_SLOT_COPY_DIRECT=1 (default: the host path).
         static const bool slot_copy_direct = strata::core::slot_copy_direct_env();
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
@@ -20972,7 +20972,7 @@ int main(int argc, char** argv) {
             // K/V through a host image, which also empties a streamed state's residency: the turn then read every
             // block it attends to from RAM again.  The K/V up to the checkpoint is the same bytes straight from the
             // slot's pools, residency included; only the running state comes from the checkpoint.
-            // On by default (with STRATA_SLOT_COPY_DIRECT); STRATA_SLOT_CKPT_KV_DIRECT=0 restores the host image.)
+            // Opt-in (#5864, off by default): STRATA_SLOT_CKPT_KV_DIRECT=1, with STRATA_SLOT_COPY_DIRECT=1; unset, the host image.)
             static const bool ckpt_kv_direct = strata::core::slot_ckpt_kv_direct_env();
             const bool shared_kv_active = ss.shared_kv != nullptr;
             if ((slot_copy_direct || shared_kv_active) && at == nullptr) {

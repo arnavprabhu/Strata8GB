@@ -599,7 +599,7 @@ void test_put_env(const char* k, const char* v) {
 
 void test_direct_kv_copy_and_residency() {
     std::string err;
-    // 1. Default-on copy_residency (STRATA_KV_COPY_RESIDENT unset -> preserved; =0 -> reset)
+    // 1. Opt-in copy_residency (STRATA_KV_COPY_RESIDENT unset -> reset; =1 -> preserved)
     //    and queued=true conversation_kv_copy for streamed QSA states across FP16, INT8, Q4.
     for (int fmt : {kKvF16, kKvInt8, kKvQ4}) {
         Fixture src(fmt, 1), dst(fmt, 1);
@@ -640,16 +640,28 @@ void test_direct_kv_copy_and_residency() {
         ConversationKv want_kv, got_kv;
         check(conversation_kv_save(want_kv, src.state, src.g, upto, true, err), "save reference QSA KV for direct copy");
 
-        // Unset STRATA_KV_COPY_RESIDENT: residency must be preserved by default without kv_stream_reset.
+        // Unset STRATA_KV_COPY_RESIDENT (default off): residency must fall back to kv_stream_reset (page_table all -1).
         test_unset_env("STRATA_KV_COPY_RESIDENT");
         check(conversation_kv_copy(src.state, dst.state, src.g, upto, true, err, /*queued=*/true),
-              "direct queued QSA KV copy with default-on residency");
+              "direct queued QSA KV copy with default-off residency");
         cuda_check(cudaDeviceSynchronize());
         check(conversation_kv_save(got_kv, dst.state, dst.g, upto, true, err) && equal(want_kv, got_kv),
-              "direct queued QSA KV copy matches authoritative bytes");
+              "direct queued QSA KV copy with default-off residency matches authoritative bytes");
         std::vector<int32_t> got_pt(want_pt.size()), got_sb(want_sb.size()), got_st(want_st.size()),
             got_sr(want_sr.size()), got_ctl(4);
         std::vector<uint8_t> got_vram(slot_bytes);
+        cuda_check(cudaMemcpy(got_pt.data(), dst.state.map.page_table, got_pt.size() * 4, cudaMemcpyDeviceToHost));
+        check(std::all_of(got_pt.begin(), got_pt.end(), [](int32_t x) { return x == -1; }),
+              "default-off STRATA_KV_COPY_RESIDENT resets streaming residency");
+
+        // Opt-in STRATA_KV_COPY_RESIDENT=1: residency must be preserved without kv_stream_reset.
+        dst.fill(211);
+        test_put_env("STRATA_KV_COPY_RESIDENT", "1");
+        check(conversation_kv_copy(src.state, dst.state, src.g, upto, true, err, /*queued=*/true),
+              "direct queued QSA KV copy with opt-in STRATA_KV_COPY_RESIDENT=1");
+        cuda_check(cudaDeviceSynchronize());
+        check(conversation_kv_save(got_kv, dst.state, dst.g, upto, true, err) && equal(want_kv, got_kv),
+              "direct queued QSA KV copy with opt-in residency matches authoritative bytes");
         cuda_check(cudaMemcpy(got_pt.data(), dst.state.map.page_table, got_pt.size() * 4, cudaMemcpyDeviceToHost));
         cuda_check(cudaMemcpy(got_sb.data(), dst.state.map.slot_block, got_sb.size() * 4, cudaMemcpyDeviceToHost));
         cuda_check(cudaMemcpy(got_st.data(), dst.state.map.slot_stamp, got_st.size() * 4, cudaMemcpyDeviceToHost));
@@ -657,23 +669,10 @@ void test_direct_kv_copy_and_residency() {
         cuda_check(cudaMemcpy(got_ctl.data(), dst.state.map.ctl, got_ctl.size() * 4, cudaMemcpyDeviceToHost));
         cuda_check(cudaMemcpy(got_vram.data(), dst_k_vram, slot_bytes, cudaMemcpyDeviceToHost));
         check(got_pt == want_pt && got_sb == want_sb && got_st == want_st && got_sr == want_sr && got_ctl == want_ctl,
-              "default-on copy_residency preserves streaming map without kv_stream_reset");
-        check(got_vram == want_vram, "default-on copy_residency copies resident VRAM slot pages");
+              "opt-in copy_residency preserves streaming map without kv_stream_reset");
+        check(got_vram == want_vram, "opt-in copy_residency copies resident VRAM slot pages");
 
-        // STRATA_KV_COPY_RESIDENT=0: residency must fall back to kv_stream_reset (page_table all -1).
-        dst.fill(211);
-        test_put_env("STRATA_KV_COPY_RESIDENT", "0");
-        check(conversation_kv_copy(src.state, dst.state, src.g, upto, true, err, /*queued=*/true),
-              "direct queued QSA KV copy with STRATA_KV_COPY_RESIDENT=0");
-        cuda_check(cudaDeviceSynchronize());
-        check(conversation_kv_save(got_kv, dst.state, dst.g, upto, true, err) && equal(want_kv, got_kv),
-              "direct queued QSA KV copy with residency opt-out matches authoritative bytes");
-        cuda_check(cudaMemcpy(got_pt.data(), dst.state.map.page_table, got_pt.size() * 4, cudaMemcpyDeviceToHost));
-        check(std::all_of(got_pt.begin(), got_pt.end(), [](int32_t x) { return x == -1; }),
-              "STRATA_KV_COPY_RESIDENT=0 resets streaming residency");
-        test_unset_env("STRATA_KV_COPY_RESIDENT");
-
-        // Precondition mismatch (different n_slots): falls back cleanly to refresh_residency.
+        // Precondition mismatch (different n_slots) with opt-in enabled: falls back cleanly to refresh_residency.
         cuda_check(cudaMemcpy(dst.state.map.page_table, want_pt.data(), want_pt.size() * 4, cudaMemcpyHostToDevice));
         const int64_t saved_n_slots = src.state.n_slots;
         src.state.n_slots = saved_n_slots - 1;
@@ -686,6 +685,7 @@ void test_direct_kv_copy_and_residency() {
               "copy_residency precondition mismatch resets residency");
         src.state.n_slots = saved_n_slots;
         src.state.map.n_slots = (int32_t) saved_n_slots;
+        test_unset_env("STRATA_KV_COPY_RESIDENT");
     }
 
     // 2. conversation_kv_copy with queued=true for QSA (mode=0) and draft QsaState (mode=0 and mode=2 ring, index=false).

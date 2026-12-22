@@ -610,8 +610,8 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
 // copied).  The pages are the source's view of the same bytes the host copy just received: a writer updates the
 // host copy always and a slot's page when its block is resident, on either state, so a page copied here says what
 // its block says in the target's host copy for every cell the conversation holds.  The call counters stay the
-// target's.  On by default (#5864); STRATA_KV_COPY_RESIDENT=0 restores the reset.  `copied == false`: not
-// applicable (the caller resets).
+// target's.  Opt-in (#5864, off by default): STRATA_KV_COPY_RESIDENT=1; unset, the reset, as before.
+// `copied == false`: not applicable (the caller resets).
 bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometry& g, bool queued, bool& copied,
                     std::string& error) {
     copied = false;
