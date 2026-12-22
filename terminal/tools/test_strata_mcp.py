@@ -1483,5 +1483,101 @@ class LocalFilesOnDiskTest(unittest.TestCase):
                 self.assertEqual(sq20_full.get("remaining_download_gb"), 0.0)
 
 
+class HardwareSingleFlightTest(unittest.TestCase):
+    """Concurrent cold-cache Strata.hardware() calls (e.g. parallel strata_status + strata_models) share one _hardware() probe."""
+
+    def test_concurrent_cold_cache_calls_invoke_hardware_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = M.Strata(Path(tmp), src=HERE.parent)
+            started = threading.Event()
+            release = threading.Event()
+            calls = []
+            calls_lock = threading.Lock()
+
+            def slow_hardware():
+                with calls_lock:
+                    calls.append(threading.current_thread().name)
+                started.set()
+                release.wait(5.0)
+                return {"ram_gb": 64.0, "cpu": {"name": "Test CPU", "cores": 8}, "gpus": []}
+
+            s._hardware = slow_hardware
+            results = []
+            errors = []
+
+            def worker():
+                try:
+                    results.append(s.hardware())
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker, name="probe-1")
+            t2 = threading.Thread(target=worker, name="probe-2")
+            t1.start()
+            self.assertTrue(started.wait(5.0), "leader thread did not enter _hardware()")
+            t2.start()
+            # Give waiter thread a moment to enter hardware() and wait on the in-flight probe
+            time.sleep(0.05)
+            release.set()
+            t1.join(5.0)
+            t2.join(5.0)
+
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(calls), 1, f"_hardware() should be invoked once, got {calls}")
+            self.assertEqual(len(results), 2)
+            self.assertEqual(results[0]["cpu"]["name"], "Test CPU")
+            self.assertEqual(results[1]["cpu"]["name"], "Test CPU")
+            self.assertEqual(results[0]["ram_gb"], results[1]["ram_gb"])
+            # Each caller gets an independent dict copy
+            results[0]["ram_gb"] = -1.0
+            self.assertEqual(results[1]["ram_gb"], 64.0)
+
+    def test_concurrent_cold_cache_error_releases_waiters_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = M.Strata(Path(tmp), src=HERE.parent)
+            started = threading.Event()
+            release = threading.Event()
+            calls = []
+
+            def flaky_hardware():
+                calls.append(len(calls) + 1)
+                if len(calls) == 1:
+                    started.set()
+                    release.wait(5.0)
+                    raise RuntimeError("hardware probe failed")
+                return {"ram_gb": 32.0, "cpu": {"name": "Recovered CPU", "cores": 4}, "gpus": []}
+
+            s._hardware = flaky_hardware
+            errors = []
+
+            def worker():
+                try:
+                    s.hardware()
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+
+            t1 = threading.Thread(target=worker, name="fail-1")
+            t2 = threading.Thread(target=worker, name="fail-2")
+            t1.start()
+            self.assertTrue(started.wait(5.0))
+            t2.start()
+            time.sleep(0.05)
+            release.set()
+            t1.join(5.0)
+            t2.join(5.0)
+
+            self.assertFalse(t1.is_alive(), "leader thread deadlocked")
+            self.assertFalse(t2.is_alive(), "waiter thread deadlocked after exception")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(errors, ["hardware probe failed", "hardware probe failed"])
+
+            # Subsequent call retries and succeeds cleanly
+            recovered = s.hardware()
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(recovered["cpu"]["name"], "Recovered CPU")
+
+
 if __name__ == "__main__":
     unittest.main()

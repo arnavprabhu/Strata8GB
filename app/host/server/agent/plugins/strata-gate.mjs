@@ -22,7 +22,7 @@
  */
 
 import { realpathSync } from 'node:fs';
-import { resolve, win32 } from 'node:path';
+import { basename, dirname, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'strata-gate';
@@ -449,7 +449,28 @@ const FILTER_OPTIONS = {
 const commandName = (word) => word.replace(/\\/g, '/').split('/').pop().replace(/\.exe$/i, '');
 const isWinPath = (p) => /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
 const resolveFrom = (cwd, candidate) => (isWinPath(cwd) || isWinPath(candidate) ? win32.resolve(cwd, candidate) : resolve(cwd, candidate));
-const tryRealpath = (p) => { try { return realpathSync.native(p); } catch { return null; } };
+const MAX_REALPATH_WALK = 64;
+const tryRealpath = (p) => {
+  if (typeof p !== 'string' || !p) return null;
+  const pathApi = isWinPath(p) ? win32 : { dirname, basename, join };
+  let current = p;
+  const suffix = [];
+  for (let depth = 0; depth <= MAX_REALPATH_WALK; depth++) {
+    try {
+      const real = realpathSync.native(current);
+      return suffix.length ? pathApi.join(real, ...suffix.reverse()) : real;
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return null;
+      if (depth === MAX_REALPATH_WALK) return null;
+      const parent = pathApi.dirname(current);
+      if (parent === current) return null;
+      const seg = pathApi.basename(current);
+      if (seg) suffix.push(seg);
+      current = parent;
+    }
+  }
+  return null;
+};
 const FILE_URI_RE = /file:[^\s"'`<>;)]+/gi;
 const safePercentDecode = (text) => text.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
   try { return decodeURIComponent(seq); } catch {
@@ -497,24 +518,30 @@ const addResolved = (out, cwd, candidate) => {
   const real = tryRealpath(full);
   if (real) out.add(pathForm(real));
 };
+const addGlobPrefixReal = (out, full) => {
+  const norm = full.replace(/\\/g, '/');
+  const segs = norm.split('/');
+  const firstGlob = segs.findIndex(seg => HAS_GLOB.test(seg));
+  if (firstGlob > 0) {
+    const prefix = segs.slice(0, firstGlob).join('/') || '/';
+    const realPrefix = tryRealpath(prefix);
+    if (realPrefix) {
+      out.add(pathForm(`${realPrefix}/${segs.slice(firstGlob).join('/')}`));
+    }
+  }
+};
 const addGlobCandidate = (out, cwds, candidate) => {
   const s = candidate.trim();
   if (!s || s.length > 1024 || s.startsWith('-') || /[\0\r\n]/.test(s) || !HAS_GLOB.test(s)) return;
   // A relative pattern means nothing without a base: kept raw, a leading "**" would match every blocked folder.
-  if (s.startsWith('/') || isWinPath(s)) out.add(pathForm(s));
+  if (s.startsWith('/') || isWinPath(s)) {
+    out.add(pathForm(s));
+    addGlobPrefixReal(out, s);
+  }
   for (const base of cwds) {
     const full = resolveFrom(base, s);
     out.add(pathForm(full));
-    const norm = full.replace(/\\/g, '/');
-    const segs = norm.split('/');
-    const firstGlob = segs.findIndex(seg => HAS_GLOB.test(seg));
-    if (firstGlob > 0) {
-      const prefix = segs.slice(0, firstGlob).join('/') || '/';
-      const realPrefix = tryRealpath(prefix);
-      if (realPrefix) {
-        out.add(pathForm(`${realPrefix}/${segs.slice(firstGlob).join('/')}`));
-      }
-    }
+    addGlobPrefixReal(out, full);
   }
 };
 const commandTokens = (command, posix) => {
@@ -727,6 +754,12 @@ export function blockedFolderIn(exec, blocked = [], cwd = null) {
     addFileUriCandidates(texts, raw);
     if (activeCwd) {
       for (const base of cwds) addResolved(texts, base, raw);
+    } else {
+      const s = raw.trim();
+      if (s && s.length <= 1024 && !/[\0\r\n]/.test(s) && (s.startsWith('/') || isWinPath(s))) {
+        const real = tryRealpath(s);
+        if (real) texts.add(pathForm(real));
+      }
     }
   }
   const toolName = String(exec?.name ?? '');

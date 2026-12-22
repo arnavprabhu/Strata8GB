@@ -902,3 +902,214 @@ test('packaged: installing Hy4-Flash skips the Qwen strata-engine update step so
     } finally { await f.native.close(); f.cleanup(); }
   }
 });
+
+test('packaged: refresh(true) calls each probe once and computes visionReader from the single engine() result', async () => {
+  const f = packagedFixture();
+  try {
+    const state = await f.native.refresh(true);
+    assert.equal(state.available, true, state.error);
+    assert.equal(f.calls.filter(c => c[0] === 'installedModels').length, 1);
+    assert.equal(f.calls.filter(c => c[0] === 'engine').length, 1, 'control.engine() must be called only once per refresh');
+    assert.equal(f.rpc.filter(r => r.name === 'strata_status').length, 1);
+    assert.equal(f.rpc.filter(r => r.name === 'strata_models').length, 1);
+    assert.equal(state.visionReader, false);
+  } finally { await f.native.close(); f.cleanup(); }
+
+  // Also verify visionReader detection from engine.engine.root and engine.engine.exe fallback
+  for (const useRoot of [true, false]) {
+    const root = mkdtempSync(join(tmpdir(), 'strata-vision-probe-'));
+    const install = join(root, 'install'), data = join(root, 'data'), engineDir = join(root, 'engine');
+    mkdirSync(install, { recursive: true });
+    mkdirSync(engineDir, { recursive: true });
+    mkdirSync(join(root, 'control', 'serve'), { recursive: true });
+    writeFileSync(join(root, 'control', 'serve', 'server.py'), 'port\n');
+    writeFileSync(join(engineDir, 'strata-vision'), 'bin');
+    const prevInstall = process.env.STRATA_INSTALL_DIR;
+    process.env.STRATA_INSTALL_DIR = install;
+    let engineCalls = 0;
+    const control = {
+      control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python3') },
+      version: '0.1.45',
+      async installedModels() { return { install_dir: install, models: [] }; },
+      async engine() {
+        engineCalls++;
+        return {
+          usable: true, backend: 'cuda', components_dir: join(root, 'c'),
+          engine: useRoot
+            ? { version: '0.1.45', platform: 'linux-x86_64', backend: 'cuda', root: engineDir }
+            : { version: '0.1.45', platform: 'linux-x86_64', backend: 'cuda', exe: join(engineDir, 'strata') },
+        };
+      },
+    };
+    const spawnProcess = () => {
+      const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
+      child.kill = () => { child.exitCode = 0; queueMicrotask(() => child.emit('exit', 0)); return true; };
+      child.stdin = { write(line) {
+        const message = JSON.parse(line); if (!message.id) return;
+        const result = message.method === 'initialize' ? { protocolVersion: '2024-11-05' }
+          : message.method === 'tools/list' ? { tools: [{ name: 'strata_models' }, { name: 'strata_status' }] }
+          : message.params.name === 'strata_models' ? { structuredContent: { families: [], contexts: [8192], recommendation: { family: null, model: null }, context_note: '' } }
+          : { structuredContent: { hardware: { ram_gb: 32, cpu: { cores: 8 }, gpus: [] }, recommendation: null, install: null, running: [], summary: 'ok' } };
+        queueMicrotask(() => child.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\n')));
+      } };
+      return child;
+    };
+    const native = createNativeControl({ control, directory: data, spawnProcess, fetcher: async () => Response.json({ status: 'ok' }) });
+    try {
+      const state = await native.refresh(true);
+      assert.equal(state.available, true, state.error);
+      assert.equal(state.visionReader, true, `visionReader should be true (useRoot=${useRoot})`);
+      assert.equal(engineCalls, 1, `control.engine() should be called once (useRoot=${useRoot})`);
+    } finally {
+      await native.close();
+      if (prevInstall === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = prevInstall;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('packaged: refresh(true) overlaps all four probes concurrently instead of running sequentially', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-parallel-refresh-'));
+  const install = join(root, 'install'), data = join(root, 'data');
+  mkdirSync(install, { recursive: true });
+  mkdirSync(join(root, 'control', 'serve'), { recursive: true });
+  writeFileSync(join(root, 'control', 'serve', 'server.py'), 'port\n');
+  const prevInstall = process.env.STRATA_INSTALL_DIR;
+  process.env.STRATA_INSTALL_DIR = install;
+
+  const delays = { installedModels: 110, engine: 130, strata_status: 160, strata_models: 140 };
+  const delay = ms => new Promise(r => setTimeout(r, ms));
+  let inFlight = 0, maxInFlight = 0;
+  const counts = { installedModels: 0, engine: 0, strata_status: 0, strata_models: 0 };
+  const track = async (key, fn) => {
+    counts[key]++;
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    try {
+      await delay(delays[key]);
+      return fn();
+    } finally {
+      inFlight--;
+    }
+  };
+
+  const control = {
+    control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python3') },
+    version: '0.1.45',
+    installedModels: () => track('installedModels', () => ({ install_dir: install, models: [] })),
+    engine: () => track('engine', () => ({ usable: true, backend: 'cuda', components_dir: join(root, 'c'), engine: { version: '0.1.45', platform: 'linux-x86_64', backend: 'cuda', root: join(root, 'e') } })),
+  };
+  const spawnProcess = () => {
+    const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
+    child.kill = () => { child.exitCode = 0; queueMicrotask(() => child.emit('exit', 0)); return true; };
+    child.stdin = { write(line) {
+      const message = JSON.parse(line); if (!message.id) return;
+      const send = result => child.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\n'));
+      if (message.method === 'initialize') return queueMicrotask(() => send({ protocolVersion: '2024-11-05' }));
+      if (message.method === 'tools/list') return queueMicrotask(() => send({ tools: [{ name: 'strata_models' }, { name: 'strata_status' }] }));
+      if (message.params.name === 'strata_status') {
+        void track('strata_status', () => ({ structuredContent: { hardware: { ram_gb: 64, cpu: { cores: 12 }, gpus: [] }, recommendation: null, install: null, running: [], summary: 'ok' } })).then(send);
+      } else if (message.params.name === 'strata_models') {
+        void track('strata_models', () => ({ structuredContent: { families: [], contexts: [8192], recommendation: { family: null, model: null }, context_note: '' } })).then(send);
+      }
+    } };
+    return child;
+  };
+
+  const native = createNativeControl({ control, directory: data, spawnProcess, fetcher: async () => Response.json({ status: 'ok' }) });
+  try {
+    // Establish MCP connection first so handshake doesn't skew probe overlap timing
+    await native.refresh(true);
+    inFlight = 0; maxInFlight = 0;
+    for (const k of Object.keys(counts)) counts[k] = 0;
+
+    const startedAt = Date.now();
+    const state = await native.refresh(true);
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(state.available, true, state.error);
+    assert.deepEqual(counts, { installedModels: 1, engine: 1, strata_status: 1, strata_models: 1 });
+    assert.equal(maxInFlight, 4, 'all four probes should run concurrently');
+    const sumMs = Object.values(delays).reduce((a, b) => a + b, 0); // 540 ms
+    assert.ok(elapsed < sumMs - 150, `expected parallel refresh (${elapsed} ms) to be much faster than sequential sum (${sumMs} ms)`);
+  } finally {
+    await native.close();
+    if (prevInstall === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = prevInstall;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('packaged: refresh(true) preserves failure semantics for installedModels, engine, strata_status, and strata_models', async () => {
+  async function runCase({ failInstalledModels = false, failEngine = false, failStatusMcp = false, failModelsMcp = false }) {
+    const root = mkdtempSync(join(tmpdir(), 'strata-fail-semantics-'));
+    const install = join(root, 'install'), data = join(root, 'data');
+    mkdirSync(install, { recursive: true });
+    mkdirSync(join(root, 'control', 'serve'), { recursive: true });
+    writeFileSync(join(root, 'control', 'serve', 'server.py'), 'port\n');
+    const prevInstall = process.env.STRATA_INSTALL_DIR;
+    process.env.STRATA_INSTALL_DIR = install;
+    const control = {
+      control: { dir: join(root, 'control'), python: join(root, 'control', 'python', 'python3') },
+      version: '0.1.45',
+      async installedModels() {
+        if (failInstalledModels) throw new Error('installedModels boom');
+        return { install_dir: install, models: [] };
+      },
+      async engine() {
+        if (failEngine) throw new Error('engine boom');
+        return { usable: true, backend: 'cuda', components_dir: join(root, 'c'), engine: { version: '0.1.45', platform: 'linux-x86_64', backend: 'cuda', root: join(root, 'e') } };
+      },
+    };
+    const spawnProcess = () => {
+      const child = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.exitCode = null;
+      child.kill = () => { child.exitCode = 0; queueMicrotask(() => child.emit('exit', 0)); return true; };
+      child.stdin = { write(line) {
+        const message = JSON.parse(line); if (!message.id) return;
+        const send = payload => queueMicrotask(() => child.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, ...payload }) + '\n')));
+        if (message.method === 'initialize') return send({ result: { protocolVersion: '2024-11-05' } });
+        if (message.method === 'tools/list') return send({ result: { tools: [{ name: 'strata_models' }, { name: 'strata_status' }] } });
+        if (message.params.name === 'strata_status') {
+          if (failStatusMcp) return send({ error: { code: -32000, message: 'status mcp failed' } });
+          return send({ result: { structuredContent: { hardware: { ram_gb: 64, cpu: { name: 'cpu', cores: 12 }, gpus: [{ index: 0, name: 'NVIDIA RTX 5070', vram_gb: 12, usable: true }] }, recommendation: null, install: null, running: [], summary: 'ok' } } });
+        }
+        if (message.params.name === 'strata_models') {
+          if (failModelsMcp) return send({ error: { code: -32000, message: 'models mcp failed' } });
+          return send({ result: { structuredContent: { families: [{ family: 'qwen', title: 'Qwen', sizes: [] }], contexts: [8192], recommendation: { family: 'qwen', model: 'Q2_0' }, context_note: '' } } });
+        }
+      } };
+      return child;
+    };
+    const native = createNativeControl({ control, directory: data, spawnProcess, fetcher: async () => Response.json({ status: 'ok' }) });
+    try {
+      return await native.refresh(true);
+    } finally {
+      await native.close();
+      if (prevInstall === undefined) delete process.env.STRATA_INSTALL_DIR; else process.env.STRATA_INSTALL_DIR = prevInstall;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const s1 = await runCase({ failInstalledModels: true });
+  assert.equal(s1.available, false);
+  assert.equal(s1.error, 'installedModels boom');
+
+  const s2 = await runCase({ failEngine: true });
+  assert.equal(s2.available, false);
+  assert.equal(s2.error, 'engine boom');
+
+  const s3 = await runCase({ failStatusMcp: true });
+  assert.equal(s3.available, true, 'MCP status error must not make Control snapshot unavailable');
+  assert.equal(s3.installerError, 'status mcp failed');
+  assert.deepEqual(s3.hardware.gpus, []);
+  assert.ok(s3.hardware.cpu.cores > 0);
+  assert.ok(s3.hardware.ram_gb > 0);
+  assert.equal(s3.catalog.families.length, 1);
+
+  const s4 = await runCase({ failModelsMcp: true });
+  assert.equal(s4.available, true, 'MCP models error must not make Control snapshot unavailable');
+  assert.equal(s4.installerError, null);
+  assert.deepEqual(s4.catalog.families, []);
+  assert.equal(s4.catalog.error, 'models mcp failed');
+  assert.equal(s4.hardware.gpus[0].name, 'NVIDIA RTX 5070');
+});
+

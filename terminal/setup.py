@@ -9343,7 +9343,7 @@ def update_install(have: list, a) -> int:
     pip_install(runtime_packages(),
                 "numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil, textual (the screens)")
     update_installed_engine(a.prebuilt, rebuild=bool(a.build))      # --update --build compiles it (#5214); it used to skip the engine step
-    fork_problems = fork_q4_lite_update(have, a)                      # Strata8GB: engine-q4_lite, which update_installed_engine does not look at
+    fork_problems = fork_q4_lite_update(have, a) + fork_nemochonk_update(have, a)  # Strata8GB: engine-q4_lite & engine-nemochonk, which update_installed_engine does not look at
     mtp_done: set = set()
     for cfg_path in have:
         cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
@@ -10815,6 +10815,166 @@ def fork_q4_lite_update(have: list, a) -> list:
     return problems
 
 
+def fork_nemochonk_dir() -> Path:
+    """Strata8GB: the folder of the opt-in locally compiled NemoChonk engine (`engine-nemochonk`)."""
+    return home() / fork_profile.NEMOCHONK_ENGINE_DIR_NAME
+
+
+def fork_nemochonk_source_hash() -> str:
+    """Strata8GB: fingerprint of `engine/src/nemochonk/` and its shared inputs for `engine-nemochonk/BUILD.json`."""
+    return source_hash(fork_profile.NEMOCHONK_SOURCES)
+
+
+def fork_nemochonk_fresh() -> Path | None:
+    """Strata8GB: the locally compiled `engine-nemochonk` folder when it is present, CUDA, and matches the current source hash and version."""
+    eng = fork_nemochonk_dir()
+    exe = eng / nemochonk_family.EXE
+    try:
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not exe.is_file() or not isinstance(meta, dict):
+        return None
+    if meta.get("shape") != fork_profile.NEMOCHONK_SHAPE or meta.get("source") != "local" or meta.get("backend") != "cuda":
+        return None
+    if meta.get("src") != fork_nemochonk_source_hash():
+        return None
+    ver = source_version()
+    if ver != "0" and meta.get("version") != ver:
+        return None
+    return eng
+
+
+def build_nemochonk_engine(gpu: dict, cuda_tk=None, yes: bool = False, *, install_tools: bool = True) -> Path:
+    """Strata8GB: compile standalone `engine/src/nemochonk/CMakeLists.txt` (`ncx` target) into `engine-nemochonk/strata-nemochonk[.exe]`
+    with `BUILD.json` when `--build` is passed on CUDA.  `install_tools=False` (`--update`) never installs build tools."""
+    src = engine_src()
+    nc_src = src / "src" / "nemochonk"
+    if not (nc_src / "CMakeLists.txt").is_file():
+        fail(f"cannot compile {fork_profile.NEMOCHONK_SHAPE} locally: NemoChonk source not found at {nc_src}")
+    exe_name = nemochonk_family.EXE
+    out_dir = fork_nemochonk_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    build_dir = src / f"build-{fork_profile.NEMOCHONK_SHAPE}"
+    cmake = shutil.which("cmake")
+    if not cmake:
+        fail("cmake is required to compile with --build", "install cmake and ninja, or run without --build (or with --use-upstream-prebuilt) to download a prebuilt engine")
+    ninja = shutil.which("ninja")
+    cfg_cmd = [cmake, "-S", str(nc_src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
+    if ninja:
+        cfg_cmd += ["-G", "Ninja"]
+    cfg_cmd += shape_engine_cuda_defs(gpu, cuda_tk, yes, install_tools=install_tools)
+    target = fork_profile.NEMOCHONK_TARGET
+    target_exe = target + (".exe" if WIN else "")
+    say(f"  compiling {target} locally (--build) in {build_dir} ...")
+    run(cfg_cmd)
+    run([cmake, "--build", str(build_dir), "--target", target, "--config", "Release"])
+    built = None
+    for cand in (build_dir / target_exe, build_dir / "Release" / target_exe):
+        if cand.is_file():
+            built = cand
+            break
+    if built is None:
+        fail(f"local build of {target} finished but {target_exe} was not found in {build_dir}")
+    dst = out_dir / exe_name
+    shutil.copy2(built, dst)
+    if not WIN:
+        dst.chmod(dst.stat().st_mode | 0o755)
+    meta = {
+        "version": source_version(),
+        "backend": "cuda",
+        "source": "local",
+        "shape": fork_profile.NEMOCHONK_SHAPE,
+        "entrypoint": exe_name,
+        "target": target,
+        "src": fork_nemochonk_source_hash(),
+        "fork": fork_profile.FORK_REPO,
+    }
+    (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    ok(f"built {target} locally: {dst}")
+    return out_dir
+
+
+def fork_nemochonk_try_build(gpu, cuda_tk=None, *, yes: bool = False, install_tools: bool = False) -> tuple[Path | None, str]:
+    """Compile `engine-nemochonk/` during `--update` while capturing errors instead of aborting setup."""
+    errors: list[str] = []
+    with recoverable_build() as errors:
+        try:
+            built = build_nemochonk_engine(gpu, cuda_tk, yes, install_tools=install_tools)
+        except (Exception, SystemExit) as e:
+            if not errors:
+                errors.append(str(e) or "the compile did not finish")
+            built = None
+    if built is None:
+        return None, (errors[-1] if errors else "the compile did not finish")
+    return built, ""
+
+
+def fork_nemochonk_engine(a, gpu, backend: str, cuda_tk=None) -> Path | None:
+    """Strata8GB, step 4 of a NemoChonk install: returns `engine-nemochonk/` only when `--build` is explicitly passed on CUDA
+    (outside CONTROL and without `--use-upstream-prebuilt`).  Default is None (the signed upstream `strata-nemochonk` component)."""
+    mode = fork_profile.nemochonk_local_build_mode(a, backend=backend, control=CONTROL)
+    if mode is None:
+        if not CONTROL and getattr(a, "build", False) and str(backend or "").strip().lower() != "cuda":
+            say(f"  --build: local Strata8GB NemoChonk builds are CUDA-only ({backend} is not supported): using the signed upstream engine package")
+        return None
+    return build_nemochonk_engine(gpu, cuda_tk, getattr(a, "yes", False))
+
+
+def fork_nemochonk_update(have: list, a) -> list:
+    """Strata8GB, `--update`: rebuild `engine-nemochonk/` when at least one installed NemoChonk run config points to it
+    and `engine/src/nemochonk/` sources changed (or `--build` is passed).  Never installs build tools automatically and skips
+    entirely when no installed config points to `engine-nemochonk/`."""
+    problems: list[str] = []
+    eng = fork_nemochonk_dir()
+    exe = eng / nemochonk_family.EXE
+    users = []
+    for p in have:
+        try:
+            cfg = json.loads(Path(p).read_text(encoding="utf-8-sig"))
+            ref = str(cfg.get("exe") or "")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not ref or engine_component.is_reference(ref):
+            continue
+        if Path(ref).parent == eng:
+            users.append(p)
+    if not users:
+        return problems
+    try:
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    if fork_profile.use_upstream_prebuilt_requested(a):
+        problems.append(f"the Strata8GB NemoChonk engine in {eng} was not updated (--use-upstream-prebuilt). To move the model to the ready-made engine, set it up again "
+                        f"with --use-upstream-prebuilt")
+        return problems
+    if not getattr(a, "build", False) and fork_nemochonk_fresh() is not None:
+        ok(f"Strata8GB NemoChonk engine: up to date ({meta.get('version')}, {eng})")
+        return problems
+    if exe.is_file():
+        try:
+            with open(exe, "r+b"):
+                pass
+        except OSError:
+            problems.append(f"the Strata8GB NemoChonk engine in {eng} is in use: close the model and run this again to compile it")
+            return problems
+    gpu = update_engine_gpu(13) or {}
+    if not gpu:
+        problems.append(f"the Strata8GB NemoChonk engine in {eng} was not compiled again: no NVIDIA GPU found")
+        return problems
+    missing = fork_q4_lite_missing_tools(gpu)
+    if missing:
+        problems.append(f"the Strata8GB NemoChonk engine in {eng} was not compiled again: this PC lacks " + ", ".join(missing) +
+                        f" (install them, or run {'START-HERE.bat' if WIN else './setup.sh'} --family nemochonk --build to have setup install them)")
+        return problems
+    say(f"  compiling the Strata8GB NemoChonk engine again ({'--build' if getattr(a, 'build', False) else 'its source changed'}) ...")
+    built, why = fork_nemochonk_try_build(gpu, install_tools=False)
+    if built is None:
+        problems.append(f"the Strata8GB NemoChonk engine in {eng} could not be compiled again ({why}): the installed one still starts")
+    return problems
+
+
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
     separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
@@ -10825,6 +10985,14 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
         if eng is not None:
             from strata_control import shape_engine
             SHAPE_ENGINE["local_exe"] = str(eng / shape_engine.exe_name(shape))
+            meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+            lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
+            return llama, eng, meta, lib_dirs, gpu, "none"
+    if shape == fork_profile.NEMOCHONK_SHAPE:          # Strata8GB: opt-in --build compiles engine/src/nemochonk locally (CUDA only); default keeps upstream signed component
+        nc_backend = SHAPE_ENGINE.get("backend") or ("hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"))
+        eng = fork_nemochonk_engine(a, gpu, nc_backend, cuda_tk)
+        if eng is not None:
+            SHAPE_ENGINE["local_exe"] = str(eng / nemochonk_family.EXE)
             meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
             lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
             return llama, eng, meta, lib_dirs, gpu, "none"
@@ -16422,7 +16590,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
 
     step(4, "the NemoChonk engine")
     SHAPE_ENGINE.clear()
-    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = nemochonk_family.SHAPE, fam["title"]
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"], SHAPE_ENGINE["backend"] = nemochonk_family.SHAPE, fam["title"], backend
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     if meta.get("component") == "missing":
         pass                                           # no engine yet: the model downloads now, the engine is looked up when it loads
@@ -16497,6 +16665,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
+    if not CONTROL:
+        cfg[fork_profile.ENGINE_ORIGIN_KEY] = fork_profile.engine_origin_for(cfg.get("exe"), meta)
     cfg_path = home() / f"strata-{tag.lower()}.json"
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
