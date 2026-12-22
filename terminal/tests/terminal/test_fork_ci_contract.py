@@ -220,7 +220,7 @@ def check_runs():
             for step in steps(job):
                 run = str(step.get("run", ""))
                 for line in run.splitlines():
-                    if "tools/check" not in line:
+                    if not re.search(r"tools/check(?:\s|$)", line):
                         continue
                     m = re.search(r'--only "?\$\{\{ matrix\.(\w+) \}\}"?', line)
                     if m:
@@ -277,6 +277,43 @@ class OptInSteps(unittest.TestCase):
             with self.subTest(workflow=wf, job=job):
                 if wf == CHECK.name:
                     self.assertFalse(sanitizers & set(steps_), f"{wf}/{job}: the sanitizer builds run in ci.yml")
+
+
+class ForkIsolationJob(unittest.TestCase):
+    """Pins the read-only pull_request fork-isolation gate job in .github/workflows/check.yml."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.data = load(CHECK)
+        cls.job = (cls.data.get("jobs") or {}).get("fork-isolation")
+
+    def test_fork_isolation_job_exists_and_runs_on_pull_requests(self):
+        self.assertIsNotNone(self.job, ".github/workflows/check.yml must define a fork-isolation job")
+        self.assertEqual(self.job.get("if"), "${{ github.event_name == 'pull_request' }}")
+        self.assertNotIn("continue-on-error", self.job)
+
+    def test_fork_isolation_job_fetches_full_history_without_credentials(self):
+        job_steps = steps(self.job)
+        checkout = next((s for s in job_steps if str(s.get("uses", "")).startswith("actions/checkout@")), None)
+        self.assertIsNotNone(checkout, "fork-isolation job must check out the repository")
+        with_cfg = checkout.get("with") or {}
+        self.assertEqual(with_cfg.get("fetch-depth"), 0, "fork-isolation needs full history to compare against merge base and tracked upstream commit")
+        self.assertIs(with_cfg.get("persist-credentials"), False)
+
+    def test_fork_isolation_job_invokes_stdlib_script_without_write_permissions(self):
+        self.assertEqual(self.data.get("permissions"), {"contents": "read"})
+        self.assertIsNone(self.job.get("permissions"), "fork-isolation must inherit top-level read-only permissions")
+        job_steps = steps(self.job)
+        run_step = next((s for s in job_steps if "tools/check_fork_isolation.py" in str(s.get("run", ""))), None)
+        self.assertIsNotNone(run_step, "fork-isolation job must run tools/check_fork_isolation.py")
+        self.assertNotIn("continue-on-error", run_step)
+        run = str(run_step.get("run", ""))
+        self.assertIn("--base", run)
+        self.assertIn("--head", run)
+        self.assertIn("github.event.pull_request.base.sha", run)
+        self.assertIn("github.event.pull_request.head.sha", run)
+        self.assertFalse(any("pip install" in str(s.get("run", "")) for s in job_steps), "fork-isolation must use stdlib Python only")
+        self.assertTrue((REPO / "tools" / "check_fork_isolation.py").is_file())
 
 
 if __name__ == "__main__":

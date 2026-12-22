@@ -6,10 +6,11 @@
  * verification, deduplication, and post-turn procedural/episodic auto-consolidation.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
+import { isInside } from './chat-files.mjs';
 
 const WORKER_URL = new URL('./cognitive-memory-worker.mjs', import.meta.url);
 const CLOSE_TIMEOUT_MS = 5000;
@@ -132,10 +133,131 @@ function toFtsQuery(query) {
 const MAX_HASH_BYTES = 262144;
 const PRIORITY_KIND = { convention: 0, preference: 1, architecture: 2, decision: 3, bugfix: 4, fact: 5 };
 
-function snapshotFileCitation(filePath, workspacePath, io = {}) {
+function normalizePathCheck(p) {
+  return String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function tryRealpath(p) {
+  if (typeof p !== 'string' || !p.trim()) return null;
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function compileBlockedFolderMatcher(blockedFolders = []) {
+  if (!Array.isArray(blockedFolders) || !blockedFolders.length) return null;
+  const seen = new Set();
+  const entries = [];
+  for (const entry of blockedFolders) {
+    const forms = Array.isArray(entry?.forms)
+      ? entry.forms
+      : typeof entry === 'string'
+        ? [entry]
+        : entry?.path
+          ? [entry.path]
+          : entry?.shown
+            ? [entry.shown]
+            : [];
+    for (const f of forms) {
+      const b = normalizePathCheck(f);
+      if (b && !seen.has(b)) {
+        seen.add(b);
+        entries.push({ base: b, prefix: `${b}/` });
+      }
+      const realBlocked = tryRealpath(f);
+      if (realBlocked) {
+        const rb = normalizePathCheck(realBlocked);
+        if (rb && !seen.has(rb)) {
+          seen.add(rb);
+          entries.push({ base: rb, prefix: `${rb}/` });
+        }
+      }
+    }
+  }
+  if (!entries.length) return null;
+  const matchesAny = norm => {
+    if (!norm) return false;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (norm === e.base || norm.startsWith(e.prefix)) return true;
+    }
+    return false;
+  };
+  const isBlockedLexical = absPath => matchesAny(normalizePathCheck(absPath));
+  const isBlockedCanonical = absPath => {
+    const lexicalNorm = normalizePathCheck(absPath);
+    if (matchesAny(lexicalNorm)) return true;
+    const realTarget = tryRealpath(resolve(String(absPath ?? '')));
+    if (realTarget) {
+      const realNorm = normalizePathCheck(realTarget);
+      if (realNorm && realNorm !== lexicalNorm && matchesAny(realNorm)) return true;
+    }
+    return false;
+  };
+  isBlockedCanonical.lexical = isBlockedLexical;
+  isBlockedCanonical.matchesNorm = matchesAny;
+  return isBlockedCanonical;
+}
+
+/**
+ * Resolve a cited file path and verify it stays canonically inside `workspacePath`
+ * and outside any configured `blockedFolders`. Returns the canonical path (or the
+ * canonicalized missing path when a legitimate in-workspace file was deleted) or `null`
+ * if the path is disallowed or cannot be verified inside the workspace.
+ */
+function resolveAllowedCitationPath(rawPath, workspacePath, blockedMatcher = null, resolvedWorkspace = null) {
+  const raw = String(rawPath ?? '').trim();
+  if (!raw) return null;
+  const ws = typeof workspacePath === 'string' ? workspacePath.trim() : '';
+  if (!ws) return null;
+
+  const lexicalWorkspace = resolvedWorkspace?.lexical ?? resolve(ws);
+  const realWorkspace = resolvedWorkspace?.real ?? tryRealpath(lexicalWorkspace);
+  if (!realWorkspace) return null;
+
+  const candidate = isAbsolute(raw) ? resolve(raw) : resolve(lexicalWorkspace, raw);
+  if (blockedMatcher?.lexical(candidate)) return null;
+
+  const realTarget = tryRealpath(candidate);
+  if (realTarget) {
+    if (!isInside(realWorkspace, realTarget)) return null;
+    if (blockedMatcher?.matchesNorm(normalizePathCheck(realTarget))) return null;
+    return realTarget;
+  }
+
+  // Reject broken symlinks so links pointing outside the workspace or into blocked folders
+  // cannot act as deletion oracles when their targets are removed.
+  try {
+    if (lstatSync(candidate).isSymbolicLink()) return null;
+  } catch { /* ENOENT or inaccessible */ }
+
+  // For deleted/missing files, canonicalize the nearest existing ancestor directory and
+  // verify both the ancestor and reconstructed path stay inside the workspace and unblocked.
+  const missingParts = [];
+  let current = candidate;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) return null;
+    missingParts.unshift(basename(current));
+    current = parent;
+    const realParent = tryRealpath(current);
+    if (realParent) {
+      if (!isInside(realWorkspace, realParent)) return null;
+      const resolvedMissing = resolve(realParent, ...missingParts);
+      if (!isInside(realWorkspace, resolvedMissing)) return null;
+      if (blockedMatcher?.matchesNorm(normalizePathCheck(realParent))) return null;
+      if (blockedMatcher?.matchesNorm(normalizePathCheck(resolvedMissing))) return null;
+      return resolvedMissing;
+    }
+  }
+}
+
+function snapshotFileCitation(filePath, workspacePath, io = {}, blockedMatcher = null, resolvedWorkspace = null) {
   const raw = String(filePath ?? '').trim();
   if (!raw) return null;
-  const full = isAbsolute(raw) ? raw : workspacePath ? resolve(workspacePath, raw) : null;
+  const full = resolveAllowedCitationPath(raw, workspacePath, blockedMatcher, resolvedWorkspace);
   if (!full) return { path: raw, mtimeMs: null, size: null, hash: null };
   const statFn = io.statSyncImpl ?? statSync;
   const readFn = io.readFileSyncImpl ?? readFileSync;
@@ -152,13 +274,20 @@ function snapshotFileCitation(filePath, workspacePath, io = {}) {
   }
 }
 
-export function verifyCitations(citedFiles, workspacePath, { fileCache = null, statSyncImpl = statSync, readFileSyncImpl = readFileSync, createHashImpl = createHash } = {}) {
+export function verifyCitations(citedFiles, workspacePath, { fileCache = null, blockedFolders = [], blockedMatcher = null, statSyncImpl = statSync, readFileSyncImpl = readFileSync, createHashImpl = createHash } = {}) {
   if (!Array.isArray(citedFiles) || !citedFiles.length) return { stale: false, staleFiles: [] };
+  const ws = typeof workspacePath === 'string' ? workspacePath.trim() : '';
+  if (!ws) return { stale: false, staleFiles: [] };
+  const lexicalWorkspace = resolve(ws);
+  const realWorkspace = tryRealpath(lexicalWorkspace);
+  if (!realWorkspace) return { stale: false, staleFiles: [] };
+  const resolvedWorkspace = { lexical: lexicalWorkspace, real: realWorkspace };
+  const matcher = blockedMatcher ?? compileBlockedFolderMatcher(blockedFolders);
   const cache = fileCache ?? new Map();
   const staleFiles = [];
   for (const cite of citedFiles) {
     if (!cite?.path) continue;
-    const full = isAbsolute(cite.path) ? cite.path : workspacePath ? resolve(workspacePath, cite.path) : null;
+    const full = resolveAllowedCitationPath(cite.path, ws, matcher, resolvedWorkspace);
     if (!full) continue;
 
     let entry = cache.get(full);
@@ -286,12 +415,12 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
 
   const hasDb = () => Boolean(db) || existsSync(dbPath);
 
-  function hydrateRow(row, workspacePath = null, { fileCache = null, citationCheck = null } = {}) {
+  function hydrateRow(row, workspacePath = null, { fileCache = null, citationCheck = null, blockedMatcher = null } = {}) {
     if (!row) return null;
     let tags = [], citedFiles = [];
     try { tags = JSON.parse(row.tags_json); } catch { tags = []; }
     try { citedFiles = JSON.parse(row.citations_json); } catch { citedFiles = []; }
-    const check = citationCheck ?? verifyCitations(citedFiles, workspacePath || row.workspace_path, { fileCache, ...io });
+    const check = citationCheck ?? verifyCitations(citedFiles, workspacePath || row.workspace_path, { fileCache, blockedMatcher, ...io });
     return {
       id: row.id,
       scope: row.scope,
@@ -329,6 +458,7 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
     workspacePath = '',
     tags = [],
     citedFiles = [],
+    blockedFolders = [],
     source = 'tool',
   }) {
     const cleanContent = String(content ?? '').trim().slice(0, 4000);
@@ -340,8 +470,11 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
     const finalScope = normScope === 'workspace' && !wsKey ? 'global' : normScope;
     const normKind = VALID_KINDS.has(kind) ? kind : 'fact';
     const cleanTags = Array.isArray(tags) ? [...new Set(tags.map(t => String(t ?? '').trim().slice(0, 48)).filter(Boolean))].slice(0, 12) : [];
+    const blockedMatcher = compileBlockedFolderMatcher(blockedFolders);
+    const trimmedWs = typeof workspacePath === 'string' ? workspacePath.trim() : '';
+    const resolvedWorkspace = trimmedWs ? { lexical: resolve(trimmedWs), real: tryRealpath(resolve(trimmedWs)) } : null;
     const citations = Array.isArray(citedFiles)
-      ? citedFiles.map(f => snapshotFileCitation(typeof f === 'string' ? f : f?.path, workspacePath, io)).filter(Boolean).slice(0, 12)
+      ? citedFiles.map(f => snapshotFileCitation(typeof f === 'string' ? f : f?.path, workspacePath, io, blockedMatcher, resolvedWorkspace)).filter(Boolean).slice(0, 12)
       : [];
 
     const combinedText = `${cleanTitle}\n${cleanContent}\n${cleanTags.join(' ')}`;
@@ -442,7 +575,7 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
       .map(([id, score]) => ({ row: candidateById.get(id), score }));
   }
 
-  function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
+  function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true, blockedFolders = [] } = {}) {
     if (!hasDb()) return [];
     const { stmtCandidates, stmtFtsBm25, stmtBumpUse } = ensureDb();
     const wsKey = normalizeWorkspaceKey(workspacePath);
@@ -451,31 +584,33 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
     if (!candidates.length) return [];
 
     const fileCache = new Map();
+    const blockedMatcher = compileBlockedFolderMatcher(blockedFolders);
     const trimmedQuery = String(query ?? '').trim();
     if (!trimmedQuery) {
       // Standing recall (e.g., conventions/preferences first, then most recently updated)
       const ranked = rankStandingCandidates(candidates, maxOut);
-      return ranked.map(r => hydrateRow(r, workspacePath, { fileCache }));
+      return ranked.map(r => hydrateRow(r, workspacePath, { fileCache, blockedMatcher }));
     }
 
     const ranked = rankQueryCandidates(candidates, trimmedQuery, maxOut, stmtFtsBm25);
     return ranked.map(({ row, score }) => {
       if (touch) { try { stmtBumpUse.run(row.id); } catch { /* ignore */ } }
-      return { ...hydrateRow(row, workspacePath, { fileCache }), score: Number(score.toFixed(4)) };
+      return { ...hydrateRow(row, workspacePath, { fileCache, blockedMatcher }), score: Number(score.toFixed(4)) };
     });
   }
 
-  function list({ workspacePath = '', includeAllWorkspaces = false, limit = 50 } = {}) {
+  function list({ workspacePath = '', includeAllWorkspaces = false, limit = 50, blockedFolders = [] } = {}) {
     if (!hasDb()) return [];
     const { stmtAll, stmtCandidatesLimited } = ensureDb();
     const cap = Math.max(1, Math.min(200, Number(limit) || 50));
     const fileCache = new Map();
-    if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath, { fileCache }));
+    const blockedMatcher = compileBlockedFolderMatcher(blockedFolders);
+    if (includeAllWorkspaces) return stmtAll.all(cap).map(r => hydrateRow(r, workspacePath, { fileCache, blockedMatcher }));
     const wsKey = normalizeWorkspaceKey(workspacePath);
-    return stmtCandidatesLimited.all(wsKey, cap).map(r => hydrateRow(r, workspacePath, { fileCache }));
+    return stmtCandidatesLimited.all(wsKey, cap).map(r => hydrateRow(r, workspacePath, { fileCache, blockedMatcher }));
   }
 
-  function forget({ id = null, query = null, workspacePath = '' } = {}) {
+  function forget({ id = null, query = null, workspacePath = '', blockedFolders = [] } = {}) {
     if (!hasDb()) return { removed: 0, ids: [] };
     const { stmtById, stmtDelete, stmtDeleteFts } = ensureDb();
     if (id) {
@@ -486,7 +621,7 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
       return { removed: 1, ids: [existing.id] };
     }
     if (query && String(query).trim()) {
-      const hits = recall({ query, workspacePath, limit: 1, touch: false });
+      const hits = recall({ query, workspacePath, limit: 1, touch: false, blockedFolders });
       if (!hits.length) return { removed: 0, ids: [] };
       stmtDelete.run(hits[0].id);
       stmtDeleteFts.run(hits[0].id);
@@ -499,7 +634,7 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
    * Build a bounded (`<= 2200` chars) cache-safe memory note to attach to Turn 1's user message,
    * leaving the root `<|im_start|>system` prompt byte-identical across sessions.
    */
-  function recallForFirstTurn({ message = '', workspacePath = '', maxChars = 2200 } = {}) {
+  function recallForFirstTurn({ message = '', workspacePath = '', maxChars = 2200, blockedFolders = [] } = {}) {
     if (!hasDb()) return { block: '', memories: [] };
     const { stmtCandidates, stmtFtsBm25, stmtBumpUse } = ensureDb();
     const wsKey = normalizeWorkspaceKey(workspacePath);
@@ -532,7 +667,8 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
     if (!mergedRows.length) return { block: '', memories: [] };
 
     const fileCache = new Map();
-    const merged = mergedRows.map(row => hydrateRow(row, workspacePath, { fileCache }));
+    const blockedMatcher = compileBlockedFolderMatcher(blockedFolders);
+    const merged = mergedRows.map(row => hydrateRow(row, workspacePath, { fileCache, blockedMatcher }));
 
     const lines = ['[Saved workspace & user memory — historical context; verify against current files if marked modified]'];
     const used = [];
@@ -552,7 +688,7 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
    *  1. Captures explicit durable conventions/preferences stated by the user even when the model didn't call `memory_remember`.
    *  2. Captures verified multi-step bugfix/RSI resolutions (e.g. failed check -> edit -> green check) with file citations.
    */
-  function consolidateTurn({ userMessage = '', assistantAnswer = '', tools = [], workspacePath = '' } = {}) {
+  function consolidateTurn({ userMessage = '', assistantAnswer = '', tools = [], workspacePath = '', blockedFolders = [] } = {}) {
     const saved = [];
     const msg = String(userMessage ?? '').trim();
     if (msg && msg.length <= 2000 && !msg.startsWith('SCRIPT:')) {
@@ -601,6 +737,7 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
           scope: 'workspace',
           workspacePath,
           citedFiles: editedFiles.slice(0, 6),
+          blockedFolders,
           source: 'auto',
         });
         saved.push(res.memory);

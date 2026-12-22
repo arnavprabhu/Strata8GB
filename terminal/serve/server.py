@@ -8676,8 +8676,12 @@ def make_handler(svc: Service):
                 return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():
-                    from strata_cli.client import normalize_legacy
-                    snapshot = normalize_legacy(svc.metrics(), svc.v1_status())
+                    from strata_cli.client import normalize_legacy, sanitize_overview
+                    metrics = svc.metrics()
+                    snapshot = normalize_legacy(metrics, svc.v1_status())
+                    overview_block = sanitize_overview(metrics)
+                    if overview_block is not None:
+                        snapshot["overview"] = overview_block
                     snapshot["source"] = "server-v1"
                     snapshot["work"]["slots_requested"] = getattr(svc, "requested_slots", None)
                     # Keep /metrics' established slot shape intact; enrich only this versioned contract.

@@ -23,7 +23,7 @@ import { workspaceIdForSession } from '../lib/session-workspace';
 import { Brand } from '../components/Brand';
 import { SidebarUpdateCard } from '../components/SidebarUpdateCard';
 import { DownloadsDock } from '../components/DownloadsPanel';
-import { addWorkspace, deleteDamagedChat, deleteSession, getSessionOverlayText, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, searchChats, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore, useStreamingOverlayVersion } from '../lib/store';
+import { addWorkspace, deleteDamagedChat, deleteSession, getSessionOverlayText, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, searchChats, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useMonitor, useStore, useStreamingOverlayVersion } from '../lib/store';
 export function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
@@ -42,7 +42,7 @@ export function Sidebar({ containerRef }: {
     // Chat files the host has a name for but cannot read: listed at the foot of the chat list so one can be deleted (#5421).
     const damaged = useStore(s => s.damagedChats), newer = useStore(s => s.newerChats);
     const library = useStore(s => s.library);
-    const monitorPhase = useStore(s => s.monitor?.phase ?? null);
+    const monitorPhase = useMonitor(m => m?.phase ?? null);
     const workspaces = useStore(s => s.workspaces);
     const activeWorkspace = useStore(s => s.activeWorkspace);
     const activeSession = useStore(s => s.activeSession);

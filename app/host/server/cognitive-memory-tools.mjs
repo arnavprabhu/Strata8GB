@@ -61,6 +61,8 @@ export function createCognitiveMemoryToolExecutor({
       if (!wsPath) throw new Error('That folder is not in your workspaces.');
     }
 
+    const blockedFolders = getBlockedFolders() ?? [];
+
     if (name === 'memory_remember') {
       const out = await cognitiveMemoryStore.remember({
         title: args.title,
@@ -69,6 +71,7 @@ export function createCognitiveMemoryToolExecutor({
         scope: args.scope ?? (wsPath ? 'workspace' : 'global'),
         workspacePath: wsPath,
         citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
+        blockedFolders,
         source: 'tool',
       });
       return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
@@ -79,22 +82,22 @@ export function createCognitiveMemoryToolExecutor({
         kind: args.kind ?? null,
         workspacePath: wsPath,
         limit: args.limit ?? 6,
+        blockedFolders,
       });
       if (!hits.length) return { text: 'No matching saved memories found.' };
       const lines = hits.map(m => `[${m.id}] (${m.kind}, ${m.scope}${m.stale ? `, verify: ${m.staleFiles.join(', ')}` : ''}) ${m.title}\n  ${m.content}`);
       return { text: lines.join('\n\n') };
     }
     if (name === 'memory_list') {
-      const items = await cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
+      const items = await cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20, blockedFolders });
       if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
       return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
     }
     if (name === 'memory_forget') {
-      const res = await cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
+      const res = await cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath, blockedFolders });
       return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
     }
     if (name === 'workspace_search') {
-      const blockedFolders = getBlockedFolders() ?? [];
       const { stats, results } = await workspaceIndexManager.searchWorkspace({
         workspacePath: wsPath,
         query: args.query,
