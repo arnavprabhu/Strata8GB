@@ -1,5 +1,5 @@
 // pin_budget_test: the pinned-memory headroom (include/strata/core/pin_budget.hpp) with the simulated ceiling.
-// Needs a GPU for the pinned calls; without one it prints SKIP and passes.
+// Needs a GPU for the pinned calls; without one it prints SKIP and exits 77.
 #include "strata/core/pin_budget.hpp"
 
 #include <cstdio>
@@ -25,7 +25,7 @@ int main() {
     using namespace strata::core;
     if (cudaFree(0) != cudaSuccess) {
         std::printf("pin_budget_test: SKIP (no GPU)\n");
-        return 0;
+        return 77;
     }
     (void) cudaGetLastError();
 
