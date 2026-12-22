@@ -8,7 +8,6 @@ struct dim3 {
     unsigned x = 1, y = 1, z = 1;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
 };
-enum cudaDeviceAttr { cudaDevAttrMaxSharedMemoryPerBlockOptin = 97 };
 enum cudaFuncAttribute { cudaFuncAttributeMaxDynamicSharedMemorySize = 8 };
 enum cudaLaunchAttributeID { cudaLaunchAttributeProgrammaticStreamSerialization = 3 };
 struct cudaLaunchAttributeValue { int programmaticStreamSerializationAllowed = 0; };
@@ -35,7 +34,6 @@ struct cudaAccessPolicyWindow {
     cudaAccessProperty missProp = cudaAccessPropertyNormal;
 };
 struct cudaStreamAttrValue { cudaAccessPolicyWindow accessPolicyWindow{}; };
-inline cudaError_t cudaDeviceGetAttribute(int* val, cudaDeviceAttr, int) { if (val) *val = 48 * 1024; return cudaSuccess; }
 template <typename F> inline cudaError_t cudaFuncSetAttribute(F, cudaFuncAttribute, int) { return cudaSuccess; }
 template <typename... KA, typename... A> inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t*, void (*)(KA...), A...) { return cudaSuccess; }
 inline cudaError_t cudaDeviceSetLimit(cudaLimit, size_t) { return cudaSuccess; }
