@@ -110,6 +110,8 @@ Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_F
    - Clamps `--batch` slot counts before `cudaMalloc` using per-stage free VRAM, the Windows WDDM safety floor, late allocations, and downstream drafter/output-head/prefill estimates (leaving `o.batch == 0` unchanged). `STRATA_SLOT_VRAM_RESERVE_MIB=<MiB>` sets a custom reserve floor in MiB, and `STRATA_SLOT_VRAM_RESERVE_MIB=0` disables the pre-carve check.
 13. **Double-buffered async H2D weight loading (`engine/src/core/weights.cpp`)**
    - Opt-in `STRATA_ASYNC_WEIGHT_LOAD=1` uses a two-slot pinned staging ring (48 MiB total) and persistent file handles to overlap weight file reads with async H2D copies. Off by default (uses the 1-slot synchronous path).
+14. **Batched KV park/restore CUDA syncs (`engine/src/core/conversation_snapshot.cpp`)**
+   - Opt-in `STRATA_PARK_BATCH_SYNC=1` batches non-`fast_host` K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and uses `resize_for_overwrite()` to skip payload zero-fill. Off by default.
 
 ---
 
