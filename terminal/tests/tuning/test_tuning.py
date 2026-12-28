@@ -12,12 +12,16 @@ does not have.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -96,7 +100,8 @@ class TestDimensionValidation(TuningCase):
         """
         fake = self.tmp / "fake-engine.py"      # run as [sys.executable, fake]: works on every OS
         fake.write_text("import sys\nfor line in ('usage:', '  --kv KV', '  --ple-io MODE'):\n    print(line, file=sys.stderr)\n")
-        flags = tuning.engine_flag_inventory(fake)
+        with mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1"}):
+            flags = tuning.engine_flag_inventory(fake)
         self.assertIsNotNone(flags, "usage on stderr must still be read")
         self.assertIn("--kv", flags)
         self.assertIn("--ple-io", flags)
@@ -104,7 +109,8 @@ class TestDimensionValidation(TuningCase):
     def test_flag_inventory_reads_stdout_too(self):
         fake = self.tmp / "fake-engine-stdout.py"
         fake.write_text("print('  --vram-reserve-mib MIB')\n")
-        self.assertIn("--vram-reserve-mib", tuning.engine_flag_inventory(fake))
+        with mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1"}):
+            self.assertIn("--vram-reserve-mib", tuning.engine_flag_inventory(fake))
 
     def test_a_supported_flag_missing_from_help_is_probed_and_kept(self):
         """Engine 0.1.52 parsed --adapt-decay but did not list it in --help.
@@ -124,7 +130,8 @@ class TestDimensionValidation(TuningCase):
             "    print('--adapt-decay needs a value')\n"     # but the parser takes it
             "else:\n"
             "    print('unknown argument: ' + args[0])\n")
-        flags = tuning.engine_flag_inventory(fake, wanted={'--kv', '--adapt-decay', '--nope'})
+        with mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1"}):
+            flags = tuning.engine_flag_inventory(fake, wanted={'--kv', '--adapt-decay', '--nope'})
         self.assertIn('--kv', flags)
         self.assertIn('--adapt-decay', flags, 'a supported but undocumented flag must not be dropped')
         self.assertNotIn('--nope', flags, 'a flag the parser refuses must stay out')
@@ -137,16 +144,79 @@ class TestDimensionValidation(TuningCase):
             "import sys\n"
             "args = sys.argv[1:]\n"
             "print('argv:', len(args), ' '.join(args))\n")
-        self.assertTrue(tuning.engine_accepts_flag(fake, '--kv-grow'))
-        import subprocess
+        with mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1"}):
+            self.assertTrue(tuning.engine_accepts_flag(fake, '--kv-grow'))
         p = subprocess.run([sys.executable, str(fake), '--kv-grow'], capture_output=True, text=True)
         self.assertEqual(p.stdout.strip(), 'argv: 1 --kv-grow', 'probe must pass the flag alone')
 
     def test_flag_inventory_still_reports_none_without_help(self):
         fake = self.tmp / "fake-engine-silent.py"
         fake.write_text("pass\n")
-        self.assertIsNone(tuning.engine_flag_inventory(fake, wanted={'--kv'}),
-                          'no usable flag list stays None, even with wanted flags')
+        with mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1"}):
+            self.assertIsNone(tuning.engine_flag_inventory(fake, wanted={'--kv'}),
+                              'no usable flag list stays None, even with wanted flags')
+
+    def test_py_engine_is_refused_by_default_and_never_executed(self):
+        canary = self.tmp / "canary.txt"
+        marker = self.tmp / "marker.py"
+        marker.write_text(f"import pathlib\npathlib.Path({str(canary)!r}).write_text('RAN')\nprint('  --kv KV')\n")
+        clean_env = {k: v for k, v in os.environ.items() if k != tuning.ENV_ALLOW_PY_ENGINE}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaises(ValueError):
+                tuning.engine_command(marker)
+            with self.assertRaises(ValueError):
+                tuning.engine_flag_inventory(marker)
+        self.assertFalse(canary.exists())
+
+        with mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1", "STRATA_PACKAGED": "1"}):
+            with self.assertRaises(ValueError):
+                tuning.engine_command(marker)
+        self.assertFalse(canary.exists())
+
+    def test_verified_only_rejects_unverified_paths_and_symlinks(self):
+        from strata_control import engine_component
+        components_dir = self.tmp / "components"
+        pkg = components_dir / "engine" / "0.1.85-linux-x86_64-cpu"
+        pkg.mkdir(parents=True)
+        outside = self.tmp / "outside-bin"
+        outside.write_text("#!/bin/sh\necho '  --kv KV'\n")
+        if os.name != "nt":
+            outside.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {engine_component.ENV_DIR: str(components_dir)}):
+            with self.assertRaises(ValueError):
+                tuning.engine_flag_inventory(outside, verified_only=True)
+            with self.assertRaises(ValueError):
+                tuning.engine_flag_inventory(Path("relative/strata"), verified_only=True)
+            with self.assertRaises(ValueError):
+                tuning.engine_flag_inventory(pkg / ".." / ".." / "outside-bin", verified_only=True)
+            if os.name != "nt":
+                escaped = pkg / "strata"
+                escaped.symlink_to(outside)
+                manifest = {
+                    "schema_version": 2, "id": "strata-engine", "name": "strata-engine",
+                    "version": "0.1.85", "platform": "linux-x86_64", "backend": "cpu",
+                    "archs": [], "build_id": "test", "entrypoint": "strata",
+                    "files": [{"path": "strata", "sha256": hashlib.sha256(outside.read_bytes()).hexdigest(),
+                               "bytes": outside.stat().st_size}],
+                    "signature": None,
+                }
+                (pkg / "engine-component.json").write_text(json.dumps(manifest))
+                with self.assertRaises(ValueError):
+                    tuning.engine_flag_inventory(escaped, verified_only=True)
+
+    def test_cli_strict_engine_rejects_arbitrary_paths_without_execution(self):
+        canary = self.tmp / "cli-canary.txt"
+        marker = self.tmp / "cli-marker.py"
+        marker.write_text(f"import pathlib\npathlib.Path({str(canary)!r}).write_text('RAN')\n")
+        repo_root = Path(__file__).resolve().parents[3]
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / "strata.py"), "tune", "plan",
+             "--strict-engine", "--engine", str(marker), "--backend", "cpu", "--model", "m", "--output", "json"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(canary.exists())
 
     def test_a_backend_with_dimensions_that_all_need_missing_flags_searches_nothing(self):
         """The safe outcome, asserted so it cannot silently become an unsafe one.

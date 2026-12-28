@@ -17,7 +17,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { chmod, mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -35,8 +37,49 @@ async function listenFree() {
   return port;
 }
 
+/** Platform key matching `strata_control.targets.host_platform()`. */
+function hostPlatformKey() {
+  const osName = process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux';
+  const arch = process.arch === 'arm64'
+    ? (osName === 'linux' ? 'aarch64' : 'arm64')
+    : (process.arch === 'x64' ? 'x86_64' : process.arch);
+  return `${osName}-${arch}`;
+}
+
+/** Install a verified fixture engine component package into `componentsDir`. */
+async function installFixtureEngineComponent(componentsDir, {
+  entrypoint = 'strata-stub.py',
+  content,
+  backend = 'cpu',
+  version = '0.1.85',
+} = {}) {
+  const platform = hostPlatformKey();
+  const pkgDir = join(componentsDir, 'engine', `${version}-${platform}-${backend}`);
+  await mkdir(pkgDir, { recursive: true });
+  const exePath = join(pkgDir, entrypoint);
+  const bytes = Buffer.from(content, 'utf8');
+  await writeFile(exePath, bytes);
+  if (process.platform !== 'win32') await chmod(exePath, 0o755);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const manifest = {
+    schema_version: 2,
+    id: 'strata-engine',
+    name: 'strata-engine',
+    version,
+    platform,
+    backend,
+    archs: [],
+    build_id: 'test-fixture',
+    entrypoint,
+    files: [{ path: entrypoint, sha256, bytes: bytes.length }],
+    signature: null,
+  };
+  await writeFile(join(pkgDir, 'engine-component.json'), JSON.stringify(manifest, null, 2));
+  return { pkgDir, exePath, platform, backend };
+}
+
 /** Start the host against a disposable home, and wait for health. */
-async function startHost({ python } = {}) {
+async function startHost({ python, env = {} } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'strata-tune-routes-'));
   await mkdir(join(home, 'data'), { recursive: true });
   const port = await listenFree();
@@ -50,6 +93,7 @@ async function startHost({ python } = {}) {
       STRATA_PORT: String(port),
       STRATA_REAL_ENGINE: '0',
       ...(python ? { STRATA_PYTHON: python } : {}),
+      ...env,
     },
     stdio: 'ignore',
   });
@@ -81,15 +125,11 @@ test('an unconfigured engine is reported as unavailable rather than guessed at',
   }
 });
 
-test('the tuning plan comes from the engine binary and excludes what it cannot accept', { timeout: 60000 }, async () => {
-  // A stub engine that accepts exactly two of the flags the static table knows about. The plan must
-  // offer only those two, and must name each exclusion.
-  const dir = await mkdtemp(join(tmpdir(), 'strata-tune-stub-'));
-  // A Python stub, run by Strata Control as [python, stub.py] on every OS (a #! script is WinError 193 on Windows).
-  const engine = join(dir, 'strata-stub.py');
-  // Like the engine's parser, it names an argument it does not know ("unknown argument: --x"): the tuner asks the binary about
-  // every flag its --help does not list (#4652), and a stub that answered every call with its usage "accepted" them all.
-  await writeFile(engine, [
+test('the tuning plan comes from a verified engine component and excludes what it cannot accept', { timeout: 60000 }, async () => {
+  // A verified fixture component that accepts exactly two of the flags the static table knows about.
+  // The plan must offer only those two, and must name each exclusion.
+  const componentsDir = await mkdtemp(join(tmpdir(), 'strata-tune-components-'));
+  const stubSource = [
     'import sys',
     'for a in sys.argv[1:]:',
     '    if a not in ("--help", "--kv", "--ple-io"):',
@@ -98,14 +138,24 @@ test('the tuning plan comes from the engine binary and excludes what it cannot a
     'for line in ("usage:", "  --kv KV", "  --ple-io MODE"):',
     '    print(line, file=sys.stderr)',
     '',
-  ].join('\n'));
+  ].join('\n');
+  await installFixtureEngineComponent(componentsDir, {
+    entrypoint: 'strata-stub.py',
+    content: stubSource,
+    backend: 'cpu',
+  });
 
-  const { child, base } = await startHost();
+  const { child, base } = await startHost({
+    env: {
+      STRATA_COMPONENTS_DIR: componentsDir,
+      STRATA_TEST_ALLOW_PY_ENGINE: '1',
+    },
+  });
   try {
     const r = await fetch(`${base}/api/tune/plan`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ engine, backend: 'metal', model: 'fixture', objective: 'generation' }),
+      body: JSON.stringify({ engine: 'component:strata-engine', backend: 'cpu', model: 'fixture', objective: 'generation' }),
     });
     // Read the body once: consuming it in an assertion message leaves nothing for `.json()`.
     const raw = await r.text();
@@ -120,11 +170,71 @@ test('the tuning plan comes from the engine binary and excludes what it cannot a
     const excluded = Object.fromEntries(plan.excluded.map((e) => [e.id, e.reason]));
     for (const id of ['vram_reserve', 'pcie_frac']) {
       assert.ok(excluded[id], `${id} must be excluded and explained`);
-      assert.match(excluded[id], /does not accept|NVIDIA\/AMD/);
+      assert.match(excluded[id], /does not accept|NVIDIA\/AMD|not a cpu setting/);
     }
     // The bound is displayed before a sweep starts, and the repeat floor is the specification's.
     assert.equal(plan.repeats, 3);
     assert.ok(plan.max_trials > 0);
+  } finally {
+    child.kill('SIGKILL');
+    await rm(componentsDir, { recursive: true, force: true });
+  }
+});
+
+test('POST /api/tune/plan rejects arbitrary .py scripts and binary paths without executing them', { timeout: 60000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'strata-tune-cmdi-'));
+  const canary = join(dir, 'canary.txt');
+  const markerScript = join(dir, 'marker.py');
+  await writeFile(markerScript, [
+    'import pathlib, sys',
+    `pathlib.Path(${JSON.stringify(canary)}).write_text("MARKER_EXECUTED\\n", encoding="utf-8")`,
+    'print("usage:\\n  --kv KV", file=sys.stderr)',
+    '',
+  ].join('\n'));
+  if (process.platform !== 'win32') await chmod(markerScript, 0o644);
+
+  const linkToScript = join(dir, 'link-engine');
+  if (process.platform !== 'win32') await symlink(markerScript, linkToScript);
+
+  const emptyComponents = join(dir, 'components');
+  await mkdir(emptyComponents, { recursive: true });
+
+  const { child, base } = await startHost({
+    env: { STRATA_COMPONENTS_DIR: emptyComponents },
+  });
+  try {
+    const disallowed = [
+      markerScript,
+      './marker.py',
+      '../marker.py',
+      '/bin/sh',
+      'component:../evil',
+      'component:strata-engine/../../evil',
+      'component:strata-engine/evil.py',
+      ...(process.platform !== 'win32' ? [linkToScript] : []),
+    ];
+    for (const engine of disallowed) {
+      const r = await fetch(`${base}/api/tune/plan`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ engine, backend: 'metal', model: 'marker-model', objective: 'generation' }),
+      });
+      assert.equal(r.status, 400, `disallowed engine ${engine} must return HTTP 400`);
+      const body = await r.json();
+      assert.match(String(body.error ?? ''), /verified.*component/i);
+      assert.equal(existsSync(canary), false, `canary must not be created for ${engine}`);
+    }
+
+    // A valid component reference with no installed engine must return HTTP 400 with a typed error.
+    const missing = await fetch(`${base}/api/tune/plan`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ engine: 'component:strata-engine', backend: 'cpu', model: 'fixture', objective: 'generation' }),
+    });
+    assert.equal(missing.status, 400);
+    const missingBody = await missing.json();
+    assert.equal(missingBody.code, 'engine_component_missing');
+    assert.match(String(missingBody.error ?? ''), /No engine for this PC was found/i);
   } finally {
     child.kill('SIGKILL');
     await rm(dir, { recursive: true, force: true });
