@@ -56,6 +56,7 @@ private:
     std::uint64_t seed_ = 0;
     std::uint64_t state_ = 0;
     std::vector<std::pair<float, std::int32_t>> cand_;   ///< reused, so a step allocates nothing
+    std::vector<std::int32_t> repeat_ids_;               ///< reused deduplicated recent token ids
 };
 
 }  // namespace strata::hy4_flash
