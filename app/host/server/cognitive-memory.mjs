@@ -776,10 +776,15 @@ export function createCognitiveMemoryStore({ dataDir, statSyncImpl = statSync, r
   return { remember, recall, list, forget, forgetWorkspace, recallForFirstTurn, consolidateTurn, close, dbPath };
 }
 
-export function createCognitiveMemoryManager({ dataDir }) {
+export function createCognitiveMemoryManager({ dataDir, closeTimeoutMs = CLOSE_TIMEOUT_MS }) {
+  const effectiveCloseTimeoutMs = Number.isFinite(closeTimeoutMs) && closeTimeoutMs >= 0
+    ? closeTimeoutMs
+    : CLOSE_TIMEOUT_MS;
   const dbPath = join(dataDir, 'memory', 'cognitive.db');
   let worker = null;
   let nextId = 1;
+  let closing = false;
+  let closed = false;
   let closingPromise = null;
   const pending = new Map();
 
@@ -815,6 +820,9 @@ export function createCognitiveMemoryManager({ dataDir }) {
   }
 
   function ensureWorker() {
+    if (closing || closed) {
+      throw new Error('Cognitive memory manager is closed.');
+    }
     if (worker) return worker;
     const w = new Worker(WORKER_URL, {
       workerData: { dataDir },
@@ -850,6 +858,9 @@ export function createCognitiveMemoryManager({ dataDir }) {
   }
 
   function callWorker(op, payload, targetWorker = null) {
+    if (!targetWorker && (closing || closed)) {
+      return Promise.reject(new Error('Cognitive memory manager is closed.'));
+    }
     const w = targetWorker ?? ensureWorker();
     const id = nextId++;
     return new Promise((resolvePromise, rejectPromise) => {
@@ -895,18 +906,24 @@ export function createCognitiveMemoryManager({ dataDir }) {
 
   async function close() {
     if (closingPromise) return closingPromise;
+    if (closed) return;
+    closing = true;
     const w = worker;
-    if (!w) return;
     worker = null;
+    if (!w) {
+      closing = false;
+      closed = true;
+      return;
+    }
 
     closingPromise = (async () => {
-      const keepAlive = setTimeout(() => {}, 60_000);
+      const keepAlive = setTimeout(() => {}, Math.max(5_000, effectiveCloseTimeoutMs + 5_000));
       let closeTimer = null;
       try {
         await Promise.race([
-          callWorker('close', null, w),
+          callWorker('close', null, w).catch(() => {}),
           new Promise(resolveTimeout => {
-            closeTimer = setTimeout(resolveTimeout, CLOSE_TIMEOUT_MS);
+            closeTimer = setTimeout(resolveTimeout, effectiveCloseTimeoutMs);
             closeTimer.unref?.();
           }),
         ]);
@@ -916,6 +933,8 @@ export function createCognitiveMemoryManager({ dataDir }) {
         if (closeTimer) clearTimeout(closeTimer);
         try { await w.terminate(); } catch { /* ignore */ }
         clearTimeout(keepAlive);
+        closing = false;
+        closed = true;
         closingPromise = null;
       }
     })();
