@@ -16,6 +16,7 @@
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_pp_compact_guard.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
@@ -1549,7 +1550,11 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(pp_max, n_tokens);
     size_t need = 0;
-    const bool want_compact = std::getenv("NCX_PP_COMPACT") && std::atoi(std::getenv("NCX_PP_COMPACT")) != 0 && acfg.grouped_prefill && acfg.grouped_i8 > 0 && !f16tc;
+    const bool req_compact = std::getenv("NCX_PP_COMPACT") && std::atoi(std::getenv("NCX_PP_COMPACT")) != 0;
+    const bool want_compact = ncx::pp_compact_enabled(req_compact, acfg.grouped_prefill, acfg.grouped_i8, f16tc, acfg.bw_experts);
+    if (req_compact && acfg.bw_experts) {
+        std::fprintf(stderr, "[pp-pool] warning: NCX_PP_COMPACT=1 ignored because bw_experts (NCX_BW) is enabled\n");
+    }
     const int grp_cap = want_compact ? (std::getenv("NCX_PP_GRPCAP") ? std::max(512, std::atoi(std::getenv("NCX_PP_GRPCAP"))) : 2048) : 0;
     const bool want_alias = std::getenv("NCX_PP_ALIAS") && std::atoi(std::getenv("NCX_PP_ALIAS")) != 0;
     pp_alloc_compact = grp_cap;
@@ -1569,7 +1574,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     int k = tier.nhot - 1;  // evict the tail slots [k, nhot): the largest k whose tail holds the arena
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
-    if (hot_end - start < need) return tmax;
+    if (hot_end - start < need) { pp_alloc_compact = 0; pp_alloc_alias = false; return tmax; }
     const double t0 = now_s();
     CK(cudaStreamSynchronize(st));
     CK(cudaStreamSynchronize(stc));
