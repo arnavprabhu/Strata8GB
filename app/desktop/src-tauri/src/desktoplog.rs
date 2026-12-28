@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 10;
 const RING_LINES: usize = 300;
+const MAX_COMMAND_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// `<data>/` : where Strata keeps its engine, runtime and logs on this system.
 pub fn data_dir() -> PathBuf {
@@ -229,31 +230,69 @@ fn bundled_webkit() -> String {
     if found.is_empty() { "no WebKitGTK file found in the AppImage".into() } else { found.join("; ") }
 }
 
-/// A backtrace of the dead window process when the system keeps one (systemd-coredump); None when it does not.
-fn system_backtrace(pid: u32) -> Option<String> {
-    let mut child = std::process::Command::new("coredumpctl")
-        .args(["info", &pid.to_string(), "--no-pager"])
+/// Run a command with a timeout, draining piped stdout concurrently on a background thread so large output cannot
+/// fill the OS pipe buffer and deadlock the child. Retains at most `max_bytes` while still draining any excess.
+fn run_command_stdout_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut child = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = max_bytes.saturating_sub(out.len());
+                    if remaining > 0 {
+                        out.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    });
+    let deadline = std::time::Instant::now() + timeout;
     loop {
+        let now = std::time::Instant::now();
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if now < deadline => {
+                std::thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(now)));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                // Do not join `reader`: a grandchild may still hold the write end of stdout.
                 return None;
             }
         }
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    let out = out.trim().to_string();
-    if out.is_empty() || out.contains("No coredumps found") { None } else { Some(out) }
+    reader.join().ok()
+}
+
+fn format_backtrace_output(bytes: &[u8]) -> Option<String> {
+    let out = String::from_utf8_lossy(bytes);
+    let out = out.trim();
+    if out.is_empty() || out.contains("No coredumps found") { None } else { Some(out.to_string()) }
+}
+
+/// A backtrace of the dead window process when the system keeps one (systemd-coredump); None when it does not.
+fn system_backtrace(pid: u32) -> Option<String> {
+    let mut cmd = std::process::Command::new("coredumpctl");
+    cmd.args(["info", &pid.to_string(), "--no-pager"]);
+    let bytes = run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(4), MAX_COMMAND_STDOUT_BYTES)?;
+    format_backtrace_output(&bytes)
 }
 
 /// What the crash log says, as text (so it can be tested without a crash).
@@ -621,6 +660,61 @@ mod tests {
             assert!(text.contains(needle), "{needle}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_backtrace_output_filters_empty_and_missing_coredumps() {
+        assert_eq!(format_backtrace_output(b""), None);
+        assert_eq!(format_backtrace_output(b"  \n\t  "), None);
+        assert_eq!(format_backtrace_output(b"No coredumps found.\n"), None);
+        assert_eq!(format_backtrace_output(b"  #0 crash_fn\n"), Some("#0 crash_fn".to_string()));
+        assert_eq!(format_backtrace_output(b"#0 \xffframe"), Some("#0 \u{fffd}frame".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_stdout_larger_than_pipe_buffer_completes_without_deadlock() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", r#"dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\0' 'A'"#]);
+        let started = std::time::Instant::now();
+        let bytes = run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(4), MAX_COMMAND_STDOUT_BYTES)
+            .expect("large stdout should complete before timeout");
+        assert_eq!(bytes.len(), 192 * 1024);
+        assert!(bytes.iter().all(|&b| b == b'A'));
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_stdout_drains_excess_bytes_past_cap() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", r#"dd if=/dev/zero bs=1024 count=192 2>/dev/null | tr '\0' 'B'"#]);
+        let bytes = run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(4), 1024)
+            .expect("capped stdout should still drain and complete");
+        assert_eq!(bytes.len(), 1024);
+        assert!(bytes.iter().all(|&b| b == b'B'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_hanging_child_and_returns_none() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 10"]);
+        let started = std::time::Instant::now();
+        let out = run_command_stdout_with_timeout(&mut cmd, Duration::from_millis(150), MAX_COMMAND_STDOUT_BYTES);
+        assert!(out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2), "timeout took {:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_empty_stdout_returns_empty_bytes_and_none_backtrace() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", ":"]);
+        let bytes = run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(2), MAX_COMMAND_STDOUT_BYTES)
+            .expect("empty stdout command should succeed");
+        assert!(bytes.is_empty());
+        assert_eq!(format_backtrace_output(&bytes), None);
     }
 
     #[cfg(windows)]
