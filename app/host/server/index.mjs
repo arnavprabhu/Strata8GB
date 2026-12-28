@@ -1045,14 +1045,32 @@ async function stopTrial(id) {
  * the engine with each candidate, and inventing measurements is exactly what the handoff forbids.
  * The plan and the report are real; the sweep is gated on that harness.
  */
+const TUNE_COMPONENT_REF_RE = /^component:[A-Za-z0-9][A-Za-z0-9._-]{0,62}(?:\/[A-Za-z0-9][A-Za-z0-9._-]{0,62})?$/;
+
+function isVerifiedTuneEngineRef(value) {
+  if (typeof value !== 'string' || !TUNE_COMPONENT_REF_RE.test(value)) return false;
+  const body = value.slice('component:'.length);
+  if (body.toLowerCase().endsWith('.py')) return false;
+  return !body.split('/').some((seg) => seg === '.' || seg === '..' || seg.includes('..'));
+}
+
 function createTuning({ repoRoot, python, pythonArgs = [], env = process.env } = {}) {
   const cli = join(repoRoot, 'strata.py');
   const stateDir = () => tuningDir(env);
 
   function runCli(args) {
     return new Promise((resolve) => {
+      const childEnv = {
+        ...env,
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+        STRATA_TUNE_DIR: stateDir(),
+      };
+      if (env.STRATA_PACKAGED === '1' || env.STRATA_TEST_ALLOW_PY_ENGINE !== '1') {
+        delete childEnv.STRATA_TEST_ALLOW_PY_ENGINE;
+      }
       const child = spawn(python, [...pythonArgs, cli, ...args, '--output', 'json'], {
-        cwd: repoRoot, windowsHide: true, env: { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', STRATA_TUNE_DIR: stateDir() },
+        cwd: repoRoot, windowsHide: true, env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let out = '', err = '';
@@ -1072,12 +1090,23 @@ function createTuning({ repoRoot, python, pythonArgs = [], env = process.env } =
     stateDir,
     /** The reviewable plan for one backend/engine pair. */
     async plan({ engine, backend, model, objective = 'generation', trials = 16, repeats = 3 }) {
-      if (!engine || !backend) return { ok: false, code: 2, error: 'engine and backend are required' };
-      const r = await runCli(['tune', 'plan', '--engine', engine, '--backend', backend,
+      const engineRef = typeof engine === 'string' ? engine.trim() : '';
+      const backendName = typeof backend === 'string' ? backend.trim() : '';
+      if (!engineRef || !backendName) return { ok: false, code: 2, error: 'engine and backend are required' };
+      if (!isVerifiedTuneEngineRef(engineRef)) {
+        return {
+          ok: false,
+          code: 2,
+          error: 'engine must be a verified installed component reference (e.g. component:strata-engine)',
+        };
+      }
+      const r = await runCli(['tune', 'plan', '--strict-engine', '--engine', engineRef, '--backend', backendName,
         '--model', model ?? 'unknown', '--objective', objective,
         '--trials', String(Math.max(0, Math.min(512, Number(trials) || 16))),
         '--repeats', String(Math.max(1, Math.min(10, Number(repeats) || 3)))]);
-      return r.ok ? { ok: true, plan: r.envelope.plan } : { ok: false, code: r.code, error: r.error };
+      if (r.ok) return { ok: true, plan: r.envelope.plan };
+      const msg = r.error || r.envelope?.error?.message || (typeof r.envelope?.error === 'string' ? r.envelope.error : null) || 'tuning plan failed';
+      return { ok: false, code: r.code, error: msg };
     },
     /** Recorded jobs, newest state only: the durable record is the authority. */
     jobs() {
@@ -1529,13 +1558,22 @@ async function api(req, res, path, method, url) {
   // a fabricated measurement is worse than no measurement.
   if (path === '/api/tune/plan' && method === 'POST') {
     const body = await readBody(req);
+    const engineRef = typeof body.engine === 'string' ? body.engine.trim() : '';
+    const backendName = typeof body.backend === 'string' ? body.backend.trim() : '';
+    if (!engineRef || !backendName) return error(res, 400, 'engine and backend are required');
+    if (!isVerifiedTuneEngineRef(engineRef)) {
+      return error(res, 400, 'engine must be a verified installed component reference (e.g. component:strata-engine)');
+    }
     const result = await tuning.plan({
-      engine: String(body.engine ?? '').trim(),
-      backend: String(body.backend ?? '').trim(),
+      engine: engineRef,
+      backend: backendName,
       model: body.model ? String(body.model) : undefined,
       objective: body.objective, trials: body.trials, repeats: body.repeats,
     });
-    if (!result.ok) return error(res, result.code === 2 ? 400 : 502, result.error);
+    if (!result.ok) {
+      const status = (result.code === 2 || result.code === 5) ? 400 : 502;
+      return error(res, status, result.error, result.code === 5 ? { code: 'engine_component_missing' } : undefined);
+    }
     return json(res, 200, { plan: result.plan });
   }
   if (path === '/api/tune/engine' && method === 'GET') {

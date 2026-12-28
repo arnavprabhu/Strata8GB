@@ -462,11 +462,15 @@ def parser() -> argparse.ArgumentParser:
                            help="paired repeats per candidate (default 3, the specification's floor)")
     tune_plan.add_argument("--hold", action="append", default=[],
                            help="hold a dimension constant instead of searching it (repeatable)")
+    tune_plan.add_argument("--strict-engine", action="store_true", default=False,
+                           help="require --engine to resolve to a verified installed engine component")
     tune_plan.add_argument("--output", choices=("human", "json"), default="human")
 
     tune_run = tune_sp.add_parser(
         "run", help="run a bounded sweep: measure the baseline and candidates, then report")
     tune_run.add_argument("--engine", required=True, help="the engine binary to measure")
+    tune_run.add_argument("--strict-engine", action="store_true", default=False,
+                          help="require --engine to resolve to a verified installed engine component")
     tune_run.add_argument("--backend", required=True, choices=list(BACKENDS))
     tune_run.add_argument("--model", required=True, help="the model the measurements belong to")
     tune_run.add_argument("--objective", choices=("generation", "prefill", "latency"),
@@ -1854,14 +1858,20 @@ def _reopen_run(store, data: dict):
     return run
 
 
-def _engine_arg(value: str, backend: str) -> Path:
+def _engine_arg(value: str, backend: str, *, strict: bool = False) -> Path:
     """`--engine` is a path, or `component:strata-engine` for the engine package installed for this PC."""
     from strata_control import engine_component
     if engine_component.is_reference(value):
         try:
-            return Path(engine_component.expand(value, {"backend": backend}))
+            return Path(engine_component.expand(value, {"backend": backend}, full=True))
         except engine_component.EngineMissing as exc:
             raise ProfileError(str(exc), 5) from None
+    if strict:
+        raise ProfileError(
+            f"--engine must be a verified component reference (e.g. component:{engine_component.COMPONENT_ID}), "
+            f"got {value!r}",
+            2,
+        )
     return Path(value)
 
 
@@ -1952,12 +1962,14 @@ def _tune(a: argparse.Namespace) -> int:
         return _tune_rollback(a, store_root=state_root())
 
     # plan
-    engine = _engine_arg(a.engine, a.backend)
+    strict = bool(getattr(a, "strict_engine", False))
+    engine = _engine_arg(a.engine, a.backend, strict=strict)
     plan = tuning.plan_tuning(engine, a.backend, a.model, a.objective,
                               {"note": "the workload is supplied by the measurement harness"},
                               hold=a.hold, max_trials=a.trials, total_time_s=a.total_time,
                               repeats=a.repeats, devices=[],
-                              model_path=getattr(a, "model_path", None))
+                              model_path=getattr(a, "model_path", None),
+                              verified_only=strict)
     if machine:
         return _success({"plan": plan.to_dict()}, machine=True)
     print(f"engine    {plan.engine}")
@@ -1995,7 +2007,8 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     """
     from strata_control import tune_engine, tuning
 
-    engine = _engine_arg(a.engine, a.backend)
+    strict = bool(getattr(a, "strict_engine", False))
+    engine = _engine_arg(a.engine, a.backend, strict=strict)
     if not engine.exists():
         return _error(f"no engine binary at {engine}", 2, a.output == "json")
 
@@ -2004,7 +2017,7 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
         {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0},
         hold=a.hold, max_trials=a.trials, total_time_s=a.total_time, repeats=a.repeats, devices=[],
         model_path=Path(a.model_path) if a.model_path else None, context=a.context,
-        full_digests=a.full_digests)
+        full_digests=a.full_digests, verified_only=strict)
 
     workload = {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0}
     if a.mode == "api":

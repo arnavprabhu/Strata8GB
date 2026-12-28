@@ -146,10 +146,15 @@ class TestEngineHarnessWithAStub(unittest.TestCase):
     """
 
     def setUp(self):
+        from unittest import mock
+        from strata_control import tuning
         self.tmp = Path(tempfile.mkdtemp(prefix="strata-tune-engine-"))
+        self._py_patch = mock.patch.dict(os.environ, {tuning.ENV_ALLOW_PY_ENGINE: "1"})
+        self._py_patch.start()
 
     def tearDown(self):
         import shutil
+        self._py_patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def stub(self, body: str) -> Path:
@@ -248,9 +253,14 @@ class TestEngineHarnessWithAStub(unittest.TestCase):
         self.assertAlmostEqual(speeds["fp16"], 40.0)     # 4 tokens in 100 ms
 
     def test_a_py_engine_runs_through_the_current_interpreter(self):
+        from unittest import mock
         from strata_control import tuning
         self.assertEqual(tuning.engine_command(Path("x") / "stub.py"), [sys.executable, str(Path("x") / "stub.py")])
         self.assertEqual(tuning.engine_command(Path("x") / "strata"), [str(Path("x") / "strata")])
+        clean_env = {k: v for k, v in os.environ.items() if k != tuning.ENV_ALLOW_PY_ENGINE}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaises(ValueError):
+                tuning.engine_command(Path("x") / "stub.py")
 
     def test_a_missing_binary_is_an_error_before_any_process_starts(self):
         h = te.EngineHarness(self.tmp / "nope", {})

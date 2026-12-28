@@ -193,16 +193,75 @@ def validate_dimensions(backend: str,
     return offered, excluded
 
 
-def engine_command(engine: Path | str) -> list[str]:
-    """The argv prefix that runs an engine: the binary itself, or ``[sys.executable, script.py]``.
+ENV_ALLOW_PY_ENGINE = "STRATA_TEST_ALLOW_PY_ENGINE"
 
-    A ``.py`` file stands in for the engine in tests and demos (the same READY/PP/T/DONE protocol,
-    no weights). Running it through the current interpreter is what works on every OS: a ``#!`` line
-    is ignored by Windows, which answers WinError 193.
+
+def _allow_py_engine() -> bool:
+    """Whether Python stub engines are opted into for tests (never in packaged builds)."""
+    return (
+        (os.environ.get(ENV_ALLOW_PY_ENGINE) or "").strip() == "1"
+        and (os.environ.get("STRATA_PACKAGED") or "").strip() != "1"
+    )
+
+
+def engine_command(engine: Path | str, *, allow_py: bool | None = None) -> list[str]:
+    """The argv prefix that runs an engine binary.
+
+    Python ``.py`` stubs are refused by default so untrusted script paths can never be executed
+    through the current interpreter. Tests that need a cross-platform Python stub must opt in
+    explicitly with ``allow_py=True`` or ``STRATA_TEST_ALLOW_PY_ENGINE=1`` (ignored when
+    ``STRATA_PACKAGED=1``).
     """
     import sys
     path = str(engine)
-    return [sys.executable, path] if path.lower().endswith(".py") else [path]
+    if path.lower().endswith(".py"):
+        permitted = _allow_py_engine() if allow_py is None else bool(allow_py)
+        if not permitted:
+            raise ValueError(
+                f"refusing to execute Python script {path!r} as an engine binary "
+                f"(set {ENV_ALLOW_PY_ENGINE}=1 only in tests)"
+            )
+        return [sys.executable, path]
+    return [path]
+
+
+def verify_installed_engine_path(engine: Path | str, *, root: Path | None = None) -> Path:
+    """Verify that `engine` is an entrypoint of a manifest-verified installed engine component.
+
+    Rejects relative paths, `..` traversal, symlinks, files outside the installed components tree,
+    and packages whose manifest, signature, or SHA-256 verification fails.
+    """
+    from strata_control import engine_component, longpath
+
+    raw = Path(engine)
+    if not str(engine).strip() or not raw.is_absolute() or ".." in raw.parts:
+        raise ValueError(f"engine path {str(engine)!r} must be an absolute verified component path")
+    try:
+        raw.lstat()
+    except OSError:
+        raise ValueError(f"engine path {str(engine)!r} does not exist") from None
+    if raw.is_symlink() or not raw.is_file():
+        raise ValueError(f"engine path {str(engine)!r} must be a regular file inside a verified component")
+
+    base = (root or engine_component.components_dir()).resolve()
+    resolved = raw.resolve()
+    folder = resolved.parent
+    if not longpath.same_tree(resolved, base) or not longpath.same_tree(folder, base):
+        raise ValueError(f"engine path {str(engine)!r} is outside the installed components directory")
+    if not (folder / engine_component.MANIFEST).is_file():
+        raise ValueError(f"engine path {str(engine)!r} has no {engine_component.MANIFEST}")
+
+    try:
+        comp = engine_component.read_manifest_any(folder)
+        engine_component.verify_signature(comp)
+        engine_component.verify(comp, full=True)
+    except engine_component.ComponentProblem as exc:
+        raise ValueError(f"engine component verification failed for {str(engine)!r}: {exc}") from None
+
+    allowed_files = {(comp.root / rel).resolve() for rel, _, _ in comp.files}
+    if resolved not in allowed_files:
+        raise ValueError(f"engine path {str(engine)!r} is not listed in {engine_component.MANIFEST}")
+    return resolved
 
 
 def engine_env(engine: Path | str) -> dict[str, str] | None:
@@ -221,7 +280,8 @@ def engine_env(engine: Path | str) -> dict[str, str] | None:
     return env
 
 
-def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> list[str] | None:
+def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None, *,
+                          verified_only: bool = False) -> list[str] | None:
     """Read the flags an engine binary documents, or None when it cannot be run here.
 
     Both output streams are read. The Strata engine writes its usage to **stderr**, which is easy to
@@ -235,8 +295,11 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
     because a documented-flag list is not the same thing as the set of flags the parser accepts. The
     probe costs one short process per flag, so only the wanted ones are probed.
     """
+    if verified_only:
+        engine = verify_installed_engine_path(engine)
+    cmd = engine_command(engine)
     try:
-        proc = subprocess.run([*engine_command(engine), "--help"], capture_output=True, text=True, errors="replace", timeout=20,
+        proc = subprocess.run([*cmd, "--help"], capture_output=True, text=True, errors="replace", timeout=20,
                               env=engine_env(engine))
     except (OSError, subprocess.SubprocessError):
         return None
@@ -249,12 +312,13 @@ def engine_flag_inventory(engine: Path, wanted: Iterable[str] | None = None) -> 
         return None
     known = set(flags)
     for flag in sorted(set(wanted or ()) - known):
-        if engine_accepts_flag(engine, flag):
+        if engine_accepts_flag(engine, flag, verified_only=verified_only):
             known.add(flag)
     return sorted(known)
 
 
-def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
+def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0, *,
+                        verified_only: bool = False) -> bool:
     """Whether the engine's own parser takes `flag`; False when it could not be asked.
 
     Run the flag bare and read the answer. A flag the parser knows either asks for its value
@@ -262,8 +326,11 @@ def engine_accepts_flag(engine: Path, flag: str, timeout: float = 15.0) -> bool:
     --adapt-decay"). The flag alone is passed, never a dummy value: a bare flag would turn that
     value into an unknown *positional* argument and produce the same "unknown argument" line.
     """
+    if verified_only:
+        engine = verify_installed_engine_path(engine)
+    cmd = engine_command(engine)
     try:
-        proc = subprocess.run([*engine_command(engine), flag], capture_output=True, text=True,
+        proc = subprocess.run([*cmd, flag], capture_output=True, text=True,
                               timeout=timeout, env=engine_env(engine))
     except (OSError, subprocess.SubprocessError):
         return False
@@ -772,13 +839,13 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
                 hold: Sequence[str] = (), max_trials: int = 16, total_time_s: float = 1800.0,
                 repeats: int = 3, devices: Sequence[str] = (),
                 model_path: Path | None = None, context: int | None = None,
-                full_digests: bool = False) -> TuningPlan:
+                full_digests: bool = False, *, verified_only: bool = False) -> TuningPlan:
     """Build the reviewable plan. Nothing is measured here; the plan is what a user approves.
 
     The default ``max_trials`` is the specification's short sweep. ``total_time_s`` is a displayed
     bound: a sweep stops starting new trials when it is reached, and the report says how many ran.
     """
-    flags = engine_flag_inventory(engine, wanted=dimension_flags() | _arm_flags())
+    flags = engine_flag_inventory(engine, wanted=dimension_flags() | _arm_flags(), verified_only=verified_only)
     offered, excluded = validate_dimensions(backend, flags)
     held = set(hold)
     dimensions = [{"id": d.id, "values": list(d.values), "flags": list(d.flags), "help": d.help,
