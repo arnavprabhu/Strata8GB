@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "hy4_cgroup_mem.h"
 #include "hy4_io.h"
 #include "hy4_manifest.h"
 #include "hy4_plan_math.h"
@@ -64,6 +65,7 @@ inline void gpu_mem_avail(size_t& fr, size_t& tot) {
 #elif !defined(_WIN32)
     if (gpu_is_uma()) {
         size_t avail = 0;
+        uint64_t host_total_bytes = 0;
         if (FILE* f = fopen("/proc/meminfo", "r")) {
             char ln[256];
             unsigned long long total_kb = 0, avail_kb = 0, used_kb = 0, v = 0;
@@ -82,40 +84,12 @@ inline void gpu_mem_avail(size_t& fr, size_t& tot) {
                     used_kb += v;
             }
             fclose(f);
+            host_total_bytes = total_kb * 1024ull;
             const unsigned long long margin_kb = 4ull << 20;
             if (total_kb > used_kb + margin_kb) avail = (size_t)(total_kb - used_kb - margin_kb) * 1024ull;
             else avail = (size_t)avail_kb * 1024ull;
         }
-        const char* limf[2] = {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"};
-        const char* curf[2] = {"/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"};
-        for (int i = 0; i < 2; ++i) {
-            FILE* fl = fopen(limf[i], "r");
-            if (!fl) continue;
-            char buf[64] = {0};
-            unsigned long long lim = 0, cur = 0, file_cache = 0;
-            if (fgets(buf, sizeof buf, fl) && buf[0] >= '0' && buf[0] <= '9') lim = strtoull(buf, nullptr, 10);
-            fclose(fl);
-            if (lim > (1ull << 30) && lim < (1ull << 50)) {
-                if (FILE* fc = fopen(curf[i], "r")) {
-                    char b2[64] = {0};
-                    if (fgets(b2, sizeof b2, fc) && b2[0] >= '0' && b2[0] <= '9') cur = strtoull(b2, nullptr, 10);
-                    fclose(fc);
-                }
-                if (i == 0) {
-                    if (FILE* fs = fopen("/sys/fs/cgroup/memory.stat", "r")) {
-                        char ln[128];
-                        unsigned long long fv = 0;
-                        while (fgets(ln, sizeof ln, fs))
-                            if (sscanf(ln, "file %llu", &fv) == 1) { file_cache = fv; break; }
-                        fclose(fs);
-                    }
-                }
-                const unsigned long long non_file = cur > file_cache ? cur - file_cache : 0;
-                const unsigned long long margin = 4ull << 30;
-                const size_t cg = lim > non_file + margin ? (size_t)(lim - non_file - margin) : 0;
-                if (avail == 0 || cg < avail) avail = cg;
-            }
-        }
+        avail = cap_cuda_uma_avail_bytes_with_cgroup(avail, host_total_bytes);
         if (avail > fr && avail <= tot) fr = avail;
     }
 #endif
@@ -540,62 +514,22 @@ inline double ram_avail_gb() {
     if (GlobalMemoryStatusEx(&ms)) return (double)ms.ullAvailPhys / 1073741824.0;
     return 0.0;
 #else
-    double avail_kb = 0.0, free_kb = 0.0, buf_kb = 0.0, cache_kb = 0.0;
+    double total_kb = 0.0, avail_kb = 0.0, free_kb = 0.0, buf_kb = 0.0, cache_kb = 0.0;
     if (FILE* f = fopen("/proc/meminfo", "r")) {
         char ln[256];
         double v = 0.0;
         while (fgets(ln, sizeof ln, f)) {
-            if (sscanf(ln, "MemAvailable: %lf kB", &v) == 1) avail_kb = v;
+            if (sscanf(ln, "MemTotal: %lf kB", &v) == 1) total_kb = v;
+            else if (sscanf(ln, "MemAvailable: %lf kB", &v) == 1) avail_kb = v;
             else if (sscanf(ln, "MemFree: %lf kB", &v) == 1) free_kb = v;
             else if (sscanf(ln, "Buffers: %lf kB", &v) == 1) buf_kb = v;
             else if (sscanf(ln, "Cached: %lf kB", &v) == 1) cache_kb = v;
         }
         fclose(f);
     }
-    double gb = (avail_kb > 0.0 ? avail_kb : (free_kb + buf_kb + cache_kb)) / 1048576.0;
-    if (FILE* fm = fopen("/sys/fs/cgroup/memory.max", "r")) {
-        char buf[64] = {0};
-        double lim = 0.0;
-        if (fgets(buf, sizeof buf, fm) && sscanf(buf, "%lf", &lim) == 1 && lim > 1e9 && lim < 1e15) {
-            double cur = 0.0, inact = 0.0;
-            if (FILE* fc = fopen("/sys/fs/cgroup/memory.current", "r")) {
-                if (fscanf(fc, "%lf", &cur) != 1) cur = 0.0;
-                fclose(fc);
-            }
-            if (FILE* fs = fopen("/sys/fs/cgroup/memory.stat", "r")) {
-                char ln[256];
-                double v = 0.0;
-                while (fgets(ln, sizeof ln, fs))
-                    if (sscanf(ln, "inactive_file %lf", &v) == 1) { inact = v; break; }
-                fclose(fs);
-            }
-            const double cg_avail = std::max(0.0, lim - std::max(0.0, cur - inact)) / 1073741824.0;
-            gb = (gb > 0.0) ? std::min(gb, cg_avail) : cg_avail;
-        }
-        fclose(fm);
-    }
-    if (FILE* fm = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) {
-        char buf[64] = {0};
-        double lim = 0.0;
-        if (fgets(buf, sizeof buf, fm) && sscanf(buf, "%lf", &lim) == 1 && lim > 1e9 && lim < 1e15) {
-            double cur = 0.0, inact = 0.0;
-            if (FILE* fc = fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r")) {
-                if (fscanf(fc, "%lf", &cur) != 1) cur = 0.0;
-                fclose(fc);
-            }
-            if (FILE* fs = fopen("/sys/fs/cgroup/memory/memory.stat", "r")) {
-                char ln[256];
-                double v = 0.0;
-                while (fgets(ln, sizeof ln, fs))
-                    if (sscanf(ln, "total_inactive_file %lf", &v) == 1) { inact = v; break; }
-                fclose(fs);
-            }
-            const double cg_avail = std::max(0.0, lim - std::max(0.0, cur - inact)) / 1073741824.0;
-            gb = (gb > 0.0) ? std::min(gb, cg_avail) : cg_avail;
-        }
-        fclose(fm);
-    }
-    return gb;
+    const double gb = (avail_kb > 0.0 ? avail_kb : (free_kb + buf_kb + cache_kb)) / 1048576.0;
+    const uint64_t host_total_bytes = total_kb > 0.0 ? static_cast<uint64_t>(total_kb * 1024.0) : 0ULL;
+    return cap_ram_avail_gib_with_cgroup(gb, host_total_bytes);
 #endif
 }
 
