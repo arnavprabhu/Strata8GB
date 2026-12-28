@@ -3,6 +3,7 @@
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
 #include "q4_host_budget.hpp"
+#include "q4_staging.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +14,7 @@
 namespace strata::q4lite {
 
 namespace {
-constexpr size_t kStage = 64ull << 20;
+constexpr size_t kStage = kQ4StageBytes;
 std::string cuda_err(cudaError_t e, const std::string& what) { return what + ": " + cudaGetErrorString(e); }
 }  // namespace
 
@@ -166,11 +167,9 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         h_dev = static_cast<uint8_t*>(dp);
     }
 
-    // ---- read Section 4 in file order through a staging buffer (windows of up to 64 MiB), distribute the slabs
-    void* st = nullptr;
-    e = cudaMallocHost(&st, kStage);
-    if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
-    uint8_t* stage = static_cast<uint8_t*>(st);
+    // ---- read Section 4 in file order through a 2-slot async staging pipeline (windows of up to 64 MiB), distribute the slabs
+    AsyncStagingPipe pipe;
+    if (!pipe.init(kStage, false, err, "cudaMallocHost (stage)")) return false;
     const uint64_t base = f.section_offset(4);
     size_t i = 0;
     bool ok = true;
@@ -180,26 +179,34 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
         uint64_t w1 = w0;
         while (j < n && file_off[by_file[j]] == w1 && w1 + experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += experts[by_file[j]].body_bytes; ++j; }
         if (j == i) { err = "slab larger than the staging window"; ok = false; break; }
+        if (!pipe.wait_current(err)) { ok = false; break; }
+        uint8_t* stage = pipe.host_buf();
         if (!f.reader().read_at(base + w0, stage, static_cast<size_t>(w1 - w0), err)) { ok = false; break; }
         // consecutive VRAM slabs of the window are one contiguous copy
         size_t a = i;
+        bool queued_gpu = false;
         while (a < j) {
             const uint32_t k = by_file[a];
             if (expert_in_vram[k]) {
                 size_t b = a + 1;
                 uint64_t len = experts[k].body_bytes;
                 while (b < j && expert_in_vram[by_file[b]]) { len += experts[by_file[b]].body_bytes; ++b; }
-                e = cudaMemcpy(sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), cudaMemcpyHostToDevice);
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); ok = false; break; }
+                if (!pipe.copy_h2d(sec4_ + pos[k], stage + (file_off[k] - w0), static_cast<size_t>(len), err, "cudaMemcpy H2D (experts)")) {
+                    ok = false;
+                    break;
+                }
+                queued_gpu = true;
                 a = b;
             } else {
                 std::memcpy(h_sec4_ + pos[k], stage + (file_off[k] - w0), experts[k].body_bytes);
                 ++a;
             }
         }
+        if (ok && queued_gpu && !pipe.commit_slot(err)) { ok = false; break; }
         i = j;
     }
-    cudaFreeHost(st);
+    if (ok && !pipe.sync(err, "cudaStreamSynchronize (experts)")) ok = false;
+    pipe.release();
     if (!ok) return false;
 
     // ---- tables

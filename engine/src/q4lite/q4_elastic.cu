@@ -5,6 +5,7 @@
 #include "q4_halo.hpp"
 #include "q4_host_budget.hpp"
 #include "q4_specmoeoff.hpp"
+#include "q4_staging.hpp"
 
 #include "strata/core/vmm.hpp"
 #include "strata/platform/direct_file.hpp"
@@ -37,7 +38,7 @@ void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float*
 
 namespace {
 std::string cu_msg(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
-constexpr size_t kStage = 64ull << 20;
+constexpr size_t kStage = kQ4StageBytes;
 }  // namespace
 
 namespace {
@@ -542,14 +543,12 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     } else if (I.df.is_open()) {
         I.df.close();
     }
-    void* stage = nullptr;
-    e = cudaMallocHost(&stage, kStage);
-    if (e != cudaSuccess) { err = cu_msg(e, "stage buffer"); return false; }
+    AsyncStagingPipe pipe;
+    if (!pipe.init(kStage, false, err, "stage buffer")) return false;
     {   // Section 4 is read in file order, in windows of up to 64 MiB; each slab goes to its place in the pool (card prefix) or the arena
         std::vector<uint32_t> by_file(n);
         std::iota(by_file.begin(), by_file.end(), 0u);
         std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
-        uint8_t* st = static_cast<uint8_t*>(stage);
         size_t i = 0;
         while (i < n) {
             if (I.is_ssd[by_file[i]]) { ++i; continue; }
@@ -557,23 +556,34 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
             size_t j = i;
             uint64_t w1 = w0;
             while (j < n && !I.is_ssd[by_file[j]] && file_off[by_file[j]] == w1 && w1 + model.experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += model.experts[by_file[j]].body_bytes; ++j; }
-            if (j == i) { err = "slab larger than the staging window"; cudaFreeHost(stage); return false; }
-            if (!f.reader().read_at(base + w0, st, static_cast<size_t>(w1 - w0), err)) { cudaFreeHost(stage); return false; }
-            for (size_t a = i; a < j; ++a) {
+            if (j == i) { err = "slab larger than the staging window"; return false; }
+            if (!pipe.wait_current(err)) return false;
+            uint8_t* st = pipe.host_buf();
+            if (!f.reader().read_at(base + w0, st, static_cast<size_t>(w1 - w0), err)) return false;
+            size_t a = i;
+            bool queued_gpu = false;
+            while (a < j) {
                 const uint32_t k = by_file[a];
                 const uint8_t* src = st + (file_off[k] - w0);
-                const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
                 if (I.end[k] <= P) {
-                    e = cudaMemcpy(I.range.base() + I.off[k], src, nb, cudaMemcpyHostToDevice);
-                    if (e != cudaSuccess) { err = cu_msg(e, "expert upload"); cudaFreeHost(stage); return false; }
+                    const CoalescedVramRun run = coalesce_vram_run(
+                        by_file.data(), a, j, file_off.data(), I.off.data(), I.end.data(), P,
+                        [&](uint32_t idx) { return model.experts[idx].body_bytes; });
+                    if (!pipe.copy_h2d(I.range.base() + I.off[k], src, static_cast<size_t>(run.bytes), err, "expert upload")) return false;
+                    queued_gpu = true;
+                    a = run.next_idx;
                 } else {
+                    const size_t nb = static_cast<size_t>(model.experts[k].body_bytes);
                     std::memcpy(I.ap(I.off[k]), src, nb);
+                    ++a;
                 }
             }
+            if (queued_gpu && !pipe.commit_slot(err)) return false;
             i = j;
         }
     }
-    cudaFreeHost(stage);
+    if (!pipe.sync(err, "expert upload")) return false;
+    pipe.release();
     if (!I.publish(P, err)) return false;
     model.d_slab_ptrs = I.d_tab;
     model.d_sec4 = I.range.base();

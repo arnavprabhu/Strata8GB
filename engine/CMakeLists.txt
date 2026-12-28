@@ -743,6 +743,10 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME q4_dflash2_draft_limit_test COMMAND q4_dflash2_draft_limit_test)
   add_test(NAME q4_dflash2_draft_limit_env_test COMMAND q4_dflash2_draft_limit_test)
   set_tests_properties(q4_dflash2_draft_limit_env_test PROPERTIES ENVIRONMENT "STRATA_DF2_MAX_DRAFTS=4")
+  # Shared RAII 2-slot async staging pipeline for Q4Lite loaders (mock CUDA, no GPU)
+  add_executable(q4_staging_test tests/q4lite/q4_staging_test.cpp)
+  target_include_directories(q4_staging_test PRIVATE tests/core/mock_cuda src/q4lite)
+  add_test(NAME q4_staging_test COMMAND q4_staging_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)

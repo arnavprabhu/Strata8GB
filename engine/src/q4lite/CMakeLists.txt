@@ -292,6 +292,11 @@ add_test(NAME q4_dflash2_draft_limit_test COMMAND q4_dflash2_draft_limit_test)
 add_test(NAME q4_dflash2_draft_limit_env_test COMMAND q4_dflash2_draft_limit_test)
 set_tests_properties(q4_dflash2_draft_limit_env_test PROPERTIES ENVIRONMENT "STRATA_DF2_MAX_DRAFTS=4")
 
+# Shared RAII 2-slot async staging pipeline for Q4Lite loaders (mock CUDA, no GPU)
+add_executable(q4_staging_test ${engine_root}/tests/q4lite/q4_staging_test.cpp)
+target_include_directories(q4_staging_test PRIVATE ${engine_root}/tests/core/mock_cuda ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_staging_test COMMAND q4_staging_test)
+
 # Phase 2 PR 2.3: SpecMoEOff++ CPU SIMD parity (all 8 S_K codecs), PLE hash (EOS + image_tok), 72-B IQ4_NL GPU dequant, k(s) solver
 add_executable(q4_specmoeoff_test ${engine_root}/tests/q4lite/q4_specmoeoff_test.cpp)
 target_link_libraries(q4_specmoeoff_test PRIVATE q4lite_gpu)
