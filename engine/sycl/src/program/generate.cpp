@@ -11127,7 +11127,7 @@ int main(int argc, char **argv) try {
                         sl.cached = o.prompt_cache > 0 && !sl.img;
                         if (!sl.cached && !bslot_ss.empty() && bslot_ss[0][(size_t) b] &&
                             bslot_ss[0][(size_t) b]->shared_kv) {
-                            strata::core::shared_kv_truncate(*bslot_ss[0][(size_t) b], 0, nullptr);
+                            strata::core::shared_kv_truncate(*bslot_ss[0][(size_t) b], 0, (void*) ver.stream());
                         }
                         break;
                     }
@@ -11444,6 +11444,7 @@ int main(int argc, char **argv) try {
                         strata::core::progress_at("burst co-read admission");
                         if (!ver.wait_commit(err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         apply_pending(false);
+                        main_stream->wait();
                         std::vector<strata::prefill::Prefill::Seg> segs;
                         segs.reserve(burst.size());
                         for (const BurstItem& it : burst) {
@@ -11520,7 +11521,7 @@ int main(int argc, char **argv) try {
                                 sl.img = false;
                                 init_slot_sfx(sl, y0);
                             } else if (o.prompt_cache == 0 && bslot_ss[0][(size_t) it.slot]->shared_kv) {
-                                strata::core::shared_kv_truncate(*bslot_ss[0][(size_t) it.slot], 0, nullptr);
+                                strata::core::shared_kv_truncate(*bslot_ss[0][(size_t) it.slot], 0, (void*) ver.stream());
                             }
                             std::printf("BADM %d %d\n", it.slot, cont ? 1 : 0);
                         }

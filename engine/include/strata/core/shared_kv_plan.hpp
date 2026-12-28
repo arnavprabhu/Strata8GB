@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -34,6 +35,30 @@ struct SharedKvCopyRun {
     int32_t src_start = 0;
     int32_t dst_start = 0;
     int64_t count = 0;
+};
+
+struct SharedKvRollbackEntry {
+    int64_t logical_page = 0;
+    int32_t old_phys = -1;
+    int32_t new_phys = -1;
+};
+
+/// Compact rollback delta captured before mutating SharedKvPageCore and host_page_table.
+/// Restores refcount, free_list, used_pages, host_page_table, active_pages, and stat counters
+/// if a subsequent device copy or H2D page-table upload fails.
+struct SharedKvRollback {
+    enum class Kind : uint8_t { None = 0, PrepareWrite, SharePrefix, ClonePrefix };
+    Kind kind = Kind::None;
+    int64_t old_active_pages = 0;
+    int64_t new_active_pages = 0;
+    std::vector<SharedKvRollbackEntry> entries;  // PrepareWrite touched logical pages
+    std::vector<int32_t> old_pages;              // SharePrefix/ClonePrefix prior to_pt[0..old_active_pages)
+    std::vector<int32_t> new_pages;              // SharePrefix/ClonePrefix new to_pt[0..new_active_pages)
+    uint64_t delta_alloc_ops = 0;
+    uint64_t delta_free_ops = 0;
+    uint64_t delta_cow_page_copies = 0;
+    uint64_t delta_prefix_share_calls = 0;
+    uint64_t delta_prefix_shared_pages = 0;
 };
 
 /// Pure-CPU refcounted physical page allocator (caller holds external mutex if shared across threads).
@@ -122,7 +147,9 @@ struct SharedKvPageCore {
 
     /// Atomic prepare_write: verifies sufficient free pages up front before mutating refcounts or host_pt.
     SharedKvPrepareResult prepare_write(int32_t* host_pt, int64_t max_pages, int64_t& active_pages,
-                                        int64_t pos0, int64_t n_tokens, std::string& err) {
+                                        int64_t pos0, int64_t n_tokens, std::string& err,
+                                        SharedKvRollback* rollback = nullptr) {
+        if (rollback != nullptr) *rollback = SharedKvRollback{};
         SharedKvPrepareResult res{};
         res.dirty_lo = max_pages;
         res.dirty_hi = -1;
@@ -155,6 +182,13 @@ struct SharedKvPageCore {
                   "; increase STRATA_SHARED_KV_CELLS)";
             return res;
         }
+        if (rollback != nullptr) {
+            rollback->kind = SharedKvRollback::Kind::PrepareWrite;
+            rollback->old_active_pages = active_pages;
+            rollback->entries.reserve((size_t) need_alloc);
+        }
+        const uint64_t alloc_ops_before = alloc_ops;
+        const uint64_t cow_before = cow_page_copies;
         for (int64_t p = p0; p <= p1; ++p) {
             const int32_t old_phys = host_pt[p];
             if (old_phys >= 0 && refcount[(size_t) old_phys] == 1u) continue;
@@ -173,17 +207,27 @@ struct SharedKvPageCore {
                 }
                 if (refcount[(size_t) old_phys] > 0) --refcount[(size_t) old_phys];
             }
+            if (rollback != nullptr) {
+                rollback->entries.push_back({p, old_phys, new_phys});
+            }
             host_pt[p] = new_phys;
             if (p < res.dirty_lo) res.dirty_lo = p;
             if (p > res.dirty_hi) res.dirty_hi = p;
         }
         if (p1 + 1 > active_pages) active_pages = p1 + 1;
+        if (rollback != nullptr) {
+            rollback->new_active_pages = active_pages;
+            rollback->delta_alloc_ops = alloc_ops - alloc_ops_before;
+            rollback->delta_cow_page_copies = cow_page_copies - cow_before;
+        }
         res.ok = true;
         return res;
     }
 
     bool share_prefix(const int32_t* from_pt, int64_t from_max, int32_t* to_pt, int64_t to_max,
-                      int64_t& to_active, int64_t upto_cells, int64_t& n_pages_out, std::string& err) {
+                      int64_t& to_active, int64_t upto_cells, int64_t& n_pages_out, std::string& err,
+                      SharedKvRollback* rollback = nullptr) {
+        if (rollback != nullptr) *rollback = SharedKvRollback{};
         n_pages_out = upto_cells > 0 ? (upto_cells + page_size - 1) / page_size : 0;
         if (n_pages_out > from_max || n_pages_out > to_max) {
             err = "shared_kv_pool: share_prefix page count exceeds max_pages";
@@ -195,6 +239,14 @@ struct SharedKvPageCore {
                 return false;
             }
         }
+        const uint64_t free_ops_before = free_ops;
+        if (rollback != nullptr) {
+            rollback->kind = SharedKvRollback::Kind::SharePrefix;
+            rollback->old_active_pages = to_active;
+            if (to_active > 0) rollback->old_pages.assign(to_pt, to_pt + to_active);
+            rollback->new_pages.resize((size_t) n_pages_out);
+            for (int64_t p = 0; p < n_pages_out; ++p) rollback->new_pages[(size_t) p] = from_pt[p];
+        }
         // Increment source refcounts first so shared pages never drop to 0 during target release.
         for (int64_t p = 0; p < n_pages_out; ++p) ++refcount[(size_t) from_pt[p]];
         release_from(to_pt, to_active, 0);
@@ -202,12 +254,20 @@ struct SharedKvPageCore {
         to_active = n_pages_out;
         ++prefix_share_calls;
         prefix_shared_pages += (uint64_t) n_pages_out;
+        if (rollback != nullptr) {
+            rollback->new_active_pages = to_active;
+            rollback->delta_free_ops = free_ops - free_ops_before;
+            rollback->delta_prefix_share_calls = 1;
+            rollback->delta_prefix_shared_pages = (uint64_t) n_pages_out;
+        }
         return true;
     }
 
     bool clone_prefix(const int32_t* from_pt, int64_t from_max, int32_t* to_pt, int64_t to_max,
                       int64_t& to_active, int64_t upto_cells,
-                      std::vector<int32_t>& src_pages, std::vector<int32_t>& dst_pages, std::string& err) {
+                      std::vector<int32_t>& src_pages, std::vector<int32_t>& dst_pages, std::string& err,
+                      SharedKvRollback* rollback = nullptr) {
+        if (rollback != nullptr) *rollback = SharedKvRollback{};
         const int64_t n_pages = upto_cells > 0 ? (upto_cells + page_size - 1) / page_size : 0;
         if (n_pages > from_max || n_pages > to_max) {
             err = "shared_kv_pool: clone_prefix page count exceeds max_pages";
@@ -222,6 +282,13 @@ struct SharedKvPageCore {
             }
             src_pages[(size_t) p] = from_pt[p];
         }
+        const int64_t old_to_active = to_active;
+        std::vector<int32_t> old_to_pages;
+        if (rollback != nullptr && old_to_active > 0) {
+            old_to_pages.assign(to_pt, to_pt + old_to_active);
+        }
+        const uint64_t free_ops_before = free_ops;
+        const uint64_t alloc_ops_before = alloc_ops;
         release_from(to_pt, to_active, 0);
         if ((int64_t) free_list.size() < n_pages) {
             err = "shared_kv_pool: clone_prefix out of physical pages (" + std::to_string(used_pages) + "/" +
@@ -239,7 +306,114 @@ struct SharedKvPageCore {
             dst_pages[(size_t) p] = np;
         }
         to_active = n_pages;
+        if (rollback != nullptr) {
+            rollback->kind = SharedKvRollback::Kind::ClonePrefix;
+            rollback->old_active_pages = old_to_active;
+            rollback->new_active_pages = to_active;
+            rollback->old_pages = std::move(old_to_pages);
+            rollback->new_pages = dst_pages;
+            rollback->delta_free_ops = free_ops - free_ops_before;
+            rollback->delta_alloc_ops = alloc_ops - alloc_ops_before;
+        }
         return true;
+    }
+
+    bool reclaim_from_free_list(int32_t phys) {
+        if (!free_list.empty() && free_list.back() == phys) {
+            free_list.pop_back();
+            return true;
+        }
+        for (size_t i = free_list.size(); i > 0; --i) {
+            if (free_list[i - 1] == phys) {
+                free_list.erase(free_list.begin() + static_cast<std::ptrdiff_t>(i - 1));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Transactional rollback for a failed copy/upload after prepare_write, share_prefix, or clone_prefix.
+    void rollback(int32_t* host_pt, int64_t& active_pages, const SharedKvRollback& rb) {
+        if (host_pt == nullptr || rb.kind == SharedKvRollback::Kind::None) return;
+        if (rb.kind == SharedKvRollback::Kind::PrepareWrite) {
+            for (size_t i = rb.entries.size(); i > 0; --i) {
+                const SharedKvRollbackEntry& e = rb.entries[i - 1];
+                host_pt[e.logical_page] = e.old_phys;
+                if (e.new_phys >= 0 && (size_t) e.new_phys < refcount.size() && refcount[(size_t) e.new_phys] > 0) {
+                    --refcount[(size_t) e.new_phys];
+                    if (refcount[(size_t) e.new_phys] == 0) {
+                        free_list.push_back(e.new_phys);
+                        --used_pages;
+                    }
+                }
+                if (e.old_phys >= 0 && (size_t) e.old_phys < refcount.size()) {
+                    if (refcount[(size_t) e.old_phys] == 0) {
+                        if (reclaim_from_free_list(e.old_phys)) ++used_pages;
+                    }
+                    ++refcount[(size_t) e.old_phys];
+                }
+            }
+            active_pages = rb.old_active_pages;
+            alloc_ops -= rb.delta_alloc_ops;
+            cow_page_copies -= rb.delta_cow_page_copies;
+            return;
+        }
+        if (rb.kind == SharedKvRollback::Kind::SharePrefix) {
+            // Re-acquire old target pages first so pages shared by both old and new never drop to 0.
+            for (size_t i = rb.old_pages.size(); i > 0; --i) {
+                const int32_t old_phys = rb.old_pages[i - 1];
+                if (old_phys >= 0 && (size_t) old_phys < refcount.size()) {
+                    if (refcount[(size_t) old_phys] == 0) {
+                        if (reclaim_from_free_list(old_phys)) ++used_pages;
+                    }
+                    ++refcount[(size_t) old_phys];
+                }
+            }
+            for (size_t i = rb.new_pages.size(); i > 0; --i) {
+                const int32_t shared_phys = rb.new_pages[i - 1];
+                if (shared_phys >= 0 && (size_t) shared_phys < refcount.size() && refcount[(size_t) shared_phys] > 0) {
+                    --refcount[(size_t) shared_phys];
+                    if (refcount[(size_t) shared_phys] == 0) {
+                        free_list.push_back(shared_phys);
+                        --used_pages;
+                    }
+                }
+            }
+            for (size_t p = 0; p < rb.old_pages.size(); ++p) host_pt[p] = rb.old_pages[p];
+            for (int64_t p = (int64_t) rb.old_pages.size(); p < rb.new_active_pages; ++p) host_pt[p] = -1;
+            active_pages = rb.old_active_pages;
+            free_ops -= rb.delta_free_ops;
+            prefix_share_calls -= rb.delta_prefix_share_calls;
+            prefix_shared_pages -= rb.delta_prefix_shared_pages;
+            return;
+        }
+        if (rb.kind == SharedKvRollback::Kind::ClonePrefix) {
+            // Release newly allocated clone pages first (in reverse order) so reclaimed old pages return to free_list.back().
+            for (size_t i = rb.new_pages.size(); i > 0; --i) {
+                const int32_t np = rb.new_pages[i - 1];
+                if (np >= 0 && (size_t) np < refcount.size() && refcount[(size_t) np] > 0) {
+                    --refcount[(size_t) np];
+                    if (refcount[(size_t) np] == 0) {
+                        free_list.push_back(np);
+                        --used_pages;
+                    }
+                }
+            }
+            for (size_t i = rb.old_pages.size(); i > 0; --i) {
+                const int32_t old_phys = rb.old_pages[i - 1];
+                if (old_phys >= 0 && (size_t) old_phys < refcount.size()) {
+                    if (refcount[(size_t) old_phys] == 0) {
+                        if (reclaim_from_free_list(old_phys)) ++used_pages;
+                    }
+                    ++refcount[(size_t) old_phys];
+                }
+            }
+            for (size_t p = 0; p < rb.old_pages.size(); ++p) host_pt[p] = rb.old_pages[p];
+            for (int64_t p = (int64_t) rb.old_pages.size(); p < rb.new_active_pages; ++p) host_pt[p] = -1;
+            active_pages = rb.old_active_pages;
+            free_ops -= rb.delta_free_ops;
+            alloc_ops -= rb.delta_alloc_ops;
+        }
     }
 };
 
