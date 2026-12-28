@@ -981,6 +981,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(sycl_peer_prefill_teardown_test PRIVATE include)
   add_test(NAME sycl_peer_prefill_teardown_test COMMAND sycl_peer_prefill_teardown_test)
 
+  # SYCL helper std::jthread exception unwinding: joins active worker before captured locals expire (host-only, no GPU)
+  add_executable(sycl_jthread_unwind_test sycl/src/core/jthread_unwind_test.cpp)
+  target_include_directories(sycl_jthread_unwind_test PRIVATE sycl/include include)
+  target_link_libraries(sycl_jthread_unwind_test PRIVATE Threads::Threads)
+  add_test(NAME sycl_jthread_unwind_test COMMAND sycl_jthread_unwind_test)
+
   # PR #4844: the adaptive tier's copy-in range across serial, pipelined and drained rounds (header-only, no GPU)
   add_executable(adaptive_range_test tests/program/adaptive_range_test.cpp)
   target_include_directories(adaptive_range_test PRIVATE include)
