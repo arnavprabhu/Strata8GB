@@ -1,6 +1,7 @@
 // ncx_kernels.cu - NemoChonk-on-.strata kernels that the PR-derived library (ncpr/) does not have:
 // codec decode to BF16 (+ inverse FWHT128), embedding gather, and the codec-aware routed expert path.
 #include "ncx_kernels.hpp"
+#include "ncx_pp_compact_guard.hpp"
 
 #include "ncx_codec.cuh"
 #include "../nc_pdl.cuh"
@@ -458,6 +459,10 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (x_skip == 1) return;
     if (launch_expert_pairs_grouped_h(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+    if (!ncx::compact_fallback_allowed(sc.compact)) {
+        std::fprintf(stderr, "ncx: refusing non-compact expert fallback on compact prefill scratch (np=%d, T=%d)\n", np, g_cur_T);
+        std::abort();
+    }
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
         sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);

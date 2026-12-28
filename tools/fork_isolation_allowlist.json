@@ -3,6 +3,11 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/ncx/ncx_kernels.cu",
+      "reason": "Guard compact prefill scratch (NCX_PP_COMPACT=1) against unsafe non-compact fallback kernels"
+    }
+  ],
   "allowed_default_flips": []
 }
