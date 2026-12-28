@@ -48,6 +48,7 @@ import http from 'node:http';
 import { homedir } from 'node:os';
 import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { access as fsAccess, mkdir as fsMkdir, readdir as fsReaddir, readFile as fsReadFile, realpath as fsRealpath, stat as fsStat, writeFile as fsWriteFile } from 'node:fs/promises';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -100,7 +101,7 @@ import { createShellNotifier, DEFAULT_PORT, parsePortNotice, readShellPrefs, wri
 import { findControl, createControl, componentsDirectory } from './control-runtime.mjs';
 import { listEngines, changeEngine } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { nativeGateway } from './native-gateway.mjs';
 import { nativeModelEntries } from './native-models.mjs';
 import { proxyCompletion } from './inference.mjs';
@@ -637,6 +638,10 @@ const nativeDrops = createNativeDrops();
 const uploads = createUploads({ dir: join(store.DATA_DIR, 'uploads'), folderOf: chatId => chatRoot(chatId), attachments: chatAttachments });
 const PREVIEWS_DIR = join(store.HOME, 'previews');
 const INCOMING_ENGINE_DIR = join(store.DATA_DIR, 'incoming-engine');
+const MAX_ENGINE_UPLOAD_BYTES = (() => {
+  const override = Number(process.env.STRATA_MAX_ENGINE_UPLOAD_BYTES);
+  return Number.isSafeInteger(override) && override > 0 ? override : 4 * 1024 * 1024 * 1024;
+})();
 function runHousekeeping() {
   try { uploads.sweep(); } catch { /* best effort */ }
   try { sweepPreviews(PREVIEWS_DIR); } catch { /* best effort */ }
@@ -1847,14 +1852,53 @@ async function api(req, res, path, method, url) {
     // The person chose an engine package in the page (the offline path). The bytes come here; Control checks and installs them.
     const name = String(req.headers['x-file-name'] ?? 'engine.tar.gz').replace(/[^A-Za-z0-9._-]/g, '_').slice(-120);
     if (!/\.(tar\.gz|tgz|tar\.xz|zip)$/i.test(name)) return error(res, 400, 'This is not a Strata engine package. Choose the .tar.gz or .zip file from the release page.');
-    const folder = join(store.DATA_DIR, 'incoming-engine');
+    const rawLength = req.headers['content-length'];
+    if (rawLength !== undefined) {
+      const declaredLength = Number(String(rawLength).trim());
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_ENGINE_UPLOAD_BYTES) {
+        if (!res.headersSent && !res.destroyed) {
+          res.setHeader('connection', 'close');
+          return error(res, 413, 'This engine package is too large to upload.');
+        }
+        return undefined;
+      }
+    }
+    const folder = INCOMING_ENGINE_DIR;
     mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const target = join(folder, name);
+    const target = join(folder, `${randomUUID()}-${name}`);
+    const writer = createWriteStream(target, { flags: 'wx', mode: 0o600 });
+    let received = 0;
+    const limiter = new Transform({
+      transform(chunk, _encoding, callback) {
+        received += chunk.length;
+        if (received > MAX_ENGINE_UPLOAD_BYTES) {
+          callback(Object.assign(new Error('This engine package is too large to upload.'), { code: 'too-big', status: 413 }));
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
     try {
-      await pipeline(req, createWriteStream(target, { mode: 0o600 }));
+      await pipeline(req, limiter, writer);
       return json(res, 202, await native.operation('install-engine-file', { path: target }));
     } catch (err) {
-      try { rmSync(target, { force: true }); } catch { /* best effort */ }
+      if (!writer.closed) {
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, 1000);
+          writer.once('close', () => { clearTimeout(timer); resolve(); });
+          writer.destroy();
+        });
+      }
+      if (err?.code !== 'EEXIST') {
+        try { rmSync(target, { force: true }); } catch { /* best effort */ }
+      }
+      if (err?.status === 413 || err?.code === 'too-big') {
+        if (!res.headersSent && !res.destroyed) {
+          res.setHeader('connection', 'close');
+          return error(res, 413, err.message);
+        }
+        return undefined;
+      }
       throw err;
     }
   }
