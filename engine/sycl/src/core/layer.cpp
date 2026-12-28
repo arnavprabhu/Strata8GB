@@ -1066,6 +1066,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     dpct::queue_ptr cs = strata::q_of(stream);
     if (st.shared_kv) {
+        // shared_kv_release_from synchronizes `stream` (or device queues when null) and fences
+        // any pending H2D page-table upload before recycling pages and before enqueuing memset.
         if (st.shared_kv_layer_idx == 0) shared_kv_release_from(*st.shared_kv, 0, stream);
         cs->memset(st.idx_tail, 0, (size_t)(s.idx_block - 1) * s.idx_dim * 4);
         cs->memset(st.idx_dead, 0, (size_t)s.idx_dim * 4);

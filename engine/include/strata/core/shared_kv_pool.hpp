@@ -110,6 +110,7 @@ struct SharedKvBinding {
     int32_t* dev_page_table = nullptr;   // owned by SessionState arena (fixed address)
     int64_t max_pages = 0;
     int64_t active_pages = 0;
+    std::shared_ptr<void> sync_state;    // opaque backend-owned async H2D sync state (e.g. SYCL event)
 
     SharedKvBinding() = default;
     SharedKvBinding(const SharedKvBinding&) = delete;

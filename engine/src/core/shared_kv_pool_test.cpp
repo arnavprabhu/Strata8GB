@@ -531,6 +531,146 @@ int main() {
               "deferred MTP: remove speculative rows while retaining each first saved commit row");
     }
 
+    // 14. Transactional rollback for prepare_write, share_prefix, and clone_prefix (SYCL copy-error recovery).
+    {
+        SharedKvPageCore c;
+        c.init(16, 4);
+        std::vector<int32_t> ptSrc(16, -1), ptDst(16, -1);
+        int64_t actSrc = 0, actDst = 0;
+        std::string rerr;
+
+        // (a) prepare_write fresh allocation rollback
+        {
+            const auto ref_before = c.refcount;
+            const auto free_before = c.free_list;
+            const auto pt_before = ptSrc;
+            const int64_t used_before = c.used_pages;
+            const int64_t act_before = actSrc;
+            const uint64_t alloc_before = c.alloc_ops;
+            SharedKvRollback rb;
+            auto res = c.prepare_write(ptSrc.data(), 16, actSrc, 0, 10, rerr, &rb);
+            check(res.ok && c.used_pages == 3 && actSrc == 3,
+                  "rollback prep: fresh prepare_write allocates 3 pages");
+            c.rollback(ptSrc.data(), actSrc, rb);
+            check(c.used_pages == used_before && c.free_list == free_before && c.refcount == ref_before &&
+                  ptSrc == pt_before && actSrc == act_before && c.alloc_ops == alloc_before,
+                  "rollback prepare_write (fresh): restores used, free_list, refcount, host_pt, active_pages");
+        }
+
+        // Seed ptSrc with 3 pages (10 tokens), share to ptDst, then test CoW + new-page rollback in prepare_write.
+        check(c.prepare_write(ptSrc.data(), 16, actSrc, 0, 10, rerr).ok, "rollback seed: ptSrc maps 3 pages");
+        int64_t sh_n = 0;
+        check(c.share_prefix(ptSrc.data(), 16, ptDst.data(), 16, actDst, 10, sh_n, rerr),
+              "rollback seed: share_prefix ptSrc -> ptDst");
+
+        // (b) prepare_write CoW split + tail allocation rollback
+        {
+            const auto ref_before = c.refcount;
+            const auto free_before = c.free_list;
+            const auto pt_before = ptDst;
+            const int64_t used_before = c.used_pages;
+            const int64_t act_before = actDst;
+            const uint64_t alloc_before = c.alloc_ops;
+            const uint64_t cow_before = c.cow_page_copies;
+            SharedKvRollback rb;
+            // pos=10 (page 2 offset 2, partial CoW) + 6 tokens -> touches page 2 (CoW) and page 3 (fresh)
+            auto res = c.prepare_write(ptDst.data(), 16, actDst, 10, 6, rerr, &rb);
+            check(res.ok && res.cow_copies.size() == 1 && c.used_pages == used_before + 2 && actDst == 4,
+                  "rollback prep: CoW + tail prepare_write allocates 2 pages with 1 CoW copy");
+            c.rollback(ptDst.data(), actDst, rb);
+            check(c.used_pages == used_before && c.free_list == free_before && c.refcount == ref_before &&
+                  ptDst == pt_before && actDst == act_before && c.alloc_ops == alloc_before &&
+                  c.cow_page_copies == cow_before,
+                  "rollback prepare_write (CoW + tail): restores used, free_list, refcount, host_pt, active_pages");
+        }
+
+        // Diverge ptDst page 2 and add page 3 so ptDst has both shared (0, 1) and exclusive (2, 3) pages.
+        check(c.prepare_write(ptDst.data(), 16, actDst, 10, 6, rerr).ok && actDst == 4,
+              "rollback seed: ptDst diverges on page 2 and adds page 3");
+
+        // (c) share_prefix rollback onto target with overlapping shared + exclusive pages (old_active > new_active)
+        {
+            const auto ref_before = c.refcount;
+            const auto free_before = c.free_list;
+            const auto pt_before = ptDst;
+            const int64_t used_before = c.used_pages;
+            const int64_t act_before = actDst;
+            const uint64_t free_ops_before = c.free_ops;
+            const uint64_t share_calls_before = c.prefix_share_calls;
+            const uint64_t shared_pages_before = c.prefix_shared_pages;
+            SharedKvRollback rb;
+            int64_t n_sh = 0;
+            check(c.share_prefix(ptSrc.data(), 16, ptDst.data(), 16, actDst, 10, n_sh, rerr, &rb) && n_sh == 3,
+                  "rollback prep: share_prefix overwrites diverged ptDst");
+            c.rollback(ptDst.data(), actDst, rb);
+            check(c.used_pages == used_before && c.free_list == free_before && c.refcount == ref_before &&
+                  ptDst == pt_before && actDst == act_before && c.free_ops == free_ops_before &&
+                  c.prefix_share_calls == share_calls_before && c.prefix_shared_pages == shared_pages_before,
+                  "rollback share_prefix (overlapping+exclusive): restores full state");
+        }
+
+        // (d) share_prefix rollback onto empty target (old_active < new_active)
+        {
+            std::vector<int32_t> ptEmpty(16, -1);
+            int64_t actEmpty = 0;
+            const auto ref_before = c.refcount;
+            const auto free_before = c.free_list;
+            const auto pt_before = ptEmpty;
+            const int64_t used_before = c.used_pages;
+            SharedKvRollback rb;
+            int64_t n_sh = 0;
+            check(c.share_prefix(ptSrc.data(), 16, ptEmpty.data(), 16, actEmpty, 10, n_sh, rerr, &rb) && actEmpty == 3,
+                  "rollback prep: share_prefix onto empty target");
+            c.rollback(ptEmpty.data(), actEmpty, rb);
+            check(c.used_pages == used_before && c.free_list == free_before && c.refcount == ref_before &&
+                  ptEmpty == pt_before && actEmpty == 0,
+                  "rollback share_prefix (empty target): restores full state and clears tail to -1");
+        }
+
+        // (e) clone_prefix rollback onto non-empty target (re-allocates freed target pages, then rolls back)
+        {
+            const auto ref_before = c.refcount;
+            const auto free_before = c.free_list;
+            const auto pt_before = ptDst;
+            const int64_t used_before = c.used_pages;
+            const int64_t act_before = actDst;
+            const uint64_t alloc_before = c.alloc_ops;
+            const uint64_t free_ops_before = c.free_ops;
+            std::vector<int32_t> sp, dp;
+            SharedKvRollback rb;
+            check(c.clone_prefix(ptSrc.data(), 16, ptDst.data(), 16, actDst, 10, sp, dp, rerr, &rb) && actDst == 3,
+                  "rollback prep: clone_prefix replaces diverged ptDst with 3 cloned pages");
+            c.rollback(ptDst.data(), actDst, rb);
+            check(c.used_pages == used_before && c.free_list == free_before && c.refcount == ref_before &&
+                  ptDst == pt_before && actDst == act_before && c.alloc_ops == alloc_before &&
+                  c.free_ops == free_ops_before,
+                  "rollback clone_prefix (non-empty target): restores used, free_list, refcount, host_pt, active_pages");
+        }
+
+        // (f) clone_prefix rollback onto empty target (old_active < new_active)
+        {
+            std::vector<int32_t> ptEmpty(16, -1);
+            int64_t actEmpty = 0;
+            const auto ref_before = c.refcount;
+            const auto free_before = c.free_list;
+            const auto pt_before = ptEmpty;
+            const int64_t used_before = c.used_pages;
+            std::vector<int32_t> sp, dp;
+            SharedKvRollback rb;
+            check(c.clone_prefix(ptSrc.data(), 16, ptEmpty.data(), 16, actEmpty, 10, sp, dp, rerr, &rb) && actEmpty == 3,
+                  "rollback prep: clone_prefix onto empty target");
+            c.rollback(ptEmpty.data(), actEmpty, rb);
+            check(c.used_pages == used_before && c.free_list == free_before && c.refcount == ref_before &&
+                  ptEmpty == pt_before && actEmpty == 0,
+                  "rollback clone_prefix (empty target): restores full state and clears tail to -1");
+        }
+
+        c.release_from(ptSrc.data(), actSrc, 0);
+        c.release_from(ptDst.data(), actDst, 0);
+        check(c.used_pages == 0 && c.free_list.size() == 16,
+              "rollback suite: final release returns 100% of physical pages");
+    }
+
     std::printf(g_fail == 0 ? "shared_kv_pool_test: all passed\n" : "shared_kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
