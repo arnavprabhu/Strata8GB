@@ -278,6 +278,24 @@ class OptInSteps(unittest.TestCase):
                 if wf == CHECK.name:
                     self.assertFalse(sanitizers & set(steps_), f"{wf}/{job}: the sanitizer builds run in ci.yml")
 
+    def test_sanitizer_workflow_installs_runtime_python_requirements(self):
+        ci_path = WORKFLOWS / "ci.yml"
+        self.assertTrue(ci_path.is_file(), ".github/workflows/ci.yml is missing")
+        job_steps = steps(load(ci_path)["jobs"]["sanitizers"])
+        py_idx = next((i for i, s in enumerate(job_steps) if str(s.get("uses", "")).startswith("actions/setup-python@")), None)
+        self.assertIsNotNone(py_idx, "ci.yml must set up Python for ling32 fixture generation")
+        py_with = job_steps[py_idx].get("with") or {}
+        self.assertEqual(str(py_with.get("python-version")), "3.12")
+        self.assertEqual(py_with.get("cache"), "pip")
+        self.assertEqual(py_with.get("cache-dependency-path"), "terminal/requirements.txt")
+        pip_idx = next((i for i, s in enumerate(job_steps) if "pip install" in str(s.get("run", ""))), None)
+        self.assertIsNotNone(pip_idx, "ci.yml must install Python runtime packages from terminal/requirements.txt")
+        self.assertIn("terminal/requirements.txt", str(job_steps[pip_idx].get("run", "")))
+        check_idx = next((i for i, s in enumerate(job_steps) if "tools/check" in str(s.get("run", ""))), None)
+        self.assertIsNotNone(check_idx, "ci.yml must invoke tools/check")
+        self.assertLess(py_idx, pip_idx)
+        self.assertLess(pip_idx, check_idx)
+
 
 class ForkIsolationJob(unittest.TestCase):
     """Pins the read-only pull_request fork-isolation gate job in .github/workflows/check.yml."""
