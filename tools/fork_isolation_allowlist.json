@@ -3,6 +3,11 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "app/host/src/components/Deliverables.tsx",
+      "reason": "Security hardening: route unpreviewable deliverables to folder reveal instead of OS app execution and surface folder-reveal downgrade notice."
+    }
+  ],
   "allowed_default_flips": []
 }

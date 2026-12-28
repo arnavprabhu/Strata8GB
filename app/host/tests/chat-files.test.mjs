@@ -1,13 +1,13 @@
 // The chat's own folder and opening its files by path.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir as osTmpdir } from 'node:os';
 // the canonical scratch root: on a Mac the temp folder is /var/folders/..., which the folder policy refuses as a system folder and which
 // is /private/var/... once resolved; the tests make their folders under the resolved name (the policy itself is unchanged)
 const tmpdir = () => realpathSync(osTmpdir());
 import { join } from 'node:path';
-import { createChatFolders, openFile, openCommand, resolveChatFile, refusedFolder } from '../server/chat-files.mjs';
+import { createChatFolders, openFile, openCommand, resolveChatFile, refusedFolder, SAFE_OPEN_EXTENSIONS } from '../server/chat-files.mjs';
 import { startScriptedWorker } from './helpers/scripted-worker.mjs';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 import { resolveHarness } from '../server/agent/harness-runtime.mjs';
@@ -159,5 +159,105 @@ test('symlinks to system folders or drive roots are refused, and legitimate syml
     assert.equal(chatRootOf({ chosen: linkSys, used: linkRoot, fallback: realProj }), realProj);
     assert.equal(chatRootOf({ chosen: null, used: linkSys, fallback: realProj }), realProj);
     assert.equal(chatRootOf({ chosen: linkSys, used: null, fallback: linkRoot }), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('openFile downgrades executables, scripts, active files, and +x files to folder reveal across platforms while allowing safe files and plain directories', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-safe-open-'));
+  try {
+    const root = join(dir, 'proj');
+    mkdirSync(root);
+
+    const unsafeNames = [
+      'demo.bat', 'DEMO.BAT', 'demo.cmd', 'demo.ps1', 'demo.exe', 'DEMO.EXE',
+      'demo.vbs', 'demo.js', 'demo.mjs', 'demo.cjs', 'demo.wsf', 'demo.hta',
+      'demo.lnk', 'demo.msi', 'demo.scr', 'demo.command', 'demo.tool', 'demo.pkg',
+      'demo.sh', 'demo.desktop', 'demo.jar', 'demo.html', 'demo.htm', 'demo.svg',
+      'noext',
+    ];
+    for (const name of unsafeNames) {
+      writeFileSync(join(root, name), 'payload', { mode: 0o644 });
+      for (const platform of ['win32', 'darwin', 'linux']) {
+        const rec = [];
+        const r = openFile(root, name, 'app', { platform, recorder: rec });
+        assert.equal(r.ok, true);
+        assert.equal(r.how, 'folder', `${name} on ${platform} should downgrade how='app' to 'folder'`);
+        assert.equal(rec.length, 1);
+        if (platform === 'win32') {
+          assert.equal(rec[0][0], 'explorer.exe');
+          assert.ok(rec[0][1].startsWith('/select,'), `${name} on win32 uses explorer /select`);
+        } else if (platform === 'darwin') {
+          assert.deepEqual(rec[0].slice(0, 2), ['open', '-R'], `${name} on darwin uses open -R`);
+        } else {
+          assert.deepEqual(rec[0], ['xdg-open', root], `${name} on linux opens parent folder`);
+        }
+      }
+    }
+
+    // how='browser' allows .html/.htm (non-executable) and downgrades unsafe/other types to 'folder'
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const htmlRec = [];
+      const htmlRes = openFile(root, 'demo.html', 'browser', { platform, recorder: htmlRec });
+      assert.equal(htmlRes.how, 'browser', `demo.html on ${platform} stays browser`);
+      assert.match(htmlRec[0].at(-1), /^file:\/\//);
+
+      for (const bad of ['demo.bat', 'demo.exe', 'demo.sh', 'demo.svg', 'demo.js']) {
+        const rec = [];
+        const r = openFile(root, bad, 'browser', { platform, recorder: rec });
+        assert.equal(r.how, 'folder', `${bad} on ${platform} downgrades how='browser' to 'folder'`);
+      }
+    }
+
+    // Safe non-executable extensions open with how='app' (case-insensitive)
+    const safeNames = ['report.pdf', 'REPORT.PDF', 'pic.png', 'PIC.PNG', 'notes.txt', 'readme.md', 'data.csv', 'cfg.json', 'clip.mp4', 'deck.pptx'];
+    for (const name of safeNames) {
+      assert.ok(SAFE_OPEN_EXTENSIONS.has(name.slice(name.lastIndexOf('.')).toLowerCase()));
+      writeFileSync(join(root, name), 'safe', { mode: 0o644 });
+      for (const platform of ['win32', 'darwin', 'linux']) {
+        const rec = [];
+        const r = openFile(root, name, 'app', { platform, recorder: rec });
+        assert.equal(r.ok, true);
+        assert.equal(r.how, 'app', `${name} on ${platform} should open in app`);
+        assert.equal(rec.length, 1);
+      }
+    }
+
+    // Plain directories remain openable with how='app' and how='folder', while .app bundles downgrade to 'folder'
+    const sub = join(root, 'deliverables');
+    mkdirSync(sub);
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const rec = [];
+      assert.equal(openFile(root, 'deliverables', 'app', { platform, recorder: rec }).how, 'app');
+      assert.equal(openFile(root, 'deliverables', 'folder', { platform, recorder: rec }).how, 'folder');
+    }
+    const appBundle = join(root, 'Evil.app');
+    mkdirSync(appBundle);
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const rec = [];
+      const r = openFile(root, 'Evil.app', 'app', { platform, recorder: rec });
+      assert.equal(r.how, 'folder', `Evil.app bundle directory on ${platform} must downgrade to folder`);
+    }
+
+    // POSIX execute bits (+x) downgrade even allowlisted extensions and extensionless binaries on linux/darwin
+    if (process.platform !== 'win32') {
+      const execTxt = join(root, 'sneaky.txt');
+      const execHtml = join(root, 'sneaky.html');
+      const execBin = join(root, 'compiled_bin');
+      writeFileSync(execTxt, '#!/bin/sh\necho pwn\n');
+      writeFileSync(execHtml, '<h1>hi</h1>');
+      writeFileSync(execBin, '#!/bin/sh\necho pwn\n');
+      chmodSync(execTxt, 0o755);
+      chmodSync(execHtml, 0o755);
+      chmodSync(execBin, 0o755);
+
+      for (const platform of ['linux', 'darwin']) {
+        const rec1 = [];
+        assert.equal(openFile(root, 'sneaky.txt', 'app', { platform, recorder: rec1 }).how, 'folder');
+        const rec2 = [];
+        assert.equal(openFile(root, 'sneaky.html', 'browser', { platform, recorder: rec2 }).how, 'folder');
+        const rec3 = [];
+        assert.equal(openFile(root, 'compiled_bin', 'app', { platform, recorder: rec3 }).how, 'folder');
+      }
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

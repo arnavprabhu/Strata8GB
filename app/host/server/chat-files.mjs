@@ -10,7 +10,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { externalEnvironment } from './external-env.mjs';
 
@@ -135,12 +135,39 @@ export function openCommand(how, file, platform = process.platform) {
   return ['xdg-open', [file]];
 }
 
+/** Non-executable document, media, and data extensions allowed for direct OS app opening (`how: 'app'`). */
+export const SAFE_OPEN_EXTENSIONS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico',
+  '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.yaml', '.yml',
+  '.mp4', '.webm', '.mp3', '.wav',
+  '.docx', '.xlsx', '.pptx',
+]);
+
+/** Passive web document extensions allowed for `how: 'browser'`. */
+const SAFE_BROWSER_EXTENSIONS = new Set(['.html', '.htm']);
+
+/** macOS bundle directory extensions that `open` executes rather than browsing as a plain folder. */
+const BUNDLE_DIR_EXTENSIONS = new Set(['.app', '.pkg', '.action', '.workflow']);
+
+function effectiveOpenHow(file, st, how, platform) {
+  if (how === 'folder') return 'folder';
+  const ext = extname(file).toLowerCase();
+  if (st.isDirectory()) return how === 'app' && !BUNDLE_DIR_EXTENSIONS.has(ext) ? 'app' : 'folder';
+  if (!st.isFile()) return 'folder';
+  if (platform !== 'win32' && (st.mode & 0o111) !== 0) return 'folder';
+  if (how === 'app' && SAFE_OPEN_EXTENSIONS.has(ext)) return 'app';
+  if (how === 'browser' && SAFE_BROWSER_EXTENSIONS.has(ext)) return 'browser';
+  return 'folder';
+}
+
 export function openFile(root, rawPath, how = 'app', { platform = process.platform, recorder = null } = {}) {
   if (!['browser', 'app', 'folder'].includes(how)) throw Object.assign(new Error('That way of opening is not known.'), { code: 'bad-how' });
   const file = resolveChatFile(root, rawPath);
-  const [cmd, args] = openCommand(how, file, platform);
+  const st = statSync(file);
+  const effectiveHow = effectiveOpenHow(file, st, how, platform);
+  const [cmd, args] = openCommand(effectiveHow, file, platform);
   launch(cmd, args, { recorder });
-  return { ok: true, started: true, path: file, url: pathToFileURL(file).href, how };
+  return { ok: true, started: true, path: file, url: pathToFileURL(file).href, how: effectiveHow };
 }
 
 // ---- previews, raw bytes and "attach as context" -----------------------------------------------------------------------------------

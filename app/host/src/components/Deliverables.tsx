@@ -22,8 +22,8 @@ export function Plusminus({ added, removed }: { added: number; removed: number }
 
 const showOf = (file: { path: string; name: string }, sessionId: string, onPreview: (a: PreviewArtifact) => void, kind?: string) =>
   previewOf(sessionId, file).then(onPreview, e => {
-    // A file with no preview opens in its own app instead.
-    if (kind === 'other') return fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err));
+    // A file with no preview is shown in its folder instead of being launched.
+    if (kind === 'other') return fileAction.open(sessionId, file.path, 'folder').catch(err => problem('The folder was not opened', err));
     return problem('The file has no preview', e);
   });
 
@@ -32,7 +32,7 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
   const more = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false), [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<unknown>, failed: string) => { setMenu(false); try { await fn(); } catch (e) { problem(failed, e); } };
-  const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); };
+  const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').then(res => { if ((res as { how?: string } | undefined)?.how === 'folder') pushToast('info', tr('Show in folder'), file.name); }).catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); };
   const dir = dirOf(file.path);
   return <div className="fcard" data-kind={file.kind}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
