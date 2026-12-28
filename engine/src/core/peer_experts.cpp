@@ -699,6 +699,24 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         gate_landed_->store((int32_t) n_layers_, std::memory_order_release);
         return false;
     };
+    auto finalize = [&](bool ok) -> bool {
+        if (gated && issued_layer >= 0) {
+            tick(issued_layer);
+            issued_layer = -1;
+        }
+        if (!pending_.empty()) {
+            std::string ev_err;
+            if (!ck(cudaEventRecord(refill_ev_, refill_), "refill event", ok ? err : ev_err)) {
+                (void) cudaGetLastError();
+                cudaStreamSynchronize(refill_);
+                ok = false;
+            }
+        }
+        // #2188: hand the copies and their landing signals to the GPU now (WDDM batches a stream's work until a driver
+        // call flushes it, and the verify window only spins on the pinned int; Linux submits at once: a no-op)
+        if (gated && h_gate_ != nullptr && *gate_last_ >= 0) (void) cudaStreamQuery(refill_);
+        return ok;
+    };
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
@@ -708,31 +726,44 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             if (slot < 0 || cache_.slot_capacity(slot) < (size_t) need_bytes) continue;
             BlobPart bp[4];
             const int np = src_->blob_parts(s.layer, s.in, bp);
-            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) {
+                tick(issued_layer);
+                issued_layer = -1;
+            }
             if (np > 0) {
-                if (!cache_.fill_slot_parts(slot, bp, np, refill_, err)) return false;
+                bool partial_write = false;
+                if (!cache_.fill_slot_parts(slot, bp, np, refill_, err, &partial_write)) {
+                    if (partial_write) res_[out] = kNotResident;
+                    return finalize(false);
+                }
             } else {
                 const uint8_t* b = src_->blob(s.layer, s.in);
                 if (b == nullptr) continue;
                 if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) need_bytes, cudaMemcpyHostToDevice,
                                         refill_), "refill", err))
-                    return false;
+                    return finalize(false);
             }
         } else {
             const uint8_t* b = src_->blob(s.layer, s.in);
             if (slot < 0 || b == nullptr) continue;
-            if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+            if (gated && issued_layer >= 0 && issued_layer != s.layer) {
+                tick(issued_layer);
+                issued_layer = -1;
+            }
             if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                     refill_), "refill", err))
-                return false;
+                return finalize(false);
         }
 #else
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
+        if (gated && issued_layer >= 0 && issued_layer != s.layer) {
+            tick(issued_layer);
+            issued_layer = -1;
+        }
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
-            return false;
+            return finalize(false);
 #endif
         if (gated) {
             (*gate_has_)[(size_t) s.layer] = 1;
@@ -743,12 +774,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
-    if (gated && issued_layer >= 0) tick(issued_layer);
-    if (!ck(cudaEventRecord(refill_ev_, refill_), "refill event", err)) return false;
-    // #2188: hand the copies and their landing signals to the GPU now (WDDM batches a stream's work until a driver
-    // call flushes it, and the verify window only spins on the pinned int; Linux submits at once: a no-op)
-    if (gated && h_gate_ != nullptr && issued_layer >= 0) (void) cudaStreamQuery(refill_);
-    return true;
+    return finalize(true);
 }
 
 volatile int32_t* PeerExperts::set_overlap_gate(std::atomic<int32_t>* landed, std::vector<uint8_t>* has, int32_t* last,

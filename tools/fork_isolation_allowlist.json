@@ -3,6 +3,19 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/include/strata/core/expert_cache.hpp",
+      "reason": "Optional partial_write out-parameter on ExpertCache::fill_slot_parts to detect half-overwritten Q4S slots on mid-copy failure"
+    },
+    {
+      "path": "engine/src/core/expert_cache.cpp",
+      "reason": "Report partial slot writes on mid-copy or tail-memset failure in ExpertCache::fill_slot_parts"
+    },
+    {
+      "path": "engine/src/core/peer_experts.cpp",
+      "reason": "Finalize overlap gate and refill_ev_ on all PeerExperts::adapt error paths and evict partially written Q4S slots"
+    }
+  ],
   "allowed_default_flips": []
 }

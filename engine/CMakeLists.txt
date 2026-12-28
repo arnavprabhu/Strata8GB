@@ -1302,6 +1302,21 @@ if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET file
   set_tests_properties(file_expert_source_test PROPERTIES TIMEOUT 120)
 endif()
 
+# GPU-free PeerExperts::adapt error-path finalization (overlap gate, refill_ev_, Q4S fill_slot_parts) using mock_cuda.
+if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT TARGET peer_experts_adapt_error_test AND
+   EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/peer_experts_adapt_error_test.cpp")
+  add_executable(peer_experts_adapt_error_test
+    tests/core/peer_experts_adapt_error_test.cpp
+    src/core/peer_experts.cpp
+    src/core/expert_cache.cpp)
+  target_include_directories(peer_experts_adapt_error_test PRIVATE tests/core/mock_cuda include)
+  target_compile_definitions(peer_experts_adapt_error_test PRIVATE STRATA_EC_NO_VMM=1 STRATA_HAVE_Q4S=1)
+  target_compile_options(peer_experts_adapt_error_test PRIVATE -fno-pie)
+  target_link_options(peer_experts_adapt_error_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
+  add_test(NAME peer_experts_adapt_error_test COMMAND peer_experts_adapt_error_test)
+  set_tests_properties(peer_experts_adapt_error_test PROPERTIES TIMEOUT 60)
+endif()
+
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 
