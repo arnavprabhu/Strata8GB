@@ -24,6 +24,7 @@
 
 namespace strata::q4lite {
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __global__ void count_route_kernel(const int* ridx, int n_pairs, int base, int n_exp, float* cnt) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_pairs) return;
@@ -34,6 +35,15 @@ __global__ void count_route_kernel(const int* ridx, int n_pairs, int base, int n
 void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s) {
     count_route_kernel<<<(n_pairs + 127) / 128, 128, 0, s>>>(ridx, n_pairs, il * n_exp, n_exp, d_cnt);
 }
+#else
+void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t) {
+    const int base = il * n_exp;
+    for (int i = 0; i < n_pairs; ++i) {
+        const int e = ridx[i];
+        if (e >= 0 && e < n_exp) d_cnt[base + e] += 1.0f;
+    }
+}
+#endif
 
 namespace {
 std::string cu_msg(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
@@ -151,6 +161,7 @@ struct ElasticExperts::Impl {
     bool async_failed = false;
     cudaStream_t promo_stream = nullptr;
     cudaEvent_t ev_usage_ready = nullptr, ev_promo_done = nullptr, ev_s_rerouted = nullptr;
+    float* d_usage_snap = nullptr;
     float* h_delta_pinned = nullptr;
     uint8_t* async_stage = nullptr;
     size_t async_stage_stride = 0;
@@ -158,33 +169,39 @@ struct ElasticExperts::Impl {
     std::vector<AsyncSwapPair> active_swaps;
     double async_tokens_pending = 0.0;
 
-    void drain_async() {
-        if (async_st == AsyncState::Idle) return;
-        if (promo_stream) cudaStreamSynchronize(promo_stream);
-        cudaDeviceSynchronize();
-        if (async_st == AsyncState::DemoteCopy || async_st == AsyncState::PromoteCopy) {
+    bool drain_async(bool republish, uint64_t prefix, std::string& err) {
+        if (async_st == AsyncState::Idle) return true;
+        cudaError_t se = cudaSuccess;
+        if (promo_stream) se = cudaStreamSynchronize(promo_stream);
+        if (se == cudaSuccess) se = cudaDeviceSynchronize();
+        const AsyncState st = async_st;
+        if (se != cudaSuccess) {
+            err = cu_msg(se, "drain_async sync");
+            active_swaps.clear();
+            async_st = AsyncState::Idle;
+            return false;
+        }
+        bool mutated = false;
+        if (st == AsyncState::DemoteCopy) {
+            // Unstarted promotion: VRAM still holds A at offA, host arena still holds B at offB,
+            // and routing tables were not mutated yet. Abort cleanly without mutating off[]/end[].
+        } else if (st == AsyncState::PromoteCopy || st == AsyncState::FinalizeA) {
             // Complete pending swaps safely on quiet GPU
             for (size_t i = 0; i < active_swaps.size(); ++i) {
                 const auto& sw = active_swaps[i];
-                if (async_st == AsyncState::DemoteCopy) {
-                    cudaMemcpy(range.base() + sw.offA, ap(sw.offB), sw.sz, cudaMemcpyHostToDevice);
-                }
                 std::memcpy(ap(sw.offB), async_stage + i * async_stage_stride, sw.sz);
                 std::swap(off[sw.A], off[sw.B]);
                 std::swap(end[sw.A], end[sw.B]);
             }
             swaps += static_cast<uint64_t>(active_swaps.size());
-        } else if (async_st == AsyncState::FinalizeA) {
-            for (size_t i = 0; i < active_swaps.size(); ++i) {
-                const auto& sw = active_swaps[i];
-                std::memcpy(ap(sw.offB), async_stage + i * async_stage_stride, sw.sz);
-                std::swap(off[sw.A], off[sw.B]);
-                std::swap(end[sw.A], end[sw.B]);
-            }
-            swaps += static_cast<uint64_t>(active_swaps.size());
+            mutated = !active_swaps.empty();
         }
         active_swaps.clear();
         async_st = AsyncState::Idle;
+        if (republish && mutated) {
+            if (!publish(prefix, err)) return false;
+        }
+        return true;
     }
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
@@ -239,11 +256,13 @@ void ElasticExperts::release() {
     if (p_->track_on && p_->tokens_seen >= 256 && !p_->usage_path.empty()) usage_save(p_->usage_path, p_->longterm, p_->total, p_->lt_tokens);
     if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
-    p_->drain_async();
+    std::string drain_err;
+    (void)p_->drain_async(false, 0, drain_err);
     if (p_->promo_stream) { cudaStreamDestroy(p_->promo_stream); p_->promo_stream = nullptr; }
     if (p_->ev_usage_ready) { cudaEventDestroy(p_->ev_usage_ready); p_->ev_usage_ready = nullptr; }
     if (p_->ev_promo_done) { cudaEventDestroy(p_->ev_promo_done); p_->ev_promo_done = nullptr; }
     if (p_->ev_s_rerouted) { cudaEventDestroy(p_->ev_s_rerouted); p_->ev_s_rerouted = nullptr; }
+    if (p_->d_usage_snap) { cudaFree(p_->d_usage_snap); p_->d_usage_snap = nullptr; }
     if (p_->h_delta_pinned) { cudaFreeHost(p_->h_delta_pinned); p_->h_delta_pinned = nullptr; }
     if (p_->async_stage) { cudaFreeHost(p_->async_stage); p_->async_stage = nullptr; }
     if (p_->h_null_pinned) { cudaFreeHost(const_cast<uint8_t**>(p_->h_null_pinned)); p_->h_null_pinned = nullptr; }
@@ -609,7 +628,13 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     Impl& I = *p_;
     if (n <= 0) return true;
     if (n > mapped_) return false;
-    I.drain_async();
+    {
+        std::string drain_err;
+        if (!I.drain_async(true, I.prefix_bytes(mapped_, gran_), drain_err)) {
+            std::fprintf(stderr, "q4lite elastic: %s before the KV takes its chunks\n", drain_err.c_str());
+            return false;
+        }
+    }
     {
         const cudaError_t se = cudaDeviceSynchronize();             // nothing may read the chunks that go
         if (se != cudaSuccess) { std::fprintf(stderr, "q4lite elastic: the card reports %s before the KV takes its chunks\n", cudaGetErrorString(se)); return false; }
@@ -695,7 +720,14 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
 // chunks come back (the context ended): the hottest experts of the host copy return to the card
 void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
     Impl& I = *p_;
-    I.drain_async();
+    {
+        std::string drain_err;
+        if (!I.drain_async(true, I.prefix_bytes(mapped_, gran_), drain_err)) {
+            std::fprintf(stderr, "q4lite elastic: %s before returning chunks\n", drain_err.c_str());
+            for (size_t i = 0; i < chunks.size(); ++i) core::vmm_chunk_free(chunks[i]);
+            return;
+        }
+    }
     cudaDeviceSynchronize();
     size_t used = 0;
     while (used < chunks.size() && mapped_ < total_chunks_ && (I.arena || !I.evict_segs.empty())) {
@@ -769,6 +801,7 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
                        cudaEventCreateWithFlags(&I.ev_usage_ready, cudaEventDisableTiming) == cudaSuccess &&
                        cudaEventCreateWithFlags(&I.ev_promo_done, cudaEventDisableTiming) == cudaSuccess &&
                        cudaEventCreateWithFlags(&I.ev_s_rerouted, cudaEventDisableTiming) == cudaSuccess &&
+                       cudaMalloc(reinterpret_cast<void**>(&I.d_usage_snap), n * sizeof(float)) == cudaSuccess &&
                        cudaMallocHost(reinterpret_cast<void**>(&I.h_delta_pinned), n * sizeof(float)) == cudaSuccess &&
                        cudaMallocHost(reinterpret_cast<void**>(&I.async_stage), static_cast<size_t>(Impl::kMaxAsyncSwaps) * st_stride) == cudaSuccess &&
                        cudaMallocHost(reinterpret_cast<void**>(const_cast<uint8_t***>(&I.h_null_pinned)), sizeof(void*)) == cudaSuccess;
@@ -781,6 +814,7 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
                 if (I.ev_usage_ready) { cudaEventDestroy(I.ev_usage_ready); I.ev_usage_ready = nullptr; }
                 if (I.ev_promo_done) { cudaEventDestroy(I.ev_promo_done); I.ev_promo_done = nullptr; }
                 if (I.ev_s_rerouted) { cudaEventDestroy(I.ev_s_rerouted); I.ev_s_rerouted = nullptr; }
+                if (I.d_usage_snap) { cudaFree(I.d_usage_snap); I.d_usage_snap = nullptr; }
                 if (I.h_delta_pinned) { cudaFreeHost(I.h_delta_pinned); I.h_delta_pinned = nullptr; }
                 if (I.async_stage) { cudaFreeHost(I.async_stage); I.async_stage = nullptr; }
                 if (I.h_null_pinned) { cudaFreeHost(const_cast<uint8_t**>(I.h_null_pinned)); I.h_null_pinned = nullptr; }
@@ -914,14 +948,15 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
                 return true;
             }
 
-            // State == Idle: kick off async usage D2H + clear every 32 calls / 256 tokens without stalling `s`!
+            // State == Idle: snapshot and clear d_usage on compute stream `s`, then copy d_usage_snap -> host on promo_stream without stalling `s`!
             if (I.calls_since < 32 && I.tokens_pending < 256) return true;
-            cudaEventRecord(I.ev_usage_ready, s);
-            cudaStreamWaitEvent(I.promo_stream, I.ev_usage_ready, 0);
-            cudaError_t e = cudaMemcpyAsync(I.h_delta_pinned, I.m->d_usage, n * sizeof(float), cudaMemcpyDeviceToHost, I.promo_stream);
-            if (e == cudaSuccess) e = cudaMemsetAsync(I.m->d_usage, 0, n * sizeof(float), I.promo_stream);
+            cudaError_t e = cudaMemcpyAsync(I.d_usage_snap, I.m->d_usage, n * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            if (e == cudaSuccess) e = cudaMemsetAsync(I.m->d_usage, 0, n * sizeof(float), s);
+            if (e == cudaSuccess) e = cudaEventRecord(I.ev_usage_ready, s);
+            if (e == cudaSuccess) e = cudaStreamWaitEvent(I.promo_stream, I.ev_usage_ready, 0);
+            if (e == cudaSuccess) e = cudaMemcpyAsync(I.h_delta_pinned, I.d_usage_snap, n * sizeof(float), cudaMemcpyDeviceToHost, I.promo_stream);
+            if (e == cudaSuccess) e = cudaEventRecord(I.ev_promo_done, I.promo_stream);
             if (e != cudaSuccess) { err = cu_msg(e, "async usage tracking"); return false; }
-            cudaEventRecord(I.ev_promo_done, I.promo_stream);
             I.async_tokens_pending = I.tokens_pending;
             I.tokens_pending = 0;
             I.calls_since = 0;

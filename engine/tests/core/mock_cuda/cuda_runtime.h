@@ -115,6 +115,12 @@ struct Counters {
     std::function<cudaError_t(cudaStream_t)> on_stream_query;
     std::function<cudaError_t(cudaGraphExec_t, cudaStream_t)> on_graph_launch;
     std::function<void(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t)> on_memcpy_async;
+    std::function<void(void*, int, size_t, cudaStream_t)> on_memset_async;
+    std::function<void(cudaEvent_t, cudaStream_t)> on_event_record;
+    std::function<void(cudaStream_t, cudaEvent_t)> on_stream_wait_event;
+    std::function<cudaError_t(cudaEvent_t)> on_event_query;
+    int device_sync_calls = 0;
+    int fail_device_sync_on = -1;
     size_t mem_free_bytes = 0;
     size_t mem_total_bytes = 0;
     cudaError_t mem_get_info_err = cudaSuccess;
@@ -176,7 +182,12 @@ inline cudaError_t cudaHostUnregister(void* p) {
 // ---- the rest of the runtime the production session code calls (layer.cpp, session.cpp)
 inline const char* cudaGetErrorString(cudaError_t) { return "mock cuda error"; }
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
-inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
+inline cudaError_t cudaDeviceSynchronize() {
+    auto& c = strata_mock_cuda::counters();
+    ++c.device_sync_calls;
+    if (c.fail_device_sync_on == c.device_sync_calls) return cudaErrorUnknown;
+    return cudaSuccess;
+}
 inline cudaError_t cudaSetDevice(int dev) {
     auto& c = strata_mock_cuda::counters();
     if (c.on_set_device) return c.on_set_device(dev);
@@ -242,7 +253,12 @@ inline cudaError_t cudaMemset(void* d, int v, size_t n) {
     if (n) std::memset(d, v, n);
     return cudaSuccess;
 }
-inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t = nullptr) { return cudaMemset(d, v, n); }
+inline cudaError_t cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t s = nullptr) {
+    auto& c = strata_mock_cuda::counters();
+    const cudaError_t e = cudaMemset(d, v, n);
+    if (c.on_memset_async) c.on_memset_async(d, v, n, s);
+    return e;
+}
 inline cudaError_t cudaMemset2DAsync(void* d, size_t p, int v, size_t w, size_t h, cudaStream_t = nullptr) {
     for (size_t r = 0; r < h; ++r) std::memset((char*) d + r * p, v, w);
     return cudaSuccess;
@@ -262,7 +278,11 @@ inline cudaError_t cudaStreamCreate(cudaStream_t* s) {
 inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { return cudaStreamCreate(s); }
 inline cudaError_t cudaDeviceGetStreamPriorityRange(int* lo, int* hi) { if (lo) *lo = 0; if (hi) *hi = 0; return cudaSuccess; }
 inline cudaError_t cudaStreamCreateWithPriority(cudaStream_t* s, unsigned, int) { return cudaStreamCreate(s); }
-inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned = 0) { return cudaSuccess; }
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned = 0) {
+    auto& c = strata_mock_cuda::counters();
+    if (c.on_stream_wait_event) c.on_stream_wait_event(s, e);
+    return cudaSuccess;
+}
 inline cudaError_t cudaMemcpyPeer(void* dst, int, const void* src, int, size_t n) { if (n) std::memmove(dst, src, n); return cudaSuccess; }
 inline cudaError_t cudaStreamDestroy(cudaStream_t s) {
     auto& c = strata_mock_cuda::counters();
@@ -380,10 +400,11 @@ inline cudaError_t cudaEventDestroy(cudaEvent_t e) {
     }
     return cudaSuccess;
 }
-inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t = nullptr) {
+inline cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = nullptr) {
     auto& c = strata_mock_cuda::counters();
     ++c.event_record_calls;
     if (c.fail_event_record_on == c.event_record_calls) return cudaErrorUnknown;
+    if (c.on_event_record) c.on_event_record(e, s);
     return cudaSuccess;
 }
 inline cudaError_t cudaEventSynchronize(cudaEvent_t) {
@@ -392,5 +413,9 @@ inline cudaError_t cudaEventSynchronize(cudaEvent_t) {
     if (c.fail_event_sync_on == c.event_sync_calls) return cudaErrorUnknown;
     return cudaSuccess;
 }
-inline cudaError_t cudaEventQuery(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaEventQuery(cudaEvent_t e) {
+    auto& c = strata_mock_cuda::counters();
+    if (c.on_event_query) return c.on_event_query(e);
+    return cudaSuccess;
+}
 inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t, cudaEvent_t) { *ms = 0.0f; return cudaSuccess; }
