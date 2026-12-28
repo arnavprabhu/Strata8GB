@@ -25,6 +25,7 @@ import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
 import { skipAutoTitle } from './title-policy.mjs';
 import { ASSUMED_API_CONTEXT, connectionReasoningEfforts, mcpSkippedNotices, setCompactionChoice, compactionNumber, thresholdRatio, headroomFraction, compactionThreshold, localOutputBudget, DEFAULT_THRESHOLD_RATIO, DEFAULT_HEADROOM_FRACTION } from './agent/profile.mjs';
 import { createAgentTools } from './agent/tools-settings.mjs';
+import { matchBlockedFolder } from './agent/blocked-folders.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager, stageResponseHeaders } from './visual-browser.mjs';
@@ -79,7 +80,7 @@ import { selectSkills, withSkills, historyWithSkills } from './skill-selection.m
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, isInside, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, isInside, openFile, refusedFolder, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
@@ -1116,7 +1117,31 @@ function createTuning({ repoRoot, python, pythonArgs = [], env = process.env } =
 const tuning = createTuning({ repoRoot: REPO_ROOT, python: TS_PYTHON, pythonArgs: PYTHON.args });
 
 /* Time-skip: plan, lever, A all the way, B forked at the lever (notes-split-agent8.md). The older revise-the-draft job above stays reachable with legacy:true. */
-const forkTs = createForkTimeskip({ agent, dir: join(store.DATA_DIR, 'timeskip-fork'), notify: (type, data) => hub.send(type, data) });
+const forkTs = createForkTimeskip({
+  agent,
+  dir: join(store.DATA_DIR, 'timeskip-fork'),
+  notify: (type, data) => hub.send(type, data),
+  getBlockedFolders: () => agentTools.profileView().blockedFolders ?? [],
+});
+/** Validate a candidate Time-skip workspace against ROOT containment, refusedFolder, and user blockedFolders. */
+function timeskipWorkspaceProblem(candidatePath) {
+  const raw = String(candidatePath ?? '').trim();
+  if (!raw) return { status: 400, message: 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.' };
+  const resolved = resolve(raw);
+  let real = resolved;
+  try { real = realpathSync(resolved); } catch { /* fall back to resolved */ }
+  const resolvedRoot = resolve(ROOT);
+  let realRoot = resolvedRoot;
+  try { realRoot = realpathSync(resolvedRoot); } catch { /* fall back to resolvedRoot */ }
+  if (isInside(resolvedRoot, resolved) || isInside(realRoot, real)) {
+    return { status: 400, message: 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.' };
+  }
+  const refused = refusedFolder(resolved) ?? (real !== resolved ? refusedFolder(real) : null);
+  if (refused) return { status: 403, message: refused };
+  const blocked = matchBlockedFolder(raw, agentTools.profileView().blockedFolders ?? [], { includeContaining: true });
+  if (blocked) return { status: 403, message: `Blocked: ${blocked} is in your blocked folders (Settings → Tools).` };
+  return null;
+}
 const timeskip = createTimeSkip({
   repoRoot: REPO_ROOT,
   python: TS_PYTHON,
@@ -1582,10 +1607,11 @@ async function api(req, res, path, method, url) {
     const prompt = String(body.prompt ?? '').trim().slice(0, 4000);
     if (body.legacy !== true) {
       if (!prompt) return error(res, 400, 'Say what you want made or improved after /time-skip.');
-      const wsExists = await fsAccess(workspace).then(() => true, () => false);
-      if (!wsExists) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
       const cwd = chatFolders.get(typeof body.sessionId === 'string' ? body.sessionId : '') ?? workspace;
-      if (resolve(cwd) === resolve(ROOT) || resolve(cwd).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
+      const wsProblem = timeskipWorkspaceProblem(cwd);
+      if (wsProblem) return error(res, wsProblem.status, wsProblem.message);
+      const wsExists = await fsAccess(cwd).then(() => true, () => false);
+      if (!wsExists) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
       if ((await measureFolder(cwd)).tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
       let choice, slots = 1;
       if (body.remoteModel?.connectionId && body.remoteModel?.modelId) { choice = { connectionId: String(body.remoteModel.connectionId), modelId: String(body.remoteModel.modelId) };
@@ -1597,8 +1623,9 @@ async function api(req, res, path, method, url) {
       return json(res, 200, { run, simulated: false });
     }
     const reviseCommand = body.useAgent === false ? null : TIMESKIP_REVISE;
-    // The folder of the app itself is never a person's work: "Keep the update" would write into the installation.
-    if (resolve(workspace) === resolve(ROOT) || resolve(workspace).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
+    // The folder of the app itself, system folders, and blocked folders are never valid Time-skip workspaces.
+    const legacyWsProblem = timeskipWorkspaceProblem(workspace);
+    if (legacyWsProblem) return error(res, legacyWsProblem.status, legacyWsProblem.message);
     // A trial copies the folder (twice), so a huge folder is refused in plain words instead of filling the disk.
     if (await fsAccess(workspace).then(() => true, () => false)) {
       const size = await measureFolder(workspace);
@@ -1700,12 +1727,31 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/timeskip/apply' && method === 'POST') {
     const body = await readBody(req);
+    const applyWorkspace = body.workspace !== undefined && body.workspace !== null && String(body.workspace).trim() !== ''
+      ? String(body.workspace).trim()
+      : null;
+    if (applyWorkspace !== null) {
+      const wsProblem = timeskipWorkspaceProblem(applyWorkspace);
+      if (wsProblem) return error(res, wsProblem.status, wsProblem.message);
+    }
     if (await forkTs.has(String(body.id ?? ''))) {
+      const existing = await forkTs.status(String(body.id));
+      if (existing?.workspace) {
+        const wsProblem = timeskipWorkspaceProblem(existing.workspace);
+        if (wsProblem) return error(res, wsProblem.status, wsProblem.message);
+      }
       try { return json(res, 200, { apply: await forkTs.apply({ id: String(body.id), which: body.which === 'a' ? 'a' : 'b', restore: Boolean(body.restore) }) }); }
       catch (e) { return error(res, 400, e.message); }
     }
+    if (applyWorkspace === null && body.id) {
+      const existing = await timeskip.status(String(body.id));
+      if (existing?.workspace) {
+        const wsProblem = timeskipWorkspaceProblem(existing.workspace);
+        if (wsProblem) return error(res, wsProblem.status, wsProblem.message);
+      }
+    }
     const result = await timeskip.apply({
-      id: body.id, workspace: body.workspace ?? null,
+      id: body.id, workspace: applyWorkspace,
       dryRun: Boolean(body.dryRun), restore: Boolean(body.restore), attempt: body.attempt ?? null,
     });
     if (!result.ok) {

@@ -17,6 +17,7 @@ import { access, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { diffRun, runImagePath, isNoisePath, sameBytes, mapWithConcurrency } from './timeskip.mjs';
 import { isViewStep } from './agent/plan.mjs';
+import { createBlockedFolderMatcher } from './agent/blocked-folders.mjs';
 
 /** The note both agents carry on every step: the work is in a copy, unattended, on whatever machine this is. */
 export const UNATTENDED = 'This work runs in a copy of the folder with nobody watching. Never open a visible window and never wait for a program to close. To check a web page use the headless browser tool if you have one; otherwise read the file and say plainly what you could not check. A check that cannot be done here is noted in one sentence and the step is finished.';
@@ -145,8 +146,13 @@ async function removeTree(target, { maxRetries = 3 } = {}) {
 }
 
 /** `skip`: names left out at any depth; `skipTop`: names left out only directly under `from` (the rollback's own index). */
-async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSymlinks = false, label = 'workspace' } = {}) {
+async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSymlinks = false, blockedFolders = [], label = 'workspace' } = {}) {
   const canonicalFrom = await resolveCanonicalRoot(from, 'source');
+  const blockedMatcher = Array.isArray(blockedFolders) && blockedFolders.length ? createBlockedFolderMatcher(blockedFolders) : null;
+  if (blockedMatcher) {
+    const rootBlocked = blockedMatcher(from) ?? blockedMatcher(canonicalFrom, { resolveRealpath: false });
+    if (rootBlocked) throw new Error(`Blocked: ${rootBlocked} is in your blocked folders (Settings → Tools).`);
+  }
   await mkdir(to, { recursive: true });
   const canonicalTo = await resolveCanonicalRoot(to, label);
   const dirQueue = [{ src: canonicalFrom, rel: '' }];
@@ -177,6 +183,7 @@ async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSyml
             const srcPath = join(src, entry.name);
             const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
             if (entry.isDirectory()) {
+              if (blockedMatcher && blockedMatcher(srcPath, { resolveRealpath: false })) continue;
               dirRels.push(entryRel);
               dirQueue.push({ src: srcPath, rel: entryRel });
             } else if (entry.isSymbolicLink()) {
@@ -185,6 +192,9 @@ async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSyml
                 realTarget = await realpath(srcPath);
               } catch {
                 realTarget = null;
+              }
+              if (blockedMatcher && (blockedMatcher(srcPath, { resolveRealpath: false }) || (realTarget && blockedMatcher(realTarget, { resolveRealpath: false })))) {
+                continue;
               }
               if (!realTarget || !isInsideRoot(canonicalFrom, realTarget, { allowRoot: true })) {
                 if (skipOutsideSymlinks) continue;
@@ -195,6 +205,7 @@ async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSyml
               try { isDirTarget = (await stat(realTarget)).isDirectory(); } catch { isDirTarget = false; }
               fileOps.push({ kind: 'symlink', src: srcPath, rel: entryRel, targetRel, isDirTarget });
             } else if (entry.isFile()) {
+              if (blockedMatcher && blockedMatcher(srcPath, { resolveRealpath: false })) continue;
               fileOps.push({ kind: 'file', src: srcPath, rel: entryRel });
             }
           }
@@ -241,9 +252,9 @@ async function copyTree(from, to, { skip = null, skipTop = null, skipOutsideSyml
   });
 }
 
-/** Copy a project folder for a trial, without dependency/VCS folders. */
-export async function copyProject(from, to) {
-  await copyTree(from, to, { skip: SKIP, skipOutsideSymlinks: true, label: 'trial copy' });      // (async readdir / copyFile, #8466)
+/** Copy a project folder for a trial, without dependency/VCS folders or blocked folders. */
+export async function copyProject(from, to, { blockedFolders = [] } = {}) {
+  await copyTree(from, to, { skip: SKIP, skipOutsideSymlinks: true, blockedFolders, label: 'trial copy' });      // (async readdir / copyFile, #8466)
 }
 
 /** The question that picks the lever. */
@@ -301,7 +312,7 @@ const stepObjectiveBriefing = ctx => ctx;
 const ROLLBACK_MAX_RUNS = 3;
 const ROLLBACK_MAX_AGE_MS = 48 * 3600_000;
 
-export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.now, stepTimeoutMs = 15 * 60_000, rollbackMaxRuns = ROLLBACK_MAX_RUNS, rollbackMaxAgeMs = ROLLBACK_MAX_AGE_MS }) {
+export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.now, stepTimeoutMs = 15 * 60_000, rollbackMaxRuns = ROLLBACK_MAX_RUNS, rollbackMaxAgeMs = ROLLBACK_MAX_AGE_MS, getBlockedFolders = () => [] }) {
   const runs = new Map();     // id -> internal run
   const runLocks = new Map(); // id -> Promise chain for apply/restore serialization
 
@@ -513,7 +524,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       if (stopped()) return;
       // 1. plan
       setPhase(r, 'checkpointing'); say(r, 'planning', 'Planning the work…');
-      await copyProject(r.workspace, r.a.root);
+      await copyProject(r.workspace, r.a.root, { blockedFolders: getBlockedFolders() });
       if (stopped()) return;
       await agent.planCommand({ chatId: aChat, line: r.prompt, workspacePath: r.a.root, choice, thinking, mode: 'plan', onFrame: f => { if (f.type === 'status' && f.text) say(r, 'planning', f.text, f.args ?? {}); } });
       if (stopped()) return;
@@ -569,7 +580,7 @@ export function createForkTimeskip({ agent, dir, notify = () => {}, now = Date.n
       const forkNow = async () => {
         if (forked || !r.lever || stopped()) return;
         forked = true;
-        await copyProject(r.a.root, r.b.root);
+        await copyProject(r.a.root, r.b.root, { blockedFolders: getBlockedFolders() });
         await mkdir(join(r.b.root, '.timeskip'), { recursive: true });
         await writeFile(join(r.b.root, '.timeskip', 'context.md'), [
           `# Work so far (copied from the first attempt, A)`, '', `Request: ${r.prompt}`, '', 'Plan:', ...plan.steps.map((s, i) => `${i + 1}. ${s.text}`), '',
