@@ -205,10 +205,11 @@ struct ConversationKv {
     // STRATA_PARK_VRAM_MIB: the tag this layer's parts were recorded under in the park's VRAM slot (0: none).  Set by
     // conversation_kv_save; a restore that finds the slot copies from it instead of from the buffers above.
     uint64_t dev_tag = 0;
-    // STRATA_PARK_VRAM_MIB: set while a background copy fills the buffers above from the slot; its deleter waits for
-    // that copy and releases the slot.  This layer's own token (not shared): the layers outlive their image when they
-    // are retained for the next park (ConversationCache::retain), and go in any order.  Last member: it goes before
-    // any buffer.
+    // STRATA_PARK_VRAM_MIB: set while a background copy fills the buffers above from the slot.  Each layer (and the
+    // owning SavedConversation) holds its own per-holder pending token whose deleter calls conversation_park_join()
+    // before releasing its reference to a single shared slot-release token, so host buffers are never freed mid-DMA
+    // and the VRAM slot stays alive until the image and every retained layer (ConversationCache::retain) have dropped
+    // or reset their tokens.  Last member: it goes before any buffer.
     std::shared_ptr<void> pending;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();

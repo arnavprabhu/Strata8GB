@@ -132,9 +132,9 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 // STRATA_PARK_VRAM_MIB=N (with STRATA_PARK_ASYNC): a park also keeps the whole K/V of its image in VRAM, in a slot
 // of its own, while the slots' total stays within N MiB; a restore of that image copies from the slot device to
 // device (~1 ms) instead of from the host buffers over PCIe, and needs no wait for the background copy.  A slot is
-// released with the image or its K/V layers (their tokens), or all at once under VRAM pressure
-// (conversation_park_vram_release_all).  Host thread only; the background copy only reads a slot's bytes, and every
-// reuse or free of one comes after a join (conversation_park_async_begin, release_all).
+// released when the image and all of its retained K/V layers drop their shared slot-release token, or all at once
+// under VRAM pressure (conversation_park_vram_release_all).  VramKv::mu guards all reads and mutations of `slots`,
+// `next_tag`, `active_slot`, and slot contents; conversation_park_join() is never called while holding VramKv::mu.
 struct VramKvSlot {
     void* p = nullptr;
     size_t cap = 0, used = 0;
@@ -144,8 +144,10 @@ struct VramKvSlot {
     std::vector<Part> parts;
 };
 struct VramKv {
+    std::mutex mu;
     std::vector<std::unique_ptr<VramKvSlot>> slots;
     uint64_t next_tag = 1;   // slot and layer tags, never reused
+    const VramKvSlot* active_slot = nullptr;   // slot owned by an in-progress begin..launch/abandon
 };
 VramKv& vram_kv() { static VramKv v; return v; }
 size_t park_vram_budget() {
@@ -167,11 +169,11 @@ void vram_kv_free(VramKvSlot& s) {
     s.p = nullptr; s.cap = 0;
 }
 void vram_kv_release(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); }   // free, kept for reuse
+// Caller holds v.mu.
 // A slot of `need` bytes on `dev`: the best-fitting free one, else (the free ones freed first) a new one, rounded up
 // to 64 MiB so a growing conversation's next parks reuse it, while the slots' total stays within the budget and
 // 1.5 GB of VRAM stays free beside it.  nullptr, with `why`, otherwise.
-VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
-    VramKv& v = vram_kv();
+VramKvSlot* vram_kv_take_locked(VramKv& v, size_t need, int dev, const char*& why) {
     const size_t budget = park_vram_budget();
     if (budget == 0) { why = "off"; return nullptr; }
     VramKvSlot* best = nullptr;
@@ -202,14 +204,15 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
     best->tag = v.next_tag++;
     best->used = 0;
     best->parts.clear();
+    v.active_slot = best;
     return best;
 }
-// The live slot on the current device holding parts under `tag` (nullptr: none, or tag 0)
-const VramKvSlot* vram_kv_find(uint64_t tag) {
+// Caller holds v.mu. The live slot on the current device holding parts under `tag` (nullptr: none, or tag 0).
+const VramKvSlot* vram_kv_find_locked(const VramKv& v, uint64_t tag) {
     if (tag == 0) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
-    for (const auto& s : vram_kv().slots) {
+    for (const auto& s : v.slots) {
         if (s->tag == 0 || s->dev != dev) continue;
         for (const auto& p : s->parts)
             if (p.tag == tag) return s.get();
@@ -533,7 +536,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         return true;
     }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
-    image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        image.dev_tag = park_async().slot != nullptr ? v.next_tag++ : 0;
+    }
     std::array<uint8_t*, 4> host_cpu{};
     const bool fast_host = resolve_host_planes(st, src, sizes, host_cpu);
     const bool batch_sync = park_batch_sync_on();
@@ -569,14 +576,21 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
             ParkAsync& a = park_async();
             if (a.slot != nullptr) {
                 VramKvSlot& s = *a.slot;
-                const bool fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
-                                  (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
+                bool fits = false;
+                size_t at0 = 0;
+                {
+                    std::lock_guard<std::mutex> lk(vram_kv().mu);
+                    fits = src[i] != nullptr && sizes[i] > 0 && s.used + sizes[i] <= s.cap &&
+                           (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
+                    if (fits) {
+                        at0 = s.used;
+                        const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
+                        if (e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
+                        s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
+                        s.used += sizes[i];
+                    }
+                }
                 if (fits) {
-                    const size_t at0 = s.used;
-                    const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
-                    if (e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
-                    s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
-                    s.used += sizes[i];
                     dst[i]->resize_for_overwrite(sizes[i]);
                     if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                             a.items.push_back({p, n, at0 + at});
@@ -795,9 +809,6 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                              int64_t upto, bool index, std::string& error) {
-    // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);
-    if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
@@ -825,20 +836,29 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     const bool batch_sync = park_batch_sync_on();
-    if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
-    if (slot != nullptr) {
-        if (batch_sync) {
-            QueuedSyncGuard sync_guard;
-            for (size_t i = 0; i < src.size(); ++i)
-                if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
-                    return false;
-            if (!finish_queued(sync_guard, error)) return false;
-        } else {
-            for (size_t i = 0; i < src.size(); ++i)
-                if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+    // STRATA_PARK_VRAM_MIB: look up, locate, and copy from the VRAM slot under VramKv::mu so release_all or
+    // vram_kv_take_locked cannot free or overwrite the slot mid-copy; release VramKv::mu before joining on miss.
+    bool restored_from_slot = false;
+    if (image.dev_tag != 0) {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        const VramKvSlot* slot = vram_kv_find_locked(v, image.dev_tag);
+        if (slot != nullptr && vram_kv_locate(*slot, image.dev_tag, sizes, off)) {
+            if (batch_sync) {
+                QueuedSyncGuard sync_guard;
+                for (size_t i = 0; i < src.size(); ++i)
+                    if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
+                        return false;
+                if (!finish_queued(sync_guard, error)) return false;
+            } else {
+                for (size_t i = 0; i < src.size(); ++i)
+                    if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+            }
+            restored_from_slot = true;
         }
-        return refresh_residency(st, g, upto, error);
     }
+    if (restored_from_slot) return refresh_residency(st, g, upto, error);
+    conversation_park_join();
     std::array<uint8_t*, 4> host_cpu{};
     if (resolve_host_planes(st, dst, sizes, host_cpu)) {
         std::vector<HostCopySpan> host_spans;
@@ -881,8 +901,6 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool index, std::string& error) {
-    const VramKvSlot* slot = vram_kv_find(image.dev_tag);   // (STRATA_PARK_VRAM_MIB, as in conversation_kv_restore)
-    if (slot == nullptr) conversation_park_join();
     if (upto < 0 || upto > captured) {
         error = "conversation snapshot: prefix beyond the captured K/V";
         return false;
@@ -919,20 +937,27 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     const bool batch_sync = park_batch_sync_on();
-    if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
-    if (slot != nullptr) {
-        if (batch_sync) {
-            QueuedSyncGuard sync_guard;
-            for (size_t i = 0; i < src.size(); ++i)
-                if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
-                    return false;
-            if (!finish_queued(sync_guard, error)) return false;
-        } else {
-            for (size_t i = 0; i < src.size(); ++i)
-                if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+    bool restored_from_slot = false;
+    if (image.dev_tag != 0) {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        const VramKvSlot* slot = vram_kv_find_locked(v, image.dev_tag);
+        if (slot != nullptr && vram_kv_locate(*slot, image.dev_tag, sizes, off)) {
+            if (batch_sync) {
+                QueuedSyncGuard sync_guard;
+                for (size_t i = 0; i < src.size(); ++i)
+                    if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
+                        return false;
+                if (!finish_queued(sync_guard, error)) return false;
+            } else {
+                for (size_t i = 0; i < src.size(); ++i)
+                    if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+            }
+            restored_from_slot = true;
         }
-        return refresh_residency(st, g, upto, error);
     }
+    if (restored_from_slot) return refresh_residency(st, g, upto, error);
+    conversation_park_join();
     std::array<uint8_t*, 4> host_cpu{};
     if (resolve_host_planes(st, dst, sizes, host_cpu)) {
         std::vector<HostCopySpan> host_spans;
@@ -1306,29 +1331,43 @@ bool conversation_park_async_begin(size_t need) {
     if (park_trace_on()) kv_save_trace() = {};   // (the sums cover this park's saves)
     conversation_park_join();   // (the stage is reused)
     ParkAsync& a = park_async();
-    a.active = false;
+    {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        a.active = false;
+        v.active_slot = nullptr;
+        a.slot = nullptr;
+        a.slot_tag = 0;
+    }
     a.items.clear();
     a.used = 0;
-    a.slot = nullptr;
-    a.slot_tag = 0;
     if (!park_async_on() || need == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     // STRATA_PARK_VRAM_MIB: a slot of the whole K/V instead of the stage, while the budget allows - taken before the
     // stage would be re-allocated, so a growing conversation's park pays no cudaFree (a device sync) when it gets one
     const char* why = "";
-    a.slot = vram_kv_take(need, dev, why);
-    a.slot_tag = a.slot != nullptr ? a.slot->tag : 0;
+    uint64_t slot_tag = 0;
+    {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        a.slot = vram_kv_take_locked(v, need, dev, why);
+        slot_tag = a.slot != nullptr ? a.slot->tag : 0;
+        a.slot_tag = slot_tag;
+    }
     if (park_trace() && park_vram_budget() != 0) {
         if (a.slot != nullptr)
-            std::fprintf(stderr, "strata parktrace: kv slot %zu MB tag %llu\n", need >> 20, (unsigned long long) a.slot_tag);
+            std::fprintf(stderr, "strata parktrace: kv slot %zu MB tag %llu\n", need >> 20, (unsigned long long) slot_tag);
         else
             std::fprintf(stderr, "strata parktrace: kv slot: none (%s)\n", why);
     }
-    if (a.stage != nullptr && ((a.slot == nullptr && a.cap < need) || a.dev != dev)) {
-        const int cur = dev;
-        (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaSetDevice(cur);
-        a.stage = nullptr; a.cap = 0;
+    {
+        std::lock_guard<std::mutex> lk(vram_kv().mu);
+        if (a.stage != nullptr && ((a.slot == nullptr && a.cap < need) || a.dev != dev)) {
+            const int cur = dev;
+            (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaSetDevice(cur);
+            a.stage = nullptr; a.cap = 0;
+        }
     }
     if (a.stream != nullptr && a.dev != dev) {
         const int cur = dev;
@@ -1345,113 +1384,167 @@ bool conversation_park_async_begin(size_t need) {
         if (a.stream) (void) cudaStreamDestroy(a.stream);
         a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
         (void) cudaGetLastError();
-        if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
+        if (a.slot != nullptr) {
+            VramKv& v = vram_kv();
+            std::lock_guard<std::mutex> lk(v.mu);
+            if (v.active_slot == a.slot) v.active_slot = nullptr;
+            vram_kv_release(*a.slot);
+            a.slot = nullptr;
+            a.slot_tag = 0;
+        }   // (STRATA_PARK_VRAM_MIB)
         return false;
     }
     if (a.slot != nullptr) {   // STRATA_PARK_VRAM_MIB: the slot stands in for the stage this park
+        std::lock_guard<std::mutex> lk(vram_kv().mu);
         a.active = true;
         return true;
     }
-    if (a.stage == nullptr) {
-        // rounded up to 64 MiB: the next parks of a growing conversation reuse it instead of re-allocating (a cudaFree
-        // synchronizes the device, and the checkpoint DMA is in flight at this point)
-        const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29) ||
-            cudaMalloc((void**) &a.stage, want) != cudaSuccess) {
-            a.stage = nullptr;
-            (void) cudaGetLastError();
-            return false;
+    {
+        std::lock_guard<std::mutex> lk(vram_kv().mu);
+        if (a.stage == nullptr) {
+            // rounded up to 64 MiB: the next parks of a growing conversation reuse it instead of re-allocating (a cudaFree
+            // synchronizes the device, and the checkpoint DMA is in flight at this point)
+            const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29) ||
+                cudaMalloc((void**) &a.stage, want) != cudaSuccess) {
+                a.stage = nullptr;
+                (void) cudaGetLastError();
+                return false;
+            }
+            a.cap = want;
         }
-        a.cap = want;
+        a.active = true;
     }
-    a.active = true;
     return true;
 }
 
 void conversation_park_async_abandon() {
     ParkAsync& a = park_async();
-    if (!a.active) return;
-    a.active = false;
+    {
+        std::lock_guard<std::mutex> lk(vram_kv().mu);
+        if (!a.active) return;
+    }
     a.items.clear();
     cudaStream_t s = nullptr;
     if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);   // nothing reads the stage after
     (void) cudaGetLastError();
-    if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
+    VramKv& v = vram_kv();
+    std::lock_guard<std::mutex> lk(v.mu);
+    a.active = false;
+    if (a.slot != nullptr) {
+        if (v.active_slot == a.slot) v.active_slot = nullptr;
+        vram_kv_release(*a.slot);
+        a.slot = nullptr;
+        a.slot_tag = 0;
+    }   // (STRATA_PARK_VRAM_MIB)
 }
 
 bool conversation_park_async_launch(std::string& error) {
     ParkAsync& a = park_async();
-    if (!a.active) return true;
-    a.active = false;
+    {
+        std::lock_guard<std::mutex> lk(vram_kv().mu);
+        if (!a.active) return true;
+    }
     cudaStream_t s = nullptr;
     cudaError_t e = conversation_detail::private_stream(s);
     if (e == cudaSuccess) e = cudaStreamSynchronize(s);   // the device-to-device copies into the stage
     if (e != cudaSuccess) {
         a.items.clear();
-        if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
+        {
+            VramKv& v = vram_kv();
+            std::lock_guard<std::mutex> lk(v.mu);
+            a.active = false;
+            if (a.slot != nullptr) {
+                if (v.active_slot == a.slot) v.active_slot = nullptr;
+                vram_kv_release(*a.slot);
+                a.slot = nullptr;
+                a.slot_tag = 0;
+            }   // (STRATA_PARK_VRAM_MIB)
+        }
         error = std::string("conversation snapshot stage: ") + cudaGetErrorString(e);
         return false;
     }
     // STRATA_PARK_VRAM_MIB: the host copies read the slot; it stays until the image and its K/V layers go (their tokens)
     const uint8_t* stage = a.slot != nullptr ? static_cast<const uint8_t*>(a.slot->p) : a.stage;
+    VramKvSlot* launched_slot = a.slot;
     a.slot = nullptr;
-    if (a.items.empty()) return true;
+    if (a.items.empty()) {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        a.active = false;
+        if (launched_slot != nullptr && v.active_slot == launched_slot) v.active_slot = nullptr;
+        return true;
+    }
     std::vector<ParkAsync::Item> items;
     items.swap(a.items);
     void* host[2] = {a.host[0], a.host[1]};
     cudaStream_t st = a.stream;
     const int dev = a.dev;
-    std::lock_guard<std::mutex> lk(a.mu);
-    // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
-    a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
-        conversation_detail::background_thread_placement();
-        (void) cudaSetDevice(dev);
-        cudaEvent_t done[2] = {nullptr, nullptr};
-        cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
-        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
-        struct Piece { uint8_t* dst; size_t n; };
-        Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
-        int b = 0;
-        auto land = [&](int k) {
-            if (held[k].dst == nullptr || e != cudaSuccess) return;
-            e = cudaEventSynchronize(done[k]);
-            if (e == cudaSuccess) std::memcpy(held[k].dst, host[k], held[k].n);
-            held[k] = {nullptr, 0};
-        };
-        for (const auto& it : items)
-            for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
-                const size_t n = std::min(kParkPiece, it.n - o);
-                land(b);
-                if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
-                if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
-                if (e == cudaSuccess) held[b] = {it.dst + o, n};
-                b ^= 1;
-            }
-        land(b);
-        land(b ^ 1);
-        for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
-        return e;
-    });
+    {
+        std::lock_guard<std::mutex> lk(a.mu);
+        // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
+        a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
+            conversation_detail::background_thread_placement();
+            (void) cudaSetDevice(dev);
+            cudaEvent_t done[2] = {nullptr, nullptr};
+            cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
+            if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
+            struct Piece { uint8_t* dst; size_t n; };
+            Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
+            int b = 0;
+            auto land = [&](int k) {
+                if (held[k].dst == nullptr || e != cudaSuccess) return;
+                e = cudaEventSynchronize(done[k]);
+                if (e == cudaSuccess) std::memcpy(held[k].dst, host[k], held[k].n);
+                held[k] = {nullptr, 0};
+            };
+            for (const auto& it : items)
+                for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
+                    const size_t n = std::min(kParkPiece, it.n - o);
+                    land(b);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
+                    if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
+                    if (e == cudaSuccess) held[b] = {it.dst + o, n};
+                    b ^= 1;
+                }
+            land(b);
+            land(b ^ 1);
+            for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+            return e;
+        });
+    }
+    {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        a.active = false;
+        if (launched_slot != nullptr && v.active_slot == launched_slot) v.active_slot = nullptr;
+    }
     return true;
 }
 
-uint64_t conversation_park_slot_tag() { return park_async().slot_tag; }
+uint64_t conversation_park_slot_tag() {
+    std::lock_guard<std::mutex> lk(vram_kv().mu);
+    return park_async().slot_tag;
+}
 
 void conversation_park_slot_release(uint64_t tag) {
     if (tag == 0) return;
-    for (auto& s : vram_kv().slots)
+    VramKv& v = vram_kv();
+    std::lock_guard<std::mutex> lk(v.mu);
+    for (auto& s : v.slots)
         if (s->tag == tag) { vram_kv_release(*s); return; }
 }
 
 size_t conversation_park_vram_release_all() {
     if (park_vram_budget() == 0) return 0;   // off: nothing was taken, and the stage stays as it was
-    conversation_park_join();   // the background copy may be reading a slot or the stage
+    conversation_park_join();   // the background copy may be reading a slot or the stage (called without VramKv::mu)
     ParkAsync& a = park_async();
     VramKv& v = vram_kv();
     size_t freed = 0;
+    std::lock_guard<std::mutex> lk(v.mu);
     for (size_t i = 0; i < v.slots.size();) {
-        if (a.active && v.slots[i].get() == a.slot) { ++i; continue; }   // a park in progress keeps its own
+        if (v.slots[i].get() == v.active_slot) { ++i; continue; }   // a park in progress keeps its own
         freed += v.slots[i]->cap;
         vram_kv_free(*v.slots[i]);
         v.slots.erase(v.slots.begin() + (std::ptrdiff_t) i);
@@ -1471,7 +1564,11 @@ size_t conversation_park_vram_release_all() {
 
 void conversation_park_join_for(const SavedConversation& image) {
     size_t hits = 0;
-    for (const auto& k : image.kv) hits += vram_kv_find(k.dev_tag) != nullptr ? 1 : 0;
+    {
+        VramKv& v = vram_kv();
+        std::lock_guard<std::mutex> lk(v.mu);
+        for (const auto& k : image.kv) hits += vram_kv_find_locked(v, k.dev_tag) != nullptr ? 1 : 0;
+    }
     if (park_trace() && park_vram_budget() != 0)
         std::fprintf(stderr, "strata parktrace: kv restore: %zu of %zu layers from the slot\n", hits, image.kv.size());
     if (hits < image.kv.size()) conversation_park_join();
