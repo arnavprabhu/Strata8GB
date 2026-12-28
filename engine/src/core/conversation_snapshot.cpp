@@ -279,16 +279,6 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
-struct QueuedSyncGuard {
-    bool pending = false;
-    ~QueuedSyncGuard() {
-        if (pending) {
-            (void) conversation_detail::sync_private_stream();
-            (void) cudaGetLastError();
-        }
-    }
-};
-
 bool transfer_queued(void* dst, const void* src, size_t n, bool& queued_any, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -303,10 +293,9 @@ bool transfer_queued(void* dst, const void* src, size_t n, bool& queued_any, std
     return true;
 }
 
-bool finish_queued(QueuedSyncGuard& guard, std::string& error) {
-    if (!guard.pending) return true;
-    guard.pending = false;
-    const cudaError_t e = conversation_detail::sync_private_stream();
+bool finish_queued(conversation_detail::StreamDrainGuard& guard, std::string& error) {
+    if (!guard.armed()) return true;
+    const cudaError_t e = guard.drain();
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
@@ -538,7 +527,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const bool fast_host = resolve_host_planes(st, src, sizes, host_cpu);
     const bool batch_sync = park_batch_sync_on();
     std::vector<HostCopySpan> host_spans;
-    QueuedSyncGuard sync_guard;
+    conversation_detail::StreamDrainGuard sync_guard;
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -828,7 +817,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         if (batch_sync) {
-            QueuedSyncGuard sync_guard;
+            conversation_detail::StreamDrainGuard sync_guard;
             for (size_t i = 0; i < src.size(); ++i)
                 if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
                     return false;
@@ -851,7 +840,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         }
         parallel_host_memcpy(host_spans);
         if (batch_sync) {
-            QueuedSyncGuard sync_guard;
+            conversation_detail::StreamDrainGuard sync_guard;
             if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                     return transfer_queued(dst[4] ? static_cast<uint8_t*>(dst[4]) + at : nullptr, p, n, sync_guard.pending, error);
                 })) return false;
@@ -864,7 +853,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         return refresh_residency(st, g, upto, error);
     }
     if (batch_sync) {
-        QueuedSyncGuard sync_guard;
+        conversation_detail::StreamDrainGuard sync_guard;
         for (size_t i = 0; i < src.size(); ++i)
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                     return transfer_queued(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, p, n, sync_guard.pending, error);
@@ -922,7 +911,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         if (batch_sync) {
-            QueuedSyncGuard sync_guard;
+            conversation_detail::StreamDrainGuard sync_guard;
             for (size_t i = 0; i < src.size(); ++i)
                 if (!transfer_queued(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], sync_guard.pending, error))
                     return false;
@@ -945,7 +934,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         }
         parallel_host_memcpy(host_spans);
         if (batch_sync) {
-            QueuedSyncGuard sync_guard;
+            conversation_detail::StreamDrainGuard sync_guard;
             if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                     return transfer_queued(dst[4] ? static_cast<uint8_t*>(dst[4]) + at : nullptr, p, n, sync_guard.pending, error);
                 })) return false;
@@ -958,7 +947,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         return refresh_residency(st, g, upto, error);
     }
     if (batch_sync) {
-        QueuedSyncGuard sync_guard;
+        conversation_detail::StreamDrainGuard sync_guard;
         for (size_t i = 0; i < src.size(); ++i)
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                     return transfer_queued(dst[i] ? static_cast<uint8_t*>(dst[i]) + at : nullptr, p, n, sync_guard.pending, error);
@@ -1410,26 +1399,34 @@ bool conversation_park_async_launch(std::string& error) {
         cudaEvent_t done[2] = {nullptr, nullptr};
         cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
         if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
-        struct Piece { uint8_t* dst; size_t n; };
-        Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
-        int b = 0;
-        auto land = [&](int k) {
-            if (held[k].dst == nullptr || e != cudaSuccess) return;
-            e = cudaEventSynchronize(done[k]);
-            if (e == cudaSuccess) std::memcpy(held[k].dst, host[k], held[k].n);
-            held[k] = {nullptr, 0};
-        };
-        for (const auto& it : items)
-            for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
-                const size_t n = std::min(kParkPiece, it.n - o);
-                land(b);
-                if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
-                if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
-                if (e == cudaSuccess) held[b] = {it.dst + o, n};
-                b ^= 1;
-            }
-        land(b);
-        land(b ^ 1);
+        {
+            conversation_detail::StreamDrainGuard drain_guard(st, /*arm_now=*/false);
+            struct Piece { uint8_t* dst; size_t n; };
+            Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
+            int b = 0;
+            auto land = [&](int k) {
+                if (held[k].dst == nullptr || e != cudaSuccess) return;
+                e = conversation_detail::test_async_copy_fail(3);
+                if (e == cudaSuccess) e = cudaEventSynchronize(done[k]);
+                if (e == cudaSuccess) std::memcpy(held[k].dst, host[k], held[k].n);
+                held[k] = {nullptr, 0};
+            };
+            if (e == cudaSuccess) drain_guard.arm();
+            for (const auto& it : items)
+                for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
+                    const size_t n = std::min(kParkPiece, it.n - o);
+                    land(b);
+                    if (e == cudaSuccess) e = conversation_detail::test_async_copy_fail(1);
+                    if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
+                    if (e == cudaSuccess) e = conversation_detail::test_async_copy_fail(2);
+                    if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
+                    if (e == cudaSuccess) held[b] = {it.dst + o, n};
+                    b ^= 1;
+                }
+            land(b);
+            land(b ^ 1);
+            if (e == cudaSuccess) drain_guard.disarm();
+        }
         for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
         return e;
     });

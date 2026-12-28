@@ -131,6 +131,26 @@ inline long test_copy_fail_at() {
     return v;
 }
 
+/// Tests only: programmatic one-shot countdown (when > 0) failing the N-th copy_nonblocking() call with
+/// cudaErrorMemoryAllocation.  0 (the default, and always outside tests): inactive.
+inline std::atomic<long>& test_copy_fail_countdown() {
+    static std::atomic<long> c{0};
+    return c;
+}
+
+/// Tests only: optional fault-injection hook for async copy / event error paths.
+/// `point`: 1 = park_async memcpy, 2 = park_async event_record, 3 = park_async event_sync,
+///          4 = ckpt_async event_record, 5 = ckpt_async event_sync.
+/// nullptr (the default, and always outside tests): returns cudaSuccess.
+inline std::atomic<cudaError_t (*)(int point)>& async_copy_fail_hook() {
+    static std::atomic<cudaError_t (*)(int point)> h{nullptr};
+    return h;
+}
+inline cudaError_t test_async_copy_fail(int point) {
+    if (auto* h = async_copy_fail_hook().load(std::memory_order_acquire)) return h(point);
+    return cudaSuccess;
+}
+
 /// First thing a background copy thread does (STRATA_CKPT_ASYNC, STRATA_PARK_ASYNC): a thread the host creates
 /// inherits the host's one CPU (strata/platform/aux_cpus.hpp), where its memcpys would take turns with the decode.
 /// Wide first: the mask the aux placement keeps as this thread's own is the one restore() puts back (a request with
@@ -151,6 +171,16 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
         static std::atomic<long> copies{0};
         if (++copies == at) return cudaErrorMemoryAllocation;
     }
+    {
+        auto& cd = test_copy_fail_countdown();
+        long cur = cd.load(std::memory_order_relaxed);
+        while (cur > 0) {
+            if (cd.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                if (cur == 1) return cudaErrorMemoryAllocation;
+                break;
+            }
+        }
+    }
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
@@ -170,6 +200,50 @@ inline cudaError_t sync_private_stream() {
     core::progress_beat();
     return e;
 }
+
+/// Shared RAII guard that drains an active CUDA stream on scope exit unless disarmed.
+/// - Default-constructed: guards the calling thread's private copy stream via sync_private_stream() (initially unarmed).
+/// - Constructed with an explicit `cudaStream_t`: guards `stream` via cudaStreamSynchronize(stream).
+/// On success paths, disarm() (or leaving pending == false) avoids any extra synchronization.
+struct StreamDrainGuard {
+    cudaStream_t stream = nullptr;
+    bool explicit_stream = false;
+    bool pending = false;
+
+    StreamDrainGuard() = default;
+    explicit StreamDrainGuard(cudaStream_t s, bool arm_now = true)
+        : stream(s), explicit_stream(true), pending(arm_now && s != nullptr) {}
+
+    StreamDrainGuard(const StreamDrainGuard&) = delete;
+    StreamDrainGuard& operator=(const StreamDrainGuard&) = delete;
+    StreamDrainGuard(StreamDrainGuard&&) = delete;
+    StreamDrainGuard& operator=(StreamDrainGuard&&) = delete;
+
+    void arm() noexcept { pending = explicit_stream ? (stream != nullptr) : true; }
+    void disarm() noexcept { pending = false; }
+    bool armed() const noexcept { return pending; }
+
+    /// Synchronize the guarded stream once and disarm.
+    cudaError_t drain() {
+        if (!pending) return cudaSuccess;
+        pending = false;
+        if (explicit_stream) {
+            return stream != nullptr ? cudaStreamSynchronize(stream) : cudaSuccess;
+        }
+        return sync_private_stream();
+    }
+
+    ~StreamDrainGuard() {
+        if (!pending) return;
+        pending = false;
+        if (explicit_stream) {
+            if (stream != nullptr) (void) cudaStreamSynchronize(stream);
+        } else {
+            (void) sync_private_stream();
+        }
+        (void) cudaGetLastError();
+    }
+};
 
 /// #2049 #2065 #1971: a host-to-host copy that tells the watchdog it is moving.  Parked state (the running
 /// checkpoints, the K/V segments) sits in ordinary pageable memory for the whole session; when the OS has written

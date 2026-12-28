@@ -1,9 +1,11 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "conversation_copy.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -729,6 +731,86 @@ void test_direct_kv_copy_and_residency() {
               "draining after partial failure leaves device clean and earlier queued copy complete");
     }
 }
+
+std::atomic<int> park_fail_point{0};
+std::atomic<int> park_fail_nth{0};
+std::atomic<int> park_fail_seen{0};
+
+cudaError_t inject_park_async_fail(int point) {
+    if (point == park_fail_point.load(std::memory_order_acquire)) {
+        const int hit = park_fail_seen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (hit == park_fail_nth.load(std::memory_order_acquire)) {
+            return cudaErrorUnknown;
+        }
+    }
+    return cudaSuccess;
+}
+
+void test_stream_drain_on_error() {
+    // 1. Queued batch-sync save error drain: inject failure on 2nd queued copy and verify private_stream drains
+    //    and original error message is preserved.
+    {
+        Fixture f(kKvF16, 0);
+        f.fill(61);
+        cuda_check(cudaDeviceSynchronize());
+        test_put_env("STRATA_PARK_BATCH_SYNC", "1");
+        ConversationKv failed_kv, ok_kv, ref_kv;
+        std::string err;
+        conversation_detail::test_copy_fail_countdown().store(2, std::memory_order_release);
+        check(!conversation_kv_save(failed_kv, f.state, f.g, 65, true, err),
+              "batch_sync error drain: 2nd queued copy fails");
+        conversation_detail::test_copy_fail_countdown().store(0, std::memory_order_release);
+        check(!err.empty(), "batch_sync error drain: original error string preserved");
+        err.clear();
+        check(conversation_kv_save(ok_kv, f.state, f.g, 65, true, err),
+              "batch_sync error drain: subsequent save succeeds cleanly");
+        test_unset_env("STRATA_PARK_BATCH_SYNC");
+        check(conversation_kv_save(ref_kv, f.state, f.g, 65, true, err) && equal(ok_kv, ref_kv),
+              "batch_sync error drain: recovered K/V bytes match reference");
+        cuda_check(cudaDeviceSynchronize());
+    }
+
+    // 2. conversation_park_async_launch error drain (when STRATA_PARK_ASYNC=1): inject failures on 2nd-slot
+    //    cudaMemcpyAsync (point 1, 2nd hit), cudaEventRecord (point 2, 2nd hit), and cudaEventSynchronize
+    //    (point 3, 1st hit), then immediately join, release VRAM/stage, and re-park.
+    const char* park_env = std::getenv("STRATA_PARK_ASYNC");
+    if (park_env != nullptr && park_env[0] == '1') {
+        Fixture f(kKvF16, 0);
+        f.fill(91);
+        cuda_check(cudaDeviceSynchronize());
+        std::string err;
+        ConversationKv ref_kv;
+        check(conversation_kv_save(ref_kv, f.state, f.g, 65, true, err), "park_async error drain: reference save");
+        const size_t need = conversation_kv_bytes(f.state, f.g, 65, true);
+
+        for (const auto& [point, nth] : std::array<std::pair<int, int>, 3>{{{1, 2}, {2, 2}, {3, 1}}}) {
+            park_fail_point.store(point, std::memory_order_release);
+            park_fail_nth.store(nth, std::memory_order_release);
+            park_fail_seen.store(0, std::memory_order_release);
+            conversation_detail::async_copy_fail_hook().store(inject_park_async_fail, std::memory_order_release);
+
+            ConversationKv parked;
+            check(conversation_park_async_begin(need), "park_async error drain: begin");
+            check(conversation_kv_save(parked, f.state, f.g, 65, true, err), "park_async error drain: stage save");
+            check(conversation_park_async_launch(err), "park_async error drain: launch");
+            conversation_park_join();
+            conversation_detail::async_copy_fail_hook().store(nullptr, std::memory_order_release);
+            check(park_fail_seen.load(std::memory_order_acquire) >= nth,
+                  "park_async error drain: injected fault reached");
+            // Immediately free VRAM slots and staging buffers (must not fault against in-flight DMA).
+            (void) conversation_park_vram_release_all();
+
+            // Immediately start a new park (reallocating stage/slot) and verify clean completion.
+            ConversationKv clean_parked;
+            check(conversation_park_async_begin(need + ((size_t) 64 << 20)), "park_async error drain: recovery begin");
+            check(conversation_kv_save(clean_parked, f.state, f.g, 65, true, err), "park_async error drain: recovery save");
+            check(conversation_park_async_launch(err), "park_async error drain: recovery launch");
+            conversation_park_join();
+            check(equal(clean_parked, ref_kv), "park_async error drain: recovered parked K/V matches reference");
+            cuda_check(cudaDeviceSynchronize());
+        }
+    }
+}
 }  // namespace
 
 int main() {
@@ -843,5 +925,6 @@ int main() {
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
     test_direct_kv_copy_and_residency();
+    test_stream_drain_on_error();
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }
