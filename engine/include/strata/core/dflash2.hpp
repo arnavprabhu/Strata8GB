@@ -93,6 +93,8 @@ public:
     void debug_unmap_deferred() { dpend_dev_ = nullptr; }
     /// Tests only: force defer_rows() to fail as if pinned host allocation failed, so callers can exercise immediate context() fallback.
     void debug_fail_defer(bool fail) { debug_fail_defer_ = fail; }
+    /// Tests only: override the logit-row multiplier in bind_raw() (-1 = default from r9700_q4_draft_active(), 0 = kDrafts, 1 = 2 * kDrafts).
+    void debug_set_double_logits(int mode) { debug_double_logits_ = mode; }
     bool has_ctx_batch() const { return ctx_batch_ != nullptr; }
     int64_t deferred_count() const { return dpend_hi_ - dpend_lo_; }
     int64_t deferred_hi() const { return dpend_hi_; }
@@ -296,6 +298,7 @@ private:
     float* dpend_dev_ = nullptr;    ///< device alias of dpend_ (STRATA_DF2_MAPPED_RING mapped pinned memory), null if not mapped
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool debug_fail_defer_ = false;
+    int debug_double_logits_ = -1;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
