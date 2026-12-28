@@ -93,3 +93,60 @@ test('pre-existing world-readable data/ (0755) and state.json (0644) are tighten
   assert.equal(statSync(dataDir).mode & 0o777, 0o700, 'pre-existing data/ must be tightened to 0700 on startup');
   assert.equal(statSync(stateFile).mode & 0o777, 0o600, 'pre-existing state.json must be tightened to 0600 on load');
 });
+
+test('store.update coalesces rapid updates, preserves 0600 permissions, avoids per-write makePrivate calls, and flushes cleanly', t => {
+  const home = makeHome(t);
+  const altModels = join(home, 'alt-models');
+  mkdirSync(altModels, { recursive: true });
+
+  const out = runStore(home, `
+    import { readFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    // Verify store.mjs only invokes makePrivate during startup read(), never per-write.
+    const storeSource = readFileSync(new URL('./server/store.mjs', import.meta.url), 'utf8');
+    const makePrivateCalls = storeSource.match(/\\bmakePrivate\\(/g) ?? [];
+    if (makePrivateCalls.length !== 1) {
+      throw new Error('expected exactly one startup makePrivate() call in store.mjs, found ' + makePrivateCalls.length);
+    }
+
+    // Burst 25 synchronous updates; only the latest snapshot needs to land on disk.
+    for (let i = 0; i < 25; i++) {
+      store.update({ serving: { ...store.get().serving, apiKey: 'burst-' + i } });
+    }
+    const immediateKey = store.get().serving.apiKey;
+    await store.flush();
+    const afterFlush = JSON.parse(readFileSync(join(store.DATA_DIR, 'state.json'), 'utf8'));
+
+    // Race a queued async update against synchronous changeModelsDirectory.
+    store.update({ current: 'stale-async-model' });
+    const changed = store.changeModelsDirectory(${JSON.stringify(altModels)});
+    if (!changed) throw new Error('expected changeModelsDirectory to return true');
+    await store.flush();
+    const afterChangeDir = JSON.parse(readFileSync(join(store.DATA_DIR, 'state.json'), 'utf8'));
+
+    // Verify flushSync persists pending state synchronously without awaiting.
+    store.update({ current: 'sync-flushed-model' });
+    store.flushSync();
+    const afterFlushSync = JSON.parse(readFileSync(join(store.DATA_DIR, 'state.json'), 'utf8'));
+
+    console.log(JSON.stringify({
+      immediateKey,
+      afterFlushKey: afterFlush.serving.apiKey,
+      afterChangeDirModelsDir: afterChangeDir.modelsDir,
+      afterChangeDirCurrent: afterChangeDir.current,
+      afterFlushSyncCurrent: afterFlushSync.current,
+    }));
+  `);
+
+  const result = JSON.parse(out.split('\n').pop());
+  assert.equal(result.immediateKey, 'burst-24');
+  assert.equal(result.afterFlushKey, 'burst-24');
+  assert.equal(result.afterChangeDirModelsDir, altModels);
+  assert.equal(result.afterChangeDirCurrent, null);
+  assert.equal(result.afterFlushSyncCurrent, 'sync-flushed-model');
+
+  const dataDir = join(home, 'data');
+  const stateFile = join(dataDir, 'state.json');
+  assertPrivate(stateFile);
+  assert.deepEqual(readdirSync(dataDir), ['state.json'], 'no temporary files should remain in data/');
+});

@@ -38,6 +38,7 @@ test('fetching the model list keeps the reasoning answer, and a saved connection
   assert.deepEqual(found.models.map(m => [m.id, m.reasoning]), [['meta/plain', false], ['deepseek/deepseek-v3.2', true], ['unlisted/x', null]].sort((a, b) => a[0].localeCompare(b[0])).sort((x, y) => found.models.findIndex(m => m.id === x[0]) - found.models.findIndex(m => m.id === y[0])));
   const saved = service.save({ kind: 'provider', provider: 'openrouter', apiKey: 'mock-key', models: found.models }).connections[0];
   assert.equal(saved.models.find(m => m.id === 'deepseek/deepseek-v3.2').reasoning, true);
+  await service.flush();
   assert.equal(createModelProviders({ directory }).list().connections[0].models.find(m => m.id === 'meta/plain').reasoning, false);
 });
 
