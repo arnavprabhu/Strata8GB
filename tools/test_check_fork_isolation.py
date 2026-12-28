@@ -357,6 +357,142 @@ class ForkIsolationTests(unittest.TestCase):
             self.assertEqual(rc, 0, buf.getvalue())
             self.assertIn("BYPASSED (upstream-sync)", summary_file.read_text(encoding="utf-8"))
 
+    def test_pinned_baseline_blocks_bypassed_commit_between_baseline_and_merge_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, baseline_sha = _make_fixture_repo(tmp)
+            # Pin baseline_commit to baseline_sha before a bypassed commit lands on main
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "baseline_commit": baseline_sha,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+            _commit_all(repo, "pin baseline_commit")
+
+            # Bypassed commit directly on main touches an untouched upstream file
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 2; }\n")
+            main_after_bypass = _commit_all(repo, "bypassed emergency edit to untouched_upstream.cpp")
+
+            # A subsequent PR based on main_after_bypass touches untouched_upstream.cpp again:
+            # it must NOT be grandfathered because baseline_commit is pinned before the bypass.
+            _git(repo, "checkout", "-b", "pr/after-bypass")
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 3; }\n")
+            head_sha = _commit_all(repo, "pr edit to untouched_upstream.cpp")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_after_bypass,
+                    "--head", head_sha,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc, 1, buf.getvalue())
+            self.assertIn("engine/src/untouched_upstream.cpp", buf.getvalue())
+            self.assertIn(baseline_sha[:12], buf.getvalue())
+
+            # Drift check on main_after_bypass also flags the bypassed commit directly
+            buf_drift = io.StringIO()
+            with redirect_stdout(buf_drift):
+                rc_drift = cfi.main([
+                    "--root", str(repo),
+                    "--check-drift",
+                    "--head", main_after_bypass,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc_drift, 1, buf_drift.getvalue())
+            self.assertIn("Mode**: `drift`", buf_drift.getvalue())
+            self.assertIn("engine/src/untouched_upstream.cpp", buf_drift.getvalue())
+
+            # Allowlisting the file makes both PR and drift checks pass
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "baseline_commit": baseline_sha,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [
+                            {"path": "engine/src/untouched_upstream.cpp", "reason": "reviewed", "owner": "test"}
+                        ],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+            head_allowlisted = _commit_all(repo, "allowlist untouched_upstream.cpp")
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_after_bypass,
+                    "--head", head_allowlisted,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc_ok, 0, buf_ok.getvalue())
+
+            buf_drift_ok = io.StringIO()
+            with redirect_stdout(buf_drift_ok):
+                rc_drift_ok = cfi.main([
+                    "--root", str(repo),
+                    "--check-drift",
+                    "--head", head_allowlisted,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc_drift_ok, 0, buf_drift_ok.getvalue())
+
+    def test_include_worktree_flags_uncommitted_upstream_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            # Clean working tree passes
+            buf_clean = io.StringIO()
+            with redirect_stdout(buf_clean):
+                rc_clean = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", "HEAD",
+                    "--upstream-commit", upstream_sha,
+                    "--include-worktree",
+                ])
+            self.assertEqual(rc_clean, 0, buf_clean.getvalue())
+
+            # Uncommitted local edit to an untouched upstream file fails with exit 1
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 999; }\n")
+            buf_dirty = io.StringIO()
+            with redirect_stdout(buf_dirty):
+                rc_dirty = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", "HEAD",
+                    "--upstream-commit", upstream_sha,
+                    "--include-worktree",
+                ])
+            self.assertEqual(rc_dirty, 1, buf_dirty.getvalue())
+            self.assertIn("engine/src/untouched_upstream.cpp", buf_dirty.getvalue())
+
+    def test_drift_check_requires_pinned_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--check-drift",
+                    "--head", main_sha,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

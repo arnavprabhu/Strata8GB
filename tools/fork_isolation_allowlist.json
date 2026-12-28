@@ -1,8 +1,208 @@
 {
   "version": 1,
+  "baseline_commit": "5356b97995b0144bafbfd5cd6f790eff09633e7e",
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
-  "allowed_default_flips": []
+  "allowed_upstream_files": [
+    {
+      "path": "engine/include/strata/core/vmm.hpp",
+      "reason": "Triaged post-#239 leak (PR #213): KV elastic VRAM reserve and atomic rollback",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/include/strata/ling32/ling32_tier_planner.hpp",
+      "reason": "Triaged post-#239 leak (PR #232): ling32 VRAM headroom and cgroup RAM limits",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/core/arch_defaults_test.cpp",
+      "reason": "Triaged post-#239 leak (PR #220): opt-in direct slot copy and KV residency test coverage",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/core/conversation_snapshot.cpp",
+      "reason": "Triaged post-#239 leak (PR #219, #220): opt-in batched KV park syncs and host-plane resolution",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/core/conversation_snapshot_test.cpp",
+      "reason": "Triaged post-#239 leak (PR #220): conversation snapshot opt-in test coverage",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/core/conversation_validation_test.cpp",
+      "reason": "Triaged post-#239 leak (PR #219): batched KV park validation test coverage",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/core/gfx11_extra_test.cpp",
+      "reason": "Triaged post-#239 leak (PR #220): gfx11 defaults test coverage",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+      "reason": "Triaged post-#239 leak (PR #217): per-row selective logit output",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/inkling2/ink_backend.h",
+      "reason": "Triaged post-#239 leak (PR #217): per-row selective logit output",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/inkling2/ink_batch.h",
+      "reason": "Triaged post-#239 leak (PR #217): per-row selective logit output",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/inkling2/ink_serve.h",
+      "reason": "Triaged post-#239 leak (PR #217): per-row selective logit output",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/kernels/ple_q5_parity.cpp",
+      "reason": "Triaged post-#239 leak (PR #226): PLE Q8 parity tests",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/ling32/ling32_engine.cu",
+      "reason": "Triaged post-#239 leak (PR #232): ling32 VRAM headroom floor and staged KV rollback",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/ling32/ling32_engine.hpp",
+      "reason": "Triaged post-#239 leak (PR #232): ling32 VRAM headroom floor option",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/ling32/ling32_tier_store.hpp",
+      "reason": "Triaged post-#239 leak (PR #232): ling32 tier store VRAM reserve option",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_attn.cu",
+      "reason": "Triaged post-#239 leak (PR #231): elastic-ix pooled clamp attention scratch",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_attn.hpp",
+      "reason": "Triaged post-#239 leak (PR #231): elastic-ix pooled clamp attention scratch",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_dflash2_bw.cu",
+      "reason": "Triaged post-#239 leak (PR #218): harden q4lite spec PLE draft cap",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_engine.cu",
+      "reason": "Triaged post-#239 leak (PR #208, #217, #226): q4lite selective logit output and hot-seed parity",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_engine.hpp",
+      "reason": "Triaged post-#239 leak (PR #217, #226): q4lite selective logit output and hot-seed parity",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_kv_elastic.cu",
+      "reason": "Triaged post-#239 leak (PR #213): KV elastic VRAM reserve and atomic rollback",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_kv_elastic.hpp",
+      "reason": "Triaged post-#239 leak (PR #213): KV elastic VRAM reserve and atomic rollback",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_main.cpp",
+      "reason": "Triaged post-#239 leak (PR #208, #211, #213): q4lite host memory admission and KV elastic reserve",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mixers_fn.cu",
+      "reason": "Triaged post-#239 leak (PR #208, #231): elastic-ix pooled clamp attention scratch",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_model.cu",
+      "reason": "Triaged post-#239 leak (PR #211): q4lite host memory admission",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_model.hpp",
+      "reason": "Triaged post-#239 leak (PR #211): q4lite host memory admission",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_ple.cpp",
+      "reason": "Triaged post-#239 leak (PR #218): harden q4lite spec PLE draft cap",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_prefill_bw.cu",
+      "reason": "Triaged post-#239 leak (PR #208): q4lite prefill bandwidth adjustment",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_prefill_bw.hpp",
+      "reason": "Triaged post-#239 leak (PR #208): q4lite prefill bandwidth adjustment",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_serve_batch.hpp",
+      "reason": "Triaged post-#239 leak (PR #217): per-row selective logit output",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_spec.cu",
+      "reason": "Triaged post-#239 leak (PR #218): harden q4lite spec PLE draft cap",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_tier.cu",
+      "reason": "Triaged post-#239 leak (PR #211): q4lite host memory admission",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_tree_bw.cu",
+      "reason": "Triaged post-#239 leak (PR #218): harden q4lite spec PLE draft cap",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/q4_tree_bw.hpp",
+      "reason": "Triaged post-#239 leak (PR #218): harden q4lite spec PLE draft cap",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_ple.cpp",
+      "reason": "Triaged post-#239 leak (PR #218): SYCL port of q4lite spec PLE draft cap",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/tests/core/vmm_test.cpp",
+      "reason": "Triaged post-#239 leak (PR #213): VMM reserve rollback unit tests",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/tests/ling32/ling32_tier_planner_test.cpp",
+      "reason": "Triaged post-#239 leak (PR #232): ling32 tier planner headroom unit tests",
+      "owner": "fork-isolation-triage"
+    }
+  ],
+  "allowed_default_flips": [
+    {
+      "path": "engine/src/core/conversation_snapshot.cpp",
+      "symbol": "fast_host",
+      "reason": "Triaged post-#239 (PR #220): resolve_host_planes() still checks park_host_memcpy_on() && st.kv_mode != 0 first, keeping STRATA_PARK_HOST_MEMCPY opt-in (default OFF).",
+      "owner": "fork-isolation-triage"
+    },
+    {
+      "path": "engine/src/ling32/ling32_engine.cu",
+      "symbol": "STRATA_L32_ALLOC_MARGIN_MB",
+      "reason": "Triaged post-#239 (PR #232): effective_vram_reserve() falls back to E.opt.vram_reserve_bytes (default 0 on Linux unless opt-in STRATA_L32_SAFE_LOW_VRAM_RESERVE=1 or explicit STRATA_L32_ALLOC_MARGIN_MB is set; propagates existing STRATA_L32_WDDM_HEADROOM_MB on Windows discrete CUDA).",
+      "owner": "fork-isolation-triage"
+    }
+  ]
 }

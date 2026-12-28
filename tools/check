@@ -30,6 +30,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   snapshot        pytest terminal/tests/snapshot (the config snapshot of the four entry points; needs Node 24)
   app-gate        tools/release/app_mode_install_gate.py: the desktop app's install mode (setup.CONTROL) for every family, source and machine profile with the app's own settings; no download
   docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
+  fork-isolation  tools/check_fork_isolation.py against the pinned grandfather baseline (needs full git history; "not run" on shallow clones)
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
 A step that cannot run because a tool is missing (Node, cmake, a compiler, pytest, torch) is "not run" and says which tool;
@@ -70,7 +71,8 @@ TIMEOUTS = {"cmake-cpu": 1800, "cmake-metal": 2700, "cuda-compile": 5400, "hip-c
             "cmake-cuda": 3600, "cmake-q4lite-sm89": 3600, "cmake-hip": 3600, "cmake-tsan": 3600, "cmake-asan-ubsan": 3600,
             "py-tests": 3600, "py-serve": 1800, "py-tools": 1200, "py-optional": 900,
             "rust-test": 1800,
-            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900}
+            "host-typecheck": 600, "host-test": 1800, "host-build": 600, "snapshot": 900, "docs": 300, "app-gate": 900,
+            "fork-isolation": 120}
 # opt-in steps run only when --only names them: a plain `python tools/check` (and its --strict) never needs a GPU toolkit
 # or a sanitizer build.  The sanitizer steps run in the fork's hosted CI (.github/workflows/ci.yml); the GPU steps need a
 # toolkit (and for --device-tests a device) that a GitHub-hosted runner does not have, so they run on a developer's machine.
@@ -722,6 +724,40 @@ def step_docs(ctx):
     return r
 
 
+def step_fork_isolation(ctx):
+    """Run tools/check_fork_isolation.py against the pinned baseline (requires full git history)."""
+    r = Result("fork-isolation")
+    script = os.path.join(ROOT, "tools", "check_fork_isolation.py")
+    if not os.path.exists(script):
+        r.reason = "tools/check_fork_isolation.py is not in this checkout"
+        return r
+    git = shutil.which("git")
+    if not git:
+        r.reason = "git is not installed"
+        return r
+    shallow = subprocess.run([git, "-C", ROOT, "rev-parse", "--is-shallow-repository"], capture_output=True, text=True)
+    if shallow.returncode != 0:
+        r.reason = "not a git checkout: fork-isolation requires full git history"
+        return r
+    if shallow.stdout.strip().lower() == "true":
+        r.reason = "shallow git history: run 'git fetch --unshallow' or checkout with fetch-depth: 0"
+        return r
+    log = ctx.scratch.path("fork-isolation.log")
+    r.log = log
+    rc, secs = run_cmd([sys.executable, script, "--include-worktree"], ROOT, ctx.scratch.env(), ctx.timeout("fork-isolation"), log)
+    r.seconds = secs
+    if rc == 0:
+        r.passed = 1
+        r.status = "passed"
+        return r
+    if rc == 2:
+        r.status = "not run"
+        r.reason = " | ".join(l.strip() for l in tail(log, 4) if l.strip())[:300] or "git history incomplete (run 'git fetch --unshallow')"
+        return r
+    r.failed = 1
+    return finish(r, rc, rc is None, log)
+
+
 def step_app_gate(ctx):
     """The app-mode install gate (tools/release/app_mode_install_gate.py): setup.py in the desktop app's install mode, every family and machine profile; pytest is needed for its install-tests stage."""
     r = Result("app-gate")
@@ -842,6 +878,7 @@ STEP_FUNCS = {
     "host-build": step_npm("host-build", "build"),
     "snapshot": step_pytest("snapshot", ["terminal/tests/snapshot"], need_node=True, cwd=TERMINAL),
     "docs": step_docs,
+    "fork-isolation": step_fork_isolation,
 }
 
 

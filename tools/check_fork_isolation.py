@@ -82,10 +82,19 @@ def discover_upstream_commit(root: Path) -> str | None:
 
 def load_allowlist(path: Path) -> dict:
     if not path.exists():
-        return {"version": 1, "sync_labels": ["upstream-sync"], "allowed_upstream_files": [], "allowed_default_flips": []}
+        return {
+            "version": 1,
+            "baseline_commit": None,
+            "sync_labels": ["upstream-sync"],
+            "allowed_upstream_files": [],
+            "allowed_default_flips": [],
+        }
     data = json.loads(path.read_text(encoding="utf-8"))
+    raw_baseline = data.get("baseline_commit")
+    baseline = str(raw_baseline).strip() if raw_baseline is not None else ""
     return {
         "version": data.get("version", 1),
+        "baseline_commit": baseline or None,
         "sync_labels": [str(x).strip().lower() for x in (data.get("sync_labels") or ["upstream-sync"]) if str(x).strip()],
         "allowed_upstream_files": list(data.get("allowed_upstream_files") or []),
         "allowed_default_flips": list(data.get("allowed_default_flips") or []),
@@ -287,42 +296,46 @@ def _git_show_text(root: Path, rev: str, path: str) -> str:
     return proc.stdout if proc.returncode == 0 else ""
 
 
-def analyze_pr(
+def _resolve_commit(root: Path, label: str, ref: str) -> str:
+    chk = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if chk.returncode != 0:
+        raise RuntimeError(
+            f"Cannot resolve {label} commit {ref!r} in local git history. "
+            f"Ensure full history is fetched (e.g., 'git fetch --unshallow' or actions/checkout with fetch-depth: 0)."
+        )
+    return chk.stdout.strip()
+
+
+def _classify_changes(
     root: Path,
-    base: str,
-    head: str,
-    upstream_commit: str,
-    allowlist: dict,
     *,
+    mode: str,
+    base_label: str,
+    head_label: str,
+    diff_base_sha: str,
+    head_sha: str,
+    upstream_sha: str,
+    baseline_sha: str,
+    allowlist: dict,
     pr_labels: list[str] | None = None,
     allow_upstream_sync: bool = False,
+    include_worktree: bool = False,
 ) -> dict:
-    """Analyze the PR diff between merge_base(base, head) and head against upstream_commit."""
-    # Verify commits exist in the local object store
-    for label, ref in (("base", base), ("head", head), ("upstream", upstream_commit)):
-        chk = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
-        if chk.returncode != 0:
-            raise RuntimeError(
-                f"Cannot resolve {label} commit {ref!r} in local git history. "
-                f"Ensure full history is fetched (e.g., actions/checkout with fetch-depth: 0)."
-            )
-
-    mb_proc = _git(root, "merge-base", base, head)
-    merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else _git(root, "rev-parse", base, check=True).stdout.strip()
-    head_sha = _git(root, "rev-parse", head, check=True).stdout.strip()
-    upstream_sha = _git(root, "rev-parse", upstream_commit, check=True).stdout.strip()
-
     upstream_files = set(_git(root, "ls-tree", "-r", "--name-only", upstream_sha, check=True).stdout.splitlines())
-    grandfathered_files = set(_git(root, "diff", "--name-only", f"{upstream_sha}..{merge_base}", check=True).stdout.splitlines())
+    grandfathered_files = set(_git(root, "diff", "--name-only", f"{upstream_sha}..{baseline_sha}", check=True).stdout.splitlines())
 
-    pr_diff_out = _git(root, "diff", "--name-status", "--no-renames", f"{merge_base}..{head_sha}", check=True).stdout
-    pr_changes: list[tuple[str, str]] = []
-    for line in pr_diff_out.splitlines():
+    if include_worktree:
+        diff_out = _git(root, "diff", "--name-status", "--no-renames", diff_base_sha, check=True).stdout
+    else:
+        diff_out = _git(root, "diff", "--name-status", "--no-renames", f"{diff_base_sha}..{head_sha}", check=True).stdout
+
+    changes: list[tuple[str, str]] = []
+    for line in diff_out.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t", 1)
         if len(parts) == 2:
-            pr_changes.append((parts[0].strip(), parts[1].strip()))
+            changes.append((parts[0].strip(), parts[1].strip()))
 
     labels_norm = {x.strip().lower() for x in (pr_labels or []) if x.strip()}
     sync_labels = set(allowlist.get("sync_labels") or ["upstream-sync"])
@@ -340,7 +353,7 @@ def analyze_pr(
     default_flips: list[dict] = []
     allowlisted_default_flips: list[dict] = []
 
-    for status, path in pr_changes:
+    for status, path in changes:
         if path not in upstream_files:
             fork_owned.append(path)
             continue
@@ -356,9 +369,14 @@ def analyze_pr(
 
         # Scan modified upstream engine files for runtime default flips
         if status != "D" and _is_engine_code_file(path):
-            base_text = _git_show_text(root, merge_base, path)
-            head_text = _git_show_text(root, head_sha, path)
-            diff_text = _git(root, "diff", "-U0", f"{merge_base}..{head_sha}", "--", path).stdout
+            base_text = _git_show_text(root, diff_base_sha, path)
+            if include_worktree:
+                p = root / path
+                head_text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+                diff_text = _git(root, "diff", "-U0", diff_base_sha, "--", path).stdout
+            else:
+                head_text = _git_show_text(root, head_sha, path)
+                diff_text = _git(root, "diff", "-U0", f"{diff_base_sha}..{head_sha}", "--", path).stdout
             for flip in detect_default_flips_in_file(path, base_text, head_text, diff_text):
                 if (flip["path"], flip["symbol"]) in allow_flips:
                     allowlisted_default_flips.append(flip)
@@ -388,14 +406,17 @@ def analyze_pr(
             )
 
     return {
+        "mode": mode,
         "status": "bypassed" if sync_bypass else ("failed" if violations else "passed"),
         "sync_bypass": sync_bypass,
         "matched_sync_labels": matched_sync_labels,
-        "base": base,
-        "head": head,
-        "merge_base": merge_base[:12],
+        "base": base_label,
+        "head": head_label,
+        "merge_base": diff_base_sha[:12],
+        "baseline_commit": baseline_sha[:12],
         "head_sha": head_sha[:12],
         "upstream_commit": upstream_sha[:12],
+        "include_worktree": include_worktree,
         "fork_owned": sorted(fork_owned),
         "grandfathered_upstream": sorted(grandfathered_touched),
         "allowlisted_upstream": sorted(allowlisted_new_upstream),
@@ -407,14 +428,94 @@ def analyze_pr(
     }
 
 
+def analyze_pr(
+    root: Path,
+    base: str,
+    head: str,
+    upstream_commit: str,
+    allowlist: dict,
+    *,
+    pr_labels: list[str] | None = None,
+    allow_upstream_sync: bool = False,
+    baseline_commit: str | None = None,
+    include_worktree: bool = False,
+) -> dict:
+    """Analyze the PR diff between merge_base(base, head) and head against upstream_commit."""
+    base_sha = _resolve_commit(root, "base", base)
+    head_sha = _resolve_commit(root, "head", head)
+    upstream_sha = _resolve_commit(root, "upstream", upstream_commit)
+
+    mb_proc = _git(root, "merge-base", base_sha, head_sha)
+    merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else base_sha
+
+    baseline_ref = baseline_commit or allowlist.get("baseline_commit")
+    baseline_sha = _resolve_commit(root, "baseline", baseline_ref) if baseline_ref else merge_base
+
+    return _classify_changes(
+        root,
+        mode="pr",
+        base_label=base,
+        head_label=head,
+        diff_base_sha=merge_base,
+        head_sha=head_sha,
+        upstream_sha=upstream_sha,
+        baseline_sha=baseline_sha,
+        allowlist=allowlist,
+        pr_labels=pr_labels,
+        allow_upstream_sync=allow_upstream_sync,
+        include_worktree=include_worktree,
+    )
+
+
+def analyze_drift(
+    root: Path,
+    head: str,
+    upstream_commit: str,
+    allowlist: dict,
+    *,
+    baseline_commit: str | None = None,
+    allow_upstream_sync: bool = False,
+    include_worktree: bool = False,
+) -> dict:
+    """Verify HEAD (e.g. on push to main) against the pinned baseline_commit and allowlist."""
+    baseline_ref = baseline_commit or allowlist.get("baseline_commit")
+    if not baseline_ref:
+        raise RuntimeError(
+            "Drift check requires a pinned baseline_commit in tools/fork_isolation_allowlist.json or --baseline-commit."
+        )
+    baseline_sha = _resolve_commit(root, "baseline", baseline_ref)
+    head_sha = _resolve_commit(root, "head", head)
+    upstream_sha = _resolve_commit(root, "upstream", upstream_commit)
+
+    return _classify_changes(
+        root,
+        mode="drift",
+        base_label=baseline_ref,
+        head_label=head,
+        diff_base_sha=baseline_sha,
+        head_sha=head_sha,
+        upstream_sha=upstream_sha,
+        baseline_sha=baseline_sha,
+        allowlist=allowlist,
+        pr_labels=None,
+        allow_upstream_sync=allow_upstream_sync,
+        include_worktree=include_worktree,
+    )
+
+
 def render_markdown_summary(report: dict) -> str:
     """Render a concise GitHub Actions job summary in Markdown."""
     status = report["status"].upper()
     badge = {"PASSED": "PASS", "FAILED": "FAIL", "BYPASSED": "BYPASSED (upstream-sync)"}.get(status, status)
+    baseline_sha = report.get("baseline_commit", report["merge_base"])
+    if report.get("mode") == "drift":
+        ref_line = f"- **Mode**: `drift` | **Baseline**: `{baseline_sha}` | **Head**: `{report['head_sha']}` | **Tracked upstream**: `{report['upstream_commit']}`"
+    else:
+        ref_line = f"- **Merge base**: `{report['merge_base']}` | **Baseline**: `{baseline_sha}` | **Head**: `{report['head_sha']}` | **Tracked upstream**: `{report['upstream_commit']}`"
     lines = [
         f"## Fork Isolation Gate: {badge}",
         "",
-        f"- **Merge base**: `{report['merge_base']}` | **Head**: `{report['head_sha']}` | **Tracked upstream**: `{report['upstream_commit']}`",
+        ref_line,
         f"- **Fork-owned files**: {len(report['fork_owned'])}",
         f"- **Grandfathered upstream files**: {len(report['grandfathered_upstream'])}",
         f"- **Allowlisted new upstream files**: {len(report['allowlisted_upstream'])}",
@@ -467,7 +568,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default=None, help="Base ref/SHA for the PR (default: origin/main, main, or HEAD~1)")
     ap.add_argument("--head", default="HEAD", help="Head ref/SHA for the PR (default: HEAD)")
     ap.add_argument("--upstream-commit", default=None, help="Tracked upstream commit SHA (default: parsed from Strata8GB docs)")
+    ap.add_argument("--baseline-commit", default=None, help="Pinned grandfather baseline commit SHA (default: baseline_commit in allowlist JSON)")
     ap.add_argument("--allowlist", type=Path, default=None, help="Path to allowlist JSON (default: tools/fork_isolation_allowlist.json)")
+    ap.add_argument("--check-drift", action="store_true", help="Check HEAD against pinned baseline_commit and allowlist (for push events on main)")
+    ap.add_argument("--include-worktree", action="store_true", help="Include staged and unstaged local working-tree modifications against base")
     ap.add_argument("--pr-labels", default="", help="Comma-separated PR labels (e.g. from GitHub Actions)")
     ap.add_argument("--allow-upstream-sync", action="store_true", help="Permit upstream file updates and base settings-register edits")
     ap.add_argument("--summary-file", type=Path, default=None, help="Write Markdown summary to this file (defaults to $GITHUB_STEP_SUMMARY if set)")
@@ -475,7 +579,6 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     root = args.root.resolve()
-    base = args.base or _default_base(root)
     upstream = args.upstream_commit or discover_upstream_commit(root)
     if not upstream:
         print("check_fork_isolation: could not determine tracked upstream commit (pass --upstream-commit)", file=sys.stderr)
@@ -490,15 +593,29 @@ def main(argv: list[str] | None = None) -> int:
 
     labels = [s.strip() for s in args.pr_labels.split(",") if s.strip()]
     try:
-        report = analyze_pr(
-            root,
-            base,
-            args.head,
-            upstream,
-            allowlist,
-            pr_labels=labels,
-            allow_upstream_sync=args.allow_upstream_sync,
-        )
+        if args.check_drift:
+            report = analyze_drift(
+                root,
+                args.head,
+                upstream,
+                allowlist,
+                baseline_commit=args.baseline_commit,
+                allow_upstream_sync=args.allow_upstream_sync,
+                include_worktree=args.include_worktree,
+            )
+        else:
+            base = args.base or _default_base(root)
+            report = analyze_pr(
+                root,
+                base,
+                args.head,
+                upstream,
+                allowlist,
+                pr_labels=labels,
+                allow_upstream_sync=args.allow_upstream_sync,
+                baseline_commit=args.baseline_commit,
+                include_worktree=args.include_worktree,
+            )
     except RuntimeError as e:
         print(f"check_fork_isolation: {e}", file=sys.stderr)
         return 2
