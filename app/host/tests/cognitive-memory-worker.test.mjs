@@ -502,3 +502,174 @@ test('createCognitiveMemoryToolExecutor + worker enforce workspace containment a
     cleanup(root);
   }
 });
+
+test('close() guards reject concurrent and late calls without spawning a worker, handle close timeout without unhandled rejection, and allow fresh manager reopen', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-cm-close-guard-'));
+  const dataDir = join(root, 'data');
+  const ws = join(root, 'ws');
+  mkdirSync(ws, { recursive: true });
+
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+
+  const mgr = createCognitiveMemoryManager({ dataDir, closeTimeoutMs: 0 });
+  let freshMgr = null;
+
+  try {
+    const saved = await mgr.remember({
+      title: 'Close guard persistence',
+      content: 'Must survive bounded worker teardown and reopen cleanly.',
+      kind: 'fact',
+      scope: 'workspace',
+      workspacePath: ws,
+    });
+    assert.equal(saved.action, 'created');
+    assert.ok(mgr._getWorker(), 'worker should be active after remember');
+
+    // Queue an in-flight operation ahead of close() with closeTimeoutMs: 0 so the close RPC times out
+    const inFlight = mgr.list({ workspacePath: ws, limit: 50 });
+    const inFlightSettled = inFlight.then(
+      () => ({ ok: true }),
+      err => ({ ok: false, err }),
+    );
+
+    const closeP1 = mgr.close();
+    const closeP2 = mgr.close();
+    assert.equal(mgr._getWorker(), null, 'worker reference must be cleared immediately when close starts');
+
+    // Concurrent calls during close() must reject immediately without spawning a replacement worker
+    await assert.rejects(
+      () => mgr.remember({ title: 'During close', content: 'Should fail', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.recall({ query: 'Close guard', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.list({ workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.forget({ id: saved.memory.id }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.forgetWorkspace(ws),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.recallForFirstTurn({ message: 'Close guard', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.consolidateTurn({ userMessage: 'Remember this', assistantAnswer: 'Done', tools: [], workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    assert.equal(mgr._getWorker(), null, 'concurrent requests during close must never spawn a second worker');
+
+    await Promise.all([closeP1, closeP2]);
+    const inFlightOutcome = await inFlightSettled;
+    if (!inFlightOutcome.ok) {
+      assert.match(inFlightOutcome.err.message, /Cognitive memory worker exited unexpectedly/);
+    }
+
+    // Give a tick for any stray unhandled rejections from a timed-out close RPC to surface
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(unhandled, [], 'timed-out close RPC must not emit an unhandled rejection');
+
+    // Subsequent close() remains idempotent
+    await mgr.close();
+    assert.equal(mgr._getWorker(), null);
+
+    // Late calls after close() must reject without spawning a worker
+    await assert.rejects(
+      () => mgr.remember({ title: 'After close', content: 'Should fail', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.recall({ query: 'Close guard', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.list({ workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.forget({ id: saved.memory.id }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.forgetWorkspace(ws),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.recallForFirstTurn({ message: 'Close guard', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.consolidateTurn({ userMessage: 'Remember this', assistantAnswer: 'Done', tools: [], workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    assert.equal(mgr._getWorker(), null, 'post-close requests must never spawn a worker');
+
+    // A fresh manager must reopen cognitive.db cleanly and see persisted memories
+    freshMgr = createCognitiveMemoryManager({ dataDir });
+    const reopened = await freshMgr.list({ workspacePath: ws, limit: 50 });
+    assert.equal(reopened.length, 1);
+    assert.equal(reopened[0].title, 'Close guard persistence');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await mgr.close();
+    if (freshMgr) await freshMgr.close();
+    cleanup(root);
+  }
+});
+
+test('close() before any worker spawn marks manager closed and rejects subsequent calls', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'strata-cm-close-idle-'));
+  const dataDir = join(root, 'data');
+  const ws = join(root, 'ws');
+  mkdirSync(ws, { recursive: true });
+
+  const mgr = createCognitiveMemoryManager({ dataDir });
+  try {
+    assert.equal(mgr._getWorker(), null);
+    await mgr.close();
+    await mgr.close();
+    assert.equal(mgr._getWorker(), null);
+
+    await assert.rejects(
+      () => mgr.remember({ title: 'Idle close', content: 'Should fail', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.recall({ query: 'Idle close', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.list({ workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.forget({ id: 'mem_000000000000' }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.forgetWorkspace(ws),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.recallForFirstTurn({ message: 'Idle close', workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    await assert.rejects(
+      () => mgr.consolidateTurn({ userMessage: 'Remember this', assistantAnswer: 'Done', tools: [], workspacePath: ws }),
+      /Cognitive memory manager is closed/,
+    );
+    assert.equal(mgr._getWorker(), null, 'idle close must prevent any future worker spawn');
+  } finally {
+    cleanup(root);
+  }
+});
