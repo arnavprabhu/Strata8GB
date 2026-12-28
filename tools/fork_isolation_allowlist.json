@@ -3,6 +3,15 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "app/host/server/agent/context-optimizer.mjs",
+      "reason": "Run independent excerpt batches with bounded concurrency and per-call HTTP keep-alive to prevent compaction timeouts."
+    },
+    {
+      "path": "app/host/tests/agent-context-optimizer.test.mjs",
+      "reason": "Add regression tests for bounded batch concurrency, keep-alive socket reuse, deterministic ordering, and fail-fast cancellation."
+    }
+  ],
   "allowed_default_flips": []
 }

@@ -139,6 +139,87 @@ test('unsupported content or too much protected text uses standard compaction wi
   assert.equal(calls.length, 0);
 });
 
+test('multi-batch optimization runs with bounded concurrency, reuses keep-alive sockets, and preserves deterministic order', async t => {
+  let tcpConnections = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const calls = [];
+  const http = createServer(async (req, res) => {
+    inFlight++;
+    if (inFlight > maxInFlight) maxInFlight = inFlight;
+    const callIndex = calls.length;
+    let raw = '';
+    for await (const part of req) raw += part;
+    const body = JSON.parse(raw);
+    calls.push({ path: req.url, body });
+    const input = JSON.parse(body.messages[1].content);
+    // Complete earlier batches slower than later ones to verify deterministic ordering regardless of finish order.
+    const delayMs = callIndex % 2 === 0 ? 45 : 15;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+    if (!res.destroyed && !res.writableEnded) {
+      const picked = input.excerpts.at(-1);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify([picked.id]) } }] }));
+    }
+    inFlight--;
+  });
+  http.on('connection', () => { tcpConnections++; });
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { http.close(resolve); http.closeAllConnections(); }));
+  const config = contextOptimizerSettings({ enabled: true, baseUrl: `http://127.0.0.1:${http.address().port}/v1`, model: 'optimizer', timeoutMs: 2000 });
+  const history = Array.from({ length: 10 }, (_, idx) => message('tool', `batch-${String(idx).padStart(2, '0')} log line payload data\n`.repeat(360)));
+  const result = await optimizeContext(config, { messages: [request.messages[1], ...history, instructions], maxTokens: 4096 });
+  assert.ok(result.text, `expected selection, got ${JSON.stringify(result)}`);
+  assert.ok(calls.length >= 8, `expected >= 8 batches, got ${calls.length}`);
+  assert.ok(maxInFlight > 1 && maxInFlight <= 4, `expected 1 < maxInFlight <= 4, got ${maxInFlight}`);
+  assert.ok(tcpConnections <= 4, `expected tcpConnections <= 4, got ${tcpConnections}`);
+  const ids = [...result.text.matchAll(/\[(\d+)\] "tool result"/g)].map(match => Number(match[1]));
+  assert.ok(ids.length >= 8, `expected selected excerpts from multiple batches, got ${ids.length}`);
+  assert.deepEqual(ids, ids.toSorted((a, b) => a - b));
+});
+
+test('a single invalid batch aborts in-flight work and skips queued batches immediately', async t => {
+  let requests = 0;
+  const pendingTimers = [];
+  const http = createServer(async (req, res) => {
+    const idx = requests++;
+    let raw = '';
+    try {
+      for await (const part of req) raw += part;
+    } catch {
+      return;
+    }
+    if (idx === 0) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '[9999]' } }] }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!res.destroyed && !res.writableEnded) {
+        const body = JSON.parse(raw);
+        const input = JSON.parse(body.messages[1].content);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify([input.excerpts[0].id]) } }] }));
+      }
+    }, 500);
+    pendingTimers.push(timer);
+    req.on('close', () => clearTimeout(timer));
+  });
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const timer of pendingTimers) clearTimeout(timer);
+    return new Promise(resolve => { http.close(resolve); http.closeAllConnections(); });
+  });
+  const config = contextOptimizerSettings({ enabled: true, baseUrl: `http://127.0.0.1:${http.address().port}/v1`, model: 'optimizer', timeoutMs: 2000 });
+  const history = Array.from({ length: 10 }, (_, idx) => message('tool', `batch-${String(idx).padStart(2, '0')} log line payload data\n`.repeat(360)));
+  const started = performance.now();
+  const result = await optimizeContext(config, { messages: [request.messages[1], ...history, instructions], maxTokens: 4096 });
+  const elapsedMs = performance.now() - started;
+  assert.deepEqual(result, { reason: 'model-or-selection-failed' });
+  assert.ok(requests <= 4, `expected queued batches not to start after failure, got ${requests} requests`);
+  assert.ok(elapsedMs < 400, `expected fail-fast cancellation before 500ms delay, took ${elapsedMs.toFixed(1)}ms`);
+});
+
 const harness = !!process.env.STRATA_HARNESS_DIR && resolveHarness({ env: process.env }).ok;
 test('the real Harness lands the selected evidence through /compact and reuses it on the next turn', { skip: !harness }, async t => {
   const { config, calls } = await server(t);
