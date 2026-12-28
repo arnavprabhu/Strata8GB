@@ -27,7 +27,25 @@ void Engine::setup_experts_peer() {
         size_t b1 = t1;
         if (vram_cap1_gib > 0) b1 = std::min<size_t>(t1, (size_t)(vram_cap1_gib * 1073741824.0));
         const size_t used1 = t1 - f1;
-        const size_t reserve1 = (size_t)(0.375 * 1073741824.0) + (96ull << 20);
+        ncx::ArchInfo arch1;
+        (void)ncx::detect_arch(peer_dev, arch1);
+#if defined(_WIN32)
+        constexpr bool kPeerWindows = true;
+#else
+        constexpr bool kPeerWindows = false;
+#endif
+        const double reserve1_gib = ncx::effective_reserve_gib(
+            0.375,
+            static_cast<uint64_t>(b1),
+            kPeerWindows,
+            arch1.integrated,
+            arch1.tcc_driver,
+            /*vision=*/false,
+            g_vram_reserve_mib,
+            std::getenv("NCX_RESERVE_GIB"),
+            std::getenv("STRATA_WDDM_VRAM_FLOOR"),
+            vram_cap1_gib > 0.0);
+        const size_t reserve1 = (size_t)(reserve1_gib * 1073741824.0) + (96ull << 20);
         cap[1] = b1 > used1 + reserve1 ? b1 - used1 - reserve1 : 0;
     }
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;

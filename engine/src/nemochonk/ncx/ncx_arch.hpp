@@ -22,6 +22,7 @@
 #include <string>
 
 #include <cuda_runtime.h>
+#include "ncx_guardrails.hpp"
 
 namespace ncx {
 
@@ -51,6 +52,7 @@ struct ArchInfo {
     size_t l2_bytes = 0, vram_bytes = 0;
     std::string name;
     bool integrated = false;
+    bool tcc_driver = false;
     ArchClass cls = ArchClass::UNKNOWN;
 };
 
@@ -121,6 +123,11 @@ inline bool detect_arch(int dev, ArchInfo& a) {
     a.vram_bytes = p.totalGlobalMem;
     a.name = p.name;
     a.integrated = p.integrated != 0;
+#if !defined(STRATA_USE_HIP)
+    a.tcc_driver = p.tccDriver != 0;
+#else
+    a.tcc_driver = false;
+#endif
     a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
 #if defined(STRATA_USE_HIP)
     // AMD: HIP reports gfx1201 as compute capability 12.0 and gfx1100 as 11.0, which the NVIDIA classes above would claim: classify by the gfx name
@@ -281,14 +288,17 @@ inline ArchConfig arch_table(ArchClass c) {
 }
 
 // sp-fleet 07:36 prefill-chunk picks that depend on the card's VRAM inside a class (a bigger chunk takes expert slots from the pool: small cards lose decode)
-inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
-    const double gib = (double)a.vram_bytes / 1073741824.0;
-    switch (a.cls) {
-        case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
-        default: break;
+inline VramRuleArch to_vram_rule_arch(ArchClass c) noexcept {
+    switch (c) {
+        case ArchClass::BW_SMALL: return VramRuleArch::BW_SMALL;
+        case ArchClass::ADA: return VramRuleArch::ADA;
+        case ArchClass::AMPERE: return VramRuleArch::AMPERE;
+        default: return VramRuleArch::OTHER;
     }
+}
+
+inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
+    apply_vram_tmax_rule(to_vram_rule_arch(a.cls), static_cast<uint64_t>(a.vram_bytes), k.default_tmax);
 }
 
 inline int env_int(const char* n, int dflt) {

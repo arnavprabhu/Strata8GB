@@ -234,7 +234,7 @@ endif()
 
 # ---- ncx_vision: Pixtral vision encoder of the NemoChonk Vision pack (GPU via cuBLAS, CPU via AVX2 threads) ----
 add_library(ncx_vision STATIC ncx/ncx_vision.cu ncx/ncx_vision_cpu.cpp ncx/ncx_vision_img.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
-target_include_directories(ncx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${_engine_root}/third_party/stb)
+target_include_directories(ncx_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR} ${_engine_root}/include PRIVATE ${_engine_root}/third_party/stb)
 target_link_libraries(ncx_vision PUBLIC CUDA::cudart CUDA::cublas Threads::Threads ncx_zstd)
 target_compile_options(ncx_vision PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>)
@@ -259,7 +259,7 @@ if(_nc_is_x86)
        ncx/ncx_cpu_expert_avx512vnni.cpp)
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
-target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx)
+target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
 target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
@@ -287,4 +287,15 @@ target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O
                        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>)
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+endif()
+
+# ---- ncx_guardrails_test: CPU-only unit tests for cgroup RAM, shrink fallback, WDDM floor, tmax, and CPU topology ----
+if(NOT TARGET ncx_guardrails_test)
+  add_executable(ncx_guardrails_test ncx/ncx_guardrails_test.cpp)
+  target_include_directories(ncx_guardrails_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
+  target_compile_features(ncx_guardrails_test PRIVATE cxx_std_20)
+  target_link_libraries(ncx_guardrails_test PRIVATE Threads::Threads)
+  if(_nc_standalone OR STRATA_BUILD_TESTS)
+    add_test(NAME ncx_guardrails_test COMMAND ncx_guardrails_test)
+  endif()
 endif()
