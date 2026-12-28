@@ -20,6 +20,8 @@
 #include "strata/core/ink_draft_rule.hpp"
 #include "strata/core/ink_kv_rule.hpp"
 #include "strata/core/volta_forever.hpp"
+#include "strata/inkling2/ink_moe_hook.hpp"
+#include "strata/inkling2/ink_topk_guard.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -798,6 +800,7 @@ public:
         struct ThrowGuard { ~ThrowGuard() { strata::ink::ink_alloc_throws() = false; } } throw_guard;
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
         for (;;) {
+            moe_hook_guard_.reset();
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
@@ -809,16 +812,20 @@ public:
                 runner_->prof_enabled = true;
                 runner_->prof_prefill = (pe[0] == '2');
                 runner_->use_cuda_graph = false;
-                strata::ink::g_ink_moe_hook_ctx = runner_.get();
-                strata::ink::g_ink_moe_hook = [](int tag, void* ctx) {
-                    static_cast<strata::ink::InkCudaRunner*>(ctx)->prof_mark_end(8 + tag);
-                };
+                moe_hook_guard_.bind(
+                    strata::ink::g_ink_moe_hook,
+                    strata::ink::g_ink_moe_hook_ctx,
+                    [](int tag, void* ctx) {
+                        static_cast<strata::ink::InkCudaRunner*>(ctx)->prof_mark_end(8 + tag);
+                    },
+                    runner_.get());
                 std::fprintf(stderr, "[InkCUDA] STRATA_INK_PROF=1: eager launches, per-phase timing (runner phases every 50 batched steps, host phases every 32)\n");
             }
             try {
                 runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode);
                 break;
             } catch (const strata::ink::InkAllocFailure& ex) {
+                moe_hook_guard_.reset();
                 runner_->free_all();
                 runner_.reset();
                 cudaGetLastError();
@@ -1560,9 +1567,9 @@ public:
         }
 
         // Helper: extract wanted logits rows from runner_->d_h_norm[0..M-1] into cand_out and/or packed logits_out
-        auto emit_selected_logits = [&](const std::vector<int>& local_idx, const std::vector<int>& dst_cand, const std::vector<int>& dst_full) {
+        auto emit_selected_logits = [&](const std::vector<int>& local_idx, const std::vector<int>& dst_cand, const std::vector<int>& dst_full) -> bool {
             const int nw = (int)local_idx.size();
-            if (nw == 0 || (!logits_out && !cand_out)) return;
+            if (nw == 0 || (!logits_out && !cand_out)) return true;
             // Partition rows so all candidate-eligible rows occupy [0..n_cand) and all full-logit rows occupy [n_cand..nw).
             // When n_cand == 0 or n_full == 0 the original order is preserved (keeping the zero-gather contiguous_0 fast path).
             std::vector<int> ord_local;
@@ -1584,7 +1591,7 @@ public:
             const int n_cand = (int)cand_dst.size();
             const int n_full = (int)full_dst.size();
             const int n_tot = n_cand + n_full;
-            if (n_tot == 0) return;
+            if (n_tot == 0) return true;
 
             const float* h_src = runner_->d_h_norm;
             if (n_tot == 1) {
@@ -1635,8 +1642,18 @@ public:
                     const int c_n = (o0 < n_cand) ? std::min(oc, n_cand - o0) : 0;
                     const int f_n = oc - c_n;
                     const int f_off = (o0 >= n_cand) ? (o0 - n_cand) : 0;
-                    if (c_n > 0 && topk_.ensure(c_n)) {
-                        INK_CK(topk_.run(runner_->d_logits, c_n, V, runner_->st));
+                    bool cands_ready = false;
+                    if (c_n > 0) {
+                        if (!strata::ink::ink_topk_prepare_and_run(
+                                topk_, c_n,
+                                [&]() {
+                                    INK_CK(topk_.run(runner_->d_logits, c_n, V, runner_->st));
+                                    return true;
+                                },
+                                err)) {
+                            return false;
+                        }
+                        cands_ready = true;
                     }
                     if (f_n > 0) {
                         ensure_pinned_logits(f_n, V);
@@ -1644,10 +1661,10 @@ public:
                                                (size_t)f_n * V * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
                     }
                     INK_CK(cudaStreamSynchronize(runner_->st));
-                    if (c_n > 0) unpack_cands(o0, c_n);
+                    if (cands_ready && strata::ink::ink_topk_buffers_ready(topk_, c_n)) unpack_cands(o0, c_n);
                     if (f_n > 0) copy_full_rows(f_off, f_n);
                 }
-                return;
+                return true;
             }
             // PERF-STEP: STRATA_INK_HEAD_SCREEN=1: the exact top-128 of a single row through the INT8 screening index (the full BF16 head and top-k are skipped);
             // STRATA_INK_HEAD_SCREEN_CHECK=1 also runs the full path and compares every key (the full path's answer is the one returned)
@@ -1655,8 +1672,12 @@ public:
             static const bool hs_chk = [] { const char* e = std::getenv("STRATA_INK_HEAD_SCREEN_CHECK"); return e != nullptr && e[0] == '1'; }();
             static long hs_cmp = 0, hs_bad = 0;
             if (hs_on && n_tot == 1 && n_cand == 1 && !hs_chk && topk_.ensure(1) && runner_->head_screen_cands(h_src, topk_)) {
+                if (!strata::ink::ink_topk_buffers_ready(topk_, 1)) {
+                    err = "no memory for the candidate scratch";
+                    return false;
+                }
                 unpack_cands(0, 1);
-                return;
+                return true;
             }
             uint64_t hs_ref[strata::ink::kTopkCand];
             int hs_ref_fin = 1;
@@ -1681,9 +1702,19 @@ public:
             if (!hs_do_cmp) runner_->head_logits_from(h_src, n_tot);
             if (hp) INK_CK(cudaStreamSynchronize(runner_->st));
             auto hq1 = hnow();
-            if (n_cand > 0 && topk_.ensure(n_cand)) {
-                // candidate rows: the 128 best (id, logit) of each candidate-eligible row and its finite flag; no full row leaves the card
-                INK_CK(topk_.run(runner_->d_logits, n_cand, V, runner_->st));
+            bool cands_ready = false;
+            if (n_cand > 0) {
+                if (!strata::ink::ink_topk_prepare_and_run(
+                        topk_, n_cand,
+                        [&]() {
+                            // candidate rows: the 128 best (id, logit) of each candidate-eligible row and its finite flag; no full row leaves the card
+                            INK_CK(topk_.run(runner_->d_logits, n_cand, V, runner_->st));
+                            return true;
+                        },
+                        err)) {
+                    return false;
+                }
+                cands_ready = true;
                 if (steptime_e1 && n_tot == 1 && n_full == 0 && StepTimeGuard::on()) cudaEventRecord(steptime_e1, runner_->st);
             }
             if (n_full > 0) {
@@ -1694,7 +1725,7 @@ public:
             }
             INK_CK(cudaStreamSynchronize(runner_->st));
             auto hq2 = hnow();
-            if (n_cand > 0) unpack_cands(0, n_cand);
+            if (cands_ready && strata::ink::ink_topk_buffers_ready(topk_, n_cand)) unpack_cands(0, n_cand);
             if (n_full > 0) {
                 struct HostProfGuard {
                     bool on; double head, d2h; std::chrono::steady_clock::time_point t2; int nw;
@@ -1710,6 +1741,7 @@ public:
                 } hpg{hp, hms(hq0, hq1), hms(hq1, hq2), hq2, n_full};
                 copy_full_rows(0, n_full);
             }
+            return true;
         };
 
         auto copy_host_taps = [&](const std::vector<int>& orig_indices) {
@@ -1728,7 +1760,7 @@ public:
         };
 
         // Helper: run a contiguous single-slot sequence (chunked to runner_->max_batch if needed!)
-        auto run_single_slot_seq = [&](int slot, const std::vector<int>& idxs) {
+        auto run_single_slot_seq = [&](int slot, const std::vector<int>& idxs) -> bool {
             const int total_m = (int)idxs.size();
             // Opt-in RTX 5060 Ti Visit-Major Macro-Prefill (All-VRAM W=4096 or Layer-Major Coda) for long prompts (M >= 1024)!
             if (total_m >= 1024 && !snap_active_[slot] && taps_out == nullptr &&
@@ -1772,8 +1804,7 @@ public:
                             const int oi = idxs[base_off + k];
                             if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); dst_full.push_back(full_row[oi]); }
                         }
-                        emit_selected_logits(loc_idx, dst_rows, dst_full);
-                        return;
+                        return emit_selected_logits(loc_idx, dst_rows, dst_full);
                     }
                 }
             }
@@ -1875,9 +1906,10 @@ public:
                     const int oi = idxs[off + k];
                     if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); dst_full.push_back(full_row[oi]); }
                 }
-                emit_selected_logits(loc_idx, dst_rows, dst_full);
+                if (!emit_selected_logits(loc_idx, dst_rows, dst_full)) return false;
                 off += M;
             }
+            return true;
         };
 
         // Partition tokens by slot count:
@@ -1893,7 +1925,7 @@ public:
 
         // Fast-path A: Single slot (prefill, M=1 decode, or DSpark verify)
         if (slot_order.size() == 1) {
-            run_single_slot_seq(slot_order[0], by_slot[slot_order[0]]);
+            if (!run_single_slot_seq(slot_order[0], by_slot[slot_order[0]])) return false;
             INK_CK(cudaStreamSynchronize(runner_->st));
             return true;
         }
@@ -1947,13 +1979,13 @@ public:
                 const int oi = dec_orig[k];
                 if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); dst_full.push_back(full_row[oi]); }
             }
-            emit_selected_logits(loc_idx, dst_rows, dst_full);
+            if (!emit_selected_logits(loc_idx, dst_rows, dst_full)) return false;
         }
 
         static const bool admit_prof_be = std::getenv("STRATA_INK_ADMIT_PROF") != nullptr;
         const auto admit_t0 = std::chrono::steady_clock::now();
         for (int s : multi_slots) {
-            run_single_slot_seq(s, by_slot[s]);
+            if (!run_single_slot_seq(s, by_slot[s])) return false;
         }
 
         INK_CK(cudaStreamSynchronize(runner_->st));
@@ -2967,6 +2999,7 @@ private:
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
+        moe_hook_guard_.reset();
         if (runner_) { runner_->free_all(); runner_.reset(); }
         if (d_sconv_snap_) { cudaFree(d_sconv_snap_); d_sconv_snap_ = nullptr; }
         if (d_test_steal_) { cudaFree(d_test_steal_); d_test_steal_ = nullptr; }
@@ -3072,6 +3105,7 @@ private:
     std::unique_ptr<strata::ink::InkVisionCuda> vit_;
     std::chrono::steady_clock::time_point vit_last_ = std::chrono::steady_clock::now();
     std::unique_ptr<strata::ink::InkCudaRunner> runner_;
+    strata::ink::InkMoeHookGuard moe_hook_guard_;
     std::unique_ptr<strata::ink::InkDSpark> dspark_;
     std::unique_ptr<strata::ink::rtx5090::Rtx5090BatchedSpec> bspec_;
     float* d_sconv_snap_ = nullptr;
