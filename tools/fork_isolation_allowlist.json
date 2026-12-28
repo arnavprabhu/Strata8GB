@@ -3,6 +3,19 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "terminal/serve/web/app.css",
+      "reason": "Add display:contents segment wrapper (.st-seg) and preserve first/last child bubble margin rules for incremental streaming."
+    },
+    {
+      "path": "terminal/serve/web/app.js",
+      "reason": "Partition streaming replies into immutable completed segments, mount stable MCP tool blocks, and avoid redundant reasoning rewrites."
+    },
+    {
+      "path": "terminal/serve/web/math.js",
+      "reason": "Replace O(N^2) per-slot replaceAll and suffix slicing with linear single-pass regex substitution and sticky/indexed scanning."
+    }
+  ],
   "allowed_default_flips": []
 }

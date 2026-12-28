@@ -1182,6 +1182,211 @@ function onTool(m, x) {
                       state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
   }
 }
+// Partition streaming Markdown into immutable completed top-level segments plus one active trailing segment.
+// Splits only at blank-line boundaries outside open backtick/tilde code fences and outside open $$ or \[ display math blocks.
+const SEG_FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+function segOpenFence(line) {
+  const m = SEG_FENCE_LINE.exec(line);
+  if (!m || (m[1][0] === "`" && m[2].includes("`"))) return null;
+  return {marker: m[1][0], length: m[1].length};
+}
+function segClosesFence(line, fence) {
+  const m = SEG_FENCE_LINE.exec(line);
+  return !!m && m[1][0] === fence.marker && m[1].length >= fence.length && /^[ \t]*$/.test(m[2]);
+}
+function scanDisplayMathState(line, openMath) {
+  let j = 0;
+  while (j < line.length) {
+    if (openMath) {
+      if (line.startsWith(openMath, j)) {
+        let bs = 0;
+        while (j - 1 - bs >= 0 && line[j - 1 - bs] === "\\") bs++;
+        if (bs % 2 === 0) { openMath = ""; j += 2; continue; }
+      }
+      j++;
+      continue;
+    }
+    if (line[j] === "`") {
+      let k = j;
+      while (k < line.length && line[k] === "`") k++;
+      const ticks = line.slice(j, k);
+      let end = line.indexOf(ticks, k);
+      while (end >= 0 && (line[end - 1] === "`" || line[end + ticks.length] === "`")) end = line.indexOf(ticks, end + ticks.length);
+      j = end < 0 ? k : end + ticks.length;
+      continue;
+    }
+    if (line.startsWith("](http", j)) {
+      const end = line.indexOf(")", j + 2);
+      if (end >= 0) { j = end + 1; continue; }
+    }
+    if (line[j] === "\\") {
+      if (line.startsWith("\\[", j)) { openMath = "\\]"; j += 2; continue; }
+      j += 2;
+      continue;
+    }
+    if (line.startsWith("$$", j)) { openMath = "$$"; j += 2; continue; }
+    j++;
+  }
+  return openMath;
+}
+function splitMarkdownSegments(text) {
+  if (!text) return [""];
+  const segments = [];
+  let segStart = 0, pos = 0, inFence = null, openMath = "", prevBlank = false, hasContent = false;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? text.length : nl + 1;
+    const rawLine = text.slice(pos, nl < 0 ? text.length : nl);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const blank = line.trim() === "";
+    if (!blank && hasContent && prevBlank && !inFence && !openMath) {
+      segments.push(text.slice(segStart, pos));
+      segStart = pos;
+      hasContent = false;
+    }
+    if (inFence) {
+      if (segClosesFence(line, inFence)) inFence = null;
+    } else {
+      const opened = segOpenFence(line);
+      if (opened) inFence = opened;
+      else if (!blank) openMath = scanDisplayMathState(line, openMath);
+    }
+    if (!blank) hasContent = true;
+    prevBlank = blank;
+    pos = lineEnd;
+  }
+  segments.push(text.slice(segStart));
+  return segments;
+}
+function makeSegEl() {
+  const d = document.createElement("div");
+  d.className = "st-seg";
+  return d;
+}
+function toolSignature(t, k) {
+  const args = t.arguments == null ? "" : JSON.stringify(t.arguments);
+  return JSON.stringify([k, t.state, !!t.open, t.name || "", t.server || "", t.tool || "", args,
+                         t.result == null ? null : t.result, !!t.ok, t.chars || 0, !!t.truncated, t.ms ?? null]);
+}
+function syncTextRun(bubble, run, text, start, end, anchor) {
+  const len = end - start;
+  if (len === run.lastLen && start === run.lastStart) return;
+  const suffix = text.slice(start + run.committedOffset, end);
+  const parts = splitMarkdownSegments(suffix);
+  for (let i = 0; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (run.tailEl && run.tailText === seg) {
+      run.completed.push({text: seg, el: run.tailEl});
+      run.tailEl = null;
+      run.tailText = "";
+    } else {
+      const html = answerMarkdown(seg);
+      if (html) {
+        const segEl = run.tailEl || makeSegEl();
+        if (!run.tailEl) bubble.insertBefore(segEl, anchor);
+        segEl.innerHTML = html;
+        if (settings.math) StrataMath.hydrate(segEl);
+        run.completed.push({text: seg, el: segEl});
+        run.tailEl = null;
+        run.tailText = "";
+      } else if (run.tailEl) {
+        run.tailEl.remove();
+        run.tailEl = null;
+        run.tailText = "";
+      }
+    }
+    run.committedOffset += seg.length;
+  }
+  const tail = parts[parts.length - 1];
+  if (tail !== run.tailText) {
+    const html = tail ? answerMarkdown(tail) : "";
+    if (!html) {
+      if (run.tailEl) { run.tailEl.remove(); run.tailEl = null; }
+    } else {
+      if (!run.tailEl) {
+        run.tailEl = makeSegEl();
+        bubble.insertBefore(run.tailEl, anchor);
+      }
+      run.tailEl.innerHTML = html;
+      if (settings.math) StrataMath.hydrate(run.tailEl);
+    }
+    run.tailText = tail;
+  }
+  run.lastStart = start;
+  run.lastLen = len;
+}
+function newTextRun() {
+  return {committedOffset: 0, completed: [], tailEl: null, tailText: "", lastStart: -1, lastLen: -1};
+}
+function isAppendOnly(text, prevLen, prevHead, prevTail) {
+  if (text.length < prevLen) return false;
+  if (prevLen === 0) return true;
+  return text.startsWith(prevHead) && text.slice(prevLen - prevTail.length, prevLen) === prevTail;
+}
+function renderIncrementalBubble(bubble, m) {
+  const text = m.text || "";
+  const tools = m.tools || [];
+  const mathOn = !!settings.math;
+  let st = bubble._inc;
+  if (st) {
+    let valid = st.msg === m && st.math === mathOn &&
+                isAppendOnly(text, st.lastLen, st.head, st.tail) &&
+                tools.length >= st.tools.length;
+    if (valid) {
+      let prevPos = 0;
+      for (let k = 0; k < st.tools.length; k++) {
+        const at = Math.min(Math.max(tools[k].at || 0, prevPos), text.length);
+        if (at !== st.tools[k].at) { valid = false; break; }
+        prevPos = at;
+      }
+    }
+    if (!valid) st = null;
+  }
+  if (!st) {
+    bubble.innerHTML = "";
+    st = bubble._inc = {msg: m, math: mathOn, lastLen: 0, head: "", tail: "", runs: [newTextRun()], tools: []};
+  }
+  let pos = 0;
+  for (let k = 0; k < tools.length; k++) {
+    const t = tools[k];
+    const at = Math.min(Math.max(t.at || 0, pos), text.length);
+    const run = st.runs[k] || (st.runs[k] = newTextRun());
+    const existingTool = st.tools[k];
+    syncTextRun(bubble, run, text, pos, at, existingTool ? existingTool.toolEl : null);
+    pos = at;
+    let tw = existingTool;
+    if (!tw) {
+      const toolEl = makeSegEl();
+      bubble.appendChild(toolEl);
+      tw = st.tools[k] = {at, toolEl, toolSig: null, imagesEl: null, imagesHtml: ""};
+      st.runs[k + 1] = newTextRun();
+    }
+    const sig = toolSignature(t, k);
+    if (sig !== tw.toolSig) {
+      tw.toolEl.innerHTML = toolHtml(t, k);
+      tw.toolSig = sig;
+    }
+    const imgHtml = toolImages(t);
+    if (imgHtml !== tw.imagesHtml) {
+      if (!imgHtml) {
+        if (tw.imagesEl) { tw.imagesEl.remove(); tw.imagesEl = null; }
+      } else {
+        if (!tw.imagesEl) {
+          tw.imagesEl = makeSegEl();
+          bubble.insertBefore(tw.imagesEl, tw.toolEl.nextSibling);
+        }
+        tw.imagesEl.innerHTML = imgHtml;
+        hydrateToolImages(tw.imagesEl);
+      }
+      tw.imagesHtml = imgHtml;
+    }
+  }
+  const lastRun = st.runs[tools.length] || (st.runs[tools.length] = newTextRun());
+  syncTextRun(bubble, lastRun, text, pos, text.length, null);
+  st.lastLen = text.length;
+  st.head = text.slice(0, 32);
+  st.tail = text.slice(Math.max(0, text.length - 32));
+}
 function updateAssistant(el, m, streaming) {
   const det = el.querySelector("details.think");
   if (m.reasoning) {
@@ -1190,23 +1395,47 @@ function updateAssistant(el, m, streaming) {
     el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
       m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
     const body = el.querySelector(".thinking");
-    if (det.open || thinkingNow) body.textContent = m.reasoning;
-    else body.dataset.pending = "1";
+    if (det.open || thinkingNow) {
+      if (body._reasoning !== m.reasoning || body.dataset.pending) {
+        if (!body.dataset.pending && body._reasoningLen > 0 &&
+            isAppendOnly(m.reasoning, body._reasoningLen, body._reasoningHead, body._reasoningTail) &&
+            body.lastChild && body.lastChild.nodeType === 3) {
+          body.lastChild.appendData(m.reasoning.slice(body._reasoningLen));
+        } else {
+          body.textContent = m.reasoning;
+        }
+        body._reasoning = m.reasoning;
+        body._reasoningLen = m.reasoning.length;
+        body._reasoningHead = m.reasoning.slice(0, 32);
+        body._reasoningTail = m.reasoning.slice(Math.max(0, m.reasoning.length - 32));
+        delete body.dataset.pending;
+      }
+    } else if (body._reasoning !== m.reasoning) {
+      body.dataset.pending = "1";
+    }
     // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
     if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
     if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
   }
   const bubble = el.querySelector(".st-bubble");
   if (m.error) {
+    bubble._inc = null;
+    bubble.classList.remove("cursor");
     bubble.innerHTML = `<div class="msg-error"></div>`;
     bubble.firstChild.textContent = m.error;
   } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
+    bubble._inc = null;
+    bubble.classList.remove("cursor");
     bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
+  } else if (streaming) {
+    renderIncrementalBubble(bubble, m);
+    bubble.classList.add("cursor");
   } else {
+    bubble._inc = null;
     bubble.innerHTML = answerHtml(m);
     hydrateToolImages(bubble);
     if (settings.math) StrataMath.hydrate(bubble);
-    if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
+    bubble.classList.remove("cursor");
   }
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
@@ -1298,7 +1527,15 @@ $("chat").addEventListener("toggle", (e) => {
   if (d._auto) { d._auto = false; return; }          // our own open/close, not the user's
   d.dataset.touched = "1";
   const body = d.querySelector(".thinking");
-  if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
+  if (d.open && body.dataset.pending) {
+    const r = messages[+d.closest(".st-msg").dataset.i].reasoning;
+    body.textContent = r;
+    body._reasoning = r;
+    body._reasoningLen = r.length;
+    body._reasoningHead = r.slice(0, 32);
+    body._reasoningTail = r.slice(Math.max(0, r.length - 32));
+    delete body.dataset.pending;
+  }
 }, true);
 
 // Qwen4 puts completed reasoning inside the assistant turn. Omitting it makes the next
