@@ -996,7 +996,7 @@ function normalizeBlockedPath(p) {
   return s.replace(/\/+$/, '');
 }
 
-function findBlockedFolderMatch(absPath, blockedFolders = []) {
+export function findBlockedFolderMatch(absPath, blockedFolders = []) {
   if (!Array.isArray(blockedFolders) || !blockedFolders.length) return null;
   const norm = normalizeBlockedPath(absPath);
   for (const entry of blockedFolders) {
