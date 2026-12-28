@@ -62,6 +62,11 @@ template <class T>
 bool dalloc(T** p, size_t n, const char* what, std::string& err) {
     return cu_ok(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(T)), what, err);
 }
+template <class T>
+bool halloc(T** p, size_t n, const char* what, std::string& err) {
+    return cu_ok(cudaMallocHost(reinterpret_cast<void**>(p), n * sizeof(T)), what, err);
+}
+static_assert(sizeof(int) == sizeof(int32_t), "q4lite requires 32-bit int");
 
 #if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 // Zero-Doorbell device loop controller for cudaGraphConditionalHandle WHILE loop.
@@ -294,7 +299,38 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     // graph-based speculative windows (spec_launch): one verify graph and one commit graph per window size n = 2..64
     int* d_keep = nullptr;             // device: the accepted count of the last window
     int* d_p0 = nullptr;               // device: the position of the window's first token
-    int h_p0 = 0;
+    // Pinned host control slab (allocated once in init, freed before stream destroy):
+    // h_ids [M], h_argmax [max(logits_rows, 64)], bslot [max(64, nslots)], bpos [max(64, nslots)],
+    // scalars (h_p0, h_fin, h_keep, h_next_tok), and cond-loop staging (params[4], stops[16], state[5]).
+    int* h_ctrl_slab = nullptr;
+    int* h_ids = nullptr;
+    int* h_argmax = nullptr;
+    size_t h_argmax_cap = 0;
+    int* h_p0 = nullptr;
+    int* h_keep = nullptr;
+    int* h_next_tok = nullptr;
+    int32_t* h_cond_params = nullptr;
+    int32_t* h_cond_stops = nullptr;
+    int32_t* h_cond_state = nullptr;
+    // Lazily allocated pinned staging buffer for host logits D2H (allocated on first host-logits request).
+    float* h_logits_stage = nullptr;
+    size_t h_logits_stage_rows = 0;
+    bool h_logits_stage_tried = false;
+    float* ensure_logits_stage(size_t need_rows, int logits_rows, int vocab) {
+        if (h_logits_stage) return need_rows <= h_logits_stage_rows ? h_logits_stage : nullptr;
+        if (h_logits_stage_tried || logits_rows <= 0 || vocab <= 0) return nullptr;
+        h_logits_stage_tried = true;
+        const size_t rows = static_cast<size_t>(logits_rows);
+        const size_t bytes = rows * static_cast<size_t>(vocab) * sizeof(float);
+        if (cudaMallocHost(reinterpret_cast<void**>(&h_logits_stage), bytes) == cudaSuccess) {
+            h_logits_stage_rows = rows;
+            return need_rows <= h_logits_stage_rows ? h_logits_stage : nullptr;
+        }
+        (void)cudaGetLastError();
+        h_logits_stage = nullptr;
+        h_logits_stage_rows = 0;
+        return nullptr;
+    }
     bool win_req = false, win_mode = false;
     int win_start_ctx[2] = {0, 0};
     // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
@@ -340,9 +376,10 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     std::vector<cudaGraphExec_t>& gx_bp() { return cur == 0 ? gexec_bp : slots[cur].gexec_bp; }
     std::vector<cudaGraphExec_t>& gx_bucket(int64_t b) { return cur == 0 ? gexec_buckets[b] : slots[cur].gexec_buckets[b]; }
     std::vector<cudaGraphExec_t>& gx_bp_bucket(int64_t b) { return cur == 0 ? gexec_bp_buckets[b] : slots[cur].gexec_bp_buckets[b]; }
-    // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
+    // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r] (pinned pointers into h_ctrl_slab)
     bool batch = false;
-    std::vector<int> bslot, bpos;
+    int* bslot = nullptr;
+    int* bpos = nullptr;
     int32_t* d_bslot = nullptr;
     float** d_ple_hist_tab = nullptr;
     // Blackwell Stage 9: DFlash2 block-input taps + Tree16 single-graph verify+commit + Zero-Doorbell Conditional WHILE Graph
@@ -373,11 +410,12 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
-    std::vector<float> ple_host;
+    float* ple_host = nullptr;         // pinned [max_tokens * ple_dim]
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
-    std::vector<float> pre_host;
+    float* pre_host = nullptr;         // pinned [max_tokens * ple_dim]
+    size_t ple_host_len = 0;
     std::vector<uint32_t> pre_rows;
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
@@ -403,9 +441,9 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     // STRATA_HALO_Q4 (q4_halo.hpp): 0 off (every path below is the stock one), 1 exact form, 2 fast form
     int halo = 0;
     int* d_fin = nullptr;     // halo: the non-finite flag of the argmax rows (k_halo_finite97)
-    int h_fin = 0;
+    int* h_fin = nullptr;     // pinned pointer into h_ctrl_slab
     int* d_ple_seed_idx = nullptr;   // halo fast: device hot-seed lookup indices [M * n_heads] (-1 = miss)
-    std::vector<int> h_ple_seed_idx;
+    int* h_ple_seed_idx = nullptr;   // pinned [M * n_heads]
     // Phase 2 PR 2.3: SpecMoEOff++ & MoRE hybrid offload engine (inactive when STRATA_Q4_ARCH & sub-switches are OFF)
     specmoeoff::SpecMoEOffEngine spec_off;
     bool spec_off_inited = false;
@@ -618,7 +656,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                  dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         }
         if (!ok) return false;
-        I.ple_host.resize(M * pe);
+        const size_t ple_n = M * pe;
+        if (!halloc(&I.ple_host, ple_n, "ple_host", err) || !halloc(&I.pre_host, ple_n, "pre_host", err)) return false;
+        I.ple_host_len = ple_n;
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
@@ -655,8 +695,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         }
         if (I.halo == 2 && has_ple && model.ple_seed_rows > 0) {
             const size_t nh = M * static_cast<size_t>(c.ngram_heads) * static_cast<size_t>(c.ngram - 1);
-            if (!dalloc(&I.d_ple_seed_idx, nh, "halo ple seed idx", err)) return false;
-            I.h_ple_seed_idx.resize(nh);
+            if (!dalloc(&I.d_ple_seed_idx, nh, "halo ple seed idx", err) ||
+                !halloc(&I.h_ple_seed_idx, nh, "halo ple seed idx host", err)) return false;
         }
     }
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
@@ -687,6 +727,27 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         return false;
     }
     I.nslots = std::max(1, I.mix->slots());
+    {
+        const size_t n_ids = M;
+        const size_t n_argmax = static_cast<size_t>(std::max(opt.logits_rows, 64));
+        const size_t n_batch = static_cast<size_t>(std::max(64, I.nslots));
+        const size_t ctrl_ints = n_ids + n_argmax + 2 * n_batch + 4 + 4 + 16 + 5;
+        if (!halloc(&I.h_ctrl_slab, ctrl_ints, "ctrl slab", err)) return false;
+        std::memset(I.h_ctrl_slab, 0, ctrl_ints * sizeof(int));
+        int* cp = I.h_ctrl_slab;
+        I.h_ids = cp;          cp += n_ids;
+        I.h_argmax = cp;       cp += n_argmax;
+        I.bslot = cp;          cp += n_batch;
+        I.bpos = cp;           cp += n_batch;
+        I.h_p0 = cp;           cp += 1;
+        I.h_fin = cp;          cp += 1;
+        I.h_keep = cp;         cp += 1;
+        I.h_next_tok = cp;     cp += 1;
+        I.h_cond_params = reinterpret_cast<int32_t*>(cp); cp += 4;
+        I.h_cond_stops = reinterpret_cast<int32_t*>(cp);  cp += 16;
+        I.h_cond_state = reinterpret_cast<int32_t*>(cp);  cp += 5;
+        I.h_argmax_cap = n_argmax;
+    }
     I.cur = 0;
     I.slots.assign(I.nslots, {});
     for (int k = 1; k < I.nslots; ++k)
@@ -823,7 +884,7 @@ void Q4Engine::destroy() {
     I.moe.q8_max = 0;
     if (I.d_fin) { cudaFree(I.d_fin); I.d_fin = nullptr; }
     if (I.d_ple_seed_idx) { cudaFree(I.d_ple_seed_idx); I.d_ple_seed_idx = nullptr; }
-    I.h_ple_seed_idx.clear();
+    if (I.h_ple_seed_idx) { cudaFreeHost(I.h_ple_seed_idx); I.h_ple_seed_idx = nullptr; }
     if (I.halo == 2) {
         g_halo_dense_q8 = false;
         g_halo_s6_q8 = false;
@@ -847,6 +908,17 @@ void Q4Engine::destroy() {
     if (I.d_mrope) { strata::kernels::mrope_table_set(nullptr); cudaFree(I.d_mrope); I.d_mrope = nullptr; }
     if (I.d_iota) { cudaFree(I.d_iota); I.d_iota = nullptr; }
     if (I.h_embstage) { cudaFreeHost(I.h_embstage); I.h_embstage = nullptr; }
+    if (I.ple_host) { cudaFreeHost(I.ple_host); I.ple_host = nullptr; }
+    if (I.pre_host) { cudaFreeHost(I.pre_host); I.pre_host = nullptr; }
+    I.ple_host_len = 0;
+    if (I.h_ctrl_slab) { cudaFreeHost(I.h_ctrl_slab); I.h_ctrl_slab = nullptr; }
+    I.h_ids = I.h_argmax = I.bslot = I.bpos = nullptr;
+    I.h_p0 = I.h_fin = I.h_keep = I.h_next_tok = nullptr;
+    I.h_cond_params = I.h_cond_stops = I.h_cond_state = nullptr;
+    I.h_argmax_cap = 0;
+    if (I.h_logits_stage) { cudaFreeHost(I.h_logits_stage); I.h_logits_stage = nullptr; }
+    I.h_logits_stage_rows = 0;
+    I.h_logits_stage_tried = false;
     if (I.d_argmax) { cudaFree(I.d_argmax); I.d_argmax = nullptr; }
     I.spec_open = false;
     if (I.ridx) { cudaFree(I.ridx); I.ridx = nullptr; }
@@ -1168,7 +1240,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     ++prof_calls_;
     if (!m_->embed.p && !m_->h_embed) { err = "embed_tokens is neither on the device nor on the host"; return false; }
     if (ids != nullptr) {
-        if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
+        std::memcpy(I.h_ids, ids, static_cast<size_t>(N) * sizeof(int));
+        if (!cu_ok(cudaMemcpyAsync(I.d_ids, I.h_ids, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
         if (!m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
             for (int i = 0; i < N; ++i) {
                 if (ids[i] < 0 || ids[i] >= c.V) { err = "forward: token id out of range"; return false; }
@@ -1793,21 +1866,32 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     const int n_copy_logits = q4_count_copy_rows(n_logits, logits != nullptr, logits_copy_mask);
+    bool logits_staged = false;
     auto copy_selected_logits_d2h = [&](cudaStream_t st) -> bool {
+        logits_staged = false;
         if (n_logits <= 0 || !logits) return true;
         logits->resize(static_cast<size_t>(n_copy_logits) * c.V);
         if (n_copy_logits == 0) return true;
         std::vector<LogitCopySpan> spans;
         q4_plan_copy_spans(n_logits, logits_copy_mask, spans);
+        float* stage = I.ensure_logits_stage(static_cast<size_t>(n_copy_logits), opt.logits_rows, c.V);
+        float* dst_base = stage ? stage : logits->data();
         for (const auto& sp : spans) {
-            if (!cu_ok(cudaMemcpyAsync(logits->data() + static_cast<size_t>(sp.dst_row) * c.V,
+            if (!cu_ok(cudaMemcpyAsync(dst_base + static_cast<size_t>(sp.dst_row) * c.V,
                                        I.lg + static_cast<size_t>(sp.src_row) * c.V,
                                        static_cast<size_t>(sp.count) * c.V * sizeof(float),
                                        cudaMemcpyDeviceToHost, st), "logits D2H", err)) {
                 return false;
             }
         }
+        logits_staged = (stage != nullptr);
         return true;
+    };
+    auto finish_selected_logits_d2h = [&]() {
+        if (logits_staged && logits && n_copy_logits > 0) {
+            std::memcpy(logits->data(), I.h_logits_stage, static_cast<size_t>(n_copy_logits) * c.V * sizeof(float));
+        }
+        logits_staged = false;
     };
     const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && n_copy_logits == 0 &&
                               (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
@@ -1834,7 +1918,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // PLE: host hash + SSD gather + upload (eager), then kernels
     auto e_ple_gather = [&](bool& ok) {
         if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
-            I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
+            std::swap(I.ple_host, I.pre_host);   // gathered during the previous chunk (O(1) pinned pointer swap)
         } else {
             if (I.seg) {   // consecutive tokens of several sequences: each segment hashes with the context of its slot
                 const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
@@ -1868,7 +1952,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             } else {
                 I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
             }
-            if (I.halo == 2 && N <= 16 && m_->ple_seed_rows > 0 && I.d_ple_seed_idx) {
+            if (I.halo == 2 && N <= 16 && m_->ple_seed_rows > 0 && I.d_ple_seed_idx && I.h_ple_seed_idx) {
                 const size_t n_heads = static_cast<size_t>(c.ngram_heads) * static_cast<size_t>(c.ngram - 1);
                 const size_t total_h = static_cast<size_t>(N) * n_heads;
                 const auto& sids = m_->ple_seed_ids;
@@ -1882,24 +1966,24 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
                 I.pre_valid = false;
                 if (hits == total_h) {
-                    if (!cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx.data(), total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
+                    if (!cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx, total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
                     gpu::halo_ple_seed_dequant(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, m_->ple_seed_head_dim, I.d_ple_seed_idx, static_cast<int>(total_h), I.ple_emb, s);
                     return;
                 }
                 if (hits > 0) {
                     const int hd = m_->ple_seed_head_dim;
                     for (size_t i = 0; i < total_h; ++i)
-                        if (I.h_ple_seed_idx[i] < 0) I.ple->read_row(I.ple_rows[i], I.ple_host.data() + i * static_cast<size_t>(hd));
-                    if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err) ||
-                        !cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx.data(), total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
+                        if (I.h_ple_seed_idx[i] < 0) I.ple->read_row(I.ple_rows[i], I.ple_host + i * static_cast<size_t>(hd));
+                    if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host, static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err) ||
+                        !cu_ok(cudaMemcpyAsync(I.d_ple_seed_idx, I.h_ple_seed_idx, total_h * sizeof(int), cudaMemcpyHostToDevice, s), "ple seed idx H2D", err)) { ok = false; return; }
                     gpu::halo_ple_seed_dequant(m_->d_ple_seed_q8, m_->ple_seed_row_bytes, hd, I.d_ple_seed_idx, static_cast<int>(total_h), I.ple_emb, s);
                     return;
                 }
             }
-            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host, err)) { err = "PLE gather: " + err; ok = false; return; }
         }
         I.pre_valid = false;
-        if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
+        if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host, static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
     };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
@@ -2024,8 +2108,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) | (use_vhead_bp ? 0x10000ull : 0ull);
         bool ok = true;
         if (!is_cond) {
-            I.h_p0 = pos_;
-            ok = cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "tree p0 H2D", err);
+            *I.h_p0 = pos_;
+            ok = cu_ok(cudaMemcpyAsync(I.d_p0, I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "tree p0 H2D", err);
             int& tstate = I.gtree_state[tkey];
             if (ok && (tstate == 0 || !use_tree_graphs)) {
                 ok = body_tree(s);
@@ -2067,14 +2151,18 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (ok && !I.d_cond_params) ok = dalloc(&I.d_cond_params, 4, "cond_params", err);
             if (ok && !I.d_cond_state) ok = dalloc(&I.d_cond_state, 5, "cond_state", err);
             if (ok) {
-                I.h_p0 = pos_;
+                *I.h_p0 = pos_;
                 const int nst = std::min(16, std::max(0, I.cond_n_stop));
-                const int32_t hparams[4] = {I.cond_max_new, I.cond_max_iters, nst, opt.max_ctx};
-                ok = cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "cond p0 H2D", err) &&
-                     cu_ok(cudaMemcpyAsync(I.d_cond_params, hparams, sizeof(hparams), cudaMemcpyHostToDevice, s), "cond params H2D", err) &&
+                I.h_cond_params[0] = I.cond_max_new;
+                I.h_cond_params[1] = I.cond_max_iters;
+                I.h_cond_params[2] = nst;
+                I.h_cond_params[3] = opt.max_ctx;
+                ok = cu_ok(cudaMemcpyAsync(I.d_p0, I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "cond p0 H2D", err) &&
+                     cu_ok(cudaMemcpyAsync(I.d_cond_params, I.h_cond_params, 4 * sizeof(int32_t), cudaMemcpyHostToDevice, s), "cond params H2D", err) &&
                      cu_ok(cudaMemsetAsync(I.d_cond_state, 0, 5 * sizeof(int32_t), s), "cond state clear", err);
                 if (ok && nst > 0 && I.cond_stops_host) {
-                    ok = cu_ok(cudaMemcpyAsync(I.d_cond_stops, I.cond_stops_host, static_cast<size_t>(nst) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "cond stops H2D", err);
+                    std::memcpy(I.h_cond_stops, I.cond_stops_host, static_cast<size_t>(nst) * sizeof(int32_t));
+                    ok = cu_ok(cudaMemcpyAsync(I.d_cond_stops, I.h_cond_stops, static_cast<size_t>(nst) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "cond stops H2D", err);
                 }
             }
             if (ok && !I.gcond.count(tkey)) {
@@ -2115,21 +2203,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 else I.gcond[tkey] = ge;
             }
             if (ok) ok = cu_ok(cudaGraphLaunch(I.gcond[tkey], s), "cond loop launch", err);
-            int32_t hstate[5] = {};
-            if (ok) ok = cu_ok(cudaMemcpyAsync(hstate, I.d_cond_state, sizeof(hstate), cudaMemcpyDeviceToHost, s), "cond state D2H", err) &&
+            std::memset(I.h_cond_state, 0, 5 * sizeof(int32_t));
+            if (ok) ok = cu_ok(cudaMemcpyAsync(I.h_cond_state, I.d_cond_state, 5 * sizeof(int32_t), cudaMemcpyDeviceToHost, s), "cond state D2H", err) &&
                          cu_ok(cudaStreamSynchronize(s), "cond loop sync", err);
             if (ok && I.cond_res && I.cond_out_vec) {
-                I.cond_res->n_emitted      = hstate[0];
-                I.cond_res->n_rounds       = hstate[1];
-                I.cond_res->total_accepted = hstate[2];
-                I.cond_res->next_anchor    = hstate[3];
-                I.cond_res->hit_eos        = (hstate[4] != 0);
-                I.cond_out_vec->resize(static_cast<size_t>(std::max(0, hstate[0])));
-                if (hstate[0] > 0) {
-                    ok = cu_ok(cudaMemcpy(I.cond_out_vec->data(), I.d_cond_out, static_cast<size_t>(hstate[0]) * sizeof(int32_t), cudaMemcpyDeviceToHost), "cond out D2H", err);
+                I.cond_res->n_emitted      = I.h_cond_state[0];
+                I.cond_res->n_rounds       = I.h_cond_state[1];
+                I.cond_res->total_accepted = I.h_cond_state[2];
+                I.cond_res->next_anchor    = I.h_cond_state[3];
+                I.cond_res->hit_eos        = (I.h_cond_state[4] != 0);
+                I.cond_out_vec->resize(static_cast<size_t>(std::max(0, I.h_cond_state[0])));
+                if (I.h_cond_state[0] > 0) {
+                    ok = cu_ok(cudaMemcpy(I.cond_out_vec->data(), I.d_cond_out, static_cast<size_t>(I.h_cond_state[0]) * sizeof(int32_t), cudaMemcpyDeviceToHost), "cond out D2H", err);
                 }
-                I.mix->window_committed(pos_, hstate[2]);
-                pos_ += hstate[2];
+                I.mix->window_committed(pos_, I.h_cond_state[2]);
+                pos_ += I.h_cond_state[2];
                 I.gdn_pos_dirty = false;
             }
 #else
@@ -2147,8 +2235,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_req = false;
         if (!I.mix->window_graph_ok(N)) { err = "window graphs are not available for N = " + std::to_string(N); return false; }
         if (N < 2 || N > 64 || n_logits != N || (I.win_sample && N > opt.logits_rows)) { err = "window: N must be 2..64 with logits for every row"; return false; }
-        I.h_p0 = pos_;
-        if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
+        *I.h_p0 = pos_;
+        if (!cu_ok(cudaMemcpyAsync(I.d_p0, I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
         I.win_mode = true; g_win_gemv = (N <= 16 || bw::exact_mode(opt.device)); g_win_dev = opt.device;
         const bool spec_off_hybrid_win = specmoeoff::specmoeoff_on() && I.spec_off.hybrid_ready() && m_->experts_host > 0 && !m_->stager && N >= 2 && N <= 16;
@@ -2353,8 +2441,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (ple_spec_active) {
                     if (!I.spec_off.ple_collect_upload_dequant(I.ple, I.ple_emb, 1, c.ple_dim, s, err)) return false;
                 } else {
-                    if (!I.ple->collect(I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
-                    if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
+                    if (!I.ple->collect(I.ple_host, err)) { err = "PLE collect: " + err; return false; }
+                    if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host, static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
                 }
                 g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
                 ple_collected = true;
@@ -2434,15 +2522,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!copy_selected_logits_d2h(s)) return false;
         if (n_logits > 0 && argmax_out) {
             if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
-            if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+            if (!cu_ok(cudaMemcpyAsync(I.h_argmax, I.d_argmax, static_cast<size_t>(n_logits) * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
             if (I.halo && I.d_fin) {   // STRATA_HALO_Q4: the serve loop's finite check of the rows, without their logits D2H
-                I.h_fin = 0;
+                *I.h_fin = 0;
                 cudaMemsetAsync(I.d_fin, 0, sizeof(int), s);
                 k_halo_finite97<<<n_logits, 256, 0, s>>>(I.lg, c.V, I.d_fin);
-                if (!cu_ok(cudaMemcpyAsync(&I.h_fin, I.d_fin, sizeof(int), cudaMemcpyDeviceToHost, s), "finite flag D2H", err)) return false;
+                if (!cu_ok(cudaMemcpyAsync(I.h_fin, I.d_fin, sizeof(int), cudaMemcpyDeviceToHost, s), "finite flag D2H", err)) return false;
             }
         }
         if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+        finish_selected_logits_d2h();
+        if (n_logits > 0 && argmax_out) std::memcpy(argmax_out, I.h_argmax, static_cast<size_t>(n_logits) * sizeof(int));
         I.graph_ready = true;
         I.gdn_pos_dirty = true;
         for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
@@ -2456,8 +2546,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                    I.d_bslot != nullptr && !embd_in && !opt.capture && !opt.profile && !m_->stager && !I.loop &&
                                    N >= 1 && N <= 64 && (!I.has_ple || !I.ple || I.d_ple_hist_tab != nullptr);
     if (batch_graph_ready) {
-        if (!cu_ok(cudaMemcpyAsync(I.d_bslot, I.bslot.data(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "bslot H2D", err)) return false;
-        if (!I.mix->batch_prepare_dev(I.bslot.data(), I.bpos.data(), N, s, err)) return false;
+        if (!cu_ok(cudaMemcpyAsync(I.d_bslot, I.bslot, static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "bslot H2D", err)) return false;
+        if (!I.mix->batch_prepare_dev(I.bslot, I.bpos, N, s, err)) return false;
         const bool want_am = (n_logits > 0 && argmax_out != nullptr);
         const uint64_t bkey = (static_cast<uint64_t>(N) << 3) | (want_am ? 4ull : 0ull) | (use_vhead_bp ? 2ull : 0ull) | (n_logits > 0 ? 1ull : 0ull);
         auto batch_body = [&](cudaStream_t st) -> bool {
@@ -2522,10 +2612,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!ok) return false;
         if (!copy_selected_logits_d2h(s)) return false;
         if (want_am) {
-            if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+            if (!cu_ok(cudaMemcpyAsync(I.h_argmax, I.d_argmax, static_cast<size_t>(n_logits) * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
         }
         if (!cu_ok(cudaStreamSynchronize(s), "forward_batch(graph)", err)) return false;
-        I.mix->batch_committed(I.bslot.data(), I.bpos.data(), N);
+        finish_selected_logits_d2h();
+        if (want_am) std::memcpy(argmax_out, I.h_argmax, static_cast<size_t>(n_logits) * sizeof(int));
+        I.mix->batch_committed(I.bslot, I.bpos, N);
         for (int i = 0; i < N; ++i) {
             const int k = I.bslot[i];
             int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
@@ -2596,7 +2688,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         capture(il, "attn_x", I.x, D);
         const bool okm = I.seg ? (Ly.is_full ? I.mix->attn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err)
                                               : I.mix->gdn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err))
-                         : I.batch ? (Ly.is_full ? I.mix->attn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err) : I.mix->gdn_batch(il, I.x, I.xr, N, I.bslot.data(), I.bpos.data(), I.y, s, err))
+                         : I.batch ? (Ly.is_full ? I.mix->attn_batch(il, I.x, I.xr, N, I.bslot, I.bpos, I.y, s, err) : I.mix->gdn_batch(il, I.x, I.xr, N, I.bslot, I.bpos, I.y, s, err))
                                  : (Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err));
         if (!okm) return false;
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
@@ -2673,10 +2765,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const int n2 = static_cast<int>(I.hint.size());
         if (n2 <= opt.max_tokens) {
             int32_t ctx[2] = {N >= 2 ? ids[N - 2] : I.ple_ctx[1], ids[N - 1]};
-            I.pre_host.resize(I.ple_host.size());
             I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
             std::string gerr;
-            I.pre_valid = I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.pre_host.data(), gerr);
+            I.pre_valid = I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.pre_host, gerr);
             I.pre_ids = I.hint;
             I.pre_ctx[0] = ctx[0];
             I.pre_ctx[1] = ctx[1];
@@ -2688,15 +2779,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (!copy_selected_logits_d2h(s)) return false;
     if (n_logits > 0 && argmax_out) {
         if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
-        if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+        if (!cu_ok(cudaMemcpyAsync(I.h_argmax, I.d_argmax, static_cast<size_t>(n_logits) * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
         if (I.halo && I.d_fin) {   // STRATA_HALO_Q4: the serve loop's finite check of the rows, without their logits D2H
-            I.h_fin = 0;
+            *I.h_fin = 0;
             cudaMemsetAsync(I.d_fin, 0, sizeof(int), s);
             k_halo_finite97<<<n_logits, 256, 0, s>>>(I.lg, c.V, I.d_fin);
-            if (!cu_ok(cudaMemcpyAsync(&I.h_fin, I.d_fin, sizeof(int), cudaMemcpyDeviceToHost, s), "finite flag D2H", err)) return false;
+            if (!cu_ok(cudaMemcpyAsync(I.h_fin, I.d_fin, sizeof(int), cudaMemcpyDeviceToHost, s), "finite flag D2H", err)) return false;
         }
     }
     if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+    finish_selected_logits_d2h();
+    if (n_logits > 0 && argmax_out) std::memcpy(argmax_out, I.h_argmax, static_cast<size_t>(n_logits) * sizeof(int));
 #if !defined(STRATA_USE_HIP)
     if (N >= 16 && !I.win_req && n_logits > 0 && I.hint.empty() && I.nslots <= 1 && gpu::bw_prefill_has_scratch()) {
         gpu::bw_prefill_release_scratch(opt.device, s);
@@ -2734,8 +2827,7 @@ bool Q4Engine::forward_batch(const int* slots, const int* ids, int B, std::vecto
     if (I.nslots < 2) { err = "forward_batch: the engine has one slot (--parallel N)"; return false; }
     if (B < 1 || B > I.nslots || B > opt.max_tokens || B > opt.logits_rows) { err = "forward_batch: B must be 1.." + std::to_string(std::min(I.nslots, std::min(opt.max_tokens, opt.logits_rows))); return false; }
     if (I.spec_open) { err = "forward_batch: a speculative window is open"; return false; }
-    I.bslot.assign(slots, slots + B);
-    I.bpos.resize(B);
+    std::memcpy(I.bslot, slots, static_cast<size_t>(B) * sizeof(int));
     for (int i = 0; i < B; ++i) {
         const int k = slots[i];
         if (k < 0 || k >= I.nslots) { err = "forward_batch: slot out of range"; return false; }
@@ -2842,7 +2934,16 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
 
 bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
     Impl& I = *p_;
-    return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
+    if (N <= 0) return true;
+    const size_t bytes = static_cast<size_t>(N) * static_cast<size_t>(m_->cfg.V) * sizeof(float);
+    float* stage = I.ensure_logits_stage(static_cast<size_t>(N), opt.logits_rows, m_->cfg.V);
+    float* dst = stage ? stage : host;
+    if (!cu_ok(cudaMemcpyAsync(dst, I.lg, bytes, cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) ||
+        !cu_ok(cudaStreamSynchronize(I.s), "window logits", err)) {
+        return false;
+    }
+    if (stage) std::memcpy(host, stage, bytes);
+    return true;
 }
 
 // the commit of a sampling window with the host's accepted count: d_keep and the token that follows the kept rows (the drafter's refresh reads it from the argmax slots) go in
@@ -2851,8 +2952,10 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     const int N = I.win_n;
     if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
-    if (!cu_ok(cudaMemcpyAsync(I.d_keep, &keep, sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
-        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &next_tok, sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
+    *I.h_keep = keep;
+    *I.h_next_tok = next_tok;
+    if (!cu_ok(cudaMemcpyAsync(I.d_keep, I.h_keep, sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), I.h_next_tok, sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
         return false;
     return spec_commit_dev(err);
 }
@@ -2998,7 +3101,7 @@ bool Q4Engine::spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_n
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
 int Q4Engine::halo_mode() const { return p_ ? p_->halo : 0; }
-bool Q4Engine::last_argmax_finite() const { return !p_ || p_->h_fin == 0; }
+bool Q4Engine::last_argmax_finite() const { return !p_ || !p_->h_fin || *p_->h_fin == 0; }
 
 bool Q4Engine::eager_spec_ok(int N) const {
     return m_ && p_->mix && p_->cur == 0 && !p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows;
