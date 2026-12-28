@@ -408,7 +408,7 @@
     "docs/FORK_CHANGES.md:49",
     "docs/FORK_CHANGES.md:51",
     "docs/QWEN4_8GB.md:95",
-    "docs/QWEN4_8GB.md:237",
+    "docs/QWEN4_8GB.md:239",
     "README.md:42"
    ],
    "first_commit": "abfd740697",
@@ -754,6 +754,42 @@
    "status": "opt-in",
    "owner": "kernels/cpu",
    "note": "opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q4_CPU_PIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_cpu_topology.cpp",
+     "line": 422,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_8GB.md:118",
+    "README.md:51"
+   ],
+   "first_commit": "944924c7ce",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "944924c7ce",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "q4lite",
+   "note": "opt-out for q4lite CPU worker and doorbell thread pinning: unset/1 pins SpecMoeCpuPool workers, doorbell_loop() (host_core), and Rdna23CpuMoePool workers to distinct physical P-cores first (fail-open); 0/false/off disables thread pinning for diagnostics or external taskset runs (engine/src/q4lite/q4_cpu_topology.cpp, q4_moe_cpu.cpp, q4_moe_cpu_rdna23.cpp)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -1,4 +1,5 @@
 // src/q4lite/q4_moe_cpu.cpp - see q4_moe_cpu.hpp.  Build this file WITHOUT floating-point contraction beyond the explicit fmaf calls (the CMake does: -ffp-contract=off, /fp:precise).
+#include "q4_cpu_topology.hpp"
 #include "q4_moe_cpu.hpp"
 #include "q4_moe_cpu_rdna23.hpp"
 #include "q4_moe_cpu_rdna23_kern.hpp"
@@ -320,26 +321,12 @@ const Rdna23Tables& spec_tables() {
     return t;
 }
 
-int spec_detect_threads() {
-    if (const char* e = std::getenv("STRATA_Q4_SPECMOEOFF_THREADS")) {
-        const int v = std::atoi(e);
-        if (v > 0) return std::min(v, 64);
-    }
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0) hw = 8;
-#ifdef __linux__
-    bool smt = false;
-    if (FILE* f = std::fopen("/sys/devices/system/cpu/smt/active", "r")) {
-        const int c = std::fgetc(f);
-        std::fclose(f);
-        smt = (c == '1');
-    }
-    if (smt && hw >= 2) return static_cast<int>(std::min(16u, hw / 2));
-    return static_cast<int>(std::min(16u, hw));
-#else
-    if (hw >= 16) return static_cast<int>(std::min(16u, hw / 2));
-    return static_cast<int>(std::min(16u, hw));
-#endif
+Q4CpuPlan spec_plan_cpu(int force_threads) {
+    Q4CpuPlanOptions opt;
+    opt.env_threads_value = std::getenv("STRATA_Q4_SPECMOEOFF_THREADS");
+    opt.force_threads = force_threads;
+    opt.max_default_threads = 16;
+    return plan_q4_cpu(opt);
 }
 
 bool spec_avx2_supported() {
@@ -827,6 +814,7 @@ struct SpecMoeCpuPool::Impl {
     static constexpr int kRowChunk = 64;
 
     int n_threads = 1;
+    Q4CpuPlan cpu_plan;
     CpuMoeIsa isa = CpuMoeIsa::Scalar;
     int max_tokens = 16, top_k = 8, D = 2048, I = 512;
     const uint8_t* e8p = nullptr;
@@ -1031,6 +1019,12 @@ struct SpecMoeCpuPool::Impl {
     }
 
     void worker_loop(int tid) {
+        if (cpu_plan.pin_enabled && tid > 0) {
+            const size_t idx = static_cast<size_t>(tid - 1);
+            if (idx < cpu_plan.worker_cores.size()) {
+                (void)pin_current_thread_to_cpu(cpu_plan.worker_cores[idx]);
+            }
+        }
         uint64_t seen = 0;
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -1051,6 +1045,7 @@ struct SpecMoeCpuPool::Impl {
                     break;
                 }
             }
+            if (stop.load(std::memory_order_acquire)) return;
             seen = cur;
             worker_exec(tid);
         }
@@ -1180,6 +1175,9 @@ struct SpecMoeCpuPool::Impl {
     }
 
     void doorbell_loop() {
+        if (cpu_plan.pin_enabled && cpu_plan.host_core >= 0) {
+            (void)pin_current_thread_to_cpu(cpu_plan.host_core);
+        }
         DoorbellBlock* db = db_ptr;
         uint32_t last_seq = db->ack_seq;
         int missed_buf[DoorbellBlock::kMaxTokens * DoorbellBlock::kMaxTopK];
@@ -1234,7 +1232,8 @@ bool SpecMoeCpuPool::init(int max_tokens, int top_k, int D, int I, const uint8_t
     S.D = D;
     S.I = I;
     S.e8p = e8p;
-    S.n_threads = force_threads > 0 ? std::min(force_threads, 64) : spec_detect_threads();
+    S.cpu_plan = spec_plan_cpu(force_threads);
+    S.n_threads = S.cpu_plan.n_threads;
     const CpuMoeIsa detected = detect_cpu_moe_isa();
     S.isa = (static_cast<int>(force_isa) < static_cast<int>(detected)) ? force_isa : detected;
     n_threads_ = S.n_threads;

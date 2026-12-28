@@ -3,6 +3,23 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/q4lite/q4_moe_cpu.cpp",
+      "reason": "Wire SpecMoeCpuPool to shared q4_cpu_topology planner and thread/doorbell pinning"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_cpu_rdna23.cpp",
+      "reason": "Wire Rdna23CpuMoePool to shared q4_cpu_topology planner and worker pinning"
+    },
+    {
+      "path": "engine/src/q4lite/hip_tests/CMakeLists.txt",
+      "reason": "Link q4_cpu_topology.cpp into q4k_core beside q4_moe_cpu.cpp"
+    },
+    {
+      "path": "engine/src/q4lite/kexp_tests/CMakeLists.txt",
+      "reason": "Link q4_cpu_topology.cpp into q4k_core beside q4_moe_cpu.cpp"
+    }
+  ],
   "allowed_default_flips": []
 }

@@ -278,7 +278,7 @@ if(STRATA_NATIVE_EXPERTS)
     # The Q4S (.strata v1.1/v1.2) CPU rows: q4lite's S_K + FWHT-128 expert (q4_moe_cpu.cpp, its pool's CPU check q4_moe_cpu_rdna23.cpp and
     # AVX-512 kernels q4_moe_cpu_rdna23_avx512.cpp) and the engine's Q4S tiers (q4s_cpu.cpp, q4s_avx2.cpp: AVX2 + FMA + F16C).  Contraction
     # off on all of them, so every tier is q4_moe_cpu.cpp's scalar expert bit for bit.  native_expert.cpp keeps its flags.
-    set(_q4s_cpu ${STRATA_ROOT}/src/q4lite/q4_moe_cpu.cpp ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23.cpp
+    set(_q4s_cpu ${STRATA_ROOT}/src/q4lite/q4_cpu_topology.cpp ${STRATA_ROOT}/src/q4lite/q4_moe_cpu.cpp ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23.cpp
                  ${STRATA_ROOT}/src/q4lite/q4_moe_cpu_rdna23_avx512.cpp
                  ${STRATA_ROOT}/src/kernels/cpu/q4s_cpu.cpp ${STRATA_ROOT}/src/kernels/cpu/q4s_avx2.cpp)
     target_sources(strata_kernels_cpu PRIVATE ${_q4s_cpu})

@@ -37,7 +37,7 @@ else()
 endif()
 
 # --- CPU core: the .strata reader, the CPU reference of the experts, Ling's CPU expert kernel (cross-check of codes 4 / 5 / 6 / 8) ---
-add_library(q4k_core STATIC ${engine_root}/src/artifact/strata_reader.cpp ${engine_root}/src/platform/direct_file.cpp ${q4_src}/q4_moe_cpu.cpp ${l32_src}/ling32_cpu_expert.cpp)
+add_library(q4k_core STATIC ${engine_root}/src/artifact/strata_reader.cpp ${engine_root}/src/platform/direct_file.cpp ${q4_src}/q4_cpu_topology.cpp ${q4_src}/q4_moe_cpu.cpp ${l32_src}/ling32_cpu_expert.cpp)
 target_include_directories(q4k_core PUBLIC ${engine_root}/include ${q4_src} ${l32_src} ${_zstd_inc})
 target_link_libraries(q4k_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
