@@ -11,6 +11,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
@@ -102,7 +103,7 @@ jobs:
 
   fork-isolation:
     name: Fork isolation gate
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -113,7 +114,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check fork isolation
+      - name: Check fork isolation (pull request)
+        if: ${{ github.event_name == 'pull_request' }}
         env:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: >-
@@ -121,3 +123,9 @@ jobs:
           --base "${{ github.event.pull_request.base.sha }}"
           --head "${{ github.event.pull_request.head.sha }}"
           --pr-labels "$PR_LABELS"
+      - name: Check fork isolation (main drift)
+        if: ${{ github.event_name == 'push' }}
+        run: >-
+          python3 tools/check_fork_isolation.py
+          --check-drift
+          --head "${{ github.sha }}"

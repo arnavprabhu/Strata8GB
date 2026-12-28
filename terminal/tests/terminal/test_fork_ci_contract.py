@@ -27,7 +27,8 @@ CHECK = WORKFLOWS / "check.yml"
 NOT_IN_CI = {"py-optional": "needs torch (requirements-nvfp4-local.txt), several GB for a CPU wheel; skipped without it, so --strict would fail",
              "cmake-metal": "upstream step: needs macOS and Xcode's Metal toolchain; the fork's runners are Linux",
              "cuda-compile": "upstream step: needs nvcc (CUDA toolkit), which a hosted runner lacks; skipped without it, so --strict would fail",
-             "hip-compile": "upstream step: needs ROCm's hipcc, which a hosted runner lacks; skipped without it, so --strict would fail"}
+             "hip-compile": "upstream step: needs ROCm's hipcc, which a hosted runner lacks; skipped without it, so --strict would fail",
+             "fork-isolation": "runs in its own dedicated fork-isolation job in check.yml with fetch-depth: 0, PR label handling, and push drift checks"}
 UPSTREAM_ONLY = ("docker-images.yml", "intel-runner.yml", "intake.yml", "reopen.yml", "title-area.yml")
 ALLOWED_TRIGGERS = {"push", "pull_request", "workflow_dispatch"}
 
@@ -121,7 +122,15 @@ class CheckWorkflow(unittest.TestCase):
         self.assertIn("pull_request", on)
         self.assertIn("workflow_dispatch", on)
         self.assertEqual(on["push"], {"branches": ["main"]})
-        self.assertFalse(on["pull_request"], "a path filter would let a change outside the list merge without checks")
+        pr_cfg = on["pull_request"]
+        if pr_cfg is not None:
+            self.assertIsInstance(pr_cfg, dict, "pull_request trigger config must be empty or a map")
+            self.assertEqual(set(pr_cfg) - {"types"}, set(), "a path or branch filter would let a change outside the list merge without checks")
+            self.assertEqual(
+                set(pr_cfg.get("types") or ()),
+                {"opened", "synchronize", "reopened", "labeled", "unlabeled"},
+                "pull_request.types must include opened, synchronize, reopened, labeled, and unlabeled",
+            )
 
     def test_every_matrix_entry_names_real_steps(self):
         for entry in self.matrix:
@@ -280,16 +289,18 @@ class OptInSteps(unittest.TestCase):
 
 
 class ForkIsolationJob(unittest.TestCase):
-    """Pins the read-only pull_request fork-isolation gate job in .github/workflows/check.yml."""
+    """Pins the read-only pull_request and push-to-main fork-isolation gate job in .github/workflows/check.yml."""
 
     @classmethod
     def setUpClass(cls):
         cls.data = load(CHECK)
         cls.job = (cls.data.get("jobs") or {}).get("fork-isolation")
 
-    def test_fork_isolation_job_exists_and_runs_on_pull_requests(self):
+    def test_fork_isolation_job_exists_and_runs_on_pull_requests_and_push(self):
         self.assertIsNotNone(self.job, ".github/workflows/check.yml must define a fork-isolation job")
-        self.assertEqual(self.job.get("if"), "${{ github.event_name == 'pull_request' }}")
+        job_if = str(self.job.get("if", ""))
+        self.assertIn("github.event_name == 'pull_request'", job_if)
+        self.assertIn("github.event_name == 'push'", job_if)
         self.assertNotIn("continue-on-error", self.job)
 
     def test_fork_isolation_job_fetches_full_history_without_credentials(self):
@@ -304,14 +315,27 @@ class ForkIsolationJob(unittest.TestCase):
         self.assertEqual(self.data.get("permissions"), {"contents": "read"})
         self.assertIsNone(self.job.get("permissions"), "fork-isolation must inherit top-level read-only permissions")
         job_steps = steps(self.job)
-        run_step = next((s for s in job_steps if "tools/check_fork_isolation.py" in str(s.get("run", ""))), None)
-        self.assertIsNotNone(run_step, "fork-isolation job must run tools/check_fork_isolation.py")
-        self.assertNotIn("continue-on-error", run_step)
-        run = str(run_step.get("run", ""))
-        self.assertIn("--base", run)
-        self.assertIn("--head", run)
-        self.assertIn("github.event.pull_request.base.sha", run)
-        self.assertIn("github.event.pull_request.head.sha", run)
+        run_steps = [s for s in job_steps if "tools/check_fork_isolation.py" in str(s.get("run", ""))]
+        self.assertEqual(len(run_steps), 2, "fork-isolation job must run PR and push drift checks")
+        for s in run_steps:
+            self.assertNotIn("continue-on-error", s)
+
+        pr_step = next((s for s in run_steps if "pull_request" in str(s.get("if", ""))), None)
+        self.assertIsNotNone(pr_step, "fork-isolation job must have a pull_request check step")
+        pr_run = str(pr_step.get("run", ""))
+        self.assertIn("--base", pr_run)
+        self.assertIn("--head", pr_run)
+        self.assertIn("--pr-labels", pr_run)
+        self.assertIn("github.event.pull_request.base.sha", pr_run)
+        self.assertIn("github.event.pull_request.head.sha", pr_run)
+
+        push_step = next((s for s in run_steps if "push" in str(s.get("if", ""))), None)
+        self.assertIsNotNone(push_step, "fork-isolation job must have a push drift check step")
+        push_run = str(push_step.get("run", ""))
+        self.assertIn("--check-drift", push_run)
+        self.assertIn("--head", push_run)
+        self.assertIn("github.sha", push_run)
+
         self.assertFalse(any("pip install" in str(s.get("run", "")) for s in job_steps), "fork-isolation must use stdlib Python only")
         self.assertTrue((REPO / "tools" / "check_fork_isolation.py").is_file())
 
