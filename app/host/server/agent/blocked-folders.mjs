@@ -7,6 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { resolve } from 'node:path';
 import { utf8Script } from '../powershell-utf8.mjs';
 import { pathForm } from './plugins/strata-gate.mjs';
 
@@ -72,4 +73,88 @@ export function blockedForms(folders, { platform = process.platform, home = home
     }
     return { shown: folder, forms: [...forms].filter(Boolean) };
   });
+}
+
+/** Normalize a path for blocked-folder comparison (lower case, forward slashes, no trailing slash except `/`). */
+export function normalizeBlockedPath(p) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  return pathForm(p.trim()).replace(/(.)\/+$/, '$1');
+}
+
+function isAbsoluteLike(p) {
+  return p.startsWith('/') || /^[A-Za-z]:(?:[\\/]|$)/.test(p) || /^\\\\/.test(p);
+}
+
+/**
+ * Compile a fast matcher for `blockedForms(...)` entries or raw folder path strings.
+ * Returns `(targetPath, { includeContaining = false, resolveRealpath = true } = {}) => string | null`
+ * yielding the matched blocked folder's `shown` label or `null`.
+ */
+export function createBlockedFolderMatcher(blockedEntries = [], { realpath = p => realpathSync(p) } = {}) {
+  if (!Array.isArray(blockedEntries) || !blockedEntries.length) return () => null;
+  const compiled = [];
+  const seen = new Set();
+  const addForm = (shown, rawForm) => {
+    const base = normalizeBlockedPath(rawForm);
+    if (!base) return;
+    const key = `${shown}\0${base}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    compiled.push({ shown, base, prefix: base === '/' ? '/' : `${base}/` });
+  };
+  for (const entry of blockedEntries) {
+    if (typeof entry === 'string') {
+      for (const item of blockedForms([entry], { realpath })) {
+        for (const f of item.forms) addForm(item.shown, f);
+      }
+      continue;
+    }
+    if (entry && typeof entry === 'object') {
+      const shown = String(entry.shown ?? entry.path ?? entry.forms?.[0] ?? '');
+      const forms = Array.isArray(entry.forms) ? entry.forms : (entry.path ? [entry.path] : (entry.shown ? [entry.shown] : []));
+      for (const f of forms) {
+        addForm(shown || String(f), f);
+        if (typeof f === 'string' && isAbsoluteLike(f)) {
+          try {
+            const real = realpath(f);
+            if (real) addForm(shown || String(f), real);
+          } catch { /* folder may not exist */ }
+        }
+      }
+    }
+  }
+  if (!compiled.length) return () => null;
+  return function match(targetPath, { includeContaining = false, resolveRealpath = true } = {}) {
+    const raw = String(targetPath ?? '').trim();
+    if (!raw) return null;
+    const candidates = new Set();
+    if (isAbsoluteLike(raw)) {
+      const rawNorm = normalizeBlockedPath(raw);
+      if (rawNorm) candidates.add(rawNorm);
+    }
+    const resolved = resolve(raw);
+    const resolvedNorm = normalizeBlockedPath(resolved);
+    if (resolvedNorm) candidates.add(resolvedNorm);
+    if (resolveRealpath) {
+      try {
+        const real = realpath(resolved);
+        const realNorm = normalizeBlockedPath(real);
+        if (realNorm) candidates.add(realNorm);
+      } catch { /* fall back to resolved */ }
+    }
+    for (const cand of candidates) {
+      const candPrefix = cand === '/' ? '/' : `${cand}/`;
+      for (let i = 0; i < compiled.length; i++) {
+        const { shown, base, prefix } = compiled[i];
+        if (cand === base || cand.startsWith(prefix)) return shown;
+        if (includeContaining && base.startsWith(candPrefix)) return shown;
+      }
+    }
+    return null;
+  };
+}
+
+/** Check whether `targetPath` (or its realpath) matches a blocked folder, optionally also rejecting parents of blocked folders. */
+export function matchBlockedFolder(targetPath, blockedEntries = [], options = {}) {
+  return createBlockedFolderMatcher(blockedEntries, options)(targetPath, options);
 }
