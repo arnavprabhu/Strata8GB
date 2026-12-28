@@ -166,3 +166,208 @@ test('GET /api/timeskip/file rejects outside symlinks and broken symlinks while 
   assert.equal(insideRes.headers.get('content-type'), 'image/png');
   assert.deepEqual(Buffer.from(await insideRes.arrayBuffer()), insidePng);
 });
+
+test('GET /api/workspace/file returns 403 for files inside blockedFolders (direct and via symlinks) and refused roots', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-ws-blocked-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = join(dir, 'user');
+  const home = join(dir, 'home');
+  const workspace = join(dir, 'workspace');
+  const timeskipDir = join(dir, 'timeskip');
+  const blockedDir = join(workspace, 'blocked_vault');
+  mkdirSync(user, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(timeskipDir, { recursive: true });
+
+  const canaryText = 'BLOCKED_VAULT_CANARY_SECRET_98765';
+  const canaryFile = join(blockedDir, 'canary.txt');
+  writeFileSync(canaryFile, canaryText);
+  writeFileSync(join(workspace, 'public.txt'), 'public readable text');
+
+  let symlinksCreated = false;
+  try {
+    symlinkSync(canaryFile, join(workspace, 'link-to-blocked-file.txt'));
+    symlinkSync(blockedDir, join(workspace, 'link-to-blocked-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+    symlinksCreated = true;
+  } catch (err) {
+    if (!err || (err.code !== 'EPERM' && err.code !== 'EACCES')) throw err;
+  }
+
+  // Pre-seed a legacy refused system workspace in workspaces.json alongside the main workspace
+  const systemDir = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') : '/etc';
+  const systemFile = process.platform === 'win32' ? 'win.ini' : 'hostname';
+  mkdirSync(join(home, 'data'), { recursive: true });
+  writeFileSync(join(home, 'data', 'workspaces.json'), JSON.stringify([
+    { id: 'root', name: 'Workspace', path: workspace },
+    { id: 'ws_sys', name: 'System', path: systemDir },
+  ]));
+
+  const { base } = await startHost(t, { user, home, workspace, timeskipDir });
+
+  // Add blockedDir to blockedFolders
+  const putRes = await fetch(`${base}/api/agent/tools`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ blockedFolders: { add: blockedDir } }),
+  });
+  assert.equal(putRes.status, 200);
+
+  // Direct read inside blockedFolders -> 403, no canary leaked
+  const directBlocked = await fetch(`${base}/api/workspace/file?path=blocked_vault/canary.txt`);
+  assert.equal(directBlocked.status, 403);
+  const directBody = await directBlocked.text();
+  assert.ok(!directBody.includes(canaryText), 'canary content must not be leaked');
+
+  // Symlink to blocked file and symlink to blocked directory -> 403, no canary leaked
+  if (symlinksCreated) {
+    const fileLinkBlocked = await fetch(`${base}/api/workspace/file?path=link-to-blocked-file.txt`);
+    assert.equal(fileLinkBlocked.status, 403);
+    assert.ok(!(await fileLinkBlocked.text()).includes(canaryText), 'canary content must not be leaked via file symlink');
+
+    const dirLinkBlocked = await fetch(`${base}/api/workspace/file?path=link-to-blocked-dir/canary.txt`);
+    assert.equal(dirLinkBlocked.status, 403);
+    assert.ok(!(await dirLinkBlocked.text()).includes(canaryText), 'canary content must not be leaked via dir symlink');
+  }
+
+  // Legacy refused system root -> 403
+  const refusedRootRes = await fetch(`${base}/api/workspace/file?root=ws_sys&path=${encodeURIComponent(systemFile)}`);
+  assert.equal(refusedRootRes.status, 403);
+
+  // Normal file outside blockedFolders -> 200
+  const publicRes = await fetch(`${base}/api/workspace/file?path=public.txt`);
+  assert.equal(publicRes.status, 200);
+  assert.equal((await publicRes.json()).text, 'public readable text');
+});
+
+test('POST /api/workspaces rejects drive roots, OS system folders, symlinks to system folders, and blockedFolders', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-ws-register-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = join(dir, 'user');
+  const home = join(dir, 'home');
+  const workspace = join(dir, 'workspace');
+  const timeskipDir = join(dir, 'timeskip');
+  const allowedDir = join(dir, 'allowed-project');
+  const blockedDir = join(dir, 'blocked_vault');
+  const blockedSubDir = join(blockedDir, 'nested');
+  mkdirSync(user, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(timeskipDir, { recursive: true });
+  mkdirSync(allowedDir, { recursive: true });
+  mkdirSync(blockedSubDir, { recursive: true });
+
+  const driveRoot = process.platform === 'win32' ? (process.env.SystemDrive ? `${process.env.SystemDrive}\\` : 'C:\\') : '/';
+  const systemDir = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') : '/etc';
+
+  let sysLink = null;
+  let blockedLink = null;
+  try {
+    sysLink = join(dir, 'link-to-system');
+    symlinkSync(systemDir, sysLink, process.platform === 'win32' ? 'junction' : 'dir');
+    blockedLink = join(dir, 'link-to-blocked');
+    symlinkSync(blockedDir, blockedLink, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (err) {
+    if (!err || (err.code !== 'EPERM' && err.code !== 'EACCES')) throw err;
+    sysLink = null;
+    blockedLink = null;
+  }
+
+  const { base } = await startHost(t, { user, home, workspace, timeskipDir });
+  const call = async (method, path, body) => {
+    const r = await fetch(base + path, {
+      method,
+      headers: { 'content-type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+
+  // Drive root -> 400
+  assert.equal((await call('POST', '/api/workspaces', { path: driveRoot })).status, 400);
+
+  // OS system folder -> 400
+  assert.equal((await call('POST', '/api/workspaces', { path: systemDir })).status, 400);
+
+  // Symlink pointing to OS system folder -> 400
+  if (sysLink) {
+    assert.equal((await call('POST', '/api/workspaces', { path: sysLink })).status, 400);
+  }
+
+  // Configure blockedFolders
+  assert.equal((await call('PUT', '/api/agent/tools', { blockedFolders: { add: blockedDir } })).status, 200);
+
+  // Blocked folder itself -> 403
+  assert.equal((await call('POST', '/api/workspaces', { path: blockedDir })).status, 403);
+
+  // Subfolder inside blocked folder -> 403
+  assert.equal((await call('POST', '/api/workspaces', { path: blockedSubDir })).status, 403);
+
+  // Symlink pointing to blocked folder -> 403
+  if (blockedLink) {
+    assert.equal((await call('POST', '/api/workspaces', { path: blockedLink })).status, 403);
+  }
+
+  // Normal folder outside refused/blocked paths -> 200
+  const addAllowed = await call('POST', '/api/workspaces', { path: allowedDir });
+  assert.equal(addAllowed.status, 200);
+  assert.equal(resolve(addAllowed.body.path), resolve(allowedDir));
+});
+
+test('GET /api/workspace rejects legacy refused or blocked roots and omits blockedFolders from listings', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-ws-list-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const user = join(dir, 'user');
+  const home = join(dir, 'home');
+  const workspace = join(dir, 'project');
+  const timeskipDir = join(dir, 'timeskip');
+  const blockedDir = join(workspace, 'blocked_vault');
+  const publicDir = join(workspace, 'public');
+  mkdirSync(user, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(timeskipDir, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(publicDir, { recursive: true });
+  writeFileSync(join(blockedDir, 'canary.txt'), 'BLOCKED_CANARY');
+  writeFileSync(join(publicDir, 'readme.txt'), 'PUBLIC_OK');
+
+  let blockedLinkCreated = false;
+  try {
+    symlinkSync(blockedDir, join(workspace, 'vault_link'), process.platform === 'win32' ? 'junction' : 'dir');
+    blockedLinkCreated = true;
+  } catch (err) {
+    if (!err || (err.code !== 'EPERM' && err.code !== 'EACCES')) throw err;
+  }
+
+  const systemDir = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') : '/etc';
+  mkdirSync(join(home, 'data'), { recursive: true });
+  writeFileSync(join(home, 'data', 'workspaces.json'), JSON.stringify([
+    { id: 'root', name: 'Project', path: workspace },
+    { id: 'ws_sys', name: 'System', path: systemDir },
+    { id: 'ws_blk', name: 'Vault', path: blockedDir },
+  ]));
+
+  const { base } = await startHost(t, { user, home, workspace, timeskipDir });
+  const putBlocked = await fetch(`${base}/api/agent/tools`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ blockedFolders: { add: blockedDir } }),
+  });
+  assert.equal(putBlocked.status, 200);
+
+  // Legacy refused system root -> 403
+  assert.equal((await fetch(`${base}/api/workspace?root=ws_sys`)).status, 403);
+
+  // Legacy workspace later added to blockedFolders -> 403
+  assert.equal((await fetch(`${base}/api/workspace?root=ws_blk`)).status, 403);
+
+  // Listing parent workspace omits blocked folder and symlinks into it, while keeping public files
+  const listProj = await fetch(`${base}/api/workspace?root=root`);
+  assert.equal(listProj.status, 200);
+  const paths = (await listProj.json()).entries.map(e => e.path);
+  assert.ok(paths.includes('public/readme.txt'), 'public file should be listed');
+  assert.ok(!paths.some(p => p.startsWith('blocked_vault')), 'blocked folder must be omitted');
+  if (blockedLinkCreated) {
+    assert.ok(!paths.some(p => p.startsWith('vault_link')), 'symlink to blocked folder must be omitted');
+  }
+});

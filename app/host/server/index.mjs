@@ -30,7 +30,7 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager, stageResponseHeaders } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
-import { createCognitiveMemoryManager } from './cognitive-memory.mjs';
+import { compileBlockedFolderMatcher, createCognitiveMemoryManager } from './cognitive-memory.mjs';
 import { createCognitiveMemoryToolExecutor, resolveKnownWorkspacePath } from './cognitive-memory-tools.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
@@ -79,7 +79,7 @@ import { selectSkills, withSkills, historyWithSkills } from './skill-selection.m
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, isInside, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, isInside, openFile, refusedFolder, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
@@ -663,8 +663,9 @@ function saveWorkspaces() {
 const SKIP_DIRS = new Set(['node_modules', '.git', '.npm-cache', '.strata', '.shots', 'dist', '.vite', '__pycache__', '.cache']);
 const WORKSPACE_LIST_CONCURRENCY = 16;
 
-async function workspaceListing(root = WORKSPACE) {
+async function workspaceListing(root = WORKSPACE, { blockedFolders = agentTools.profileView().blockedFolders ?? [] } = {}) {
   const entries = [];
+  const isBlocked = compileBlockedFolderMatcher(blockedFolders);
   let active = 0;
   const waiting = [];
   const runLimited = (fn) => new Promise((resolvePromise, rejectPromise) => {
@@ -690,6 +691,7 @@ async function workspaceListing(root = WORKSPACE) {
     const candidates = names.slice(0, 60).filter((name) => !SKIP_DIRS.has(name) && !name.startsWith('.DS'));
     await Promise.all(candidates.map(async (name) => {
       const full = join(dir, name);
+      if (isBlocked && isBlocked(full)) return;
       let st;
       try {
         st = await runLimited(() => fsStat(full));
@@ -2182,7 +2184,23 @@ async function api(req, res, path, method, url) {
     const found = root ? workspaces.find((w) => w.id === root) : null;
     // A stale id from a saved session falls back to the primary root rather than
     // erroring, so a removed folder cannot break the app.
-    return json(res, 200, await workspaceListing(found?.path ?? WORKSPACE));
+    const targetRoot = found?.path ?? WORKSPACE;
+    let realRoot;
+    try {
+      realRoot = await fsRealpath(targetRoot);
+    } catch {
+      realRoot = resolve(targetRoot);
+    }
+    const refused = refusedFolder(targetRoot) ?? refusedFolder(realRoot);
+    if (refused) {
+      return error(res, 403, refused);
+    }
+    const blockedFolders = agentTools.profileView().blockedFolders ?? [];
+    const isBlocked = compileBlockedFolderMatcher(blockedFolders);
+    if (isBlocked && (isBlocked(targetRoot) || isBlocked(realRoot))) {
+      return error(res, 403, 'That folder is blocked in your tool settings.');
+    }
+    return json(res, 200, await workspaceListing(targetRoot, { blockedFolders }));
   }
 
   // --- workspaces ---------------------------------------------------------
@@ -2197,20 +2215,31 @@ async function api(req, res, path, method, url) {
     if (!isInside(root, target)) {
       return error(res, 400, 'That file is outside the workspace.');
     }
-    let realTarget;
-    try {
-      realTarget = await fsRealpath(target);
-    } catch {
-      return error(res, 404, "That file doesn't exist any more.");
-    }
     let realRoot;
     try {
       realRoot = await fsRealpath(root);
     } catch {
       realRoot = resolve(root);
     }
+    const refusedRoot = refusedFolder(root) ?? refusedFolder(realRoot);
+    if (refusedRoot) {
+      return error(res, 403, refusedRoot);
+    }
+    const isBlocked = compileBlockedFolderMatcher(agentTools.profileView().blockedFolders ?? []);
+    if (isBlocked && (isBlocked(root) || isBlocked(realRoot) || isBlocked.lexical(target))) {
+      return error(res, 403, 'That folder is blocked in your tool settings.');
+    }
+    let realTarget;
+    try {
+      realTarget = await fsRealpath(target);
+    } catch {
+      return error(res, 404, "That file doesn't exist any more.");
+    }
     if (!isInside(realRoot, realTarget)) {
       return error(res, 400, 'That file is outside the workspace.');
+    }
+    if (isBlocked && (isBlocked(target) || isBlocked(realTarget))) {
+      return error(res, 403, 'That folder is blocked in your tool settings.');
     }
     let st;
     try {
@@ -2310,8 +2339,9 @@ async function api(req, res, path, method, url) {
 
   if (path === '/api/workspaces' && method === 'POST') {
     const body = await readBody(req);
-    const target = resolve(String(body.path ?? '').trim().replace(/^~/, store.HOME));
-    if (!target) return error(res, 400, 'Choose a folder first.');
+    const rawPath = String(body.path ?? '').trim();
+    if (!rawPath) return error(res, 400, 'Choose a folder first.');
+    const target = resolve(rawPath.replace(/^~/, store.HOME));
     let st;
     try {
       st = statSync(target);
@@ -2319,7 +2349,19 @@ async function api(req, res, path, method, url) {
       return error(res, 400, "That folder doesn't exist.");
     }
     if (!st.isDirectory()) return error(res, 400, "That's a file, not a folder.");
-    if (workspaces.some((w) => w.path === target)) {
+    let realTarget;
+    try {
+      realTarget = realpathSync(target);
+    } catch {
+      return error(res, 400, "That folder doesn't exist.");
+    }
+    const refused = refusedFolder(target) ?? refusedFolder(realTarget);
+    if (refused) return error(res, 400, refused);
+    const isBlocked = compileBlockedFolderMatcher(agentTools.profileView().blockedFolders ?? []);
+    if (isBlocked && (isBlocked(target) || isBlocked(realTarget))) {
+      return error(res, 403, 'That folder is blocked in your tool settings.');
+    }
+    if (workspaces.some((w) => w.path === target || w.path === realTarget)) {
       return error(res, 400, 'That folder is already in your workspaces.');
     }
     const ws = {
