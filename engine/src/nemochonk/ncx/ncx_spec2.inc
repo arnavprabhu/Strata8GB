@@ -415,13 +415,14 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
     int am[8];
     if (K == 0) {
-        e.forward(vt.data(), 1);
+        if (!e.forward(vt.data(), 1)) { stop = true; return 0; }
         e.logits(0, 1);
         am[0] = e.argmax_row0();
     } else {
         e.record_hist = true;
-        e.forward(vt.data(), K + 1);
+        const bool ok = e.forward(vt.data(), K + 1);
         e.record_hist = false;
+        if (!ok) { stop = true; return 0; }
         e.logits(0, K + 1);
         e.argmax_rows(K + 1, am);
     }

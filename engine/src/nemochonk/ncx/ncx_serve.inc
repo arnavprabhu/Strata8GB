@@ -296,7 +296,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- prefill ----
         const int n = (int)ids.size();
         int o = reused;
-        bool stopped = false;
+        bool stopped = false, oom = false;
         double last_pp = t0;
         const int ppc = (mtp_live || has_img) ? tmax : e.pp_begin(n - o, tmax);  // sp-pp-pool: big prefill chunk on the row scratch borrowed from the cold hot slots (restored by the first decode step)
         while (o < n) {
@@ -304,7 +304,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             const int to4k = 4096 - (o % 4096);
             if (to4k < T) T = to4k;
             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
-            e.forward(ids.data() + o, T);
+            if (!e.forward(ids.data() + o, T)) { oom = true; break; }
             if (mtp_live) {
                 Engine::Mtp& mm = e.mtp;
                 if (have_prev) { int t0i = ids[(size_t)o]; mtp_kv_only(e, &t0i, mm.h_prev, 1); }
@@ -324,10 +324,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (stop_req()) { stopped = true; break; }
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
-        if (stopped) {
+        if (stopped || oom) {
+            if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
             prune();
-            std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
+            std::printf("DONE 0 %d %.2f 0.00 %s 0 0 %d %llu %llu\n", n, pp_ms, oom ? "length" : "stopped", reused,
+                        (unsigned long long)(e.tier.hits - h0),
+                        (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);
             continue;
         }
@@ -386,11 +389,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
                 const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop);
+                if (n <= 0) { if (stop) finish = "length"; break; }
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
                 for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
                 std::fflush(stdout);
-                if (n <= 0) break;
                 y = emitted.back();
                 if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
             }
@@ -408,7 +411,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             ++gen_cnt;
             if (next == 2) { finish = "stop"; break; }
             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
-            e.forward(&next, 1);
+            if (!e.forward(&next, 1)) { finish = "length"; break; }
             live.push_back(next);
             e.logits(0, 1);
             next = pick();

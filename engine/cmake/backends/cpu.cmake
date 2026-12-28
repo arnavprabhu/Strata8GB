@@ -914,6 +914,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(q4_kv_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
   add_test(NAME q4_kv_elastic_test COMMAND q4_kv_elastic_test)
 
+  # NemoChonk KvArena VRAM headroom check, 2 MiB step fallback, and 24-region atomic VMM rollback regression gate (mock CUDA VMM, no GPU)
+  add_executable(ncx_kvarena_test tests/nemochonk/ncx_kvarena_test.cpp)
+  target_include_directories(ncx_kvarena_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk/mock_cuda ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/mock_cuda)
+  target_include_directories(ncx_kvarena_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/ncx)
+  add_test(NAME ncx_kvarena_test COMMAND ncx_kvarena_test)
+
   # Pure-CPU .strata v1.0 mixed-code fixture verification and Hy4EngramReader cache-hit parity tests
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
     if(NOT TARGET strata_zstd_dec)

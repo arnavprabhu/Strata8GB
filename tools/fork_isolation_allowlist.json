@@ -3,6 +3,27 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/ncx/ncx_kvarena.hpp",
+      "reason": "Enforce VRAM headroom checks, 2 MiB granule step fallback, UMA mem-info callback, and atomic multi-region VMM rollback in KvArena::ensure() for NCX_ELASTIC_KV=1"
+    },
+    {
+      "path": "engine/src/nemochonk/ncx/ncx_elastic_hip.hpp",
+      "reason": "Add needed_bytes() and atomic single-buffer rollback on partial chunk failure in HIP ElasticBuf::ensure() for NCX_ELASTIC_KV=1"
+    },
+    {
+      "path": "engine/src/nemochonk/ncx/ncx_serve.inc",
+      "reason": "Handle bool false return from Engine::forward() on elastic KV growth failure by ending the request cleanly with finish=length instead of crashing the server"
+    },
+    {
+      "path": "engine/src/nemochonk/ncx/ncx_spec2.inc",
+      "reason": "Propagate bool false return from Engine::forward() in spec2_cycle so ncx_serve.inc ends speculative decode cleanly on elastic KV headroom refusal"
+    },
+    {
+      "path": "engine/src/nemochonk/ncx/ncx_dmtp.inc",
+      "reason": "Handle bool false return from Engine::forward() in spec_generate cleanly on elastic KV growth failure"
+    }
+  ],
   "allowed_default_flips": []
 }

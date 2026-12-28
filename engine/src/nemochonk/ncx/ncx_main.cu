@@ -103,23 +103,28 @@ static double ncx_host_avail_bytes() {
 // cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
 // MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
 // POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
-static void ncx_mem_info(size_t* fb, size_t* tb) {
-    CK(cudaMemGetInfo(fb, tb));
+static bool ncx_mem_info_try(size_t* fb, size_t* tb) {
+    if (cudaMemGetInfo(fb, tb) != cudaSuccess) return false;
     static int integrated = -1;
     if (integrated < 0) {
         int v = 0;
         cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, 0);
         integrated = v;
     }
-    if (!integrated || std::getenv("NCX_NO_UMA_AVAIL")) return;
+    if (!integrated || std::getenv("NCX_NO_UMA_AVAIL")) return true;
 #if defined(_WIN32)
-    return;  // Windows UMA (Strix): cudaMemGetInfo follows the WDDM budget, left as it was
+    return true;  // Windows UMA (Strix): cudaMemGetInfo follows the WDDM budget, left as it was
 #endif
     const double avb = ncx_host_avail_bytes();
     if (avb > 0) {
         const size_t av = (size_t)avb;
         if (av > *fb) *fb = std::min(av, *tb);
     }
+    return true;
+}
+
+static void ncx_mem_info(size_t* fb, size_t* tb) {
+    if (!ncx_mem_info_try(fb, tb)) CK(cudaMemGetInfo(fb, tb));
 }
 
 static inline float bf2f_host(uint16_t b) {
@@ -527,24 +532,58 @@ struct Engine {
         if (const char* kf = std::getenv("NCX_KV_FILL")) CK(cudaMemset(pk, std::atoi(kf), n * sizeof(bf16)));  // debug: poison / zero the plain KV like the elastic path does
         return pk;
     }
-    void kv_ensure(int upto) {
+    size_t elastic_kv_reserved_bytes() const {
+        if (kv_elastic) return kv_arena.reserved_bytes();
 #if defined(STRATA_USE_HIP)
-        if (!elastic_kv) return;
+        if (elastic_kv) {
+            size_t tot = 0;
+            for (const auto& b : ekv) tot += b.reserved_bytes();
+            return tot;
+        }
+#endif
+        return 0;
+    }
+    bool kv_ensure(int upto) {
+#if defined(STRATA_USE_HIP)
+        if (!elastic_kv) return true;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
+        std::vector<size_t> old_mapped(ekv.size(), 0);
+        std::vector<size_t> targets(ekv.size(), 0);
+        size_t total_delta = 0;
         for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+            old_mapped[i] = ekv[i].mapped_bytes();
+            targets[i] = std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes());
+            total_delta += ekv[i].needed_bytes(targets[i]);
+        }
+        if (total_delta > 0) {
+            size_t fb = 0, tb = 0;
+            const size_t reserve = (size_t)(std::max(0.0, acfg.reserve_gib) * 1073741824.0);
+            if (!ncx_mem_info_try(&fb, &tb) || fb <= reserve || (fb - reserve) < total_delta) {
+                std::fprintf(stderr, "elastic KV: insufficient free VRAM growing to %d tokens (need %.1f MiB, free %.1f MiB, reserve %.1f MiB)\n",
+                             upto_m, total_delta / 1048576.0, fb / 1048576.0, reserve / 1048576.0);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < ekv.size(); ++i) {
+            if (!ekv[i].ensure(targets[i])) {
+                for (size_t p = i; p-- > 0;) ekv[p].trim(old_mapped[p]);
+                std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m);
+                return false;
+            }
         }
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
         if (tot >= ekv_logged + (256u << 20)) {
             ekv_logged = tot;
             size_t fb = 0, tb = 0;
-            cudaMemGetInfo(&fb, &tb);
+            ncx_mem_info(&fb, &tb);
             std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
         }
+        return true;
 #else
         (void)upto;
+        return true;
 #endif
     }
     void kv_trim() {
@@ -895,7 +934,7 @@ struct Engine {
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
-    void forward(const int* ids, int T);
+    bool forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
     void logits(int row0, int n);
@@ -952,6 +991,10 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_bw_experts(acfg.bw_experts); ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
             ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
+        if (kv_elastic) {
+            kv_arena.set_reserve_bytes((size_t)(std::max(0.0, acfg.reserve_gib) * 1073741824.0));
+            kv_arena.set_mem_info_fn(ncx_mem_info_try);
+        }
         Plan p = plan(tb0 / 1073741824.0, vram_cap_gib);
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
@@ -1257,11 +1300,17 @@ void Engine::setup_experts() {
     const size_t used_now = tb - fb;
     size_t budget_total = tb;
     if (vram_cap_gib > 0) budget_total = std::min<size_t>(tb, (size_t)(vram_cap_gib * 1073741824.0));
-    const size_t reserve = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
-    const size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
+    const size_t reserve = (size_t)(std::max(0.0, acfg.reserve_gib) * 1073741824.0) + (size_t)((vision_gib_plan + mtp_gib_plan) * 1073741824.0);
+    size_t avail = budget_total > used_now + reserve ? budget_total - used_now - reserve : 0;
     uint32_t max_slab = 0;
     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
     tier.slot_bytes = max_slab;
+    const size_t kv_res = elastic_kv_reserved_bytes();
+    if (kv_res > 0) {
+        const size_t min_pool = (size_t)24 * tier.slot_bytes;
+        const size_t kv_budget = ncx::elastic_kv_budget_bytes(avail, kv_res, min_pool);
+        avail = avail > kv_budget ? avail - kv_budget : 0;
+    }
     tier.full = (n4 + (64ull << 20) <= avail);
     // the table of every slab
     std::vector<ncx::ExpDesc> tab(total_experts);
@@ -2250,7 +2299,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     qlin(d.wo, d_dsa_o, T, d_mixer);
 }
 
-void Engine::forward(const int* ids, int T) {
+bool Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
     const double th_fwd0 = now_s();
@@ -2258,7 +2307,10 @@ void Engine::forward(const int* ids, int T) {
     static cudaEvent_t ea = nullptr, eb = nullptr;
     if (fwd_time && T == 1) { if (!ea) { cudaEventCreate(&ea); cudaEventCreate(&eb); } cudaEventRecord(ea, st); }
     if (kv_elastic) {
-        if (!kv_arena.ensure((size_t)(pos + T))) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
+        if (!kv_arena.ensure((size_t)(pos + T))) {
+            std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T);
+            return false;
+        }
         const size_t m = kv_arena.mapped_bytes();
         if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {  // one line per 128 MiB of growth
             kv_logged = m;
@@ -2269,7 +2321,7 @@ void Engine::forward(const int* ids, int T) {
         }
     }
     pmark("start");
-    kv_ensure(pos + T);
+    if (!kv_ensure(pos + T)) return false;
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
@@ -2587,6 +2639,7 @@ void Engine::forward(const int* ids, int T) {
         gacc += ms;
         if (++n % 64 == 0) std::fprintf(stderr, "[fwd-time] host enqueue %.3f ms, GPU0 forward span %.3f ms per T=1 step (%d steps)\n", 1e3 * acc / n, gacc / n, n);
     }
+    return true;
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
@@ -2925,7 +2978,7 @@ int main(int argc, char** argv) {
         double t0 = now_s();
         for (size_t o = 0; o < ids.size(); o += (size_t)tmax) {
             int T = (int)std::min<size_t>((size_t)tmax, ids.size() - o);
-            e.forward(ids.data() + o, T);
+            if (!e.forward(ids.data() + o, T)) return 5;
             if (o + T == ids.size()) e.logits(T - 1, 1);
         }
         int last = e.argmax_row0();
@@ -2933,7 +2986,7 @@ int main(int argc, char** argv) {
         for (int g = 0; g < gen; ++g) {
             std::printf(" %d", last);
             if (last == 2) break;
-            e.forward(&last, 1);
+            if (!e.forward(&last, 1)) break;
             e.logits(0, 1);
             last = e.argmax_row0();
         }
@@ -3236,10 +3289,11 @@ int main(int argc, char** argv) {
             double tp = t0;
             int pp = e.pos, last_t = 0;
             std::vector<int> ids((size_t)tmax);
+            bool oom = false;
             while (e.pos < sz) {
                 const int T = std::min(tmax, sz - e.pos);
                 for (int i = 0; i < T; ++i) ids[(size_t)i] = corpus[(size_t)(e.pos + i) % corpus.size()];
-                e.forward(ids.data(), T);
+                if (!e.forward(ids.data(), T)) { oom = true; break; }
                 last_t = T;
                 if (e.pos / 32768 != pp / 32768 && e.pos < sz) {
                     CK(cudaDeviceSynchronize());
@@ -3249,6 +3303,7 @@ int main(int argc, char** argv) {
                     pp = e.pos;
                 }
             }
+            if (oom) { std::fprintf(stderr, "[long] stopped at pos %d (KV VRAM headroom reached)\n", e.pos); break; }
             e.logits(last_t - 1, 1);
             CK(cudaDeviceSynchronize());
             const double dt = now_s() - t0;
@@ -3259,21 +3314,24 @@ int main(int argc, char** argv) {
             int last = e.argmax_row0();
             const int gen_n = gen > 0 ? gen : 32;
             const double d0 = now_s();
+            int gen_done = 0;
             for (int g = 0; g < gen_n; ++g) {
-                e.forward(&last, 1);
+                if (!e.forward(&last, 1)) { oom = true; break; }
                 e.logits(0, 1);
                 last = e.argmax_row0();
+                ++gen_done;
             }
             CK(cudaDeviceSynchronize());
             const double ddt = now_s() - d0;
-            std::fprintf(stderr, "[long] decode %d tokens at depth %d: %.2f tok/s\n", gen_n, e.pos, gen_n / ddt);
+            std::fprintf(stderr, "[long] decode %d tokens at depth %d: %.2f tok/s\n", gen_done, e.pos, gen_done / std::max(1e-9, ddt));
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
             char buf[512];
             std::snprintf(buf, sizeof buf, "%s{\"ctx\":%d,\"prefill_segment_tokens\":%d,\"prefill_s\":%.1f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"kv_mapped_gib\":%.3f,\"device_used_gib\":%.2f}",
-                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, e.kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_done / std::max(1e-9, ddt), e.kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
             res += buf;
             if (!out.empty()) { std::ofstream o(out); o << res << "]\n"; }
+            if (oom) break;
         }
         res += "]";
         if (!out.empty()) { std::ofstream o(out); o << res << "\n"; }
@@ -3386,21 +3444,23 @@ int main(int argc, char** argv) {
             e.reset();
             double t0 = now_s();
             const int ppc = e.pp_begin((int)ids.size(), tmax);
+            bool oom = false;
             for (size_t o = 0; o < ids.size(); o += (size_t)ppc) {
                 int T = (int)std::min<size_t>((size_t)ppc, ids.size() - o);
-                e.forward(ids.data() + o, T);
+                if (!e.forward(ids.data() + o, T)) { oom = true; break; }
                 if (o + T == ids.size()) {
                     e.logits(T - 1, 1);
                     CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
                 }
             }
+            if (oom) { if (e.pp_on) e.pp_end(); continue; }
     double t1 = now_s();
             int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
             std::vector<int> outv;
             for (int g = 0; g < gen; ++g) {
                 outv.push_back(last);
                 if (last == 2) break;  // </s>
-                e.forward(&last, 1);
+                if (!e.forward(&last, 1)) break;
                 e.logits(0, 1);
             last = e.argmax_row0();
             }
@@ -3421,7 +3481,7 @@ int main(int argc, char** argv) {
         const int ppc = e.pp_begin((int)ids.size(), tmax);
         for (size_t o = 0; o < ids.size(); o += (size_t)ppc) {
             int T = (int)std::min<size_t>((size_t)ppc, ids.size() - o);
-            e.forward(ids.data() + o, T);
+            if (!e.forward(ids.data() + o, T)) { if (e.pp_on) e.pp_end(); return 5; }
             if (o + T == ids.size()) {
                 e.logits(T - 1, 1);
                 CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
@@ -3432,14 +3492,16 @@ int main(int argc, char** argv) {
         std::printf("prefill %zu tokens: %.3fs (%.1f tok/s)\n", ids.size(), t1 - t0, ids.size() / (t1 - t0));
         std::printf("gen:");
         double tg = now_s();
+        int gen_done = 0;
         for (int g = 0; g < gen; ++g) {
             std::printf(" %d", last);
             std::fflush(stdout);
-            e.forward(&last, 1);
+            ++gen_done;
+            if (!e.forward(&last, 1)) break;
             e.logits(0, 1);
             last = e.argmax_row0();
         }
-        if (gen) std::printf("\ndecode %d tokens: %.3fs (%.2f tok/s)\n", gen, now_s() - tg, gen / (now_s() - tg));
+        if (gen_done) std::printf("\ndecode %d tokens: %.3fs (%.2f tok/s)\n", gen_done, now_s() - tg, gen_done / std::max(1e-9, now_s() - tg));
         else std::printf(" %d\n", last);
         return 0;
     }

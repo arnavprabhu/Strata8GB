@@ -68,19 +68,26 @@ public:
     size_t mapped_bytes() const { return mapped_ * chunk_size(); }
     size_t reserved_bytes() const { return h_.size() * chunk_size(); }
 
-    // make [0, bytes) backed by device memory
+    size_t needed_bytes(size_t bytes) const {
+        const size_t need = (bytes + chunk_size() - 1) / chunk_size();
+        if (need <= mapped_) return 0;
+        return (need - mapped_) * chunk_size();
+    }
+
+    // make [0, bytes) backed by device memory; rolls back any newly mapped chunks on failure
     bool ensure(size_t bytes) {
         const size_t need = (bytes + chunk_size() - 1) / chunk_size();
         if (need > h_.size()) return false;
+        const size_t old_mapped = mapped_;
         while (mapped_ < need) {
             hipMemGenericAllocationHandle_t h = nullptr;
-            if (hipMemCreate(&h, chunk_size(), &prop_, 0) != hipSuccess) return false;
+            if (hipMemCreate(&h, chunk_size(), &prop_, 0) != hipSuccess) { trim(old_mapped * chunk_size()); return false; }
             uint8_t* at = base_ + mapped_ * chunk_size();
-            if (hipMemMap(at, chunk_size(), 0, h, 0) != hipSuccess) { hipMemRelease(h); return false; }
+            if (hipMemMap(at, chunk_size(), 0, h, 0) != hipSuccess) { hipMemRelease(h); trim(old_mapped * chunk_size()); return false; }
             hipMemAccessDesc acc = {};
             acc.location = prop_.location;
             acc.flags = hipMemAccessFlagsProtReadWrite;
-            if (hipMemSetAccess(at, chunk_size(), &acc, 1) != hipSuccess) { hipMemUnmap(at, chunk_size()); hipMemRelease(h); return false; }
+            if (hipMemSetAccess(at, chunk_size(), &acc, 1) != hipSuccess) { hipMemUnmap(at, chunk_size()); hipMemRelease(h); trim(old_mapped * chunk_size()); return false; }
             if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] chunk handle %p at %p size %zu\n", (void*)h, (void*)at, chunk_size());
             if (std::getenv("NCX_EKV_MEMSET")) { hipMemset(at, 0, chunk_size()); hipDeviceSynchronize(); }
             h_[mapped_++] = h;

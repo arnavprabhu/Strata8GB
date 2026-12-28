@@ -211,7 +211,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     bool have_prev = false;
     for (int o = 0; o < Pn; o += Tmax) {
         const int T = std::min(Tmax, Pn - o);
-        forward(prompt.data() + o, T);
+        if (!forward(prompt.data() + o, T)) return 0;
         if (use_spec) {
             if (have_prev) { int t0 = prompt[(size_t)o]; mtp_forward(&t0, m.h_prev, 1, nullptr, true); }
             if (T > 1) mtp_forward(prompt.data() + o + 1, d_final_h, T - 1, nullptr, true);
@@ -224,7 +224,7 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
     out.push_back(y_cur);
     if (!use_spec) {
         while ((int)out.size() < max_new && y_cur != EOS) {
-            forward(&y_cur, 1);
+            if (!forward(&y_cur, 1)) break;
             logits(0, 1);
             y_cur = argmax_row0();
             out.push_back(y_cur);
@@ -331,8 +331,9 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
         const int pos0 = pos;
         record_hist = true;
-        forward(vt.data(), K + 1);
+        const bool ok = forward(vt.data(), K + 1);
         record_hist = false;
+        if (!ok) break;
         logits(0, K + 1);
         int am[8];
         argmax_rows(K + 1, am);
