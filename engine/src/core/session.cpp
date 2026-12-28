@@ -24,6 +24,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 // The doorbell spin.  x86 pauses, aarch64 yields (include/strata/platform/cpu_relax.hpp).
@@ -46,33 +48,48 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
 }
 
 // STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM range backing SessionState::gdn_state (0 MiB idle, mapped on demand).
-bool g_slot_gdn_elastic = false;
-struct GdnElasticPool {
-    strata::core::VmmRange range;
-    uint64_t bytes = 0;
-};
-std::vector<std::unique_ptr<GdnElasticPool>> g_gdn_pools;
+std::atomic<bool> g_slot_gdn_elastic{false};
 
-GdnElasticPool* gdn_pool_get(int32_t idx) {
-    if (idx < 0 || (size_t) idx >= g_gdn_pools.size()) return nullptr;
-    return g_gdn_pools[(size_t) idx].get();
+struct GdnElasticRegistry {
+    std::mutex mu;
+    std::unordered_set<const GdnElasticPool*> live;
+};
+
+GdnElasticRegistry& gdn_registry() {
+    static GdnElasticRegistry reg;
+    return reg;
 }
 
 }  // namespace
 
-void session_set_slot_gdn_elastic(bool enabled) { g_slot_gdn_elastic = enabled; }
-bool session_slot_gdn_elastic() { return g_slot_gdn_elastic; }
+struct GdnElasticPool {
+    strata::core::VmmRange range;
+    uint64_t bytes = 0;
+    std::atomic<uint64_t> mapped_bytes{0};
+    bool registered = false;
+
+    ~GdnElasticPool() {
+        if (registered) {
+            auto& reg = gdn_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.live.erase(this);
+        }
+        mapped_bytes.store(0, std::memory_order_relaxed);
+        range.release();
+    }
+};
+
+void session_set_slot_gdn_elastic(bool enabled) { g_slot_gdn_elastic.store(enabled, std::memory_order_relaxed); }
+bool session_slot_gdn_elastic() { return g_slot_gdn_elastic.load(std::memory_order_relaxed); }
 
 bool session_gdn_elastic_is_mapped(const SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return true;
-    const GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
+    const GdnElasticPool* p = s.gdn_vmm_owner.get();
     if (!p || p->range.chunks() == 0) return true;
     return p->range.mapped_count() == p->range.chunks();
 }
 
 int64_t session_gdn_elastic_need(const SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return 0;
-    const GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
+    const GdnElasticPool* p = s.gdn_vmm_owner.get();
     if (!p) return 0;
     const int64_t tot = p->range.chunks();
     const int64_t cur = p->range.mapped_count();
@@ -80,25 +97,26 @@ int64_t session_gdn_elastic_need(const SessionState& s) {
 }
 
 bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take, bool sync) {
-    if (s.gdn_vmm_idx < 0) return true;
-    GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
+    GdnElasticPool* p = s.gdn_vmm_owner.get();
     if (!p || p->range.chunks() == 0) return true;
     if (p->range.mapped_count() == p->range.chunks()) return true;
     auto take_fn = [&]() -> VmmChunk { return take ? take() : 0; };
-    if (!p->range.map_range(0, p->range.chunks(), take_fn)) return false;
+    const bool ok = p->range.map_range(0, p->range.chunks(), take_fn);
+    p->mapped_bytes.store(p->range.mapped_bytes(), std::memory_order_relaxed);
+    if (!ok) return false;
     if (cudaMemsetAsync(s.gdn_state, 0, (size_t) p->bytes, nullptr) != cudaSuccess) return false;
     if (sync && cudaDeviceSynchronize() != cudaSuccess) return false;
     return true;
 }
 
 int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give) {
-    if (s.gdn_vmm_idx < 0) return 0;
-    GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
+    GdnElasticPool* p = s.gdn_vmm_owner.get();
     if (!p) return 0;
     int64_t freed = 0;
     for (int64_t c = p->range.chunks() - 1; c >= 0; --c) {
         const VmmChunk h = p->range.unmap(c);
         if (h != 0) {
+            p->mapped_bytes.store(p->range.mapped_bytes(), std::memory_order_relaxed);
             if (give) give(h);
             else vmm_chunk_free(h);
             ++freed;
@@ -108,27 +126,23 @@ int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(Vmm
 }
 
 void session_gdn_elastic_release(SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return;
-    const int32_t idx = s.gdn_vmm_idx;
-    s.gdn_vmm_idx = -1;
+    if (!s.gdn_vmm_owner) return;
+    s.gdn_vmm_owner.reset();
     s.gdn_vmm_bytes = 0;
-    if ((size_t) idx < g_gdn_pools.size() && g_gdn_pools[(size_t) idx]) {
-        g_gdn_pools[(size_t) idx]->range.release();
-        g_gdn_pools[(size_t) idx].reset();
-    }
     s.gdn_state = nullptr;
 }
 
 uint64_t session_gdn_elastic_mapped_bytes(const SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return 0;
-    const GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
-    return p ? p->range.mapped_bytes() : 0;
+    const GdnElasticPool* p = s.gdn_vmm_owner.get();
+    return p ? p->mapped_bytes.load(std::memory_order_relaxed) : 0;
 }
 
 uint64_t session_slot_gdn_elastic_mapped_bytes() {
+    auto& reg = gdn_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
     uint64_t total = 0;
-    for (const auto& p : g_gdn_pools)
-        if (p) total += p->range.mapped_bytes();
+    for (const GdnElasticPool* p : reg.live)
+        total += p->mapped_bytes.load(std::memory_order_relaxed);
     return total;
 }
 
@@ -159,7 +173,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
     uint64_t n = 0;
     if (!omit_scr) n += gdn_buffers_bytes(g);
-    if (!g_slot_gdn_elastic) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    if (!g_slot_gdn_elastic.load(std::memory_order_relaxed)) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     if (g.n_qsa_layers() > 0)
@@ -237,28 +251,27 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     } else {
         gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     }
-    s.gdn_vmm_idx = -1;
+    session_gdn_elastic_release(s);
     s.gdn_vmm_bytes = 0;
     const uint64_t gdn_bytes = (uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4;
-    if (g_slot_gdn_elastic && gdn_bytes > 0) {
-        auto pool = std::make_unique<GdnElasticPool>();
+    if (g_slot_gdn_elastic.load(std::memory_order_relaxed) && gdn_bytes > 0) {
+        auto pool = std::make_shared<GdnElasticPool>();
         pool->bytes = gdn_bytes;
         if (!pool->range.reserve(gdn_bytes)) {
             std::fprintf(stderr, "strata: STRATA_SLOT_GDN_ELASTIC: could not reserve %llu MiB of virtual addresses\n",
                          (unsigned long long) ((gdn_bytes + (1ULL << 20) - 1) >> 20));
+            s.gdn_state = nullptr;
             return 0;
+        }
+        {
+            auto& reg = gdn_registry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            reg.live.insert(pool.get());
+            pool->registered = true;
         }
         s.gdn_state = (float*) pool->range.base();
         s.gdn_vmm_bytes = gdn_bytes;
-        int32_t slot_idx = -1;
-        for (size_t i = 0; i < g_gdn_pools.size(); ++i) {
-            if (!g_gdn_pools[i]) { slot_idx = (int32_t) i; g_gdn_pools[i] = std::move(pool); break; }
-        }
-        if (slot_idx < 0) {
-            slot_idx = (int32_t) g_gdn_pools.size();
-            g_gdn_pools.push_back(std::move(pool));
-        }
-        s.gdn_vmm_idx = slot_idx;
+        s.gdn_vmm_owner = std::move(pool);
     } else {
         s.gdn_state = (float*) take(gdn_bytes);
     }
@@ -292,6 +305,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                            s.qsa_states[s.qsa_ord0 + j], rope_src, 0,
                            ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
                            ext_kv ? (int32_t) j : -1, pin) == 0) {
+            session_gdn_elastic_release(s);
             s.qsa_states = nullptr;
             s.qsa_states_owner.reset();
             s.qsa_alloc = 0;

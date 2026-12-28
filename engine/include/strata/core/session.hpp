@@ -27,6 +27,8 @@
 
 namespace strata::core {
 
+struct GdnElasticPool;
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
@@ -34,7 +36,9 @@ struct SessionState {
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
     float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
-    int32_t gdn_vmm_idx = -1;       ///< STRATA_SLOT_GDN_ELASTIC: index into elastic VMM GDN registry (-1 = static arena)
+    /// STRATA_SLOT_GDN_ELASTIC: owns the elastic VMM GDN pool. Copies of the session share it; the last holder
+    /// unmaps and releases the VMM range and unregisters it from the global observer set. Null when static arena.
+    std::shared_ptr<GdnElasticPool> gdn_vmm_owner;
     uint64_t gdn_vmm_bytes = 0;     ///< byte size of gdn_state when backed by elastic VMM
     // Optional, batch-slot-only. The owner keeps the allocation alive across session copies and frees it on its device.
     void* gdn_defer = nullptr;
