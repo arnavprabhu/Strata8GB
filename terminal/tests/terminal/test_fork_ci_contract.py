@@ -15,8 +15,10 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import re
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -209,6 +211,40 @@ class CheckWorkflow(unittest.TestCase):
             only = entry["only"].split(",")
             if "snapshot" in only:
                 self.assertTrue(any(s.startswith("host-") for s in only[:only.index("snapshot")]), entry["name"])
+
+    def test_docs_job_fetches_full_history_and_strict_passes_require_upstream(self):
+        """Linux / docs needs full git history (fetch-depth: 0) while other matrix jobs stay shallow (fetch-depth: 1),
+        and `tools/check --strict --only docs` must pass `--require-upstream` to `tools/check_8gb_metadata.py`."""
+        docs_entries = [e for e in self.matrix if "docs" in e["only"].split(",")]
+        self.assertEqual(len(docs_entries), 1, "docs must have a dedicated matrix entry")
+        self.assertEqual(docs_entries[0]["only"], "docs")
+
+        checkout = next((s for s in steps(self.job) if str(s.get("uses", "")).startswith("actions/checkout@")), None)
+        self.assertIsNotNone(checkout, "linux job must check out the repository")
+        with_cfg = checkout.get("with") or {}
+        self.assertIs(with_cfg.get("persist-credentials"), False)
+        # Note: `0` is falsy in GitHub Actions expressions, so `!= 'docs' && 1 || 0` evaluates to 0 for docs and 1 otherwise.
+        self.assertEqual(with_cfg.get("fetch-depth"), "${{ matrix.only != 'docs' && 1 || 0 }}")
+
+        for strict in (True, False):
+            recorded = []
+
+            def fake_run_cmd(cmd, cwd, env, timeout, log, _rec=recorded):
+                _rec.append(list(cmd))
+                return 0, 0.0
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                scratch = self.tc.Scratch(tmpdir, keep=True)
+                ctx = self.tc.Ctx(scratch, 1.0, 2, strict=strict)
+                with mock.patch.object(self.tc, "run_cmd", side_effect=fake_run_cmd):
+                    res = self.tc.step_docs(ctx)
+            self.assertEqual(res.status, "passed")
+            meta_cmds = [cmd for cmd in recorded if any(str(arg).endswith("check_8gb_metadata.py") for arg in cmd)]
+            self.assertEqual(len(meta_cmds), 1, f"step_docs must invoke check_8gb_metadata.py once (got {meta_cmds})")
+            if strict:
+                self.assertIn("--require-upstream", meta_cmds[0])
+            else:
+                self.assertNotIn("--require-upstream", meta_cmds[0])
 
 
 def check_runs():

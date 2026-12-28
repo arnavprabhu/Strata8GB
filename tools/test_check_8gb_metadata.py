@@ -324,10 +324,15 @@ class Check8GbMetadata(unittest.TestCase):
             self.assertIn("docs/DETAILS.md", probs[0])
             self.assertIsNone(note)
 
-            # 3. Restore DETAILS.md and edit allowlisted docs/NEMOCHONK.md -> permitted by allowlist
+            # 3. Restore DETAILS.md and edit docs/NEMOCHONK.md -> fails under default allowlist,
+            #    passes only when explicitly listed in the allowlist argument
             (repo / "docs" / "DETAILS.md").write_text("# Details\nUpstream text.\n", encoding="utf-8")
-            (repo / "docs" / "NEMOCHONK.md").write_text("# NemoChonk\nAllowlisted edit.\n", encoding="utf-8")
+            (repo / "docs" / "NEMOCHONK.md").write_text("# NemoChonk\nFork edit.\n", encoding="utf-8")
             probs, note = M.check_upstream_docs_isolation(repo, upstream_sha)
+            self.assertEqual(len(probs), 1, probs)
+            self.assertIn("docs/NEMOCHONK.md", probs[0])
+            self.assertIsNone(note)
+            probs, note = M.check_upstream_docs_isolation(repo, upstream_sha, allowlist=frozenset({"docs/NEMOCHONK.md"}))
             self.assertEqual(probs, [])
             self.assertIsNone(note)
 

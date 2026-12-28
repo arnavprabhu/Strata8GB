@@ -697,8 +697,9 @@ def step_docs(ctx):
     r = Result("docs")
     log = ctx.scratch.path("docs.log")
     r.log = log
+    metadata_args = ("--require-upstream",) if ctx.strict else ()
     for label, script, args in (("links", "check_links.py", ()), ("release manifest", "release_manifest.py", ("--check",)),
-                                ("8gb metadata", "check_8gb_metadata.py", ()),
+                                ("8gb metadata", "check_8gb_metadata.py", metadata_args),
                                 ("capability table", "capability_table.py", ("--check",)), ("bench results index", "bench_results_index.py", ("--check",)), ("settings register", "settings_register.py", ("--check",)),
                                 ("vendored ggml and gguf-py (engine/third_party/strata-ggml, strata-gguf-py)", "check_vendored.py", ()),
                                 ("no new ggml / llama.cpp provenance without an allowlist entry (tools/no_ggml_allowlist.txt)", "check_no_ggml.py", ("--sources",))):
@@ -846,9 +847,10 @@ STEP_FUNCS = {
 
 
 class Ctx:
-    def __init__(self, scratch, scale, jobs, shard=None, device_tests=False):
+    def __init__(self, scratch, scale, jobs, shard=None, device_tests=False, strict=False):
         self.scratch, self.scale, self.jobs, self.npm_ready, self.shard = scratch, scale, jobs, False, shard
         self.device_tests = device_tests
+        self.strict = strict
 
     def timeout(self, name):
         return int(TIMEOUTS[name] * self.scale)
@@ -901,7 +903,7 @@ def main(argv=None):
         if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
             ap.error("--shard wants I/N with 1 <= I <= N, for example 2/4")
         shard = (int(m.group(1)), int(m.group(2)))
-    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, device_tests=a.device_tests)
+    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, device_tests=a.device_tests, strict=a.strict)
     results = []
     print("tools/check: %s, python %s, scratch %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir), flush=True)
     try:

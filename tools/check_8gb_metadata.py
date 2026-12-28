@@ -33,7 +33,7 @@ PRESET = "q4lite-sm89-check"
 VERSION = r"([0-9]+(?:\.[0-9]+)+)"
 CONTROL_ASSET_RE = re.compile(r"^strata-control-" + VERSION + r"-[A-Za-z0-9_]+-[A-Za-z0-9_]+\.(?:tar\.gz|zip)$")
 # Narrow allowlist of upstream docs/ files permitted to differ from the cited upstream commit while tracked separately.
-UPSTREAM_DOCS_ALLOWLIST: frozenset[str] = frozenset({"docs/NEMOCHONK.md"})
+UPSTREAM_DOCS_ALLOWLIST: frozenset[str] = frozenset()
 
 # version claims about the upstream / source tree on the Strata8GB pages
 DOC_VERSION_PATTERNS = (
