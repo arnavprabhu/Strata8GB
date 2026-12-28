@@ -11,7 +11,7 @@ This page collects the fork-specific behavioral notes that differ from upstream 
 
 ## Default-on fork behaviors (and `=0` opt-outs)
 
-Two engine behaviors are enabled by default in Strata8GB relative to upstream `1503ce9f3`; each can be disabled with `=0`:
+Four engine behaviors are enabled by default in Strata8GB relative to upstream `1503ce9f3`; each can be disabled with `=0`:
 
 1. **`STRATA_KQ256` multi-token AVX2 CPU expert kernels** (`engine/src/kernels/cpu/native_expert.cpp`, `engine/src/kernels/cpu/kq_dots_avx2.cpp`)
    - Upstream keeps `STRATA_KQ256` opt-in (`STRATA_KQ256=1`) for `Q4_K` / `Q5_1` / `Q8_0`.
@@ -23,6 +23,14 @@ Two engine behaviors are enabled by default in Strata8GB relative to upstream `1
    - Enabled **by default** when `--batch` is active (`o.batch > 0`; single-session runs with `o.batch == 0` are unchanged).
    - Clamps `--batch` slot counts before `cudaMalloc` using per-stage free VRAM, the Windows WDDM safety floor / `--vram-reserve-mib`, late-allocation allowance, and downstream drafter/output-head/prefill estimates so multi-session startups clamp cleanly instead of OOMing or paging.
    - Setting `STRATA_SLOT_VRAM_RESERVE_MIB=<MiB>` overrides the base reserve floor in MiB; setting **`STRATA_SLOT_VRAM_RESERVE_MIB=0`** disables the pre-carve check.
+
+3. **`STRATA_L32_SAFE_LOW_VRAM` low-VRAM safety reserve in `strata-ling32`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`)
+   - Enabled **by default** on `<= 9 GiB` GPUs: retains the 600 MiB VRAM safety reserve, full `vram_fixed`, and 2.5% allocator margin, and propagates `plan.vram_reserve` to runtime `make_room()` / `kv_grow_staged()` on Linux (`> 9 GiB` GPUs retain tight-pool mode).
+   - Setting **`STRATA_L32_SAFE_LOW_VRAM=0`** restores tight-pool planning and a 0 MiB default Linux runtime reserve; `STRATA_L32_ALLOC_MARGIN_MB` remains the highest-precedence runtime override.
+
+4. **`STRATA_L32_CGROUP_RAM_LIMIT` Linux cgroup RAM clamping in `strata-ling32`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`)
+   - Enabled **by default** on Linux: clamps `/proc/meminfo` `MemAvailable` to cgroup v2/v1 available memory headroom when a container or slice limit is active (unlimited cgroups fall back to host `MemAvailable`).
+   - Setting **`STRATA_L32_CGROUP_RAM_LIMIT=0`** disables cgroup clamping.
 
 ---
 

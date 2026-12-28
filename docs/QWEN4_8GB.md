@@ -76,10 +76,12 @@ The long decode panel and every prefill length are the same within run-to-run no
 
 ## What `Strata8GB` Changes on Top of Upstream `main`
 
-Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_FORK.md](SETTINGS_FORK.md) and [docs/FORK_CHANGES.md](FORK_CHANGES.md)), with **two default-on engine behaviors** relative to upstream `1503ce9f3` — each has a `=0` opt-out:
+Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_FORK.md](SETTINGS_FORK.md) and [docs/FORK_CHANGES.md](FORK_CHANGES.md)), with **four default-on engine behaviors** relative to upstream `1503ce9f3` — each has a `=0` opt-out:
 
 - **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): multi-token AVX2 kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU experts are enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`, bit-exact with ggml's per-token dot); set **`STRATA_KQ256=0`** to restore the per-token `dot_x4`/`dot` path.
 - **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs with `o.batch == 0` are unchanged); set **`STRATA_SLOT_VRAM_RESERVE_MIB=0`** to disable the pre-carve check.
+- **`STRATA_L32_SAFE_LOW_VRAM`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`): enabled by default in `strata-ling32` to keep a 600 MiB reserve, full `vram_fixed`, and 2.5% margin on `<= 9 GiB` cards and propagate `plan.vram_reserve` on Linux (`> 9 GiB` cards retain tight-pool mode); set **`STRATA_L32_SAFE_LOW_VRAM=0`** to restore tight-pool mode and a 0 MiB default Linux reserve.
+- **`STRATA_L32_CGROUP_RAM_LIMIT`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`): enabled by default on Linux in `strata-ling32` to clamp host `MemAvailable` probes to cgroup v2/v1 available headroom; set **`STRATA_L32_CGROUP_RAM_LIMIT=0`** to ignore container memory limits.
 
 1. **AVX2 in-register scale broadcasts & register-tiled multi-token expert kernels (`engine/src/quant/x86/dot_avx2.cpp`, `engine/src/kernels/cpu/kq_dots_avx2.cpp`, `engine/src/kernels/cpu/kq_avx2.cpp`, `engine/src/kernels/cpu/native_expert.cpp`)**
    - Replaces stack vector-store → scalar-load forwarding stalls in `IQ4_XS`, `Q4_K`, and `Q5_K` single-token CPU expert dot kernels with in-register `_mm256_broadcastw_epi16` (100% bit-exact).
@@ -113,7 +115,7 @@ Most fork switches are opt-in behind environment variables (see [docs/SETTINGS_F
 14. **Batched KV park/restore CUDA syncs (`engine/src/core/conversation_snapshot.cpp`)**
    - Opt-in `STRATA_PARK_BATCH_SYNC=1` batches non-`fast_host` K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and uses `resize_for_overwrite()` to skip payload zero-fill. Off by default.
 15. **`strata-ling32` VRAM headroom, atomic KV rollback & cgroup RAM limits (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`)**
-   - Opt-in `STRATA_L32_SAFE_LOW_VRAM=1` keeps a 600 MiB reserve, full `vram_fixed`, and 2.5% margin on `<= 9 GiB` cards. Opt-in `STRATA_L32_CGROUP_RAM_LIMIT=1` clamps Ling-3.2-Air host RAM probes to cgroup v2/v1 available headroom on Linux. Both off by default.
+   - Enabled **by default** with `=0` opt-out: `STRATA_L32_SAFE_LOW_VRAM` keeps a 600 MiB reserve, full `vram_fixed`, and 2.5% margin on `<= 9 GiB` cards and propagates `plan.vram_reserve` to runtime `make_room()`/`kv_grow_staged()` on Linux (`STRATA_L32_SAFE_LOW_VRAM=0` restores tight-pool mode and a 0 MiB default Linux reserve; `STRATA_L32_ALLOC_MARGIN_MB` remains the highest-precedence runtime override), and `STRATA_L32_CGROUP_RAM_LIMIT` clamps Ling-3.2-Air host RAM probes to cgroup v2/v1 available headroom on Linux (`STRATA_L32_CGROUP_RAM_LIMIT=0` disables cgroup clamping).
 
 ---
 

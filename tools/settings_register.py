@@ -711,10 +711,12 @@ def render_fork_page(entries):
         "",
         "## Fork default overrides of upstream switches",
         "",
-        "Strata8GB changes two engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):",
+        "Strata8GB changes four engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):",
         "",
         "- **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path.",
         "- **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check.",
+        "- **`STRATA_L32_SAFE_LOW_VRAM`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`): enabled by default in `strata-ling32` to keep the 600 MiB reserve, full `vram_fixed`, and 2.5% margin on `<= 9 GiB` cards and propagate `plan.vram_reserve` to runtime `make_room()`/`kv_grow_staged()` on Linux (`> 9 GiB` cards retain tight-pool mode). Set `STRATA_L32_SAFE_LOW_VRAM=0` to restore tight-pool mode and a 0 MiB default Linux reserve.",
+        "- **`STRATA_L32_CGROUP_RAM_LIMIT`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`): enabled by default on Linux in `strata-ling32` to clamp host `MemAvailable` probes to cgroup v2/v1 available memory headroom (unlimited cgroups fall back to `/proc/meminfo`). Set `STRATA_L32_CGROUP_RAM_LIMIT=0` to ignore cgroup memory limits.",
     ]
 
     def _add_table(heading: str, intro: str, rows: list[dict]):
