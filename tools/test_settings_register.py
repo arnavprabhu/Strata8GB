@@ -176,9 +176,12 @@ class SettingsRegister(unittest.TestCase):
         self.assertIn("`STRATA_SLOT_VRAM_RESERVE_MIB`", fork_page)
         self.assertIn("`STRATA_KQ256_MIN`", fork_page)
         self.assertIn("`STRATA_KQ256`", fork_page)
+        self.assertIn("`STRATA_L32_ALLOC_MARGIN_MB`", fork_page)
         for entry in fork_entries:
             if entry.get("status") != "retired":
                 self.assertIn(f"`{entry['name']}`", fork_page)
+        for ov in sr.load_fork_default_overrides():
+            self.assertIn(f"`{ov['symbol']}`", fork_page)
 
         base_page = (sr.ROOT / sr.SETTINGS_PAGE).read_text(encoding="utf-8")
         base_names = {e["name"] for e in base_entries}
@@ -228,6 +231,36 @@ class SettingsRegister(unittest.TestCase):
             )
             self.assertEqual(len(problems), 1)
             self.assertIn("docs/SETTINGS_FORK.md is missing", problems[0])
+
+            # Allowlist drift: adding a new override to allowlist without regenerating SETTINGS_FORK.md fails
+            drifted_allowlist = Path(tmp) / "allowlist.json"
+            drifted_allowlist.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [],
+                        "allowed_default_flips": sr.load_fork_default_overrides()
+                        + [
+                            {
+                                "path": "engine/src/example.cpp",
+                                "symbol": "STRATA_DRIFT_EXAMPLE",
+                                "reason": "test drift",
+                                "owner": "test",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            problems = sr.settings_page_problems(
+                base_entries,
+                fork_entries=fork_entries,
+                fork_page_path=fresh_fork,
+                allowlist_path=drifted_allowlist,
+            )
+            self.assertEqual(len(problems), 1)
+            self.assertIn("docs/SETTINGS_FORK.md is out of date", problems[0])
 
     def test_reads_files_exist(self):
         self.assertEqual(sr.read_path_problems(self.entries), [])

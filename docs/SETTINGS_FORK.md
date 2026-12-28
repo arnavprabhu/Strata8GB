@@ -1,6 +1,6 @@
 # Strata8GB fork engine settings
 
-<!-- Generated from terminal/data/settings-register-fork.json by tools/settings_register.py --docs. Do not edit by hand; change the fork register. -->
+<!-- Generated from terminal/data/settings-register-fork.json and tools/fork_isolation_allowlist.json by tools/settings_register.py --docs. Do not edit by hand; change the fork register or allowlist. -->
 
 This page lists every non-retired engine environment variable added by Strata8GB in `terminal/data/settings-register-fork.json`.
 Upstream engine settings live untouched in [SETTINGS.md](SETTINGS.md). See [FORK_CHANGES.md](FORK_CHANGES.md) and
@@ -8,10 +8,11 @@ Upstream engine settings live untouched in [SETTINGS.md](SETTINGS.md). See [FORK
 
 ## Fork default overrides of upstream switches
 
-Strata8GB changes two engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):
+Strata8GB has 3 approved engine defaults overridden relative to upstream `Niko1221/Strata` (sourced from `tools/fork_isolation_allowlist.json`; each has a `=0` opt-out):
 
 - **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path.
 - **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check.
+- **`STRATA_L32_ALLOC_MARGIN_MB`** (`engine/src/ling32/ling32_engine.cu`): when unset, enforces the propagated runtime VRAM reserve (`E.opt.vram_reserve_bytes`) instead of `0`, which `engine/src/ling32/ling32_main.cpp` sets to `1536 MiB` (`STRATA_L32_WDDM_HEADROOM_MB`) on Windows discrete CUDA (Linux/HIP and `--tier vram` remain `0`). Set `STRATA_L32_ALLOC_MARGIN_MB=0` to disable the runtime reserve floor.
 
 ## Default-on fork settings (2)
 
