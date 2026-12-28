@@ -19,6 +19,7 @@
 #include "ink_moe_cuda.cuh"
 #include "../ink_cold_store.hpp"
 #include "../ink_elastic_sec4.hpp"
+#include "../ink_hybrid_host.hpp"
 #include "../ink_host_avx2.h"
 #include "../ink_host_avx512.h"
 #include "strata/platform/commit.hpp"
@@ -72,42 +73,7 @@ inline uint64_t ink_ram_available_bytes() noexcept {
     const uint64_t commit = strata::platform::commit_available((uint64_t)ms.ullAvailPageFile, strata::platform::commit_growth((uint64_t)ms.ullTotalPhys));
     return strata::platform::host_ram_budget((uint64_t)ms.ullAvailPhys, commit);
 #else
-    uint64_t avail = 0, mfree = 0, mbuf = 0, mcache = 0;
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail = kb * 1024ull;
-            else if (std::sscanf(line, "MemFree: %llu kB", &kb) == 1) mfree = kb * 1024ull;
-            else if (std::sscanf(line, "Buffers: %llu kB", &kb) == 1) mbuf = kb * 1024ull;
-            else if (std::sscanf(line, "Cached: %llu kB", &kb) == 1) mcache = kb * 1024ull;
-        }
-        std::fclose(f);
-    }
-    if (avail == 0) avail = mfree + mbuf + mcache;
-    if (FILE* fm = std::fopen("/sys/fs/cgroup/memory.max", "r")) {
-        char buf[64] = {};
-        if (std::fgets(buf, sizeof(buf), fm) && buf[0] >= '0' && buf[0] <= '9') {
-            const uint64_t lim = std::strtoull(buf, nullptr, 10);
-            uint64_t cur = 0, inact = 0;
-            if (FILE* fc = std::fopen("/sys/fs/cgroup/memory.current", "r")) {
-                (void)std::fscanf(fc, "%llu", (unsigned long long*)&cur);
-                std::fclose(fc);
-            }
-            if (FILE* fs = std::fopen("/sys/fs/cgroup/memory.stat", "r")) {
-                char line[256];
-                unsigned long long v = 0;
-                while (std::fgets(line, sizeof(line), fs))
-                    if (std::sscanf(line, "inactive_file %llu", &v) == 1) { inact = v; break; }
-                std::fclose(fs);
-            }
-            const uint64_t used = cur > inact ? (cur - inact) : 0;
-            const uint64_t cg_av = lim > used ? (lim - used) : 0;
-            if (lim > 0 && (avail == 0 || cg_av < avail)) avail = cg_av;
-        }
-        std::fclose(fm);
-    }
-    return avail;
+    return ink_linux_ram_available_bytes();
 #endif
 }
 
@@ -2141,18 +2107,18 @@ struct InkHybridEngine {
 
     void start_workers(int num_threads = 0) {
         if (active) return;
-        const int hw = ink_logical_cpus();
-        n_threads = (num_threads > 0) ? num_threads : (rtx5060ti_opt ? std::min(24, std::max(2, hw)) : std::min(16, std::max(2, hw / 2)));
-        // every card: the pool stays below the container's CPU quota (one CPU is left for the main thread); no quota (a PC) changes nothing
-        if (num_threads <= 0 && !std::getenv("STRATA_INK_THREADS")) {
-            const int quota = ink_cgroup_cpu_quota();
-            if (quota > 0 && n_threads > std::max(2, quota - 1)) {
-                const int capped = std::max(2, quota - 1);
-                std::fprintf(stderr, "[InkHybrid] CPU lane pool %d -> %d threads: the container's CPU quota is %d CPUs (a larger spinning pool is throttled in whole scheduling periods)\n", n_threads, capped, quota);
-                n_threads = capped;
-            }
+        const auto topo = strata::kernels::cpu::detect_host_cpu_topology(strata::kernels::cpu::PoolAffinity::All);
+        const int quota = ink_cgroup_cpu_quota();
+        const InkHybridWorkerPlan wplan = plan_ink_hybrid_workers(
+            topo, quota, rtx5060ti_opt, num_threads, std::getenv("STRATA_INK_THREADS"));
+        n_threads = wplan.n_threads;
+        if (!wplan.placement_summary.empty()) {
+            std::fprintf(stderr, "[InkHybrid] CPU lane pool: %d threads (%d workers + master; limited by %s); %s\n",
+                         n_threads, std::max(0, n_threads - 1), wplan.limit, wplan.placement_summary.c_str());
+        } else {
+            std::fprintf(stderr, "[InkHybrid] CPU lane pool: %d thread (master only; limited by %s; host on %d)\n",
+                         n_threads, wplan.limit, wplan.host_core);
         }
-        if (const char* e = std::getenv("STRATA_INK_THREADS")) n_threads = std::max(1, std::min(128, std::atoi(e)));   // the pool size, for sweeps
         if (const char* e = std::getenv("STRATA_INK_SPLIT")) split_experts = (e[0] != '0');
         if (const char* e = std::getenv("STRATA_L3_PF")) l3_pf_enabled = (e[0] != '0');
         if (const char* e = std::getenv("STRATA_INK_DEC_PCIE_SHARE")) dec_pcie_share = std::max(0.0, std::min(1.0, std::atof(e)));
@@ -2201,7 +2167,9 @@ struct InkHybridEngine {
         }
         stop_flag.store(false, std::memory_order_relaxed);
         for (int t = 1; t < n_threads; ++t) {
-            workers.emplace_back([this, t]() {
+            const int worker_cpu = (t - 1 < (int)wplan.worker_cores.size()) ? wplan.worker_cores[t - 1] : -1;
+            workers.emplace_back([this, t, worker_cpu]() {
+                strata::kernels::cpu::pin_current_thread_best_effort(worker_cpu, t);
                 uint32_t seen = 0, pf_seen = 0;
                 auto last_t = std::chrono::steady_clock::now();
                 while (!stop_flag.load(std::memory_order_relaxed)) {
@@ -2282,7 +2250,9 @@ struct InkHybridEngine {
                 }
             });
         }
-        master_thr = std::thread([this]() {
+        const int host_cpu = wplan.host_core;
+        master_thr = std::thread([this, host_cpu]() {
+            strata::kernels::cpu::pin_current_thread_best_effort(host_cpu, 0);
             uint32_t seen = 0;
             auto last_t = std::chrono::steady_clock::now();
             while (!stop_flag.load(std::memory_order_relaxed)) {
