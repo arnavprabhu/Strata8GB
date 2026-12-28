@@ -16,6 +16,7 @@
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
+#include "ncx_pp_guard.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
 #include "ncx_vision.hpp"
@@ -1549,11 +1550,16 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(pp_max, n_tokens);
     size_t need = 0;
-    const bool want_compact = std::getenv("NCX_PP_COMPACT") && std::atoi(std::getenv("NCX_PP_COMPACT")) != 0 && acfg.grouped_prefill && acfg.grouped_i8 > 0 && !f16tc;
+#if defined(STRATA_USE_HIP)
+    constexpr bool is_hip = true;
+#else
+    constexpr bool is_hip = false;
+#endif
+    const bool want_compact = std::getenv("NCX_PP_COMPACT") && std::atoi(std::getenv("NCX_PP_COMPACT")) != 0 &&
+                              ncx::compact_prefill_allowed(true, acfg.grouped_prefill, acfg.grouped_i8, acfg.bw_experts, f16tc, is_hip);
     const int grp_cap = want_compact ? (std::getenv("NCX_PP_GRPCAP") ? std::max(512, std::atoi(std::getenv("NCX_PP_GRPCAP"))) : 2048) : 0;
     const bool want_alias = std::getenv("NCX_PP_ALIAS") && std::atoi(std::getenv("NCX_PP_ALIAS")) != 0;
-    pp_alloc_compact = grp_cap;
-    pp_alloc_alias = want_alias;
+    ncx::PpAllocFlagGuard alloc_guard(pp_alloc_compact, pp_alloc_alias, grp_cap, want_alias);
     pp_saved.clear();
     row_ptrs([&](auto& q) { pp_saved.push_back((void*)q); });  // the counting pass below assigns nullptr to the members: put the real ones back right after it
     for (;;) {
@@ -1565,7 +1571,7 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         T = (want_alias && T > 2048) ? std::max(2 * tmax, (T - 256) & ~63) : std::max(2 * tmax, (T * 3 / 4) & ~63);
     }
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
-    if (T <= tmax || (double)need > frac * (double)hot_end) { pp_alloc_compact = 0; pp_alloc_alias = false; return tmax; }
+    if (T <= tmax || (double)need > frac * (double)hot_end) return tmax;
     int k = tier.nhot - 1;  // evict the tail slots [k, nhot): the largest k whose tail holds the arena
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
@@ -2740,6 +2746,7 @@ static int ncx_vmmtest() {
 #endif
 
 #include "ncx_pptest.inc"
+#include "ncx_pp_compact_test.inc"
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
@@ -2770,7 +2777,8 @@ int main(int argc, char** argv) {
         }
         if (cmd.empty()) { std::fprintf(stderr, "ncx: no command (use serve / --serve, --info FILE, --version)\n"); return 1; }
     }
-    if (cmd == "pptest") return cmd_pptest();  // sp-pp-trunk: INT8 MMA trunk prefill GEMM unit test (no model)
+    if (cmd == "pptest") { const int r = cmd_pptest(); return r ? r : cmd_pp_compact_test(); }  // sp-pp-trunk + compact grouped-i8 parity unit tests (no model)
+    if (cmd == "ppcompacttest") return cmd_pp_compact_test();  // compact grouped-i8 parity unit test (no model)
     if (cmd == "gbench") return ncx::gemv_bench_main();  // trunk GEMV microbench (no model)
 #if defined(STRATA_USE_HIP)
     if (cmd == "vmmtest") return ncx_vmmtest();  // elastic KV buffers: independence + kernel write / read-back
