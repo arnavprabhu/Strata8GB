@@ -862,7 +862,9 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
 }
 #if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) experts only: a blob in pieces (expert_source.hpp BlobPart)
 
-bool ExpertCache::fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err) {
+bool ExpertCache::fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err,
+                                  bool* partial_write) {
+    if (partial_write != nullptr) *partial_write = false;
     if (sealed_) sealed_write("fill_slot_parts", slot);
     uint8_t* dst = device_slot(slot);
     const size_t cap = slot_capacity(slot);
@@ -879,18 +881,22 @@ bool ExpertCache::fill_slot_parts(int32_t slot, const BlobPart* parts, int n, vo
         err = "ExpertCache::fill_slot_parts: the pieces are larger than the slot";
         return false;
     }
+    bool wrote = false;
     for (int i = 0; i < n; ++i) {
         const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n,
                                               cudaMemcpyHostToDevice, (cudaStream_t) stream);
         if (e != cudaSuccess) {
+            if (partial_write != nullptr) *partial_write = wrote;
             err = std::string("ExpertCache::fill_slot_parts: ") + cudaGetErrorString(e);
             return false;
         }
+        if (parts[i].n > 0) wrote = true;
     }
     if (max_end < (uint64_t) cap) {
         const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
                                               (cudaStream_t) stream);
         if (e != cudaSuccess) {
+            if (partial_write != nullptr) *partial_write = wrote;
             err = std::string("ExpertCache::fill_slot_parts: ") + cudaGetErrorString(e);
             return false;
         }

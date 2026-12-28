@@ -212,7 +212,10 @@ public:
 #if defined(STRATA_HAVE_Q4S)
     /// Asynchronous multi-part copy on `stream` (mirrors `fill_slot_queued_parts`): each `parts[i].n` bytes at
     /// `parts[i].p` land at byte `parts[i].at` of `slot`. Checks `slot_capacity(slot) >= max_end`.
-    bool fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err);
+    /// When `partial_write` is non-null, it is set to true if a later copy or tail memset fails after at least one
+    /// non-empty part was already queued into `slot`.
+    bool fill_slot_parts(int32_t slot, const BlobPart* parts, int n, void* stream, std::string& err,
+                         bool* partial_write = nullptr);
 #endif
 
     /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
