@@ -1422,6 +1422,11 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
     target_include_directories(ink_mixed_logits_test PRIVATE include src/inkling2)
     target_link_libraries(ink_mixed_logits_test PRIVATE strata_inkling_core Threads::Threads)
     add_test(NAME ink_mixed_logits_test COMMAND ink_mixed_logits_test)
+
+    # Inkling2 CUDA top-k scratch allocation error propagation + RAII MoE profiler hook guard (CPU mock CUDA, no GPU)
+    add_executable(ink_cuda_safety_test tests/core/ink_cuda_safety_test.cpp)
+    target_include_directories(ink_cuda_safety_test PRIVATE tests/core/mock_cuda include)
+    add_test(NAME ink_cuda_safety_test COMMAND ink_cuda_safety_test)
   endif()
 endif()
 
