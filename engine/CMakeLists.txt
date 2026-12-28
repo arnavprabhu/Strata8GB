@@ -250,6 +250,22 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_compile_features(conversation_ckpt_raii_test PRIVATE cxx_std_17)
   target_link_libraries(conversation_ckpt_raii_test PRIVATE Threads::Threads)
   add_test(NAME conversation_ckpt_raii_test COMMAND conversation_ckpt_raii_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/core/conversation_park_vram_race_test.cpp")
+    add_executable(conversation_park_vram_race_cpu_test
+      src/core/conversation_park_vram_race_test.cpp
+      src/core/conversation_snapshot.cpp
+      src/core/conversation_state.cpp
+      src/core/conversation_memory.cpp)
+    target_compile_definitions(conversation_park_vram_race_cpu_test PRIVATE STRATA_PARK_VRAM_RACE_MOCK_CUDA)
+    target_include_directories(conversation_park_vram_race_cpu_test PRIVATE tests/core/mock_cuda include)
+    target_compile_features(conversation_park_vram_race_cpu_test PRIVATE cxx_std_17)
+    target_link_libraries(conversation_park_vram_race_cpu_test PRIVATE Threads::Threads)
+    target_compile_options(conversation_park_vram_race_cpu_test PRIVATE -fno-pie)
+    target_link_options(conversation_park_vram_race_cpu_test PRIVATE -no-pie "LINKER:--unresolved-symbols=ignore-all")
+    add_test(NAME conversation_park_vram_race_cpu_test COMMAND conversation_park_vram_race_cpu_test)
+    set_tests_properties(conversation_park_vram_race_cpu_test PROPERTIES
+      ENVIRONMENT "STRATA_PARK_ASYNC=1;STRATA_PARK_VRAM_MIB=128" TIMEOUT 120)
+  endif()
   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)

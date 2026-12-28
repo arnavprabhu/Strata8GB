@@ -732,20 +732,27 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     abandon.on = false;
     if (staged && !conversation_park_async_launch(error)) return false;
     if (staged) {
-        // STRATA_PARK_VRAM_MIB: the image's slot goes with the image, after the copy that reads it; each K/V layer
-        // carries a token of its own too (the layers outlive the image when they are retained for the next park, and
-        // the copy fills their buffers).  Without a slot: the image's join as before, no layer tokens.
+        // STRATA_PARK_VRAM_MIB: create one shared slot-release token per parked slot so the slot stays alive until
+        // both the SavedConversation and every retained ConversationKv layer have dropped or reset their tokens.
+        // Each holder gets its own pending token that joins in-flight DMA before releasing its reference to the shared
+        // slot token, ensuring host buffers are never freed while background DMA writes to them.
         const uint64_t slot = conversation_park_slot_tag();
-        auto token = [slot] {
-            return std::shared_ptr<void>(new char, [slot](void* p) {
-                conversation_park_join();
+        std::shared_ptr<void> slot_token;
+        if (slot != 0) {
+            slot_token = std::shared_ptr<void>(new char, [slot](void* p) {
                 conversation_park_slot_release(slot);
-                delete (char*) p;
+                delete static_cast<char*>(p);
+            });
+        }
+        auto pending_token = [slot_token] {
+            return std::shared_ptr<void>(new char, [slot_token](void* p) mutable {
+                conversation_park_join();
+                slot_token.reset();
+                delete static_cast<char*>(p);
             });
         };
-        captured.pending = token();
-        if (slot != 0)
-            for (auto& k : captured.kv) k.pending = token();
+        captured.pending = pending_token();
+        for (auto& k : captured.kv) k.pending = pending_token();
     }
     image = std::move(captured);
     return true;
