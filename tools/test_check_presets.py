@@ -22,6 +22,19 @@ def load_check_module():
     return mod
 
 
+def resolve_cache_variables(configure_presets, name):
+    preset = configure_presets[name]
+    merged = {}
+    parent = preset.get("inherits")
+    if isinstance(parent, str):
+        merged.update(resolve_cache_variables(configure_presets, parent))
+    elif isinstance(parent, list):
+        for p in parent:
+            merged.update(resolve_cache_variables(configure_presets, p))
+    merged.update(preset.get("cacheVariables", {}))
+    return merged
+
+
 class TestCMakePresets(unittest.TestCase):
     def setUp(self):
         with open(PRESETS_PATH, encoding="utf-8") as f:
@@ -68,27 +81,25 @@ class TestCMakePresets(unittest.TestCase):
                          "cuda_spill_guard|check_cuda_spills_unit|q4_8gb_budget_parity_test")
 
     def effective_cache_variables(self, name):
-        preset = self.configure[name]
-        merged = {}
-        parent = preset.get("inherits")
-        if isinstance(parent, str):
-            merged.update(self.effective_cache_variables(parent))
-        elif isinstance(parent, list):
-            for p in parent:
-                merged.update(self.effective_cache_variables(p))
-        merged.update(preset.get("cacheVariables", {}))
-        return merged
+        return resolve_cache_variables(self.configure, name)
 
     def test_unified_sanitizer_and_ple_presets(self):
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_CPU_PLE_SELFTEST"], "ON")
         self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_BUILD_LING32"], "ON")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["LING32_CUDA"], "OFF")
+        self.assertEqual(self.configure["cpu-check-native"]["cacheVariables"]["STRATA_BUILD_SPLIT"], "ON")
         for name, c_flag in (("cpu-tsan", "-fsanitize=thread"),
                              ("cpu-asan-ubsan", "-fsanitize=address,undefined")):
+            self.assertEqual(self.configure[name]["inherits"], "cpu-check-native", name)
             cv = self.effective_cache_variables(name)
             self.assertEqual(cv["STRATA_NATIVE_EXPERTS"], "ON", name)
             self.assertEqual(cv["STRATA_PORTABLE"], "ON", name)
             self.assertEqual(cv["STRATA_CPU_PLE_SELFTEST"], "ON", name)
             self.assertEqual(cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON", name)
+            self.assertEqual(cv["STRATA_BUILD_LING32"], "ON", name)
+            self.assertEqual(cv["LING32_CUDA"], "OFF", name)
+            self.assertEqual(cv["STRATA_BUILD_SPLIT"], "ON", name)
             self.assertIn(c_flag, cv["CMAKE_C_FLAGS"], name)
             self.assertIn(c_flag, cv["CMAKE_CXX_FLAGS"], name)
             self.assertNotIn("targets", self.build[name], name)
@@ -588,16 +599,24 @@ class TestToolsCheckGpuSteps(unittest.TestCase):
             t_idx = ctest[0].index("--timeout")
             self.assertEqual(ctest[0][t_idx + 1], "1500")
             self.assertIn("excluding sanitizer-slow", res.reason)
-        self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
-        self.assertIn("-fsanitize=thread", presets["cpu-tsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
-        self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_NATIVE_EXPERTS"], "ON")
-        self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_PORTABLE"], "ON")
-        self.assertEqual(presets["cpu-tsan"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
-        self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_C_FLAGS"])
-        self.assertIn("-fsanitize=address,undefined", presets["cpu-asan-ubsan"]["cacheVariables"]["CMAKE_CXX_FLAGS"])
-        self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_NATIVE_EXPERTS"], "ON")
-        self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_PORTABLE"], "ON")
-        self.assertEqual(presets["cpu-asan-ubsan"]["cacheVariables"]["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+        tsan_cv = resolve_cache_variables(presets, "cpu-tsan")
+        self.assertIn("-fsanitize=thread", tsan_cv["CMAKE_C_FLAGS"])
+        self.assertIn("-fsanitize=thread", tsan_cv["CMAKE_CXX_FLAGS"])
+        self.assertEqual(tsan_cv["STRATA_NATIVE_EXPERTS"], "ON")
+        self.assertEqual(tsan_cv["STRATA_PORTABLE"], "ON")
+        self.assertEqual(tsan_cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+        self.assertEqual(tsan_cv["STRATA_BUILD_LING32"], "ON")
+        self.assertEqual(tsan_cv["LING32_CUDA"], "OFF")
+        self.assertEqual(tsan_cv["STRATA_BUILD_SPLIT"], "ON")
+        asan_cv = resolve_cache_variables(presets, "cpu-asan-ubsan")
+        self.assertIn("-fsanitize=address,undefined", asan_cv["CMAKE_C_FLAGS"])
+        self.assertIn("-fsanitize=address,undefined", asan_cv["CMAKE_CXX_FLAGS"])
+        self.assertEqual(asan_cv["STRATA_NATIVE_EXPERTS"], "ON")
+        self.assertEqual(asan_cv["STRATA_PORTABLE"], "ON")
+        self.assertEqual(asan_cv["STRATA_INK_BUILD_PREFIX_TESTS"], "ON")
+        self.assertEqual(asan_cv["STRATA_BUILD_LING32"], "ON")
+        self.assertEqual(asan_cv["LING32_CUDA"], "OFF")
+        self.assertEqual(asan_cv["STRATA_BUILD_SPLIT"], "ON")
 
     def test_py_tools_includes_metal_ckpt_contract(self):
         seen = []
