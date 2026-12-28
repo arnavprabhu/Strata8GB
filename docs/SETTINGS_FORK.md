@@ -13,13 +13,14 @@ Strata8GB changes two engine defaults relative to upstream `Niko1221/Strata` (ea
 - **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path.
 - **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check.
 
-## Default-on fork settings (2)
+## Default-on fork settings (3)
 
 Active by default in Strata8GB without setting an environment variable.
 
 | Setting | Value | Applies to | Described in | Notes |
 |---|---|---|---|---|
 | `STRATA_KQ256_MIN` | number | CPU | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | fewest tokens per expert for the register-tiled multi-token AVX2 Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 turns them off and goes back to the per-token dot_x4/dot path, same bits) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp) |
+| `STRATA_Q4_CPU_PIN` | on / off | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-out for q4lite CPU worker and doorbell thread pinning: unset/1 pins SpecMoeCpuPool workers, doorbell_loop() (host_core), and Rdna23CpuMoePool workers to distinct physical P-cores first (fail-open); 0/false/off disables thread pinning for diagnostics or external taskset runs (engine/src/q4lite/q4_cpu_topology.cpp, q4_moe_cpu.cpp, q4_moe_cpu_rdna23.cpp) |
 | `STRATA_SLOT_VRAM_RESERVE_MIB` | text | NVIDIA and AMD | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | override for the pre-carve --batch GPU VRAM admission planner: unset/empty enforces the automatic WDDM safety floor / --vram-reserve-mib + late-alloc + downstream drafter/head/prefill reserve; positive MiB sets a custom reserve floor; 0 disables the pre-carve VRAM check (engine/include/strata/core/batch_vram_budget.hpp, engine/src/program/generate.cpp) |
 
 ## Opt-in fork switches (16)

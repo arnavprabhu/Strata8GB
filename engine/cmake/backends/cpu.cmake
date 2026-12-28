@@ -398,6 +398,7 @@ else()
   endif()
 endif()
 target_sources(strata_kernels_cpu PRIVATE
+  src/q4lite/q4_cpu_topology.cpp
   src/q4lite/q4_moe_cpu.cpp
   src/q4lite/q4_moe_cpu_rdna23.cpp
   src/q4lite/q4_file.cpp
@@ -907,6 +908,44 @@ if(STRATA_BUILD_TESTS)
   add_executable(q4_host_budget_test tests/q4lite/q4_host_budget_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
   add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
+
+  if(STRATA_HAVE_Q4S_BUILD)
+    # Shared q4lite CPU topology, cgroup v1/v2 quota sizing, and thread pinning tests (no GPU)
+    add_executable(q4_cpu_topology_test tests/q4lite/q4_cpu_topology_test.cpp)
+    target_include_directories(q4_cpu_topology_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+    target_link_libraries(q4_cpu_topology_test PRIVATE strata_kernels_cpu)
+    add_test(NAME q4_cpu_topology_test COMMAND q4_cpu_topology_test)
+
+    # SpecMoEOff++ CPU expert pool 0-ULP parity across all 8 S_K codes, float and Q8 (no GPU)
+    add_executable(q4_specmoeoff_cpu_test tests/q4lite/q4_specmoeoff_cpu_test.cpp)
+    target_include_directories(q4_specmoeoff_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+    target_link_libraries(q4_specmoeoff_cpu_test PRIVATE strata_kernels_cpu)
+    add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
+  else()
+    # Standalone q4lite CPU pool library for CPU-only presets (e.g. cpu-check, cpu-tsan, cpu-asan-ubsan)
+    add_library(q4lite_cpu_pool_test_lib STATIC
+      src/q4lite/q4_cpu_topology.cpp
+      src/q4lite/q4_moe_cpu.cpp
+      src/q4lite/q4_moe_cpu_rdna23.cpp)
+    target_include_directories(q4lite_cpu_pool_test_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+    target_link_libraries(q4lite_cpu_pool_test_lib PUBLIC Threads::Threads)
+    if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+      set(_q4t_fp "/fp:precise;/clang:-ffp-contract=off")
+    elseif(MSVC)
+      set(_q4t_fp "/fp:precise")
+    else()
+      set(_q4t_fp "-ffp-contract=off")
+    endif()
+    set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_q4t_fp}")
+
+    add_executable(q4_cpu_topology_test tests/q4lite/q4_cpu_topology_test.cpp)
+    target_link_libraries(q4_cpu_topology_test PRIVATE q4lite_cpu_pool_test_lib)
+    add_test(NAME q4_cpu_topology_test COMMAND q4_cpu_topology_test)
+
+    add_executable(q4_specmoeoff_cpu_test tests/q4lite/q4_specmoeoff_cpu_test.cpp)
+    target_link_libraries(q4_specmoeoff_cpu_test PRIVATE q4lite_cpu_pool_test_lib)
+    add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
+  endif()
 
   # Elastic KV VRAM reserve enforcement and atomic multi-pool rollback regression gate (mock CUDA + mock VMM, no GPU)
   add_executable(q4_kv_elastic_test tests/q4lite/q4_kv_elastic_test.cpp)

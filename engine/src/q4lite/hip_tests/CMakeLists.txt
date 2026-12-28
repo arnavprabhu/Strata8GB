@@ -25,7 +25,7 @@ add_library(strata_zstd_dec STATIC
 target_include_directories(strata_zstd_dec PUBLIC ${_zd} ${_zd}/common ${_zd}/decompress)
 target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
 
-add_library(q4k_core STATIC ${engine_root}/src/artifact/strata_reader.cpp ${engine_root}/src/platform/direct_file.cpp ${q4_src}/q4_moe_cpu.cpp ${l32_src}/ling32_cpu_expert.cpp)
+add_library(q4k_core STATIC ${engine_root}/src/artifact/strata_reader.cpp ${engine_root}/src/platform/direct_file.cpp ${q4_src}/q4_cpu_topology.cpp ${q4_src}/q4_moe_cpu.cpp ${l32_src}/ling32_cpu_expert.cpp)
 target_include_directories(q4k_core PUBLIC ${engine_root}/include ${q4_src} ${l32_src})
 target_link_libraries(q4k_core PUBLIC strata_zstd_dec Threads::Threads)
 set_source_files_properties(${l32_src}/ling32_cpu_expert.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")

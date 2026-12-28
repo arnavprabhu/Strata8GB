@@ -48,6 +48,7 @@
 - **Qwen3.6 `k8v4` KV streaming & sampled MTP** (`q36_engine.cu`, opt-in `STRATA_Q36_MTP_SAMPLED=1`) — adds `--kv k8v4`, `--kv-resident` streaming, pin-budget accounting, and exact host-verified MTP drafts for sampled/penalized requests on `main`.
 - **Pre-carve `--batch` VRAM admission planner** (`batch_vram_budget.hpp`/`generate.cpp`, override `STRATA_SLOT_VRAM_RESERVE_MIB`) — reserves the WDDM safety floor, late allocations, and downstream drafter/head/prefill budgets before carving `--batch` slots so multi-session startups clamp cleanly instead of OOMing or paging (`0` disables; single-session runs unchanged).
 - **NemoChonk `ncx` opt-in parallel SSD prefill & compact/aliased scratch** (`engine/src/nemochonk/ncx/`, opt-in `NCX_SSD_PAR`, `NCX_NSTAGE`, `NCX_SSD_NOSORT`, `NCX_PP_COMPACT`, `NCX_PP_GRPCAP`, `NCX_PP_ALIAS`) — off by default and unverified on the full server/needle/greedy gates; NemoChonk setup defaults to the signed upstream prebuilt binary unless `--build` is passed on CUDA (see [docs/NEMOCHONK_8GB.md](docs/NEMOCHONK_8GB.md)).
+- **Shared `q4lite` CPU topology sizing & thread pinning** (`q4_cpu_topology.cpp`, `q4_moe_cpu.cpp`, `q4_moe_cpu_rdna23.cpp`, opt-out `STRATA_Q4_CPU_PIN=0`) — sizes `SpecMoeCpuPool` and `Rdna23CpuMoePool` from Linux cgroup v1/v2 quotas and hybrid P/E/LP-E topology (excluding LP-E cores from default counts) and pins workers and `doorbell_loop()` to distinct physical P-cores first (fail-open).
 
 ### Install & Update Strata8GB (Required for 8 GB Optimizations)
 

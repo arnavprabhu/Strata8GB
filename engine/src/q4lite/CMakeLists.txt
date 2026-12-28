@@ -73,6 +73,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/ling32/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp
+  q4_cpu_topology.cpp
   q4_moe_cpu.cpp
   q4_moe_cpu_rdna23.cpp
   q4_tier.cpp q4_draft.cpp
@@ -238,6 +239,12 @@ add_executable(q4_specmoeoff_cpu_test ${engine_root}/tests/q4lite/q4_specmoeoff_
 target_include_directories(q4_specmoeoff_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(q4_specmoeoff_cpu_test PRIVATE q4lite_core)
 add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
+
+# shared q4lite CPU topology, cgroup v1/v2 quota sizing, and thread pinning unit tests (no GPU)
+add_executable(q4_cpu_topology_test ${engine_root}/tests/q4lite/q4_cpu_topology_test.cpp)
+target_include_directories(q4_cpu_topology_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(q4_cpu_topology_test PRIVATE q4lite_core)
+add_test(NAME q4_cpu_topology_test COMMAND q4_cpu_topology_test)
 
 # scratch invalidation for graph windows (header only, no GPU)
 add_executable(q4_graph_epoch_test ${engine_root}/tests/q4lite/q4_graph_epoch_test.cpp)
