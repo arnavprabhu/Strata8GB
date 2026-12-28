@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -11,6 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { openArtifact } from '../server/artifacts.mjs';
 
 const REFUSED = ['javascript:alert(1)', 'data:text/html,<b>x</b>', 'file:///C:/Windows/win.ini', 'vbscript:msgbox(1)', 'not a url', 'ftp://example.com/x'];
+const REVEAL_ONLY_NAMES = [
+  'example.js', 'example.jsx', 'example.ts', 'example.tsx', 'example.py', 'example.sh',
+  'example.rs', 'example.go', 'example.html', 'example.htm', 'example.svg',
+  'UPPER.JS', 'Mixed.Html', 'VECTOR.SVG', 'trailing.js.', 'trailing.js ', 'trailing.html. ',
+];
 
 test('openArtifact marks every refused request as a 400 and launches nothing', async () => {
   const launched = [];
@@ -26,9 +31,57 @@ test('openArtifact marks every refused request as a 400 and launches nothing', a
 });
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const publicExamplesDir = join(root, 'public', 'examples');
+
+test('openArtifact refuses executable scripts and active web formats for action open across platforms, while allowing reveal and safe open formats', async () => {
+  const previewsDir = await mkdtemp(join(tmpdir(), 'strata-open-allowlist-'));
+  try {
+    for (const platform of ['win32', 'darwin', 'linux']) {
+      const launched = [];
+      const deps = { examplesDir: publicExamplesDir, previewsDir, platform, launch: async (...a) => { launched.push(a); } };
+
+      for (const name of REVEAL_ONLY_NAMES) {
+        await assert.rejects(
+          openArtifact({ action: 'open', name, content: '// inert verification marker\n' }, deps),
+          e => e.status === 400,
+          `${platform}: ${name} must be refused for action open`
+        );
+      }
+      for (const path of ['/examples/fieldnotes.html', '/examples/fieldnotes-cover.svg', '/examples/note-card.ts']) {
+        await assert.rejects(
+          openArtifact({ action: 'open', path }, deps),
+          e => e.status === 400,
+          `${platform}: ${path} must be refused for action open`
+        );
+      }
+      assert.deepEqual(launched, [], `${platform}: refused open requests must launch nothing`);
+      assert.deepEqual(await readdir(previewsDir), [], `${platform}: refused open requests must not write preview files`);
+
+      for (const name of ['example.js', 'example.py', 'example.sh', 'example.html', 'example.htm', 'example.svg']) {
+        await openArtifact({ action: 'reveal', name, content: '// inert\n' }, deps);
+      }
+      for (const path of ['/examples/fieldnotes.html', '/examples/fieldnotes-cover.svg', '/examples/note-card.ts']) {
+        await openArtifact({ action: 'reveal', path }, deps);
+      }
+      for (const name of ['notes.md', 'report.pdf']) {
+        await openArtifact({ action: 'open', name, content: 'safe preview' }, deps);
+      }
+      for (const path of ['/examples/project-brief.md', '/examples/project-brief.pdf']) {
+        await openArtifact({ action: 'open', path }, deps);
+      }
+      assert.equal(launched.length, 13, `${platform}: reveal and safe open requests should succeed`);
+
+      // Clean previewsDir between platform iterations so the empty-dir check stays strict.
+      for (const entry of await readdir(previewsDir)) await rm(join(previewsDir, entry), { recursive: true, force: true });
+    }
+  } finally {
+    await rm(previewsDir, { recursive: true, force: true });
+  }
+});
+
 async function freePort() { const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 
-test('the host answers a refused link with 400 and its reason', { timeout: 60_000 }, async t => {
+test('the host answers a refused link or disallowed open file type with 400 and its reason', { timeout: 60_000 }, async t => {
   const home = await mkdtemp(join(tmpdir(), 'strata-host-open-'));
   const port = await freePort();
   const env = {
@@ -48,5 +101,23 @@ test('the host answers a refused link with 400 and its reason', { timeout: 60_00
     const r = await fetch(`http://127.0.0.1:${port}/api/artifacts/open`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'open', url }) });
     assert.equal(r.status, 400, url);
     assert.match((await r.json()).error, /Only http and https addresses can be opened/);
+  }
+  for (const name of ['example.js', 'example.py', 'example.sh', 'example.html', 'example.htm', 'example.svg', 'UPPER.JS', 'trailing.js.']) {
+    const r = await fetch(`http://127.0.0.1:${port}/api/artifacts/open`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'open', name, content: '// inert verification marker\n' }),
+    });
+    assert.equal(r.status, 400, `${name} must be refused for action open`);
+    assert.match((await r.json()).error, /This file type cannot be opened from a preview/);
+  }
+  for (const path of ['/examples/fieldnotes.html', '/examples/fieldnotes-cover.svg', '/examples/note-card.ts']) {
+    const r = await fetch(`http://127.0.0.1:${port}/api/artifacts/open`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'open', path }),
+    });
+    assert.equal(r.status, 400, `${path} must be refused for action open`);
+    assert.match((await r.json()).error, /This file type cannot be opened from a preview/);
   }
 });

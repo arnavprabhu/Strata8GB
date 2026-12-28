@@ -30,4 +30,13 @@ export function artifactFilename(a:PreviewArtifact) {
   if(a.url&&!a.url.startsWith('blob:')){try{const u=new URL(a.url,location.origin);const file=decodeURIComponent(u.pathname.split('/').filter(Boolean).at(-1)??'');return /\.[a-z0-9]{1,8}$/i.test(file)?file:a.kind==='website'?u.hostname:a.title;}catch{/* Use the supplied title. */}}
   return a.title;
 }
+export const OPEN_ARTIFACT_EXTENSIONS = new Set([
+  '.md', '.txt', '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.csv', '.json', '.css', '.mp4', '.webm',
+]);
+export function canOpenArtifactInDefaultApp(nameOrPath: string): boolean {
+  const normalized = nameOrPath.replace(/[.\s]+$/, '');
+  const base = normalized.slice(Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\')) + 1);
+  const dot = base.lastIndexOf('.');
+  return dot > 0 && OPEN_ARTIFACT_EXTENSIONS.has(base.slice(dot).toLowerCase());
+}
 export const artifactIcon=(a:PreviewArtifact)=>a.kind==='website'?'link' as const:a.kind==='image'?'image' as const:'file' as const;
