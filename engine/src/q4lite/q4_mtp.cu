@@ -67,7 +67,10 @@ __global__ void add_bcast_kernel(const float* __restrict__ h2, const float* __re
     R[at] = h2[at] + e2[static_cast<size_t>(t) * D + (i % D)];
 }
 __global__ void clamp_ids_kernel(const int* __restrict__ ids, int limit, int n, int* __restrict__ out) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = ids[i] < limit ? ids[i] : 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int id = ids[i];
+        out[i] = (id >= 0 && id < limit) ? id : 0;
+    }
 }
 __global__ void gather_token_kernel(const int* __restrict__ ids, const int* __restrict__ idx, int* __restrict__ out) {
     if (threadIdx.x == 0) *out = ids[*idx];
@@ -1119,7 +1122,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     float** fp[] = {&I.E, &I.Ex, &I.en, &I.e2, &I.HN, &I.H2, &I.Rm, &I.hn, &I.u, &I.t, &I.raw, &I.x, &I.y, &I.xr, &I.pq, &I.pk, &I.pv, &I.pix, &I.po, &I.rlog, &I.rw, &I.shg, &I.shu, &I.sha,
                     &I.shy, &I.sg, &I.gu, &I.act, &I.ye, &I.lg, &I.xlast};
     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
-    size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
+    size_t total = al(M * 4) * 3 + al(M * c.top_k * 4);   // d_ids, d_arg, d_embids, ridx
     for (size_t n : fl) total += al(n * 4);
     const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
@@ -1130,6 +1133,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
     I.d_ids = static_cast<int*>(take(M * 4));
     I.d_arg = static_cast<int*>(take(M * 4));
+    I.d_embids = static_cast<int*>(take(M * 4));
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
     if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
@@ -1162,8 +1166,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         const int rows = std::min(c.V, 65536);
         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
-            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
-            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
+            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err))
             return false;
         I.emb_rows = rows;
     }
@@ -1204,7 +1207,7 @@ void Q4Mtp::destroy() {
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
     if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
-    if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
+    I.d_embids = nullptr;
     I.emb_rows = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
@@ -1276,7 +1279,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         clamp_ids_kernel<<<1, 256, 0, s>>>(ids_dev, emb_rows, n, d_embids);
         L::embed_s8k(emb_dev, D, d_embids, n, E, s);
     } else {
-        L::embed_s8k(tgt->embed.p, D, ids_dev, n, E, s);
+        clamp_ids_kernel<<<1, 256, 0, s>>>(ids_dev, c.V, n, d_embids);
+        L::embed_s8k(tgt->embed.p, D, d_embids, n, E, s);
     }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);

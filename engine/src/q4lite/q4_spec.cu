@@ -178,65 +178,77 @@ __global__ void tail_prep_kernel(const int* __restrict__ win, const int* __restr
 __global__ void __launch_bounds__(256) k_halo_screen_top2_minp_gate(
     const float* __restrict__ screen_logits, const int* __restrict__ screen_ids, int n_screen, float min_p_thresh,
     int* __restrict__ out_top1_id, int* __restrict__ out_top2_id, float* __restrict__ out_top1_prob, int* __restrict__ out_continue) {
+    if (n_screen <= 0 || screen_logits == nullptr) {
+        if (threadIdx.x == 0) {
+            if (out_top1_id) *out_top1_id = -1;
+            if (out_top2_id) *out_top2_id = -1;
+            if (out_top1_prob) *out_top1_prob = 0.0f;
+            if (out_continue) *out_continue = 0;
+        }
+        return;
+    }
     __shared__ float s_val1[8], s_val2[8], s_max_logit, s_exp_sum[8];
-    __shared__ int s_id1[8], s_id2[8];
+    __shared__ int s_id1[8], s_id2[8], s_bad[8], s_any_nonfinite, s_has_valid_top1;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const bool mask_nul = screen_ids != nullptr;
-    float best1 = -3.0e38f, best2 = -3.0e38f;
-    int id1 = 0, id2 = 0;
+    Q4ScreenTop2State top2 = q4_screen_top2_empty();
+    int bad = 0;
     for (int r = tid; r < n_screen; r += 256) {
         const int tok = screen_ids ? screen_ids[r] : r;
         if (mask_nul && tok == 188) continue;   // mask Qwen4 raw NUL byte token 188 on screen head
         const float v = screen_logits[r];
-        if (v > best1 || (v == best1 && tok < id1)) {
-            best2 = best1; id2 = id1;
-            best1 = v; id1 = tok;
-        } else if (v > best2 || (v == best2 && tok < id2)) {
-            best2 = v; id2 = tok;
+        if (!q4_spec_is_finite(v)) {
+            bad = 1;
+            continue;
         }
+        q4_screen_top2_insert(top2, v, tok);
     }
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) {
-        const float o_v1 = __shfl_xor_sync(0xFFFFFFFFu, best1, off);
-        const int o_i1 = __shfl_xor_sync(0xFFFFFFFFu, id1, off);
-        const float o_v2 = __shfl_xor_sync(0xFFFFFFFFu, best2, off);
-        const int o_i2 = __shfl_xor_sync(0xFFFFFFFFu, id2, off);
-        if (o_i1 != id1) {
-            if (o_v1 > best1 || (o_v1 == best1 && o_i1 < id1)) {
-                if (best1 > best2 || (best1 == best2 && id1 < id2)) { best2 = best1; id2 = id1; }
-                best1 = o_v1; id1 = o_i1;
-                if (o_i2 != id1 && (o_v2 > best2 || (o_v2 == best2 && o_i2 < id2))) { best2 = o_v2; id2 = o_i2; }
-            } else if (o_v1 > best2 || (o_v1 == best2 && o_i1 < id2)) {
-                best2 = o_v1; id2 = o_i1;
-            }
-        } else if (o_i2 != id1 && (o_v2 > best2 || (o_v2 == best2 && o_i2 < id2))) {
-            best2 = o_v2; id2 = o_i2;
-        }
+        Q4ScreenTop2State other;
+        other.best1 = __shfl_xor_sync(0xFFFFFFFFu, top2.best1, off);
+        other.id1 = __shfl_xor_sync(0xFFFFFFFFu, top2.id1, off);
+        other.best2 = __shfl_xor_sync(0xFFFFFFFFu, top2.best2, off);
+        other.id2 = __shfl_xor_sync(0xFFFFFFFFu, top2.id2, off);
+        bad |= __shfl_xor_sync(0xFFFFFFFFu, bad, off);
+        q4_screen_top2_merge(top2, other);
     }
-    if (lane == 0) { s_val1[warp] = best1; s_id1[warp] = id1; s_val2[warp] = best2; s_id2[warp] = id2; }
+    if (lane == 0) {
+        s_val1[warp] = top2.best1;
+        s_id1[warp] = top2.id1;
+        s_val2[warp] = top2.best2;
+        s_id2[warp] = top2.id2;
+        s_bad[warp] = bad;
+    }
     __syncthreads();
     if (tid == 0) {
-        float g1 = -3.0e38f, g2 = -3.0e38f;
-        int gi1 = 0, gi2 = 0;
+        Q4ScreenTop2State g = q4_screen_top2_empty();
+        int gbad = 0;
         for (int w = 0; w < 8; ++w) {
-            const float wv1 = s_val1[w], wv2 = s_val2[w];
-            const int wi1 = s_id1[w], wi2 = s_id2[w];
-            if (wv1 > g1 || (wv1 == g1 && wi1 < gi1)) {
-                if (g1 > g2 || (g1 == g2 && gi1 < gi2)) { g2 = g1; gi2 = gi1; }
-                g1 = wv1; gi1 = wi1;
-                if (wi2 != gi1 && (wv2 > g2 || (wv2 == g2 && wi2 < gi2))) { g2 = wv2; gi2 = wi2; }
-            } else if (wi1 != gi1 && (wv1 > g2 || (wv1 == g2 && wi1 < gi2))) {
-                g2 = wv1; gi2 = wi1;
-            }
-            if (wi2 != gi1 && (wv2 > g2 || (wv2 == g2 && wi2 < gi2))) { g2 = wv2; gi2 = wi2; }
+            Q4ScreenTop2State wstate;
+            wstate.best1 = s_val1[w];
+            wstate.id1 = s_id1[w];
+            wstate.best2 = s_val2[w];
+            wstate.id2 = s_id2[w];
+            q4_screen_top2_merge(g, wstate);
+            gbad |= s_bad[w];
         }
-        *out_top1_id = gi1;
-        if (out_top2_id) *out_top2_id = gi2;
-        s_max_logit = g1;
+        const bool has_valid_top1 = (g.id1 >= 0 && q4_spec_is_finite(g.best1));
+        const bool any_nonfinite = (gbad != 0) || !has_valid_top1;
+        if (out_top1_id) *out_top1_id = g.id1;
+        if (out_top2_id) *out_top2_id = g.id2;
+        s_max_logit = g.best1;
+        s_any_nonfinite = any_nonfinite ? 1 : 0;
+        s_has_valid_top1 = has_valid_top1 ? 1 : 0;
+        if (any_nonfinite) {
+            if (out_top1_prob) *out_top1_prob = 0.0f;
+            if (out_continue) *out_continue = 0;
+        }
     }
     if (!out_top1_prob && !out_continue) return;
     __syncthreads();
+    if (s_any_nonfinite != 0 || s_has_valid_top1 == 0) return;
     const float mval = s_max_logit;
     float esum = 0.0f;
     for (int r = tid; r < n_screen; r += 256) {
@@ -251,9 +263,9 @@ __global__ void __launch_bounds__(256) k_halo_screen_top2_minp_gate(
     if (tid == 0) {
         float tot = 0.0f;
         for (int w = 0; w < 8; ++w) tot += s_exp_sum[w];
-        const float p1 = tot > 0.0f ? (1.0f / tot) : 0.0f;
+        const float p1 = q4_top1_prob_from_sum(n_screen, tot, false);
         if (out_top1_prob) *out_top1_prob = p1;
-        if (out_continue) *out_continue = p1 >= min_p_thresh ? 1 : 0;
+        if (out_continue) *out_continue = q4_screen_minp_continue(p1, min_p_thresh, true, false);
     }
 }
 
