@@ -241,15 +241,47 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
                                         ExpertScratch& sc, cudaStream_t st) {
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
-    if (!g_grouped_on || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || (g_grouped_i8 <= 0 && sc.a == nullptr)) return false;
+    // Tail chunks with T < NCX_GROUPED_MIN_T (8 < T < 32) keep per-pair fallback allowed because 31 * 10 = 310 < 512 (minimum pp_grp_cap).
+    if (g_cur_T < NCX_GROUPED_MIN_T || np < 1 || g_expert_mode != 0) return false;
+    if (np > (1 << 20)) {
+        if (sc.compact) {
+            std::fprintf(stderr, "ncx: compact grouped prefill pair count %d exceeds limit\n", np);
+            std::abort();
+        }
+        return false;
+    }
+#if defined(STRATA_USE_HIP)
+    if (sc.compact) {
+        std::fprintf(stderr, "ncx: compact grouped prefill is not supported under HIP\n");
+        std::abort();
+    }
+    if (!g_grouped_on || sc.a == nullptr) return false;
+#else
+    const bool bw_enabled = g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    const bool can_i8 = g_grouped_on && !bw_enabled && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
+    if (sc.compact && !can_i8) {
+        std::fprintf(stderr, "ncx: compact grouped prefill requires grouped_i8 without bw_experts (grouped=%d i8=%d bw=%d aq=%d as=%d)\n",
+                     g_grouped_on, g_grouped_i8, g_bw_on, sc.aq != nullptr ? 1 : 0, sc.as != nullptr ? 1 : 0);
+        std::abort();
+    }
+    if (!g_grouped_on || (!can_i8 && sc.a == nullptr)) return false;
+#endif
     const int need2 = 512 + (np + NCX_GPC - 1) / NCX_GPC;
     if (np > g_gs.cap || need2 > g_gs.cap2) {
         if (g_gs.order) { cudaFree(g_gs.order); cudaFree(g_gs.wl); cudaFree(g_gs.ng); }
+        g_gs = GroupedScratch{};
         const int cap = std::max(np, 1 << 15), cap2 = 512 + (cap + NCX_GPC - 1) / NCX_GPC;
         if (cudaMalloc(&g_gs.order, (size_t)cap * 4) != cudaSuccess || cudaMalloc(&g_gs.wl, (size_t)cap2 * 12) != cudaSuccess ||
             cudaMalloc(&g_gs.ng, 4) != cudaSuccess) {
+            if (g_gs.order) cudaFree(g_gs.order);
+            if (g_gs.wl) cudaFree(g_gs.wl);
+            if (g_gs.ng) cudaFree(g_gs.ng);
             (void)cudaGetLastError();
             g_gs = GroupedScratch{};
+            if (sc.compact) {
+                std::fprintf(stderr, "ncx: compact grouped prefill scratch alloc failed (np=%d)\n", np);
+                std::abort();
+            }
             return false;
         }
         g_gs.cap = cap;
@@ -278,7 +310,7 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     if (g_probe) g_probe("x_prep");
 #if !defined(STRATA_USE_HIP)
     // sp-pp-bw: experts with MXFP4 in both matrices go to the sm_120 block-scaled MMA kernels (fp8 activations in sc.aq / sc.as), the rest stays on TF32 below
-    const bool bw = g_bw_on && sc.aq != nullptr && sc.as != nullptr;
+    const bool bw = !sc.compact && g_bw_on && sc.aq != nullptr && sc.as != nullptr;
     uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
     uint8_t* as8 = reinterpret_cast<uint8_t*>(sc.as);
     if (!bw && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
@@ -295,6 +327,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         else { NCX_I8_GO(1) }
 #undef NCX_I8_GO
         return true;
+    }
+    if (sc.compact) {
+        std::fprintf(stderr, "ncx: compact grouped prefill refused non-i8 fallback\n");
+        std::abort();
     }
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(d_ids, d_pairs, np, g_gs.order, g_gs.wl, g_gs.wl + g_gs.cap2, g_gs.wl + 2 * g_gs.cap2, g_gs.ng);
     bool big = false;  // sp-basalt-pp: big-chunk item lists built (ncx_expert_bw_big.inc)

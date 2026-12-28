@@ -959,6 +959,15 @@ if(STRATA_BUILD_TESTS)
         set_tests_properties(hy4_engram_reader_test PROPERTIES FIXTURES_REQUIRED hy4_engram_fixture)
       endif()
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/nemochonk/test_ncx_pp_compact.cpp")
+      add_executable(ncx_pp_compact_test
+        tests/nemochonk/test_ncx_pp_compact.cpp
+        src/nemochonk/ncx/ncx_pack.cpp)
+      target_include_directories(ncx_pp_compact_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/ncx)
+      target_link_libraries(ncx_pp_compact_test PRIVATE strata_zstd_dec Threads::Threads)
+      add_test(NAME ncx_pp_compact_test COMMAND ncx_pp_compact_test)
+    endif()
   endif()
 
   # Plan v0.3 P2: CPU-only PLE reader & PleTable selftest (no GPU runtime needed; GPU builds define ple_reader_test
