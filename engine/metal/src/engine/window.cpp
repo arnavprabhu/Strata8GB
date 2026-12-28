@@ -2647,9 +2647,15 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+    if (cx_) mtp_wait();
     df2_free();
     if (logpos_) std::fclose(logpos_);
     print_prof();
+    if (cx_) {
+        if (Wm_.handle) cx_->free(Wm_);
+        if (W_.handle) cx_->free(W_);
+        cx_.reset();
+    }
 }
 
 // STRATA_METAL_PROFILE=1: the per-window time split.  Printed once: at the window's destruction, or at process exit

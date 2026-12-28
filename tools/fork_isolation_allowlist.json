@@ -3,6 +3,15 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/metal/src/mtl_rt.mm",
+      "reason": "Synchronize Context::free() and Context::~Context() with keep-alive thread and residency set commits to prevent unmapped-memory GPU faults."
+    },
+    {
+      "path": "engine/metal/src/hy4flash_gguf/serve.cpp",
+      "reason": "Ensure close_vision(vshard, cx) runs on all exit paths before VisionShard unmaps its backing file."
+    }
+  ],
   "allowed_default_flips": []
 }
