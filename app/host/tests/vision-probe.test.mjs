@@ -55,12 +55,13 @@ test('a provider list that names image input is believed without asking /props',
   assert.deepEqual(seen, ['/v1/models']);
 });
 
-test('the tick "This model reads pictures" is saved with the model and survives a reload', t => {
+test('the tick "This model reads pictures" is saved with the model and survives a reload', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'strata-vision-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const service = createModelProviders({ directory });
   const saved = service.save({ kind: 'custom', name: 'Other PC', baseUrl: 'http://192.168.1.20:8080/v1', protocol: 'openai-chat', apiKey: '', models: [{ id: 'smol', name: 'SmolVLM', vision: true }, { id: 'text', name: 'Text only' }] }).connections[0];
   assert.deepEqual(saved.models.map(m => m.vision), [true, null]);
+  await service.flush();
   const again = createModelProviders({ directory }).list().connections[0];
   assert.deepEqual(again.models.map(m => m.vision), [true, null]);
 });

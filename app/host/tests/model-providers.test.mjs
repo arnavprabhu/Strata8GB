@@ -15,8 +15,10 @@ test('connections persist, redact keys, retain unchanged keys, and validate endp
   const saved = service.save(draft).connections[0];
   assert.equal(saved.baseUrl, 'http://192.168.1.20:1234/v1');
   assert.equal(saved.apiKeySet, true); assert.equal('apiKey' in saved, false);
+  await service.flush();
   assertPrivate(join(directory, 'model-providers.json'));
   service.save({ ...saved, apiKey: '' });
+  await service.flush();
   assert.equal(JSON.parse(readFileSync(join(directory, 'model-providers.json')))[0].apiKey, 'test-key');
   const reopened = createModelProviders({ directory });
   assert.deepEqual(reopened.list(), service.list());

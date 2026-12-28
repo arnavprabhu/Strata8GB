@@ -2,10 +2,11 @@
 import { contextOfRow, modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
 import { connectionReasoningEfforts, connectionReasoningFormat, REASONING_FORMATS } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
-import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { makePrivate } from './private-file.mjs';
+import { makePrivate, makePrivateDir } from './private-file.mjs';
 import { cancelOnAbort } from './stream-abort.mjs';
 
 export const PROVIDER_CATALOG = [
@@ -96,8 +97,23 @@ function providerHistory(history, protocol, vision, currentPictures) {
   }).filter(Boolean);
 }
 
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function renameWithRetry(temp, target) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, target);
+      return;
+    } catch (err) {
+      if (attempt >= 5 || !RENAME_RETRY_CODES.has(err?.code)) throw err;
+      await new Promise(r => setTimeout(r, 40 * (attempt + 1)));
+    }
+  }
+}
+
 export function createModelProviders({ directory, changed = () => {}, fetchImpl = fetch, knownThinks = () => null }) {
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  try { makePrivateDir(directory); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
   const file = join(directory, 'model-providers.json');
   let connections = [];
   if (existsSync(file)) {
@@ -106,12 +122,110 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     if (!Array.isArray(saved)) fail('The model connections file is invalid.');
     connections = saved; makePrivate(file);
   }
+  let writeGeneration = 0;
+  let lastWrittenGeneration = 0;
+  let pendingSnapshot = null;
+  let pendingGeneration = 0;
+  let writeScheduled = false;
+  let activeWrite = null;
+  let lastWriteError = null;
+
+  async function writeConnectionsAsync(next, generation) {
+    if (generation !== writeGeneration) return 'stale';
+    const temp = `${file}.${randomUUID()}.tmp`;
+    let renamed = false;
+    try {
+      await writeFile(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      if (generation !== writeGeneration) return 'stale';
+      await renameWithRetry(temp, file);
+      renamed = true;
+      if (generation !== writeGeneration) return 'requeue';
+      lastWrittenGeneration = Math.max(lastWrittenGeneration, generation);
+      lastWriteError = null;
+      return 'written';
+    } finally {
+      if (!renamed) {
+        try { await unlink(temp); } catch { /* temp may not exist or already moved */ }
+      }
+    }
+  }
+
+  function startDrain() {
+    if (activeWrite) return activeWrite;
+    activeWrite = (async () => {
+      while (pendingSnapshot !== null) {
+        const snapshot = pendingSnapshot;
+        const generation = pendingGeneration;
+        pendingSnapshot = null;
+        pendingGeneration = 0;
+        try {
+          const outcome = await writeConnectionsAsync(snapshot, generation);
+          if (outcome === 'requeue' && pendingSnapshot === null) {
+            pendingSnapshot = connections;
+            pendingGeneration = writeGeneration;
+          }
+        } catch (err) {
+          lastWriteError = err;
+        }
+      }
+    })().finally(() => {
+      activeWrite = null;
+      if (pendingSnapshot !== null) void startDrain();
+    });
+    return activeWrite;
+  }
+
+  function scheduleWrite() {
+    if (writeScheduled || activeWrite) return;
+    writeScheduled = true;
+    queueMicrotask(() => {
+      writeScheduled = false;
+      if (pendingSnapshot !== null && !activeWrite) void startDrain();
+    });
+  }
+
+  async function flush() {
+    while (writeScheduled || activeWrite || pendingSnapshot !== null) {
+      if (!activeWrite && pendingSnapshot !== null) {
+        writeScheduled = false;
+        void startDrain();
+      }
+      if (activeWrite) await activeWrite;
+      else await Promise.resolve();
+    }
+    if (lastWriteError) {
+      const err = lastWriteError;
+      lastWriteError = null;
+      throw err;
+    }
+  }
+
+  function flushSync() {
+    if (pendingSnapshot === null && lastWrittenGeneration >= writeGeneration) return;
+    const generation = ++writeGeneration;
+    pendingSnapshot = null;
+    pendingGeneration = 0;
+    const temp = `${file}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temp, JSON.stringify(connections, null, 2), { mode: 0o600 });
+      renameSync(temp, file);
+      lastWrittenGeneration = generation;
+      lastWriteError = null;
+    } catch (err) {
+      try { unlinkSync(temp); } catch { /* temp may not exist or already moved */ }
+      throw err;
+    }
+  }
+
   function list() { return { catalog: PROVIDER_CATALOG, connections: connections.map(publicConnection) }; }
   function persist(next) {
-    const temp = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    makePrivate(temp); renameSync(temp, file); makePrivate(file);
-    connections = next; changed(list()); return list();
+    connections = next;
+    pendingSnapshot = next;
+    pendingGeneration = ++writeGeneration;
+    lastWriteError = null;
+    scheduleWrite();
+    changed(list());
+    return list();
   }
   function draft(body) {
     const existing = body.id ? connections.find(c => c.id === body.id) : null;
@@ -292,5 +406,5 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
   }
   /** Connections WITH their keys, for the host's own agent bridge only; never serialised to a client. */
   function withSecrets() { return connections.map(c => ({ ...c, models: c.models.map(m => ({ ...m })) })); }
-  return { list, save, remove, discover, resolve, stream, withSecrets };
+  return { list, save, remove, discover, resolve, stream, withSecrets, flush, flushSync };
 }

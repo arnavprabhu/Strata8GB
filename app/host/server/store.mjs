@@ -3,6 +3,7 @@ import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -65,17 +66,89 @@ function read() {
   }
 }
 
-function writeStateFile(next) {
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function renameWithRetry(temp, target) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, target);
+      return;
+    } catch (err) {
+      if (attempt >= 5 || !RENAME_RETRY_CODES.has(err?.code)) throw err;
+      await new Promise(r => setTimeout(r, 40 * (attempt + 1)));
+    }
+  }
+}
+
+function writeStateFileSync(next) {
   const temp = `${STATE_FILE}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    try { makePrivate(temp); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
     renameSync(temp, STATE_FILE);
-    try { makePrivate(STATE_FILE); } catch { /* best-effort ACL/chmod on restricted filesystems */ }
   } catch (err) {
     try { unlinkSync(temp); } catch { /* temp may not exist or already moved */ }
     throw err;
   }
+}
+
+let writeGeneration = 0;
+let lastWrittenGeneration = 0;
+let pendingState = null;
+let pendingGeneration = 0;
+let writeScheduled = false;
+let activeWrite = null;
+
+async function writeStateFileAsync(next, generation) {
+  if (generation !== writeGeneration) return 'stale';
+  const temp = `${STATE_FILE}.${randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    await writeFile(temp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    if (generation !== writeGeneration) return 'stale';
+    await renameWithRetry(temp, STATE_FILE);
+    renamed = true;
+    if (generation !== writeGeneration) return 'requeue';
+    lastWrittenGeneration = Math.max(lastWrittenGeneration, generation);
+    return 'written';
+  } finally {
+    if (!renamed) {
+      try { await unlink(temp); } catch { /* temp may not exist or already moved */ }
+    }
+  }
+}
+
+function startDrain() {
+  if (activeWrite) return activeWrite;
+  activeWrite = (async () => {
+    while (pendingState !== null) {
+      const snapshot = pendingState;
+      const generation = pendingGeneration;
+      pendingState = null;
+      pendingGeneration = 0;
+      try {
+        const outcome = await writeStateFileAsync(snapshot, generation);
+        if (outcome === 'requeue' && pendingState === null) {
+          pendingState = state;
+          pendingGeneration = writeGeneration;
+        }
+      } catch (err) {
+        console.error('[strata] could not persist state:', err.message);
+      }
+    }
+  })().finally(() => {
+    activeWrite = null;
+    if (pendingState !== null) void startDrain();
+  });
+  return activeWrite;
+}
+
+function scheduleWrite() {
+  if (writeScheduled || activeWrite) return;
+  writeScheduled = true;
+  queueMicrotask(() => {
+    writeScheduled = false;
+    if (pendingState !== null && !activeWrite) void startDrain();
+  });
 }
 
 let state = read();
@@ -155,8 +228,12 @@ export function changeModelsDirectory(directory) {
   const installedByDirectory = { ...state.installedByDirectory, [MODELS_DIR]: state.installed ?? {} };
   const updated = { ...state, modelsDir: next, installedByDirectory, installed: installedByDirectory[next] ?? {}, current: null, loaded: null };
   // Commit the preference before exposing it; a persistence error leaves the old library active.
-  writeStateFile(updated);
+  const generation = ++writeGeneration;
+  writeStateFileSync(updated);
   state = updated; MODELS_DIR = next;
+  lastWrittenGeneration = generation;
+  pendingState = null;
+  pendingGeneration = 0;
   return true;
 }
 
@@ -165,17 +242,39 @@ export function get() {
 }
 
 export function save() {
-  try {
-    writeStateFile(state);
-  } catch (err) {
-    console.error('[strata] could not persist state:', err.message);
-  }
+  pendingState = state;
+  pendingGeneration = ++writeGeneration;
+  scheduleWrite();
 }
 
 export function update(patch) {
   state = { ...state, ...patch };
   save();
   return state;
+}
+
+export async function flush() {
+  while (writeScheduled || activeWrite || pendingState !== null) {
+    if (!activeWrite && pendingState !== null) {
+      writeScheduled = false;
+      void startDrain();
+    }
+    if (activeWrite) await activeWrite;
+    else await Promise.resolve();
+  }
+}
+
+export function flushSync() {
+  if (pendingState === null && lastWrittenGeneration >= writeGeneration) return;
+  const generation = ++writeGeneration;
+  pendingState = null;
+  pendingGeneration = 0;
+  try {
+    writeStateFileSync(state);
+    lastWrittenGeneration = generation;
+  } catch (err) {
+    console.error('[strata] could not persist state:', err.message);
+  }
 }
 
 export function diskFreeGb(path = HOME) {

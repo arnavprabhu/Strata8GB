@@ -1508,11 +1508,22 @@ async function api(req, res, path, method, url) {
     catch (err) { return error(res, 400, err.name === 'TimeoutError' ? 'The model API timed out. Check the address and try again.' : err.message); }
   }
   if (path === '/api/model-providers' && method === 'POST') {
-    try { return json(res, 200, withPictureAnswers(modelProviders.save(await readBody(req)))); }
+    try {
+      const saved = modelProviders.save(await readBody(req));
+      await modelProviders.flush();
+      return json(res, 200, withPictureAnswers(saved));
+    }
     catch (err) { return error(res, 400, err.message); }
   }
   const providerMatch = /^\/api\/model-providers\/([a-zA-Z0-9-]+)$/.exec(path);
-  if (providerMatch && method === 'DELETE') return json(res, 200, withPictureAnswers(modelProviders.remove(providerMatch[1])));
+  if (providerMatch && method === 'DELETE') {
+    try {
+      const remaining = modelProviders.remove(providerMatch[1]);
+      await modelProviders.flush();
+      return json(res, 200, withPictureAnswers(remaining));
+    }
+    catch (err) { return error(res, 400, err.message); }
+  }
 
   if(path === '/api/artifacts/open' && method === 'POST') {
     const body=await readBody(req, 30*1024*1024);
@@ -2145,6 +2156,7 @@ async function api(req, res, path, method, url) {
     const nextEdits = { ...(saved.skillEdits ?? {}) };
     delete nextEdits[skill.id];
     store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
+    await store.flush();
     skillState = skillState.filter(s => s.id !== skill.id);
     skillStateVersion += 1;
     await syncAgentSkills();
@@ -2171,6 +2183,7 @@ async function api(req, res, path, method, url) {
         : s,
     );
     store.update({ skillPreferences: Object.fromEntries(skillState.map(s => [s.id, { enabled: s.enabled, onlyIn: s.onlyIn }])), skillEdits: { ...store.get().skillEdits, [skillId]: { ...store.get().skillEdits?.[skillId], ...edit } } });
+    await store.flush();
     skillStateVersion += 1;
     await syncAgentSkills();
     hub.send('skills', skillState);
@@ -2486,6 +2499,7 @@ async function api(req, res, path, method, url) {
       next[name] = value;
     }
     store.update({ agentChat: next });
+    await store.flush();
     setCompactionChoice(next);
     return json(res, 200, compactionView());
   }
@@ -3258,6 +3272,25 @@ server.listen(PORT, HOST, () => {
 });
 
 const CHAT_DRAIN_MS = Math.min(15000, Math.max(500, Number(process.env.STRATA_SHUTDOWN_CHAT_DRAIN_MS) || 5000));
+async function drainHostState(timeoutMs) {
+  let timer;
+  const timedOut = new Promise(resolve => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    const drained = await Promise.race([
+      Promise.allSettled([store.flush(), modelProviders.flush()]).then(() => true),
+      timedOut,
+    ]);
+    if (!drained) {
+      store.flushSync();
+      try { modelProviders.flushSync(); } catch (err) { console.error('[strata] could not persist model providers:', err?.message ?? err); }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
 // One coordinator for every way of stopping (a signal, the shell going away, a fatal error): teardown runs once, a fatal error
 // during an ordinary stop still ends the host with status 1, and the host exits even when a teardown step throws or hangs.
 const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
@@ -3268,6 +3301,7 @@ const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
     await step('server.close', () => { server.close(); });
     // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
     await step('chat drain', () => drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS }));
+    await step('state drain', () => drainHostState(CHAT_DRAIN_MS));
     await step('server.closeAllConnections', () => { server.closeAllConnections?.(); });
     // Each service stops on its own; one that fails (as before) does not stop the others or change the exit status.
     await step('services', () => Promise.allSettled([
@@ -3284,6 +3318,7 @@ const { shutdown, onFatalError: handleFatalError } = createFatalShutdown({
       }),
     ]));
     await step('chat drain (final)', () => drainChatStore(chatStore, { timeoutMs: 1000 }));
+    await step('state drain (final)', () => drainHostState(1000));
   },
 });
 process.on('unhandledRejection', reason => handleFatalError('unhandledRejection', reason));
