@@ -3,6 +3,19 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/include/strata/hy4flash_gguf/sampler.hpp",
+      "reason": "Add reusable repeat_ids_ buffer to Sampler for zero-allocation direct-index repetition penalty."
+    },
+    {
+      "path": "engine/src/hy4flash_gguf/sampler.cpp",
+      "reason": "Apply repetition penalty by direct token index and single-pass greedy argmax with bit-for-bit output parity."
+    },
+    {
+      "path": "engine/tests/hy4flash_gguf/sampler_test.cpp",
+      "reason": "Add unit and reference-parity tests for direct-index repetition penalty and edge cases."
+    }
+  ],
   "allowed_default_flips": []
 }
