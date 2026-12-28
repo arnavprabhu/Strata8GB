@@ -3882,11 +3882,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
     LoadStats st;
     std::atomic<int> ready{0};
-    std::thread reg;
+    std::jthread reg;
     if (deferred) {
         int dev = 0;
         dev = dpct::get_current_device_id();
-        reg = std::thread([a, &ready, dev] {
+        reg = std::jthread([a, &ready, dev] {
             /*
             DPCT1093: The "dev" device may be not the one intended for use.
             Adjust the selected device if needed.

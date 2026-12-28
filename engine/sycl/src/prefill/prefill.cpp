@@ -4835,15 +4835,15 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             };
 
                             // Launch CPU share concurrently after copying FWHT-rotated activations to host
-                            std::thread cpu_thr;
                             bool cpu_err = false;
+                            std::jthread cpu_thr;
                             if (!cpu_exps.empty()) {
                                 m.q4s_cpu_xr.resize((size_t) T * (size_t) N);
                                 m.cs->memcpy(m.q4s_cpu_xr.data(), m.q4s_xr, (size_t) T * (size_t) N * sizeof(float)).wait();
                                 int64_t cpu_rows = 0;
                                 for (int32_t e : cpu_exps) cpu_rows += m.cnt[(size_t) e];
                                 m.q4s_cpu_out.resize((size_t) cpu_rows * (size_t) N);
-                                cpu_thr = std::thread([&, l_cur = l] {
+                                cpu_thr = std::jthread([&, l_cur = l] {
                                     using namespace strata::kernels::cpu;
                                     std::vector<ExpertJobMulti> jobs;
                                     jobs.reserve(cpu_exps.size());
@@ -4898,7 +4898,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                             js.push_back({nullptr, (size_t) lay.blob_bytes(l, e), m.src, (int32_t) l, e});
                                         } else {
                                             const uint8_t* b = m.src->blob(l, e);
-                                            if (!b) { if (cpu_thr.joinable()) cpu_thr.join(); err = "prefill: Q4S source has no blob"; return false; }
+                                            if (!b) { err = "prefill: Q4S source has no blob"; return false; }
                                             js.push_back({b, (size_t) lay.blob_bytes(l, e)});
                                         }
                                     }

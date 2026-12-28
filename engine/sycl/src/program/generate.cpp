@@ -13180,9 +13180,9 @@ int main(int argc, char **argv) try {
                 drive.d.failed = false;
                 // the adaptive tier beside the pipeline: the serial loop's rule and adapt() on a thread of its own (its
                 // copies wait for the windows in flight, which this loop keeps serving meanwhile)
-                std::thread pl_adapt_thr;
                 std::atomic<bool> pl_adapt_done{true};
                 bool pl_adapt_ok = true;
+                std::jthread pl_adapt_thr;
                 // an error ends the engine, as the serial loop's do: every GPU wait is released first (#267), so no
                 // window in flight keeps spinning on a flag nobody raises, and the tier's thread can finish
                 auto die = [&](const std::string& m) -> int {
@@ -13302,6 +13302,20 @@ int main(int argc, char **argv) try {
                     stage_record(fence_ev);
                     while (!stage_passed(fence_ev)) std::this_thread::yield();
                 };
+                // On unexpected scope exit (e.g. SYCL exception), release pending GPU waits before joining
+                // pl_adapt_thr so it cannot deadlock on in-flight windows and finishes before fence_ev expires.
+                struct PlAdaptUnwindGuard {
+                    std::jthread* thr;
+                    std::function<void()>* fence;
+                    ~PlAdaptUnwindGuard() {
+                        if (thr->joinable()) {
+                            strata::core::diag_pipeline_fn().store(nullptr);
+                            strata::core::release_gpu_waits(stderr);
+                            thr->join();
+                        }
+                        *fence = nullptr;
+                    }
+                } pl_adapt_unwind_guard{&pl_adapt_thr, &adapt_fence};
                 src.prepare_overrides();
                 // The swaps land in two steps.  Once their copies are done, the incoming experts are resident (the plans
                 // from then on use their slots).  What gives their RAM back - the resident RAM mode's exchange, the
@@ -13363,7 +13377,7 @@ int main(int argc, char **argv) try {
                         !exch_wait) {
                         auto usnap = snapshot_usage();
                         pl_adapt_done = false;
-                        pl_adapt_thr = std::thread([&, u = std::move(usnap)] { pl_adapt_ok = adapt(u); pl_adapt_done = true; });
+                        pl_adapt_thr = std::jthread([&, u = std::move(usnap)] { pl_adapt_ok = adapt(u); pl_adapt_done = true; });
                     }
                     return true;
                 };
@@ -14116,16 +14130,15 @@ int main(int argc, char **argv) try {
                 const Clock::time_point tw1 = Clock::now();
                 verify_trace.finish();
                 strata::workload_trace::Scope commit_trace("decode.commit_emit", nullptr, T);
-                std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
+                std::jthread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_every) == 0) {
                     auto usnap = snapshot_usage();
                     if (sycl_mirror_adapt()) adapt_ok = adapt(usnap);
-                    else adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                    else adapt_thr = std::jthread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
                 }
                 if (sycl_mirror_adapt() && !adapt_ok) { std::printf("ERR SYCL mirror adaptive exchange failed\n"); return 1; }
                 if (!ver.commit(a + 1, err)) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
                     if (strata::device_is_lost() || strata::is_device_lost(err)) device_lost_exit(1);
                     return 1;
@@ -14229,7 +14242,7 @@ int main(int argc, char **argv) try {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 if (use_df2 && (eos || produced_n >= max_new)) {
                     const Clock::time_point tctx = Clock::now();
-                    if (!df2.context(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (!df2.context(ver.tap_dev(), a + 1, p, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     static const bool ctx_timing = [] { const char* e = std::getenv("STRATA_DF2_TIMING"); return e != nullptr && e[0] == '1'; }();
                     if (ctx_timing) std::fprintf(stderr, "strata serve: DFlash2: the request-end context update (%d rows) took %.1f ms\n", a + 1, std::chrono::duration<double, std::milli>(Clock::now() - tctx).count());
                 }
@@ -15597,15 +15610,14 @@ int main(int argc, char **argv) try {
             }
             // plan v0.3 P6: the adaptive tier's host work (ranking, copy submission) runs on its own thread while the
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
-            std::thread adapt_thr;
             bool adapt_ok = true;
+            std::jthread adapt_thr;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_every) == 0) {
                 std::vector<float> usnap = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
-                adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                adapt_thr = std::jthread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
             }
             if (!ver.commit(a + 1, err)) {
-                if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }

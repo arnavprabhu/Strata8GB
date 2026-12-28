@@ -2943,7 +2943,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
                 std::string herr;
                 try {
                     const int helper_cpu = pipe_helper_cpu();
-                    std::thread th([&, helper_cpu]() {
+                    std::jthread th([&, helper_cpu]() {
 #if defined(__linux__)
                         if (helper_cpu >= 0) {
                             cpu_set_t s;
