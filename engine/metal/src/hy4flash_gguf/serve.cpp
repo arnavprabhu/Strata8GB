@@ -240,6 +240,11 @@ int run(int argc, char** argv) {
     // `--vision on`, and refuses to offer the flag at all unless this binary carries the marker the
     // capability probe looks for (hy4_flash.py:35) - which the encode line below provides.
     strata::hy4_flash::VisionShard vshard;
+    struct CloseVision {
+        strata::hy4_flash::VisionShard& shard;
+        mtl::Context& cx;
+        ~CloseVision() { strata::hy4_flash::close_vision(shard, cx); }
+    } close_vision_guard{vshard, cx};
     strata::hy4_flash::VisionTower tower;
     if (const char* vs = flag_value(argc, argv, "--vision-shard")) {
         if (const std::string err = strata::hy4_flash::open_vision(vshard, cx, vs, path, m.geo.hidden_dim);

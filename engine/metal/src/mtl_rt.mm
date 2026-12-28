@@ -55,7 +55,10 @@ struct Context::Impl {
     // normal), so wired memory is given back when the Mac needs it.  STRATA_METAL_KEEPALIVE_MS (default 250, 0 = off) and
     // STRATA_METAL_KEEPALIVE_WINDOW_S (default 120) set it.
     std::atomic<double> last_commit{0.0};
-    std::atomic<bool> ka_stop{false};
+    std::mutex ka_mu;
+    std::condition_variable ka_cv;
+    bool ka_stop = false;
+    bool ka_inflight = false;
     std::thread ka;
     std::mutex all_mu;
     NSMutableArray<id<MTLBuffer>>* all = [NSMutableArray new];
@@ -63,6 +66,18 @@ struct Context::Impl {
     bool residency_dirty = false;
     static double up_s() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
     void touch() { last_commit.store(up_s(), std::memory_order_relaxed); }
+    void wait_keepalive_idle() {
+        std::unique_lock<std::mutex> lk(ka_mu);
+        ka_cv.wait(lk, [this] { return !ka_inflight; });
+    }
+    void stop_keepalive() {
+        {
+            std::lock_guard<std::mutex> lk(ka_mu);
+            ka_stop = true;
+        }
+        ka_cv.notify_all();
+        if (ka.joinable()) ka.join();
+    }
     void track(id<MTLBuffer> b) {
         if (b == nil) return;
         std::lock_guard<std::mutex> lk(all_mu);
@@ -119,11 +134,30 @@ struct Context::Impl {
         }
         id<MTLCommandQueue> qq = q;
         ka = std::thread([this, ms, win, p, one, qq] {
-            while (!ka_stop.load()) {
-                std::this_thread::sleep_for(std::chrono::microseconds((long long) (ms * 1000)));
-                if (ka_stop.load()) break;
+            const auto period = std::chrono::microseconds((long long) (ms * 1000));
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(ka_mu);
+                    ka_cv.wait_for(lk, period, [this] { return ka_stop; });
+                    if (ka_stop) break;
+                }
                 const double idle = up_s() - last_commit.load(std::memory_order_relaxed);
                 if (idle * 1000.0 < ms || idle > win || under_pressure()) continue;
+                {
+                    std::lock_guard<std::mutex> lk(ka_mu);
+                    if (ka_stop) break;
+                    ka_inflight = true;
+                }
+                struct InflightGuard {
+                    Impl* self;
+                    ~InflightGuard() {
+                        {
+                            std::lock_guard<std::mutex> lk(self->ka_mu);
+                            self->ka_inflight = false;
+                        }
+                        self->ka_cv.notify_all();
+                    }
+                } inflight_guard{this};
                 @autoreleasepool {
                     // a retained command buffer: a buffer freed while it is in flight stays alive until it completes
                     id<MTLCommandBuffer> cb = [qq commandBuffer];
@@ -528,17 +562,32 @@ Buffer Context::wrap(void* p, size_t bytes) {
 }
 
 void Context::free(Buffer& b) {
-    if (b.chunks) {
-        for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
+    @autoreleasepool {
+        if (b.chunks) {
+            std::vector<id<MTLBuffer>> drop;
+            drop.reserve(b.chunks->size());
+            for (void* h : *b.chunks) {
+                id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h;
+                impl_->untrack(x);
+                drop.push_back(x);
+            }
+            impl_->commit_residency_if_dirty();
+            impl_->wait_keepalive_idle();
+            drop.clear();
+            b = Buffer{};
+            return;
+        }
+        if (b.handle) {
+            id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
+            if (!b.bias) {
+                impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
+                impl_->commit_residency_if_dirty();
+                impl_->wait_keepalive_idle();
+            }
+            x = nil;
+        }
         b = Buffer{};
-        return;
     }
-    if (b.handle) {
-        id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
-        if (!b.bias) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
-        x = nil;
-    }
-    b = Buffer{};
 }
 
 static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
@@ -934,8 +983,7 @@ Context::~Context() {
         delete fill_;
         fill_ = nullptr;
     }
-    impl_->ka_stop.store(true);          // then the GPU keep-alive thread
-    if (impl_->ka.joinable()) impl_->ka.join();
+    impl_->stop_keepalive();             // then the GPU keep-alive thread (wakes immediately via ka_cv)
     if (@available(macOS 15.0, *)) {      // main's residency-set teardown (kept in the merge; the PR's destructor did not have it)
         if (impl_->residency_set != nil) {
             id<MTLResidencySet> rs = (id<MTLResidencySet>)impl_->residency_set;
