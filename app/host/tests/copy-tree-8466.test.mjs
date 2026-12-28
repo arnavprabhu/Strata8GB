@@ -218,3 +218,106 @@ test('POST /api/skills/add and GET /api/skills reject symlinked SKILL.md, symlin
   assert.equal(existsSync(join(cleanAgentDir, 'SKILL.md')), true);
   assert.equal(existsOrLstat(join(cleanAgentDir, 'extra-ref.txt')), false);
 });
+
+test('POST /api/skills/add rejects system/refused folders, blocked folders, and omits blocked subfolders', async (t) => {
+  const dir = scratch();
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+
+  const user = join(dir, 'user');
+  const home = join(dir, 'home');
+  const workspace = join(dir, 'workspace');
+  mkdirSync(user, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const blockedSkill = join(dir, 'blocked-skill');
+  put(join(blockedSkill, 'SKILL.md'), '---\nname: blocked-skill\ndescription: Blocked\n---\nBlocked.');
+  put(join(blockedSkill, 'canary.txt'), 'BLOCKED_ROOT_CANARY');
+  const nestedInBlocked = join(blockedSkill, 'nested-skill');
+  put(join(nestedInBlocked, 'SKILL.md'), '---\nname: nested-skill\ndescription: Nested\n---\nNested.');
+
+  const parentSkill = join(dir, 'parent-skill');
+  put(join(parentSkill, 'SKILL.md'), '---\nname: parent-skill\ndescription: Parent\n---\nParent body.');
+  put(join(parentSkill, 'public.txt'), 'PUBLIC_OK');
+  put(join(parentSkill, 'private-sub', 'sub-canary.txt'), 'BLOCKED_SUB_CANARY');
+
+  const normalSkill = join(dir, 'normal-skill');
+  put(join(normalSkill, 'SKILL.md'), '---\nname: normal-skill\ndescription: Normal\n---\nNormal body.');
+  put(join(normalSkill, 'notes.txt'), 'NORMAL_OK');
+
+  const { base } = await startHost(t, { user, home, workspace });
+
+  // 1. Refused system folder and drive root must be rejected with 403.
+  const systemDir = process.platform === 'win32' ? (process.env.SystemRoot ?? 'C:\\Windows') : '/etc';
+  const rootDir = process.platform === 'win32' ? 'C:\\' : '/';
+  for (const refusedPath of [systemDir, rootDir]) {
+    const res = await fetch(`${base}/api/skills/add`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: refusedPath }),
+    });
+    assert.equal(res.status, 403, `refused folder ${refusedPath} must return 403`);
+  }
+
+  // 2. Configure blockedFolders via PUT /api/agent/tools.
+  for (const folder of [blockedSkill, join(parentSkill, 'private-sub')]) {
+    const res = await fetch(`${base}/api/agent/tools`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ blockedFolders: { add: folder } }),
+    });
+    assert.equal(res.status, 200, `configuring blocked folder ${folder} must succeed`);
+  }
+
+  // 3. Direct blocked folder and child of blocked folder must be rejected with 403.
+  const addBlockedRes = await fetch(`${base}/api/skills/add`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: blockedSkill }),
+  });
+  assert.equal(addBlockedRes.status, 403);
+  assert.equal(existsOrLstat(join(workspace, 'skills', 'blocked-skill', 'canary.txt')), false);
+  assert.equal(existsOrLstat(join(workspace, 'skills', 'blocked-skill')), false);
+
+  const addNestedRes = await fetch(`${base}/api/skills/add`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: nestedInBlocked }),
+  });
+  assert.equal(addNestedRes.status, 403);
+  assert.equal(existsOrLstat(join(workspace, 'skills', 'nested-skill')), false);
+
+  // 4. Parent of a blocked subfolder may import, but the blocked subfolder and its files must never be copied.
+  const addParentRes = await fetch(`${base}/api/skills/add`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: parentSkill }),
+  });
+  assert.equal(addParentRes.status, 200);
+  assert.equal(existsSync(join(workspace, 'skills', 'parent-skill', 'SKILL.md')), true);
+  assert.equal(readFileSync(join(workspace, 'skills', 'parent-skill', 'public.txt'), 'utf8'), 'PUBLIC_OK');
+  assert.equal(existsOrLstat(join(workspace, 'skills', 'parent-skill', 'private-sub', 'sub-canary.txt')), false);
+  assert.equal(existsOrLstat(join(workspace, 'skills', 'parent-skill', 'private-sub')), false);
+
+  // 5. Ordinary non-blocked skill continues to import normally.
+  const addNormalRes = await fetch(`${base}/api/skills/add`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: normalSkill }),
+  });
+  assert.equal(addNormalRes.status, 200);
+  assert.equal(readFileSync(join(workspace, 'skills', 'normal-skill', 'notes.txt'), 'utf8'), 'NORMAL_OK');
+
+  // 6. Symlinked parent pointing to a blocked folder must also be rejected via realpath check.
+  const aliasDir = join(dir, 'alias-root');
+  if (trySymlink(t, dir, aliasDir, 'dir')) {
+    const viaAlias = join(aliasDir, 'blocked-skill');
+    const aliasRes = await fetch(`${base}/api/skills/add`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: viaAlias }),
+    });
+    assert.equal(aliasRes.status, 403, 'blocked folder reached via symlinked parent must return 403');
+    assert.equal(existsOrLstat(join(workspace, 'skills', 'blocked-skill')), false);
+  }
+});

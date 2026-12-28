@@ -27,7 +27,7 @@ import { ASSUMED_API_CONTEXT, connectionReasoningEfforts, mcpSkippedNotices, set
 import { createAgentTools } from './agent/tools-settings.mjs';
 import { withPlainStatus } from './agent/status.mjs';
 import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
-import { createVisualBrowserManager, stageResponseHeaders } from './visual-browser.mjs';
+import { createVisualBrowserManager, findBlockedFolderMatch, stageResponseHeaders } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
 import { createCognitiveMemoryManager } from './cognitive-memory.mjs';
@@ -79,7 +79,7 @@ import { selectSkills, withSkills, historyWithSkills } from './skill-selection.m
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, isInside, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, chatRootOf, isInside, openFile, refusedFolder, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
@@ -2374,6 +2374,13 @@ async function api(req, res, path, method, url) {
       if (picked.unavailable) {const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
       if (picked.cancelled) return json(res, 200, { cancelled: true });
       const chosen = resolve(picked.path);
+      const blockedFolders = agentTools.profileView().blockedFolders ?? [];
+      const refused = refusedFolder(chosen);
+      if (refused) return error(res, 403, refused);
+      const blockedChosen = findBlockedFolderMatch(chosen, blockedFolders);
+      if (blockedChosen) {
+        return error(res, 403, `That folder is blocked (${blockedChosen}). Remove it from blocked folders in Settings -> Tools to import it.`);
+      }
       let chosenStat, realChosen;
       try {
         chosenStat = lstatSync(chosen);
@@ -2383,6 +2390,12 @@ async function api(req, res, path, method, url) {
         realChosen = realpathSync(chosen);
       } catch {
         return error(res, 400, `That folder could not be read.`);
+      }
+      const realRefused = refusedFolder(realChosen);
+      if (realRefused) return error(res, 403, realRefused);
+      const blockedReal = findBlockedFolderMatch(realChosen, blockedFolders);
+      if (blockedReal) {
+        return error(res, 403, `That folder is blocked (${blockedReal}). Remove it from blocked folders in Settings -> Tools to import it.`);
       }
       const base = basename(chosen);
       const mdPath = join(chosen, 'SKILL.md');
@@ -2411,7 +2424,17 @@ async function api(req, res, path, method, url) {
         return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
       }
       mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
-      copyTree(chosen, dest);      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
+      const filter = blockedFolders.length
+        ? (src) => {
+            if (findBlockedFolderMatch(src, blockedFolders)) return false;
+            try {
+              const realSrc = realpathSync(src);
+              if (realSrc !== src && findBlockedFolderMatch(realSrc, blockedFolders)) return false;
+            } catch { /* unreadable or broken entry will be skipped by copyTree */ }
+            return true;
+          }
+        : null;
+      copyTree(chosen, dest, { filter });      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
       return json(res, 200, { added: base });
     } catch (e) {
       // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
