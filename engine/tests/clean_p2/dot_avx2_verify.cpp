@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "dot_adversarial.hpp"
 #include "internal.hpp"
 #include "model_ref.hpp"
 #include "probe_blocks.hpp"
@@ -54,11 +55,6 @@ struct T {
     Fn4 x4;
     bool x4_dispatched;
 };
-
-static uint16_t special_half(std::mt19937_64& rng) {
-    static const uint16_t sp[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x7bff, 0xfbff, 0x3c00, 0xbc00, 0x2e66, 0x5640};
-    return (rng() % 3 == 0) ? sp[rng() % (sizeof sp / sizeof sp[0])] : rand_half(rng, -14, 8);
-}
 
 static const std::vector<std::vector<int>>& load_grid_table(const char* filename, size_t expected_rows, std::vector<std::vector<int>>& cache) {
     if (cache.empty()) {
@@ -139,101 +135,26 @@ int main(int argc, char** argv) {
         }
         long bad = 0, bad_x4 = 0, bad_val = 0, nval = 0, nx4 = 0;
         double worst_rel = 0;
-        static const int kLargeNb[] = {16, 17, 32, 33, 64};
         for (long it = 0; it < rows; ++it) {
-            const int nb = (it % 20 == 0) ? kLargeNb[(it / 20) % 5] : (1 + (int)(rng() % 9));
+            const int nb = adv::pick_nb(it, rng);
             const int n = nb * t.elems;
             const int nrow = t.x4 ? 4 : 1;
-            std::vector<uint8_t> w((size_t)nrow * nb * t.wb), a((size_t)nb * t.ab);
             const int style = (int)(rng() % 6);
-            for (auto& b : w) b = (uint8_t)rng();
-            if (style == 1) for (auto& b : w) b = (rng() & 1) ? 0xff : 0x00;    // extreme quants
-            if (style == 2) for (auto& b : w) b = (rng() & 3) ? 0 : (uint8_t)rng();
-            // scales
-            for (int r = 0; r < nrow; ++r)
-                for (int b = 0; b < nb; ++b) {
-                    uint8_t* p = &w[((size_t)r * nb + b) * t.wb];
-                    if (t.st == Type::IQ1_M) {
-                        const uint16_t h = special_half(rng);
-                        uint16_t sc[4];
-                        std::memcpy(sc, p + 48, sizeof sc);
-                        sc[0] = (uint16_t)((sc[0] & 0x0FFFu) | ((h & 0x000Fu) << 12));
-                        sc[1] = (uint16_t)((sc[1] & 0x0FFFu) | ((h & 0x00F0u) << 8));
-                        sc[2] = (uint16_t)((sc[2] & 0x0FFFu) | ((h & 0x0F00u) << 4));
-                        sc[3] = (uint16_t)((sc[3] & 0x0FFFu) | (h & 0xF000u));
-                        std::memcpy(p + 48, sc, sizeof sc);
-                    } else if (t.st == Type::MXFP4) {
-                        static const uint8_t sp_e[] = {0, 1, 2, 127, 128, 254, 255};
-                        p[0] = (rng() % 3 == 0) ? sp_e[rng() % (sizeof sp_e / sizeof sp_e[0])] : (uint8_t)rng();
-                    } else {
-                        put_half(p + (t.pt == PQ6_K ? 208 : 0), special_half(rng));
-                        if (t.pt == PQ4_K || t.pt == PQ5_K || t.st == Type::Q4_1 || t.st == Type::Q5_1) put_half(p + 2, special_half(rng));
-                    }
-                }
-            // activation
             const bool real = (it & 1) == 0;
-            if (real) {
-                std::vector<float> x(n);
-                std::normal_distribution<float> nd(0.f, (rng() % 4 == 0) ? 1e-3f : 1.f);
-                for (auto& v : x) v = nd(rng);
-                if (t.st == Type::Q2_0 || t.st == Type::Q4_0 || t.st == Type::Q5_0 || t.st == Type::Q8_0 || t.st == Type::IQ4_NL || t.st == Type::MXFP4) {
-                    quantize_q8_0_ref(x.data(), a.data(), n);
-                } else if (t.st == Type::Q4_1 || t.st == Type::Q5_1) {
-                    quantize_q8_1_ref(x.data(), a.data(), n);
-                } else {
-                    quantize_q8_K_ref(x.data(), a.data(), n);
-                }
-            } else {
-                for (int b = 0; b < nb; ++b) {
-                    uint8_t* p = &a[(size_t)b * t.ab];
-                    if (t.st == Type::Q2_0) {
-                        for (int k = 0; k < 2; ++k) {
-                            uint8_t* pk = p + k * 34;
-                            put_half(pk, special_half(rng));
-                            for (int i = 0; i < 32; ++i) pk[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
-                        }
-                    } else if (t.st == Type::Q8_0 || t.st == Type::MXFP4 || t.st == Type::Q4_0 || t.st == Type::Q5_0 || t.st == Type::IQ4_NL) {
-                        put_half(p, special_half(rng));
-                        for (int i = 0; i < 32; ++i) p[2 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
-                    } else if (t.st == Type::Q4_1 || t.st == Type::Q5_1) {
-                        put_half(p, special_half(rng));
-                        put_half(p + 2, special_half(rng));
-                        for (int i = 0; i < 32; ++i) p[4 + i] = (style == 3) ? 0x80 : (uint8_t)rng();
-                    } else {
-                        static const float extreme_d[] = {
-                            0.0f, -0.0f,
-                            1.17549435e-38f, -1.17549435e-38f,  // FLT_MIN (normal/subnormal boundary)
-                            1.40129846e-45f, -1.40129846e-45f,  // smallest subnormal
-                            3.40282347e+38f, -3.40282347e+38f,  // FLT_MAX (overflow boundary)
-                            1.0e+36f, -1.0e+36f                 // near overflow boundary (overflows before * 0.25f)
-                        };
-                        const uint64_t dk = rng() % 16;
-                        const float d = (dk < sizeof(extreme_d) / sizeof(extreme_d[0]))
-                            ? extreme_d[dk]
-                            : std::ldexp(0.5f + (float)(rng() % 1000) / 1000.f, (int)(rng() % 20) - 14) * ((rng() & 1) ? 1.f : -1.f);
-                        std::memcpy(p, &d, 4);
-                        for (int i = 0; i < 256; ++i) p[4 + i] = (style == 3) ? 0x80 : (style == 4 ? 0x7f : (uint8_t)rng());
-                        for (int k = 0; k < 16; ++k) {   // consistent bsums
-                            int16_t s = 0;
-                            for (int i = 0; i < 16; ++i) s = (int16_t)(s + (int8_t)p[4 + 16 * k + i]);
-                            std::memcpy(p + 260 + 2 * k, &s, 2);
-                        }
-                        if (style == 5) for (int k = 0; k < 16; ++k) { int16_t s = (int16_t)rng(); std::memcpy(p + 260 + 2 * k, &s, 2); }   // bsums not tied to qs
-                    }
-                }
-            }
+            std::vector<uint8_t> w, a;
+            adv::fill_weights(t.st, nrow, nb, style, rng, w);
+            adv::fill_activations(t.st, nb, style, real, rng, a);
             float rp = 0, ro = 0;
             t.plain(n, &rp, w.data(), a.data());
             t.opt(n, &ro, w.data(), a.data());
-            if (std::memcmp(&rp, &ro, 4) && !(rp != rp && ro != ro)) {
-                if (++bad <= 3) printf("  %s MISMATCH n=%d style=%d plain %.9g (%08x) opt %.9g (%08x)\n", t.name, n, style, rp, *(uint32_t*)&rp, ro, *(uint32_t*)&ro);
+            if (!adv::bits_equal_or_both_nan(rp, ro)) {
+                if (++bad <= 3) printf("  %s MISMATCH n=%d style=%d plain %.9g (%08x) opt %.9g (%08x)\n", t.name, n, style, rp, adv::float_bits(rp), ro, adv::float_bits(ro));
             }
             if (t.x4) {
                 const size_t wrow = (size_t)nb * t.wb;
                 const size_t pad = (1 + (size_t)(it % 4)) * 16;
                 const size_t wrow_pad = wrow + pad;
-                std::vector<uint8_t> w_pad(4 * wrow_pad, 0xA5);
-                for (int r = 0; r < 4; ++r) std::memcpy(&w_pad[(size_t)r * wrow_pad], &w[(size_t)r * wrow], wrow);
+                const std::vector<uint8_t> w_pad = adv::make_padded_rows(w, 4, wrow, pad, 0xA5);
                 float o4[4], o4_pad[4];
                 t.x4(n, o4, w.data(), wrow, a.data());
                 t.x4(n, o4_pad, w_pad.data(), wrow_pad, a.data());
@@ -241,9 +162,9 @@ int main(int argc, char** argv) {
                     float one = 0;
                     t.plain(n, &one, &w[(size_t)r * wrow], a.data());
                     ++nx4;
-                    if (std::memcmp(&one, &o4[r], 4) && !(one != one && o4[r] != o4[r])) ++bad_x4;
+                    if (!adv::bits_equal_or_both_nan(one, o4[r])) ++bad_x4;
                     ++nx4;
-                    if (std::memcmp(&one, &o4_pad[r], 4) && !(one != one && o4_pad[r] != o4_pad[r])) ++bad_x4;
+                    if (!adv::bits_equal_or_both_nan(one, o4_pad[r])) ++bad_x4;
                 }
             }
             // float64 sanity: |opt - V| <= 2^-20 * sum |terms|, V from the exact integer lanes (types with a lane model)
