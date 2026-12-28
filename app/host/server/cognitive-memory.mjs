@@ -146,7 +146,7 @@ function tryRealpath(p) {
   }
 }
 
-function compileBlockedFolderMatcher(blockedFolders = []) {
+export function compileBlockedFolderMatcher(blockedFolders = []) {
   if (!Array.isArray(blockedFolders) || !blockedFolders.length) return null;
   const seen = new Set();
   const entries = [];
