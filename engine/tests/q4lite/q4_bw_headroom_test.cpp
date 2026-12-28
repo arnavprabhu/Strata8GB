@@ -75,6 +75,12 @@ int main() {
         CHECK(bw_headroom_allows(680ULL * kMiB, w_x16, kReserve640));
         CHECK(bw_headroom_allows(680ULL * kMiB, w_fp8 + x_fp8, kReserve640));
         CHECK(!bw_headroom_allows(680ULL * kMiB, part_512, kReserve640));
+
+        // bw_prefill_warmup() 32 MiB cuBLASLt workspace headroom gate
+        constexpr uint64_t kLtWs32 = 32ULL * kMiB;
+        CHECK(!bw_headroom_allows(640ULL * kMiB, kLtWs32, kReserve640));
+        CHECK(!bw_headroom_allows(672ULL * kMiB - 1ULL, kLtWs32, kReserve640));
+        CHECK(bw_headroom_allows(672ULL * kMiB, kLtWs32, kReserve640));
     }
 
     // 6. QSA two-pass envelope workspace sizing at 262K context (max_blocks=65537, n_env=4097, nq=256)

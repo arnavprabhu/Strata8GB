@@ -10,6 +10,7 @@
 #include "q4_prefill_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_bw_headroom.hpp"
+#include "q4_bw_ws_guard.hpp"
 #include "q4_prefill.hpp"
 
 #include <cuda_fp16.h>
@@ -663,6 +664,9 @@ struct BwPrefillWs {
     size_t sw_cap = 0;
     float* sx = nullptr;
     size_t sx_cap = 0;
+    cudaEvent_t done_ev = nullptr;
+    cudaStream_t last_stream = nullptr;
+    bool has_last_work = false;
     // Cache heuristics by (rows, K, N, out_stride, is_i8) so cublasLtMatmulAlgoGetHeuristic runs ONCE per shape!
     struct Key {
         int rows, K, N, out_stride, is_i8;
@@ -728,7 +732,55 @@ void update_has_scratch_locked() {
     for (const auto& kv : bw_pf_map()) {
         if (ws_has_transient_scratch(kv.second)) { any = true; break; }
     }
-    g_bw_pf_has_scratch.store(any, std::memory_order_relaxed);
+    g_bw_pf_has_scratch.store(any, std::memory_order_release);
+}
+
+void ws_wait_for_reuse_locked(BwPrefillWs& ws, cudaStream_t s, bool capturing) {
+    if (!ws.has_last_work || ws.last_stream == s || capturing) return;
+    if (ws.done_ev != nullptr) {
+        if (cudaStreamWaitEvent(s, ws.done_ev, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (cudaEventSynchronize(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+            ws.has_last_work = false;
+        }
+    } else {
+        if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        ws.has_last_work = false;
+    }
+}
+
+void ws_record_done_locked(BwPrefillWs& ws, cudaStream_t s, bool capturing) {
+    if (capturing) return;
+    if (!ws.done_ev) {
+        if (cudaEventCreateWithFlags(&ws.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ws.done_ev = nullptr;
+        }
+    }
+    if (ws.done_ev) {
+        if (cudaEventRecord(ws.done_ev, s) == cudaSuccess) {
+            ws.last_stream = s;
+            ws.has_last_work = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        ws.last_stream = s;
+        ws.has_last_work = true;
+    }
+}
+
+void ws_sync_before_free_locked(BwPrefillWs& ws, cudaStream_t s, bool capturing) {
+    if (ws.has_last_work) {
+        if (ws.done_ev != nullptr) {
+            if (cudaEventSynchronize(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+        } else if (!capturing) {
+            if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        }
+        ws.has_last_work = false;
+    } else if (!capturing) {
+        if (cudaStreamSynchronize(s) != cudaSuccess) (void)cudaGetLastError();
+    }
 }
 
 }  // namespace
@@ -745,6 +797,9 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
     if (ns >= 2 && !x2) return false;
     const auto& prof = bw::device_profile(dev);
     if (!prof.enabled) return false;
+    bw::ScopedCudaDevice dev_guard(dev);
+    if (!dev_guard.ok()) return false;
+    const int target_dev = dev_guard.device();
 
     const int rb = (rows + kBwM - 1) / kBwM;
     const int nsb = K >> 8;
@@ -772,14 +827,17 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
     int stride = out_stride;
     size_t zstride = 0;
     BwPrefillWs* ws = nullptr;
+    const bool capturing = bw::stream_is_capturing(s);
+    std::unique_lock<std::mutex> lk(g_bw_pf_mu, std::defer_lock);
     if (nz > 1) {
-        std::lock_guard<std::mutex> lk(g_bw_pf_mu);
-        ws = &bw_pf_map()[dev];
+        lk.lock();
+        ws = &bw_pf_map()[target_dev];
         uint64_t need_bytes = 0;
         if (!bw::bw_prefill_part_bytes(nz, N, rows, &need_bytes)) {
             if (prof.exact) return false;
             nz = 1;
             ws = nullptr;
+            lk.unlock();
         } else {
             const size_t need = static_cast<size_t>(nz) * static_cast<size_t>(N) * static_cast<size_t>(rows);
             if (need > ws->part_cap) {
@@ -791,10 +849,11 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
                 if (action == bw::BwQpHeadroomAction::ClampNzTo1) {
                     nz = 1;
                     ws = nullptr;
+                    lk.unlock();
                 } else {
                     scratch_epoch_bump();
                     if (ws->part) {
-                        cudaStreamSynchronize(s);
+                        ws_sync_before_free_locked(*ws, s, capturing);
                         cudaFree(ws->part);
                         ws->part = nullptr;
                         ws->part_cap = 0;
@@ -807,13 +866,15 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
                         if (prof.exact) return false;
                         nz = 1;
                         ws = nullptr;
+                        lk.unlock();
                     } else {
                         ws->part_cap = need;
-                        g_bw_pf_has_scratch.store(true, std::memory_order_relaxed);
+                        g_bw_pf_has_scratch.store(true, std::memory_order_release);
                     }
                 }
             }
             if (nz > 1) {
+                ws_wait_for_reuse_locked(*ws, s, capturing);
                 dst = ws->part;
                 stride = rows;
                 zstride = static_cast<size_t>(N) * rows;
@@ -833,6 +894,7 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
     if (nz > 1) {
         k_bw_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(
             dst, nz, zstride, N, rows, out, out_stride);
+        ws_record_done_locked(*ws, s, capturing);
     }
     return true;
 #endif
@@ -850,11 +912,16 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     const bool ok_shape = (N >= 512 && rows >= 256 && K >= 256);
     if (!ok_code || !ok_shape || (K & 255) != 0) return false;
 
+    bw::ScopedCudaDevice dev_guard(dev);
+    if (!dev_guard.ok()) return false;
+    const int target_dev = dev_guard.device();
+    const bool capturing = bw::stream_is_capturing(s);
+
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     g_lt_api.init();
     if (!g_lt_api.ok) return false;
 
-    BwPrefillWs& ws = bw_pf_map()[dev];
+    BwPrefillWs& ws = bw_pf_map()[target_dev];
     if (!ws.lt) {
         if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return false;
         const size_t want_lt_ws = 32ull * 1024 * 1024;
@@ -888,7 +955,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
         }
         if (!bw_prefill_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
         scratch_epoch_bump();
-        if ((need_w && ws.w_f16) || (need_x && ws.x_f16)) cudaStreamSynchronize(s);
+        if ((need_w && ws.w_f16) || (need_x && ws.x_f16)) ws_sync_before_free_locked(ws, s, capturing);
         bool alloc_w_now = false;
         if (need_w) {
             if (ws.w_f16) { cudaFree(ws.w_f16); ws.w_f16 = nullptr; ws.w_cap = 0; }
@@ -912,7 +979,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
             }
             ws.x_cap = x_elems;
         }
-        g_bw_pf_has_scratch.store(true, std::memory_order_relaxed);
+        g_bw_pf_has_scratch.store(true, std::memory_order_release);
     }
 
     auto get_or_build_plan = [&](bool want_i8) -> const BwPrefillWs::Plan& {
@@ -980,7 +1047,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
                 }
                 if (ok_sz && bw_prefill_headroom_ok(alloc_bytes, reclaim_bytes)) {
                     scratch_epoch_bump();
-                    if ((need_sw && ws.sw) || (need_sx && ws.sx)) cudaStreamSynchronize(s);
+                    if ((need_sw && ws.sw) || (need_sx && ws.sx)) ws_sync_before_free_locked(ws, s, capturing);
                     bool alloc_sw_now = false;
                     if (need_sw) {
                         if (ws.sw) { cudaFree(ws.sw); ws.sw = nullptr; ws.sw_cap = 0; }
@@ -1006,6 +1073,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
                 }
             }
             if (ws.sw && ws.sx && ws.sw_cap >= static_cast<size_t>(rows) && ws.sx_cap >= static_cast<size_t>(N)) {
+                ws_wait_for_reuse_locked(ws, s, capturing);
                 int8_t* w_i8 = reinterpret_cast<int8_t*>(ws.w_f16);
                 int8_t* x_i8 = reinterpret_cast<int8_t*>(ws.x_f16);
                 if (code == 8 && qp && ep) {
@@ -1024,8 +1092,10 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
                 if (st == 0) {
                     const unsigned blk_ep = static_cast<unsigned>(std::min<size_t>((static_cast<size_t>(N) * rows + 255) / 256, 2048));
                     k_bw_dequant_i32_to_f32_inplace<<<blk_ep, 256, 0, s>>>(out, rows, N, out_stride, ws.sx, ws.sw);
+                    ws_record_done_locked(ws, s, capturing);
                     return true;
                 }
+                ws_record_done_locked(ws, s, capturing);
             }
         }
     }
@@ -1033,6 +1103,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     const BwPrefillWs::Plan& pl = get_or_build_plan(false);
     if (!pl.valid) return false;
 
+    ws_wait_for_reuse_locked(ws, s, capturing);
     if (code == 8 && qp && ep) {
         const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((w_elems / 16 + 255) / 256, 2048));
         k_bw_qp_to_f16_v16<<<blk_w, 256, 0, s>>>(qp, ep, w_elems / 16, ws.w_f16);
@@ -1052,6 +1123,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     const CublasStatus st = g_lt_api.matmul(
         ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, ws.x_f16, pl.lb,
         &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
+    ws_record_done_locked(ws, s, capturing);
     return st == 0;
 #endif
 }
@@ -1067,11 +1139,16 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
     const bool ok_code = (code == 8 && ((qp && ep) || W)) || (code == 6 && W);
     if (!ok_code || N < 16 || rows < 64 || K < 256 || (K & 255) != 0) return false;
 
+    bw::ScopedCudaDevice dev_guard(dev);
+    if (!dev_guard.ok()) return false;
+    const int target_dev = dev_guard.device();
+    const bool capturing = bw::stream_is_capturing(s);
+
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     g_lt_api.init();
     if (!g_lt_api.ok) return false;
 
-    BwPrefillWs& ws = bw_pf_map()[dev];
+    BwPrefillWs& ws = bw_pf_map()[target_dev];
     if (!ws.lt) {
         if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return false;
         const size_t want_lt_ws = 32ull * 1024 * 1024;
@@ -1092,7 +1169,7 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
         if (!bw_prefill_headroom_ok(w_bytes, w_old)) return false;
         scratch_epoch_bump();
         if (ws.w_f16) {
-            cudaStreamSynchronize(s);
+            ws_sync_before_free_locked(ws, s, capturing);
             cudaFree(ws.w_f16);
             ws.w_f16 = nullptr;
             ws.w_cap = 0;
@@ -1104,7 +1181,7 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
             return false;
         }
         ws.w_cap = w_elems;
-        g_bw_pf_has_scratch.store(true, std::memory_order_relaxed);
+        g_bw_pf_has_scratch.store(true, std::memory_order_release);
     }
 
     const BwPrefillWs::Key key{rows, K, N, out_stride, 0};
@@ -1142,6 +1219,7 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
     const BwPrefillWs::Plan& pl = it->second;
     if (!pl.valid) return false;
 
+    ws_wait_for_reuse_locked(ws, s, capturing);
     if (code == 8 && qp && ep) {
         const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((w_elems / 16 + 255) / 256, 2048));
         k_bw_qp_to_f16_v16<<<blk_w, 256, 0, s>>>(qp, ep, w_elems / 16, ws.w_f16);
@@ -1159,6 +1237,7 @@ bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, co
     const CublasStatus st = g_lt_api.matmul(
         ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, x_f16, pl.lb,
         &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
+    ws_record_done_locked(ws, s, capturing);
     return st == 0;
 #endif
 }
@@ -1191,37 +1270,36 @@ void bw_prefill_release_scratch(int dev, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
     (void)dev; (void)s;
 #else
-    if (!g_bw_pf_has_scratch.load(std::memory_order_relaxed)) return;
-    bool need_sync = false;
-    {
-        std::lock_guard<std::mutex> lk(g_bw_pf_mu);
-        if (dev >= 0) {
-            auto it = bw_pf_map().find(dev);
-            if (it != bw_pf_map().end() && ws_has_transient_scratch(it->second)) need_sync = true;
-        } else {
-            for (const auto& kv : bw_pf_map()) {
-                if (ws_has_transient_scratch(kv.second)) { need_sync = true; break; }
-            }
-        }
-    }
-    if (!need_sync) return;
-    if (s != nullptr) cudaStreamSynchronize(s);
-    else cudaDeviceSynchronize();
-
+    if (!g_bw_pf_has_scratch.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     bool freed = false;
+    auto release_one = [&](int target_dev, BwPrefillWs& ws) {
+        if (!ws_has_transient_scratch(ws)) return;
+        bw::ScopedCudaDevice dev_guard(target_dev);
+        if (!dev_guard.ok()) return;
+        const bool capturing = (s != nullptr) ? bw::stream_is_capturing(s) : false;
+        if (ws.has_last_work) {
+            if (ws.done_ev != nullptr) {
+                if (cudaEventSynchronize(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+            } else {
+                if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+            }
+            ws.has_last_work = false;
+        } else if (s == nullptr) {
+            if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        }
+        if (s != nullptr && !capturing) {
+            if (cudaStreamSynchronize(s) != cudaSuccess) (void)cudaGetLastError();
+        }
+        ws_free_transient_scratch(ws);
+        freed = true;
+    };
     if (dev >= 0) {
         auto it = bw_pf_map().find(dev);
-        if (it != bw_pf_map().end() && ws_has_transient_scratch(it->second)) {
-            ws_free_transient_scratch(it->second);
-            freed = true;
-        }
+        if (it != bw_pf_map().end()) release_one(it->first, it->second);
     } else {
         for (auto& kv : bw_pf_map()) {
-            if (ws_has_transient_scratch(kv.second)) {
-                ws_free_transient_scratch(kv.second);
-                freed = true;
-            }
+            release_one(kv.first, kv.second);
         }
     }
     if (freed) scratch_epoch_bump();
@@ -1234,21 +1312,26 @@ void bw_prefill_warmup(int dev) {
     (void)dev;
 #else
     if (!bw::cublaslt_on(dev)) return;
+    bw::ScopedCudaDevice dev_guard(dev);
+    if (!dev_guard.ok()) return;
+    const int target_dev = dev_guard.device();
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     g_lt_api.init();
     if (!g_lt_api.ok) return;
-    BwPrefillWs& ws = bw_pf_map()[dev];
+    BwPrefillWs& ws = bw_pf_map()[target_dev];
     if (!ws.lt) {
         if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return;
-        ws.lt_ws_bytes = 32ull * 1024 * 1024;
-        if (cudaMalloc(&ws.lt_ws, ws.lt_ws_bytes) != cudaSuccess) {
+        const size_t want_lt_ws = 32ull * 1024 * 1024;
+        if (bw_prefill_headroom_ok(want_lt_ws, 0) && cudaMalloc(&ws.lt_ws, want_lt_ws) == cudaSuccess) {
+            ws.lt_ws_bytes = want_lt_ws;
+        } else {
             (void)cudaGetLastError();
             ws.lt_ws = nullptr;
             ws.lt_ws_bytes = 0;
         }
     }
     // Warm cublasLt's internal heuristic/SASS loader on a tiny descriptor so first prefill chunk pays 0 cold-load time
-    const bool want_i8 = bw::lt_i8_on(dev);
+    const bool want_i8 = bw::lt_i8_on(target_dev);
     const int comp = want_i8 ? kCublasCompute32I : kCublasCompute32F;
     const int sctype = want_i8 ? kCudaR32I : kCudaR32F;
     const int abtype = want_i8 ? kCudaR8I : kCudaR16F;
@@ -1282,6 +1365,10 @@ void bw_prefill_release() {
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     if (!bw_pf_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_pf_map()) {
+        bw::ScopedCudaDevice dev_guard(kv.first);
+        if (dev_guard.ok()) {
+            if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        }
         BwPrefillWs& ws = kv.second;
         for (auto& pk : ws.plans) {
             BwPrefillWs::Plan& pl = pk.second;
@@ -1293,16 +1380,22 @@ void bw_prefill_release() {
             }
         }
         ws.plans.clear();
-        cudaFree(ws.part);
-        cudaFree(ws.lt_ws);
-        cudaFree(ws.w_f16);
-        cudaFree(ws.x_f16);
-        cudaFree(ws.sw);
-        cudaFree(ws.sx);
+        if (ws.part) cudaFree(ws.part);
+        if (ws.lt_ws) cudaFree(ws.lt_ws);
+        if (ws.w_f16) cudaFree(ws.w_f16);
+        if (ws.x_f16) cudaFree(ws.x_f16);
+        if (ws.sw) cudaFree(ws.sw);
+        if (ws.sx) cudaFree(ws.sx);
+        if (ws.done_ev) {
+            if (cudaEventDestroy(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+            ws.done_ev = nullptr;
+        }
+        ws.last_stream = nullptr;
+        ws.has_last_work = false;
         if (ws.lt && g_lt_api.destroy) g_lt_api.destroy(ws.lt);
     }
     bw_pf_map().clear();
-    g_bw_pf_has_scratch.store(false, std::memory_order_relaxed);
+    g_bw_pf_has_scratch.store(false, std::memory_order_release);
 #endif
 }
 

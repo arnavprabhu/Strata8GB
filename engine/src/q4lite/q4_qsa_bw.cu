@@ -3,6 +3,7 @@
 #include "q4_qsa_env_math.hpp"
 #include "q4_bw.hpp"
 #include "q4_bw_headroom.hpp"
+#include "q4_bw_ws_guard.hpp"
 #include "q4_prefill.hpp"
 
 #include "strata/kernels/qsa.hpp"
@@ -524,6 +525,9 @@ struct BwQsaWs {
     float* max_pruned = nullptr;
     int32_t* pass2_strict_cnt = nullptr;
     size_t top_q_cap = 0;
+    cudaEvent_t done_ev = nullptr;
+    cudaStream_t last_stream = nullptr;
+    bool has_last_work = false;
 };
 
 std::mutex g_bw_qsa_mu;
@@ -565,6 +569,54 @@ void qsa_free_top(BwQsaWs& ws) {
     ws.top_q_cap = 0;
 }
 
+void ws_wait_for_reuse_locked(BwQsaWs& ws, cudaStream_t s, bool capturing) {
+    if (!ws.has_last_work || ws.last_stream == s || capturing) return;
+    if (ws.done_ev != nullptr) {
+        if (cudaStreamWaitEvent(s, ws.done_ev, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (cudaEventSynchronize(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+            ws.has_last_work = false;
+        }
+    } else {
+        if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        ws.has_last_work = false;
+    }
+}
+
+void ws_record_done_locked(BwQsaWs& ws, cudaStream_t s, bool capturing) {
+    if (capturing) return;
+    if (!ws.done_ev) {
+        if (cudaEventCreateWithFlags(&ws.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ws.done_ev = nullptr;
+        }
+    }
+    if (ws.done_ev) {
+        if (cudaEventRecord(ws.done_ev, s) == cudaSuccess) {
+            ws.last_stream = s;
+            ws.has_last_work = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        ws.last_stream = s;
+        ws.has_last_work = true;
+    }
+}
+
+void ws_sync_before_free_locked(BwQsaWs& ws, cudaStream_t s, bool capturing) {
+    if (ws.has_last_work) {
+        if (ws.done_ev != nullptr) {
+            if (cudaEventSynchronize(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+        } else if (!capturing) {
+            if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        }
+        ws.has_last_work = false;
+    } else if (!capturing) {
+        if (cudaStreamSynchronize(s) != cudaSuccess) (void)cudaGetLastError();
+    }
+}
+
 }  // namespace
 #endif  // !defined(STRATA_USE_HIP)
 
@@ -591,91 +643,92 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
 #else
     const int64_t nb = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
     if (nq <= 0 || nb <= 0) return false;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    bw::ScopedCudaDevice dev_guard(-1);
+    if (!dev_guard.ok()) return false;
+    const int dev = dev_guard.device();
+    const bool capturing = bw::stream_is_capturing(s);
 
     const int64_t n_env = (nb + kEnvGroup - 1) / kEnvGroup;
-    BwQsaWs* ws = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
-        ws = &bw_qsa_map()[dev];
-        const bool need_env = (static_cast<size_t>(n_env) > ws->env_cap);
-        const size_t cap = static_cast<size_t>(max_blocks + kEnvGroup - 1) / kEnvGroup;
-        const size_t sc_need = static_cast<size_t>(nq) * static_cast<size_t>(n_env);
-        const bool need_sc = (sc_need > ws->env_sc_cap);
-        const bool need_top = (static_cast<size_t>(nq) > ws->top_q_cap);
+    std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
+    BwQsaWs* ws = &bw_qsa_map()[dev];
+    const bool need_env = (static_cast<size_t>(n_env) > ws->env_cap);
+    const size_t cap = static_cast<size_t>(max_blocks + kEnvGroup - 1) / kEnvGroup;
+    const size_t sc_need = static_cast<size_t>(nq) * static_cast<size_t>(n_env);
+    const bool need_sc = (sc_need > ws->env_sc_cap);
+    const bool need_top = (static_cast<size_t>(nq) > ws->top_q_cap);
 
-        if (need_env || need_sc || need_top) {
-            uint64_t alloc_bytes = 0, reclaim_bytes = 0;
-            uint64_t b = 0, old_b = 0;
-            if (need_env) {
-                if (!bw::bw_qsa_env_bytes(cap, kIdxDim, &b) ||
-                    !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
-                (void)bw::bw_qsa_env_bytes(ws->env_cap, kIdxDim, &old_b);
-                (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
-            }
-            if (need_sc) {
-                if (!bw::bw_qsa_scores_bytes(sc_need, &b) ||
-                    !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
-                (void)bw::bw_qsa_scores_bytes(ws->env_sc_cap, &old_b);
-                (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
-            }
-            if (need_top) {
-                if (!bw::bw_qsa_top_bytes(static_cast<size_t>(nq), kTopEnv, &b) ||
-                    !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
-                (void)bw::bw_qsa_top_bytes(ws->top_q_cap, kTopEnv, &old_b);
-                (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
-            }
-            if (!bw_qsa_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
+    if (need_env || need_sc || need_top) {
+        uint64_t alloc_bytes = 0, reclaim_bytes = 0;
+        uint64_t b = 0, old_b = 0;
+        if (need_env) {
+            if (!bw::bw_qsa_env_bytes(cap, kIdxDim, &b) ||
+                !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
+            (void)bw::bw_qsa_env_bytes(ws->env_cap, kIdxDim, &old_b);
+            (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
+        }
+        if (need_sc) {
+            if (!bw::bw_qsa_scores_bytes(sc_need, &b) ||
+                !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
+            (void)bw::bw_qsa_scores_bytes(ws->env_sc_cap, &old_b);
+            (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
+        }
+        if (need_top) {
+            if (!bw::bw_qsa_top_bytes(static_cast<size_t>(nq), kTopEnv, &b) ||
+                !bw::bw_checked_add(alloc_bytes, b, &alloc_bytes)) return false;
+            (void)bw::bw_qsa_top_bytes(ws->top_q_cap, kTopEnv, &old_b);
+            (void)bw::bw_checked_add(reclaim_bytes, old_b, &reclaim_bytes);
+        }
+        if (!bw_qsa_headroom_ok(alloc_bytes, reclaim_bytes)) return false;
 
-            scratch_epoch_bump();
-            const bool freeing_existing =
-                (need_env && (ws->env_lo || ws->env_hi || ws->env_sc)) ||
-                (need_sc && ws->env_scores != nullptr) ||
-                (need_top && (ws->top_env_ids || ws->top_env_cnt || ws->max_pruned || ws->pass2_strict_cnt));
-            if (freeing_existing) cudaStreamSynchronize(s);
+        scratch_epoch_bump();
+        const bool freeing_existing =
+            (need_env && (ws->env_lo || ws->env_hi || ws->env_sc)) ||
+            (need_sc && ws->env_scores != nullptr) ||
+            (need_top && (ws->top_env_ids || ws->top_env_cnt || ws->max_pruned || ws->pass2_strict_cnt));
+        if (freeing_existing) ws_sync_before_free_locked(*ws, s, capturing);
 
-            bool alloc_env_now = false;
-            bool alloc_sc_now = false;
-            if (need_env) {
+        bool alloc_env_now = false;
+        bool alloc_sc_now = false;
+        if (need_env) {
+            qsa_free_env(*ws);
+            if (cudaMalloc(&ws->env_lo, cap * kIdxDim) != cudaSuccess ||
+                cudaMalloc(&ws->env_hi, cap * kIdxDim) != cudaSuccess ||
+                cudaMalloc(&ws->env_sc, cap * sizeof(uint16_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
                 qsa_free_env(*ws);
-                if (cudaMalloc(&ws->env_lo, cap * kIdxDim) != cudaSuccess ||
-                    cudaMalloc(&ws->env_hi, cap * kIdxDim) != cudaSuccess ||
-                    cudaMalloc(&ws->env_sc, cap * sizeof(uint16_t)) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    qsa_free_env(*ws);
-                    return false;
-                }
-                ws->env_cap = cap;
-                alloc_env_now = true;
+                return false;
             }
-            if (need_sc) {
+            ws->env_cap = cap;
+            alloc_env_now = true;
+        }
+        if (need_sc) {
+            qsa_free_scores(*ws);
+            if (cudaMalloc(&ws->env_scores, sc_need * sizeof(float)) != cudaSuccess) {
+                (void)cudaGetLastError();
                 qsa_free_scores(*ws);
-                if (cudaMalloc(&ws->env_scores, sc_need * sizeof(float)) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    qsa_free_scores(*ws);
-                    if (alloc_env_now) qsa_free_env(*ws);
-                    return false;
-                }
-                ws->env_sc_cap = sc_need;
-                alloc_sc_now = true;
+                if (alloc_env_now) qsa_free_env(*ws);
+                return false;
             }
-            if (need_top) {
+            ws->env_sc_cap = sc_need;
+            alloc_sc_now = true;
+        }
+        if (need_top) {
+            qsa_free_top(*ws);
+            if (cudaMalloc(&ws->top_env_ids, static_cast<size_t>(nq) * kTopEnv * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&ws->top_env_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&ws->max_pruned, static_cast<size_t>(nq) * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&ws->pass2_strict_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
                 qsa_free_top(*ws);
-                if (cudaMalloc(&ws->top_env_ids, static_cast<size_t>(nq) * kTopEnv * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc(&ws->top_env_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess ||
-                    cudaMalloc(&ws->max_pruned, static_cast<size_t>(nq) * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc(&ws->pass2_strict_cnt, static_cast<size_t>(nq) * sizeof(int32_t)) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    qsa_free_top(*ws);
-                    if (alloc_sc_now) qsa_free_scores(*ws);
-                    if (alloc_env_now) qsa_free_env(*ws);
-                    return false;
-                }
-                ws->top_q_cap = static_cast<size_t>(nq);
+                if (alloc_sc_now) qsa_free_scores(*ws);
+                if (alloc_env_now) qsa_free_env(*ws);
+                return false;
             }
+            ws->top_q_cap = static_cast<size_t>(nq);
         }
     }
+
+    ws_wait_for_reuse_locked(*ws, s, capturing);
 
     // 1. Build FP8 E4M3 outward-rounded bounding envelopes (1 block per 16 compressed keys)
     k_bw_build_env_fp8<<<static_cast<unsigned>(n_env), 128, 0, s>>>(pooled, nb, ws->env_lo, ws->env_hi, ws->env_sc);
@@ -692,6 +745,7 @@ bool bw_qsa_two_pass_scores_unchecked(const float* pooled, const float* dead, co
     // 5. Device-side soundness fallback for any query where Pass 2 did not find enough blocks strictly above max_pruned
     k_bw_score_fine_fallback<<<dim3(static_cast<unsigned>((nb + 7) / 8), static_cast<unsigned>(nq)), 256, 0, s>>>(
         pooled, dead, q_idx, steps, ws->max_pruned, ws->pass2_strict_cnt, max_blocks, n_env, out_scores);
+    ws_record_done_locked(*ws, s, capturing);
     return true;
 #endif
 }
@@ -735,6 +789,10 @@ void bw_qsa_release() {
     std::lock_guard<std::mutex> lk(g_bw_qsa_mu);
     if (!bw_qsa_map().empty()) scratch_epoch_bump();
     for (auto& kv : bw_qsa_map()) {
+        bw::ScopedCudaDevice dev_guard(kv.first);
+        if (dev_guard.ok()) {
+            if (cudaDeviceSynchronize() != cudaSuccess) (void)cudaGetLastError();
+        }
         auto& ws = kv.second;
         if (ws.env_lo) cudaFree(ws.env_lo);
         if (ws.env_hi) cudaFree(ws.env_hi);
@@ -744,6 +802,12 @@ void bw_qsa_release() {
         if (ws.top_env_cnt) cudaFree(ws.top_env_cnt);
         if (ws.max_pruned) cudaFree(ws.max_pruned);
         if (ws.pass2_strict_cnt) cudaFree(ws.pass2_strict_cnt);
+        if (ws.done_ev) {
+            if (cudaEventDestroy(ws.done_ev) != cudaSuccess) (void)cudaGetLastError();
+            ws.done_ev = nullptr;
+        }
+        ws.last_stream = nullptr;
+        ws.has_last_work = false;
     }
     bw_qsa_map().clear();
 #endif

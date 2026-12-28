@@ -2,6 +2,7 @@
 // Seal4/Seal2, sink/ring boundaries) and Two-Pass FP8 QSA scorer (outward bounds, n_env <= 256,
 // fast path, and all-tie device fallback) against exact host references.
 // Exits with code 77 (CTest SKIP_RETURN_CODE) when no CUDA GPU is available.
+#include "q4_prefill_bw.hpp"
 #include "q4_qsa_bw.hpp"
 #include "q4_qsa_env_math.hpp"
 #include "q4_sealkv_bw.hpp"
@@ -14,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +23,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace strata::q4lite;
@@ -475,6 +478,252 @@ void test_tree16_df2_ndraft_gpu() {
     tr.destroy();
 }
 
+// Dual-stream concurrent stress test for bw_qsa_two_pass_scores_unchecked interleaved with bw_qsa_release
+// and buffer growth across two non-blocking streams. Verifies zero CUDA errors and exact top-K parity.
+void test_qsa_dual_stream_stress(std::mt19937& rng) {
+    int orig_dev = -1;
+    CK(cudaGetDevice(&orig_dev));
+
+    cudaStream_t s1 = nullptr, s2 = nullptr;
+    CK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    struct StreamJob {
+        int nq = 0;
+        int64_t n_bid = 0;
+        int64_t max_blocks = 0;
+        int64_t width = 0;
+        std::vector<float> pooled, dead, q_idx, ref;
+        std::vector<int32_t> steps;
+        float *d_pooled = nullptr, *d_dead = nullptr, *d_q = nullptr, *d_out = nullptr;
+        int32_t* d_steps = nullptr;
+    };
+
+    auto init_job = [&](StreamJob& job, int nq, int64_t n_bid, int64_t width) {
+        job.nq = nq;
+        job.n_bid = n_bid;
+        job.max_blocks = n_bid + 1;
+        job.width = width;
+        job.pooled.resize(static_cast<size_t>(job.max_blocks) * gpu::kQsaEnvIdxDim);
+        job.dead.assign(gpu::kQsaEnvIdxDim, 0.25f);
+        job.q_idx.resize(static_cast<size_t>(nq) * gpu::kQsaEnvIdxHeads * gpu::kQsaEnvIdxDim);
+        job.steps.assign(static_cast<size_t>(nq) * K::kStepCount, 0);
+        for (float& x : job.q_idx) x = nd(rng);
+        for (int64_t b = 0; b < n_bid; ++b) {
+            const float gain = (b < 200) ? 3.5f : 0.05f;
+            for (int d = 0; d < gpu::kQsaEnvIdxDim; ++d) {
+                job.pooled[static_cast<size_t>(b) * gpu::kQsaEnvIdxDim + d] = job.q_idx[d] * gain + 0.02f * nd(rng);
+            }
+        }
+        for (int qi = 0; qi < nq; ++qi) {
+            const int64_t n_kv = n_bid * gpu::kQsaEnvR;
+            job.steps[qi * K::kStepCount + K::kStepPos]   = static_cast<int32_t>(n_kv - 1);
+            job.steps[qi * K::kStepCount + K::kStepNKv]   = static_cast<int32_t>(n_kv);
+            job.steps[qi * K::kStepCount + K::kStepNBid]  = static_cast<int32_t>(n_bid);
+            job.steps[qi * K::kStepCount + K::kStepWidth] = static_cast<int32_t>(width);
+        }
+        host_ref_qsa_scores(job.pooled, job.dead, job.q_idx, job.steps, nq, job.max_blocks, job.ref);
+        CK(cudaMalloc(&job.d_pooled, job.pooled.size() * sizeof(float)));
+        CK(cudaMalloc(&job.d_dead, job.dead.size() * sizeof(float)));
+        CK(cudaMalloc(&job.d_q, job.q_idx.size() * sizeof(float)));
+        CK(cudaMalloc(&job.d_steps, job.steps.size() * sizeof(int32_t)));
+        CK(cudaMalloc(&job.d_out, static_cast<size_t>(nq) * static_cast<size_t>(job.max_blocks) * sizeof(float)));
+        CK(cudaMemcpy(job.d_pooled, job.pooled.data(), job.pooled.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(job.d_dead, job.dead.data(), job.dead.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(job.d_q, job.q_idx.data(), job.q_idx.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(job.d_steps, job.steps.data(), job.steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    };
+
+    auto free_job = [&](StreamJob& job) {
+        if (job.d_out) cudaFree(job.d_out);
+        if (job.d_steps) cudaFree(job.d_steps);
+        if (job.d_q) cudaFree(job.d_q);
+        if (job.d_dead) cudaFree(job.d_dead);
+        if (job.d_pooled) cudaFree(job.d_pooled);
+    };
+
+    // Different nq/n_bid sizes so concurrent threads force workspace reallocation + cross-stream reuse.
+    StreamJob j1, j2;
+    init_job(j1, 2, 512, 256);
+    init_job(j2, 4, 4800, 2048);
+
+    std::atomic<int> failures{0};
+    auto worker = [&](const StreamJob& job, cudaStream_t st, int iters) {
+        if (cudaSetDevice(orig_dev) != cudaSuccess) {
+            failures.fetch_add(1);
+            return;
+        }
+        for (int i = 0; i < iters; ++i) {
+            if (!gpu::bw_qsa_two_pass_scores_unchecked(
+                    job.d_pooled, job.d_dead, job.d_q, job.d_steps,
+                    job.nq, job.max_blocks, job.max_blocks, job.d_out, st)) {
+                failures.fetch_add(1);
+                break;
+            }
+            if ((i & 3) == 3) {
+                gpu::bw_qsa_release();
+            }
+            int cur_dev = -1;
+            if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != orig_dev) {
+                failures.fetch_add(1);
+                break;
+            }
+        }
+    };
+
+    std::thread t1(worker, std::cref(j1), s1, 16);
+    std::thread t2(worker, std::cref(j2), s2, 16);
+    t1.join();
+    t2.join();
+
+    CHECK(failures.load() == 0);
+    CK(cudaStreamSynchronize(s1));
+    CK(cudaStreamSynchronize(s2));
+    CK(cudaGetLastError());
+
+    // Final numeric parity check on both streams after concurrent stress
+    auto verify_job = [&](const StreamJob& job, cudaStream_t st) {
+        CHECK(gpu::bw_qsa_two_pass_scores_unchecked(
+            job.d_pooled, job.d_dead, job.d_q, job.d_steps,
+            job.nq, job.max_blocks, job.max_blocks, job.d_out, st));
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> got(static_cast<size_t>(job.nq) * static_cast<size_t>(job.max_blocks));
+        CK(cudaMemcpy(got.data(), job.d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const int64_t need_blocks = gpu::qsa_env_needed_blocks(job.n_bid * gpu::kQsaEnvR, job.n_bid, job.width);
+        for (int qi = 0; qi < job.nq; ++qi) {
+            const float* g_row = got.data() + static_cast<size_t>(qi) * static_cast<size_t>(job.max_blocks);
+            const float* r_row = job.ref.data() + static_cast<size_t>(qi) * static_cast<size_t>(job.max_blocks);
+            CHECK(select_top_blocks(g_row, job.n_bid, need_blocks) == select_top_blocks(r_row, job.n_bid, need_blocks));
+        }
+    };
+    verify_job(j1, s1);
+    verify_job(j2, s2);
+
+    // CUDA graph capture safety: launch on s2, then capture + replay on s1
+    CHECK(gpu::bw_qsa_two_pass_scores_unchecked(
+        j1.d_pooled, j1.d_dead, j1.d_q, j1.d_steps,
+        j1.nq, j1.max_blocks, j1.max_blocks, j1.d_out, s2));
+    CK(cudaStreamSynchronize(s2));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CK(cudaStreamBeginCapture(s1, cudaStreamCaptureModeThreadLocal));
+    const bool cap_ok = gpu::bw_qsa_two_pass_scores_unchecked(
+        j1.d_pooled, j1.d_dead, j1.d_q, j1.d_steps,
+        j1.nq, j1.max_blocks, j1.max_blocks, j1.d_out, s1);
+    CK(cudaStreamEndCapture(s1, &graph));
+    CHECK(cap_ok);
+    if (graph) {
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CK(cudaGraphLaunch(exec, s1));
+        CK(cudaStreamSynchronize(s1));
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+    }
+
+    gpu::bw_qsa_release();
+    int end_dev = -1;
+    CK(cudaGetDevice(&end_dev));
+    CHECK(end_dev == orig_dev);
+
+    free_job(j2);
+    free_job(j1);
+    CK(cudaStreamDestroy(s2));
+    CK(cudaStreamDestroy(s1));
+}
+
+// Dual-stream concurrent stress test for Blackwell prefill helpers interleaved with
+// bw_prefill_warmup, bw_prefill_release_scratch, and bw_prefill_release.
+void test_prefill_dual_stream_stress() {
+    int orig_dev = -1;
+    CK(cudaGetDevice(&orig_dev));
+
+    cudaStream_t s1 = nullptr, s2 = nullptr;
+    CK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+
+    // Warmup under an impossible VRAM reserve floor must degrade cleanly with no sticky CUDA error.
+    gpu::bw_prefill_set_vram_reserve(std::numeric_limits<uint64_t>::max());
+    gpu::bw_prefill_warmup(orig_dev);
+    CK(cudaGetLastError());
+    gpu::bw_prefill_release();
+
+    // Restore normal reserve floor and warm up.
+    gpu::bw_prefill_set_vram_reserve(0);
+    gpu::bw_prefill_warmup(orig_dev);
+    CK(cudaGetLastError());
+
+    constexpr int rows = 512;
+    constexpr int K = 1024;
+    constexpr int N = 512;
+    int8_t *d_qp = nullptr, *d_x1 = nullptr;
+    float *d_ep = nullptr, *d_xs = nullptr, *d_xf = nullptr, *d_out1 = nullptr, *d_out2 = nullptr;
+    uint16_t* d_x16 = nullptr;
+    CK(cudaMalloc(&d_qp, static_cast<size_t>(rows) * K));
+    CK(cudaMalloc(&d_ep, static_cast<size_t>(rows) * (K / 64) * sizeof(float)));
+    CK(cudaMalloc(&d_x1, static_cast<size_t>(N) * K));
+    CK(cudaMalloc(&d_xs, static_cast<size_t>(N) * (K / 64) * sizeof(float)));
+    CK(cudaMalloc(&d_xf, static_cast<size_t>(N) * K * sizeof(float)));
+    CK(cudaMalloc(&d_x16, static_cast<size_t>(N) * K * sizeof(uint16_t)));
+    CK(cudaMalloc(&d_out1, static_cast<size_t>(N) * rows * sizeof(float)));
+    CK(cudaMalloc(&d_out2, static_cast<size_t>(N) * rows * sizeof(float)));
+    CK(cudaMemset(d_qp, 1, static_cast<size_t>(rows) * K));
+    CK(cudaMemset(d_ep, 0, static_cast<size_t>(rows) * (K / 64) * sizeof(float)));
+    CK(cudaMemset(d_x1, 1, static_cast<size_t>(N) * K));
+    CK(cudaMemset(d_xs, 0, static_cast<size_t>(N) * (K / 64) * sizeof(float)));
+    CK(cudaMemset(d_xf, 0, static_cast<size_t>(N) * K * sizeof(float)));
+    CK(cudaMemset(d_x16, 0, static_cast<size_t>(N) * K * sizeof(uint16_t)));
+
+    std::atomic<int> failures{0};
+    auto worker = [&](cudaStream_t st, float* d_out, int iters) {
+        if (cudaSetDevice(orig_dev) != cudaSuccess) {
+            failures.fetch_add(1);
+            return;
+        }
+        for (int i = 0; i < iters; ++i) {
+            (void)gpu::bw_dense_gemm_qp(d_qp, d_ep, rows, K, N, 1, d_x1, nullptr, d_xs, d_out, rows, orig_dev, st);
+            (void)gpu::bw_dense_gemm_cublaslt_fp8(nullptr, 8, d_qp, d_ep, rows, K, d_xf, N, d_out, rows, orig_dev, st);
+            (void)gpu::bw_dense_gemm_cublaslt_x16(nullptr, 8, d_qp, d_ep, rows, K, d_x16, N, d_out, rows, orig_dev, st);
+            if ((i & 3) == 1) {
+                gpu::bw_prefill_release_scratch(orig_dev, st);
+            } else if ((i & 3) == 3) {
+                gpu::bw_prefill_release();
+                gpu::bw_prefill_warmup(orig_dev);
+            }
+            int cur_dev = -1;
+            if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev != orig_dev) {
+                failures.fetch_add(1);
+                break;
+            }
+        }
+    };
+
+    std::thread t1(worker, s1, d_out1, 12);
+    std::thread t2(worker, s2, d_out2, 12);
+    t1.join();
+    t2.join();
+
+    CHECK(failures.load() == 0);
+    CK(cudaStreamSynchronize(s1));
+    CK(cudaStreamSynchronize(s2));
+    CK(cudaGetLastError());
+
+    gpu::bw_prefill_release_scratch(-1, nullptr);
+    gpu::bw_prefill_release();
+    gpu::bw_prefill_set_vram_reserve(0);
+    CK(cudaDeviceSynchronize());
+    CK(cudaGetLastError());
+
+    int end_dev = -1;
+    CK(cudaGetDevice(&end_dev));
+    CHECK(end_dev == orig_dev);
+
+    cudaFree(d_out2); cudaFree(d_out1); cudaFree(d_x16); cudaFree(d_xf);
+    cudaFree(d_xs); cudaFree(d_x1); cudaFree(d_ep); cudaFree(d_qp);
+    CK(cudaStreamDestroy(s2));
+    CK(cudaStreamDestroy(s1));
+}
+
 }  // namespace
 
 int main() {
@@ -575,7 +824,12 @@ int main() {
     test_top1_prob_gpu(rng);
     test_tree16_df2_ndraft_gpu();
 
+    // 4. Dual-stream concurrent stress, release interleaving, device guard, and graph capture safety
+    test_qsa_dual_stream_stress(rng);
+    test_prefill_dual_stream_stress();
+
     gpu::bw_qsa_release();
+    gpu::bw_prefill_release();
     if (g_bad == 0) std::printf("q4_bw_parity_test: ok\n");
     return g_bad == 0 ? 0 : 1;
 }
