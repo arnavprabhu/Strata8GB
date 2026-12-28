@@ -40,7 +40,6 @@ const RopeScaling& rope_scaling() {
     return none;
 }
 void kv_stream_reset(const KvStreamMap&, void*) {}
-uint64_t qsa_decode_attn_scratch_floats(int64_t, const QsaShapes&) { return 0; }
 uint64_t shared_expert_scratch_bytes(int64_t) { return 0; }
 void kv_ring_table(int32_t*, int64_t, int64_t, void*) {}
 bool native_rope_enabled() { return false; }          // (qsa_rope_table_needed: the native kernels are off here)

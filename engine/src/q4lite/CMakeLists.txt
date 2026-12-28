@@ -73,6 +73,7 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/ling32/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp
+  q4_attn_sizing.cpp
   q4_moe_cpu.cpp
   q4_moe_cpu_rdna23.cpp
   q4_tier.cpp q4_draft.cpp
@@ -218,11 +219,10 @@ if(NOT Q4LITE_HIP)
   set_target_properties(strata-q4-lite PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 
-# the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
+# Pure-CPU q4lite tests via shared engine/cmake/q4lite_cpu_tests.cmake (no GPU, no weights)
 enable_testing()
-add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
-target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
-add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
+include(${engine_root}/cmake/q4lite_cpu_tests.cmake)
+q4lite_register_cpu_tests(ENGINE_ROOT "${engine_root}" CORE_LIB q4lite_core)
 
 # #795: no AVX-512 outside the kernels of q4_moe_cpu_rdna23_avx512.cpp in the CPU core every q4lite build links (tools/check_isa_guard.py, needs binutils)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
@@ -232,65 +232,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
     set_tests_properties(q4lite_isa_guard_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endif()
 endif()
-
-# the SpecMoEOff++ CPU expert pool: every SIMD tier of this CPU and build against its scalar tier, 0 ULP, codes 1..8 (no GPU)
-add_executable(q4_specmoeoff_cpu_test ${engine_root}/tests/q4lite/q4_specmoeoff_cpu_test.cpp)
-target_include_directories(q4_specmoeoff_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(q4_specmoeoff_cpu_test PRIVATE q4lite_core)
-add_test(NAME q4_specmoeoff_cpu_test COMMAND q4_specmoeoff_cpu_test)
-
-# scratch invalidation for graph windows (header only, no GPU)
-add_executable(q4_graph_epoch_test ${engine_root}/tests/q4lite/q4_graph_epoch_test.cpp)
-target_include_directories(q4_graph_epoch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_graph_epoch_test COMMAND q4_graph_epoch_test)
-
-# the CUDA reserve of a start with the MTP drafter follows the chunk and the context (header only, no GPU)
-add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)
-target_include_directories(q4_mtp_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
-
-# the lane term of the Q4_G64 MTP GEMV (header only, no GPU)
-add_executable(q4_mtp_q4math_test ${engine_root}/tests/q4lite/q4_mtp_q4math_test.cpp)
-target_include_directories(q4_mtp_q4math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)
-
-# SealKV FWHT, Lloyd-Max, round-trip, and tree-remap routing (header only, no GPU)
-add_executable(q4_sealkv_math_test ${engine_root}/tests/q4lite/q4_sealkv_math_test.cpp)
-target_include_directories(q4_sealkv_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_sealkv_math_test COMMAND q4_sealkv_math_test)
-
-# FP8 E4M3 outward rounding, envelope upper-bound soundness, and fallback check (header only, no GPU)
-add_executable(q4_qsa_env_math_test ${engine_root}/tests/q4lite/q4_qsa_env_math_test.cpp)
-target_include_directories(q4_qsa_env_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_qsa_env_math_test COMMAND q4_qsa_env_math_test)
-
-# Lazy NVIDIA BW/NV prefill and QSA workspace headroom gate math (header only, no GPU)
-add_executable(q4_bw_headroom_test ${engine_root}/tests/q4lite/q4_bw_headroom_test.cpp)
-target_include_directories(q4_bw_headroom_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_bw_headroom_test COMMAND q4_bw_headroom_test)
-
-# Unified host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU)
-add_executable(q4_host_budget_test ${engine_root}/tests/q4lite/q4_host_budget_test.cpp)
-target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(q4_host_budget_test PRIVATE q4lite_core)
-add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
-
-# PleHash parity against strata::kernels::ngram_rows (normal, EOS, negative sentinels; no GPU, no weights)
-add_executable(q4_ple_test ${engine_root}/tests/q4lite/q4_ple_test.cpp)
-target_link_libraries(q4_ple_test PRIVATE q4lite_core)
-add_test(NAME q4_ple_test COMMAND q4_ple_test)
-
-# top1_prob finite-check, normalization, clamping, and MTP gating safety (header only, no GPU)
-add_executable(q4_spec_math_test ${engine_root}/tests/q4lite/q4_spec_math_test.cpp)
-target_include_directories(q4_spec_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-add_test(NAME q4_spec_math_test COMMAND q4_spec_math_test)
-
-# Q4Dflash2 STRATA_DF2_MAX_DRAFTS clamping and tree draft-slot bounding invariants (header only, no GPU)
-add_executable(q4_dflash2_draft_limit_test ${engine_root}/tests/q4lite/q4_dflash2_draft_limit_test.cpp)
-target_include_directories(q4_dflash2_draft_limit_test PRIVATE ${engine_root}/include)
-add_test(NAME q4_dflash2_draft_limit_test COMMAND q4_dflash2_draft_limit_test)
-add_test(NAME q4_dflash2_draft_limit_env_test COMMAND q4_dflash2_draft_limit_test)
-set_tests_properties(q4_dflash2_draft_limit_env_test PROPERTIES ENVIRONMENT "STRATA_DF2_MAX_DRAFTS=4")
 
 # Phase 2 PR 2.3: SpecMoEOff++ CPU SIMD parity (all 8 S_K codecs), PLE hash (EOS + image_tok), 72-B IQ4_NL GPU dequant, k(s) solver
 add_executable(q4_specmoeoff_test ${engine_root}/tests/q4lite/q4_specmoeoff_test.cpp)
@@ -324,14 +265,4 @@ if(NOT Q4LITE_HIP)
   target_link_libraries(test_pr24_prefill PRIVATE q4lite_gpu)
   set_target_properties(test_pr24_prefill PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   add_test(NAME test_pr24_prefill COMMAND test_pr24_prefill)
-endif()
-
-# CPU-only regression test for attention scratch sizing and elastic ix_pooled pool specs
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
-  add_executable(q4_attn_sizing_test ${engine_root}/tests/q4lite/q4_attn_sizing_test.cpp)
-  target_link_libraries(q4_attn_sizing_test PRIVATE q4lite_gpu)
-  if(NOT Q4LITE_HIP)
-    set_target_properties(q4_attn_sizing_test PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
-  endif()
-  add_test(NAME q4_attn_sizing_test COMMAND q4_attn_sizing_test)
 endif()

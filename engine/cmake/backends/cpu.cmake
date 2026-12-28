@@ -893,26 +893,93 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
   add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
 
-  # 8 GB VRAM reserve and 256K int8 KV sizing regression gate (header-only, no GPU, no weights)
-  add_executable(q4_8gb_budget_test tests/q4lite/q4_8gb_budget_test.cpp)
-  target_include_directories(q4_8gb_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
-  add_test(NAME q4_8gb_budget_test COMMAND q4_8gb_budget_test)
+  # Pure-CPU q4lite test suite via shared cmake/q4lite_cpu_tests.cmake (no GPU required).
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/q4lite_cpu_tests.cmake")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/q4lite_cpu_tests.cmake")
+    set(_q4t_zstd_lib "")
+    set(_q4t_zstd_inc "")
+    if(TARGET strata_zstd_dec)
+      set(_q4t_zstd_lib strata_zstd_dec)
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")
+      enable_language(C)
+      set(_q4t_zstd_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec")
+      add_library(strata_zstd_dec STATIC
+        ${_q4t_zstd_dir}/common/debug.c ${_q4t_zstd_dir}/common/entropy_common.c ${_q4t_zstd_dir}/common/error_private.c
+        ${_q4t_zstd_dir}/common/fse_decompress.c ${_q4t_zstd_dir}/common/xxhash.c ${_q4t_zstd_dir}/common/zstd_common.c
+        ${_q4t_zstd_dir}/decompress/huf_decompress.c ${_q4t_zstd_dir}/decompress/zstd_ddict.c
+        ${_q4t_zstd_dir}/decompress/zstd_decompress.c ${_q4t_zstd_dir}/decompress/zstd_decompress_block.c)
+      target_include_directories(strata_zstd_dec PUBLIC ${_q4t_zstd_dir} ${_q4t_zstd_dir}/common ${_q4t_zstd_dir}/decompress)
+      target_compile_definitions(strata_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+      set(_q4t_zstd_lib strata_zstd_dec)
+    else()
+      find_path(_q4t_sys_zstd_inc zstd.h)
+      find_library(_q4t_sys_zstd_lib NAMES zstd libzstd zstd_static)
+      if(_q4t_sys_zstd_inc AND _q4t_sys_zstd_lib)
+        set(_q4t_zstd_lib "${_q4t_sys_zstd_lib}")
+        set(_q4t_zstd_inc "${_q4t_sys_zstd_inc}")
+      endif()
+    endif()
 
-  # Elastic host-pin retry budget regression gate (header-only, no GPU, no weights)
-  add_executable(q4_elastic_pin_plan_test tests/q4lite/q4_elastic_pin_plan_test.cpp)
-  target_include_directories(q4_elastic_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
-  add_test(NAME q4_elastic_pin_plan_test COMMAND q4_elastic_pin_plan_test)
-
-  # Unified q4lite host-memory admission, pinned-byte accounting, non-elastic gate, and sector alignment (no GPU, no weights)
-  add_executable(q4_host_budget_test tests/q4lite/q4_host_budget_test.cpp src/core/conversation_memory.cpp)
-  target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
-  add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
-
-  # Elastic KV VRAM reserve enforcement and atomic multi-pool rollback regression gate (mock CUDA + mock VMM, no GPU)
-  add_executable(q4_kv_elastic_test tests/q4lite/q4_kv_elastic_test.cpp)
-  target_include_directories(q4_kv_elastic_test BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/mock_cuda)
-  target_include_directories(q4_kv_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
-  add_test(NAME q4_kv_elastic_test COMMAND q4_kv_elastic_test)
+    if(STRATA_HAVE_Q4S_BUILD)
+      # strata_kernels_cpu already compiles q4_moe_cpu*, strata_reader.cpp, and links zstd; reuse it without duplicating symbols.
+      q4lite_register_cpu_tests(
+        ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}"
+        MOE_CPU_LIB strata_kernels_cpu
+        ARTIFACT_LIB strata_artifact
+        MOE_LIB_HAS_READER
+        INCLUDE_SYCL_PORT_PLE
+        INCLUDE_MOCK_CUDA_TESTS)
+    else()
+      # CPU-only / non-Q4S builds: provide a test-only static library for q4_moe_cpu* with strict FP contraction flags.
+      if(NOT TARGET q4lite_cpu_test_moe)
+        add_library(q4lite_cpu_test_moe STATIC
+          src/q4lite/q4_moe_cpu.cpp
+          src/q4lite/q4_moe_cpu_rdna23.cpp)
+        target_include_directories(q4lite_cpu_test_moe PUBLIC include src/q4lite)
+        target_link_libraries(q4lite_cpu_test_moe PUBLIC Threads::Threads)
+        if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+          set(_q4t_fp "/fp:precise;/clang:-ffp-contract=off")
+        elseif(MSVC)
+          set(_q4t_fp "/fp:precise")
+        else()
+          set(_q4t_fp "-ffp-contract=off")
+        endif()
+        set_source_files_properties(src/q4lite/q4_moe_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_q4t_fp}")
+        if(STRATA_CPU_X86)
+          if(MSVC)
+            target_sources(q4lite_cpu_test_moe PRIVATE src/q4lite/q4_moe_cpu_avx2.cpp src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
+            set_source_files_properties(src/q4lite/q4_moe_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;${_q4t_fp}")
+            set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23.cpp PROPERTIES COMPILE_OPTIONS "${_q4t_fp}")
+            set_property(SOURCE src/q4lite/q4_moe_cpu.cpp APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_HAVE_SPEC_AVX2_TU=1)
+            if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+              set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX512;${_q4t_fp}" COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+            else()
+              set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX512;${_q4t_fp}" COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1;__restrict__=__restrict")
+            endif()
+            set_property(SOURCE src/q4lite/q4_moe_cpu_rdna23.cpp src/q4lite/q4_moe_cpu.cpp APPEND PROPERTY
+              COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+          else()
+            target_sources(q4lite_cpu_test_moe PRIVATE src/q4lite/q4_moe_cpu_rdna23_avx512.cpp)
+            set_source_files_properties(src/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
+              COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+            set_property(SOURCE src/q4lite/q4_moe_cpu_rdna23.cpp src/q4lite/q4_moe_cpu.cpp APPEND PROPERTY
+              COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+          endif()
+        endif()
+      endif()
+      q4lite_register_cpu_tests(
+        ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}"
+        MOE_CPU_LIB q4lite_cpu_test_moe
+        ARTIFACT_LIB strata_artifact
+        ZSTD_LIB "${_q4t_zstd_lib}"
+        ZSTD_INCLUDE_DIR "${_q4t_zstd_inc}"
+        INCLUDE_SYCL_PORT_PLE
+        INCLUDE_MOCK_CUDA_TESTS)
+    endif()
+  endif()
 
   # Pure-CPU .strata v1.0 mixed-code fixture verification and Hy4EngramReader cache-hit parity tests
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec/zstd.h")

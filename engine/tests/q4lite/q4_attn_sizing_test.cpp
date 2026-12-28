@@ -1,6 +1,6 @@
 // q4_attn_sizing_test: CPU-only regression test for attention scratch sizing (sel_batch / attn_batch
 // clamped to max_n) and elastic ix_pooled state / KV pool specs. No GPU required.
-#include "q4_attn.hpp"
+#include "q4_attn_sizing.hpp"
 #include "q4_halo.hpp"
 
 #include <algorithm>

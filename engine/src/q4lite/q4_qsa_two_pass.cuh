@@ -13,7 +13,10 @@
 // Included by q4_attn.cu only. Never executed when STRATA_HALO_Q4 is off or STRATA_HALO_Q4_EXACT=1.
 #pragma once
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_runtime.h>
+#endif
+#include <cstddef>
 #include <cstdint>
 #include <cmath>
 
@@ -77,6 +80,8 @@ inline void two_pass_scratch_assign(int sel_batch, int max_ctx, void* base, TwoP
     o.fine_bids = reinterpret_cast<int32_t*>(p);
     o.max_sb = static_cast<int>(max_sb);
 }
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 __device__ __forceinline__ uint32_t tp_order_key(float s) {
     const float v = s + 0.0f;
@@ -649,5 +654,7 @@ inline bool halo_qsa_two_pass_select(const HaloIxBlockI8* ix_i8, const HaloIxSup
         tp.fine_scores, tp.fine_bids, steps, fine_cap, cap, sel_ids);
     return true;
 }
+
+#endif  // defined(__CUDACC__) || defined(__HIPCC__)
 
 }  // namespace strata::q4lite::halo_qsa

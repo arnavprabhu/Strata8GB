@@ -65,11 +65,6 @@ uint64_t ple_block_scratch_bytes() {
     const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
 }
-uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
-    constexpr int HD = 256, CHUNK = 64;
-    const int64_t chunks = (cap + CHUNK - 1) / CHUNK;
-    return (uint64_t) chunks * (uint64_t) s.n_head * (HD + 2) + 64;
-}
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
     const uint64_t a = ((uint64_t) n_ff * 4 + 15) & ~15ull;
     const uint64_t q0 = ((uint64_t) (n_ff / 32) * 34 + 15) & ~15ull;

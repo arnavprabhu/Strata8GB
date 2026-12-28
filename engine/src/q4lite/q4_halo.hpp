@@ -15,8 +15,8 @@
 #include <cstring>
 #include <mutex>
 
-#include <cuda_runtime.h>   // HIP builds: the hip_compat shim of the same name
 #if defined(STRATA_USE_HIP)
+#include <cuda_runtime.h>   // HIP builds: the hip_compat shim of the same name
 #include "strata/kernels/gfx_arch.hpp"
 #endif
 #include "strata/core/halo_env.hpp"
@@ -73,9 +73,13 @@ inline int halo_q4_mode(int dev) {
 /// The same for the current device (cudaGetDevice).
 inline int halo_q4_mode() {
     if (halo_detail::env_mode() < 0) return 0;
+#if defined(STRATA_USE_HIP)
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
     return halo_q4_mode(dev);
+#else
+    return halo_q4_mode(0);
+#endif
 }
 inline bool halo_q4_on(int dev) { return halo_q4_mode(dev) != 0; }
 inline bool halo_q4_exact(int dev) { return halo_q4_mode(dev) == 1; }

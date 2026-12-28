@@ -20,7 +20,9 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::kernels {
 
@@ -201,9 +203,42 @@ struct QsaWardState {
     int max_wins = 0;
 };
 
-bool qsa_ward_lsa_enabled();
-void qsa_ward_lsa_set(bool on);
-uint64_t qsa_ward_state_bytes(int max_ctx);
+namespace ward_detail {
+inline std::atomic<int>& ward_lsa_override() {
+    static std::atomic<int> ov{-1};   // -1 = env, 0 = off, 1 = on (--qsa-lsa)
+    return ov;
+}
+inline bool ward_env_truthy(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] && v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+}
+}  // namespace ward_detail
+
+inline void qsa_ward_lsa_set(bool on) { ward_detail::ward_lsa_override().store(on ? 1 : 0, std::memory_order_release); }
+
+inline bool qsa_ward_lsa_enabled() {
+    // Strictly opt-in ONLY (default OFF even under STRATA_Q4_ARCH=1; disabled in EXACT mode)
+    if (ward_detail::ward_env_truthy("STRATA_EXACT") || ward_detail::ward_env_truthy("STRATA_Q4_ARCH_EXACT") ||
+        ward_detail::ward_env_truthy("STRATA_QSA_WARD_LSA_EXACT")) {
+        return false;
+    }
+    const int ov = ward_detail::ward_lsa_override().load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    return ward_detail::ward_env_truthy("STRATA_QSA_WARD_LSA");
+}
+
+inline uint64_t qsa_ward_state_bytes(int max_ctx) {
+    constexpr int kIdxBlock = 4;
+    constexpr int kIdxDim = 128;
+    const int max_pages = max_ctx / kIdxBlock;
+    const int max_wins = max_pages / kWardWinBlocks;
+    if (max_wins <= 0) return 64;
+    const auto al16 = [](uint64_t x) { return (x + 15ull) & ~15ull; };
+    const uint64_t n_cent = (uint64_t) max_wins * kWardCentroids;
+    return al16(n_cent * kIdxDim * sizeof(uint16_t)) +
+           al16(n_cent * kWardMaxMembers * sizeof(int32_t)) +
+           al16(n_cent * sizeof(uint8_t)) + 16ull;
+}
 bool qsa_ward_state_assign(int max_ctx, void* base, QsaWardState& out);
 void qsa_ward_state_reset(const QsaWardState& st, void* stream);
 void qsa_ward_cluster_range(const float* ix_pooled, int n_blocks_completed, const QsaWardState& st, void* stream);

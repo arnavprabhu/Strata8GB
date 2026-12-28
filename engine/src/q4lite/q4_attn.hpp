@@ -22,18 +22,11 @@
 #include <cstdint>
 #include <string>
 
+#include "q4_attn_sizing.hpp"
 #include "q4_sealkv_bw.hpp"
 #include "strata/kernels/qsa_select.hpp"
 
 namespace strata::q4lite {
-
-struct AttnShape {
-    int nh = 16, nkv = 2, hd = 256, n_rot = 64;
-    int ixh = 4, ixd = 128, ixb = 4, ix_budget = 2048;
-    int q_width() const { return nh * hd; }
-    int kv_width() const { return nkv * hd; }
-    int ix_width() const { return (ixh + 1) * ixd; }
-};
 
 inline constexpr int kAttnVerifyMax = 16;
 inline constexpr int kAttnVerifyWideMax = 64;
@@ -69,47 +62,12 @@ struct AttnState {
     strata::kernels::QsaWardState ward;
 };
 inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
-enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
-// the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
-// kernels' E4M3 switch.  Returns false for an unknown value.
-bool attn_set_kv_format(int fmt);
-int attn_kv_format();
-bool attn_parse_kv_format(const char* name, int& fmt);   // fp16 | int8 | fp8 | k8v4 | q4_0
-const char* attn_kv_format_name(int fmt);
-size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
-size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx);           // Q4-ELASTIC: the same without the K / V pools (given from outside: q4_kv_elastic.hpp)
-size_t attn_state_bytes_ext_ix(const AttnShape& s, int max_ctx);        // Blackwell B4 fix: without K / V AND without ix_pooled (all in KvElastic)
-bool attn_halo_two_pass_on();                                           // true when STRATA_HALO_Q4 fast two-pass INT8 indexing is active on the current device
-// one KV array of an attention layer (the pools of the current KV format: fp16 2, int8 / fp8 4, q4_0 2, k8v4 3 arrays): bytes per position and for max_ctx positions
-struct KvPoolSpec { uint64_t per_cell = 0, full = 0, extra = 0; };
-int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   // the count, in the order attn_state_assign_ext takes the pools
-int attn_kv_pool_specs_ext(const AttnShape& s, int max_ctx, KvPoolSpec out[5], bool elastic_ix);
 bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);
 bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, int init_cells, AttnState& out);
-// STRATA_HALO_Q4: paged-arena metadata only (reuses external shared KV pools + external slot page_table; paged = true)
-size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx);
+// STRATA_HALO_Q4: paged-arena assignment (reuses external shared KV pools + external slot page_table; paged = true)
 bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools, int32_t* ext_page_table, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
-
-// per-call scratch for up to max_n tokens
-struct AttnScratch {
-    float* q = nullptr;                // [max_n][nh*hd]  normed + roped queries
-    float* k = nullptr;                // [max_n][nkv*hd]
-    float* qi = nullptr;               // [max_n][ixh*ixd]
-    float* raw = nullptr;              // [max_n][ixd]
-    int32_t* pos = nullptr;            // [max_n * nh]  rope positions per row
-    int32_t* steps = nullptr;          // [max_n][4]
-    float* sel_scores = nullptr;       // [sel_batch][max_blocks]
-    int32_t* sel_ids = nullptr;        // [max_n][cap]
-    float* attn = nullptr;             // [max_n][nh*hd]
-    float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
-    float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 / q4_0 (null otherwise)
-    void* tp_buf = nullptr;            // STRATA_HALO_Q4 (fast form): two-pass INT8 QSA scratch (null when switch off / exact / max_n < 16)
-    int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
-};
-size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx);
-bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base, AttnScratch& out);
 
 struct AttnWeights {               // device fp32
     const float* q_g = nullptr;    // [hd]   1 + q_norm.weight

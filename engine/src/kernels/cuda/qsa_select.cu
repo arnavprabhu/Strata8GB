@@ -7608,8 +7608,6 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
 // =================================================================================================
 namespace {
 
-std::atomic<int> g_ward_lsa_override{-1};   // -1 = env, 0 = off, 1 = on (--qsa-lsa)
-
 __device__ __forceinline__ uint16_t ward_f32_to_bf16(float x) {
     const uint32_t bits = __float_as_uint(x);
     const uint32_t lsb = (bits >> 16) & 1u;
@@ -8356,30 +8354,6 @@ void* ward_get_scratch(int dev, uint64_t need) {
 }
 
 }  // namespace
-
-void qsa_ward_lsa_set(bool on) { g_ward_lsa_override.store(on ? 1 : 0, std::memory_order_release); }
-
-bool qsa_ward_lsa_enabled() {
-    // Strictly opt-in ONLY (default OFF even under STRATA_Q4_ARCH=1; disabled in EXACT mode)
-    if (lsa_env_truthy("STRATA_EXACT") || lsa_env_truthy("STRATA_Q4_ARCH_EXACT") ||
-        lsa_env_truthy("STRATA_QSA_WARD_LSA_EXACT")) {
-        return false;
-    }
-    const int ov = g_ward_lsa_override.load(std::memory_order_acquire);
-    if (ov >= 0) return ov != 0;
-    return lsa_env_truthy("STRATA_QSA_WARD_LSA");
-}
-
-uint64_t qsa_ward_state_bytes(int max_ctx) {
-    const int max_pages = max_ctx / R;
-    const int max_wins = max_pages / kWardWinBlocks;
-    if (max_wins <= 0) return 64;
-    const auto al16 = [](uint64_t x) { return (x + 15ull) & ~15ull; };
-    const uint64_t n_cent = (uint64_t) max_wins * kWardCentroids;
-    return al16(n_cent * IDX_DIM * sizeof(uint16_t)) +
-           al16(n_cent * kWardMaxMembers * sizeof(int32_t)) +
-           al16(n_cent * sizeof(uint8_t)) + 16ull;
-}
 
 bool qsa_ward_state_assign(int max_ctx, void* base, QsaWardState& out) {
     out = QsaWardState{};

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -18,6 +19,43 @@ inline constexpr int kSealBlockToks = 16;
 inline constexpr int kSealSinkToks  = 128;
 inline constexpr int kSealRingToks  = 256;
 inline constexpr int kSealLagToks   = 32;  // > kAttnVerifyMax (16) so speculative tokens are never sealed
+
+// Packed on-device 16-token x 128-dim block layouts (16-byte aligned, multiple of 16 bytes so per-cell byte rate is integer):
+//   Seal4: 2B mean_scale + 2B pad + 64B mean_q4 + 32B tok_std[16] + 1024B codes[16][64] + 12B pad = 1136 B (= 71 B/tok/half)
+//   Seal2: 2B mean_scale + 2B pad + 64B mean_q4 + 32B tok_std[16] +  512B codes[16][32] + 12B pad =  624 B (= 39 B/tok/half)
+struct alignas(16) SealBlock4 {
+    uint16_t mean_scale_f16;
+    uint16_t pad0;
+    uint8_t  mean_q4[64];
+    uint16_t tok_std_f16[16];
+    uint8_t  codes[16 * 64];
+    uint8_t  pad1[12];
+};
+static_assert(sizeof(SealBlock4) == 1136, "SealBlock4 size");
+
+struct alignas(16) SealBlock2 {
+    uint16_t mean_scale_f16;
+    uint16_t pad0;
+    uint8_t  mean_q4[64];
+    uint16_t tok_std_f16[16];
+    uint8_t  codes[16 * 32];
+    uint8_t  pad1[12];
+};
+static_assert(sizeof(SealBlock2) == 624, "SealBlock2 size");
+
+inline constexpr size_t sealkv_block_bytes(int bits) {
+    return bits == 2 ? sizeof(SealBlock2) : sizeof(SealBlock4);
+}
+// Bytes per token per pool (K or V) across all `nkv` heads of `hd` dims (hd must be a multiple of 128):
+inline constexpr size_t sealkv_per_cell_bytes(int nkv, int hd, int bits) {
+    return (size_t) nkv * (size_t) (hd / 128) * (sealkv_block_bytes(bits) / kSealBlockToks);
+}
+// Fixed per-layer auxiliary FP16 sink (128 tok) + ring (256 tok) + sealed_until scalar (16 B aligned):
+inline constexpr size_t sealkv_aux_bytes(int nkv, int hd) {
+    const size_t sink_one = ((size_t) kSealSinkToks * nkv * hd * 2 + 15) & ~size_t(15);
+    const size_t ring_one = ((size_t) kSealRingToks * nkv * hd * 2 + 15) & ~size_t(15);
+    return 2 * sink_one + 2 * ring_one + 16;
+}
 
 inline constexpr float kSealFwht128Norm = 0.08838834764831845f;  // 1 / sqrt(128)
 

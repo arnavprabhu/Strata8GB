@@ -12,8 +12,8 @@
 #include <cstring>
 #include <mutex>
 
-#include <cuda_runtime.h>
 #if defined(STRATA_USE_HIP)
+#include <cuda_runtime.h>
 #include "strata/kernels/gfx_arch.hpp"
 #endif
 #include "strata/core/halo_env.hpp"
@@ -83,9 +83,13 @@ inline int r9700_pf_mode(int dev) {
 
 inline int r9700_pf_mode() {
     if (r9700_pf_detail::env_mode() < 0) return 0;
+#if defined(STRATA_USE_HIP)
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
     return r9700_pf_mode(dev);
+#else
+    return r9700_pf_mode(0);
+#endif
 }
 
 inline bool r9700_pf_on(int dev) { return r9700_pf_mode(dev) != 0; }

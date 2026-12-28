@@ -57,7 +57,12 @@ struct QsaAttnPoolsRows {
 static_assert(sizeof(QsaAttnPoolsRows) <= 2048, "sm_86 4KB kernel param limit");
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.
-uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s);
+inline uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
+    constexpr int64_t kChunk = 64;
+    constexpr int64_t kHd = 256;
+    const int64_t chunks = (cap + kChunk - 1) / kChunk;
+    return (uint64_t) chunks * (uint64_t) s.n_head * (kHd + 2) + 64;
+}
 
 void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step,
                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream);
