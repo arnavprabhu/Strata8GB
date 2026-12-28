@@ -379,10 +379,11 @@ struct ExpertStore::Impl {
     struct Ring {
         int gi = -1;
         uint8_t state = 0;           // 0 free, 1 reading, 2 filled, 3 copying out (ev)
-        bool promote = false, ev_valid = false;
+        bool promote = false, ev_valid = false, zc_hold = false;
         int pend = 0;                // pieces of the read still outstanding (a slab read can be split into parallel pieces: STRATA_L32_SPLIT)
         double t_sub = 0;            // when the read was submitted (statistics)
         uint64_t tag = 0;
+        uint64_t ev_seq = 0;         // monotonic sequence incremented each time ev_valid becomes true (ABA guard across unlocked cudaEventSynchronize)
         int pass_used = 0, fwd = -1, layer = -1;
         cudaEvent_t ev = nullptr;
     };
@@ -460,6 +461,8 @@ struct ExpertStore::Impl {
     std::vector<int> fake_eid;
     std::vector<Item> items;
     std::vector<std::vector<int>> groups;   // stage items per group (item indices)
+    std::vector<int> zc_rings;              // pass-0 zero-copy (kind 3) ring slots pinned until build_pass(1, st) records their Ring::ev on st
+    std::vector<int> cpu_rings;             // pass-0 CPU co-execution (kind 5, SSD) ring slots pinned until cpu_before_combine finishes
     int n_pass = 1, cur_il = 0, cur_np = 0;
     std::vector<int> cnt;                   // per expert id
     std::vector<int> item_of_eid;
@@ -1264,32 +1267,77 @@ struct ExpertStore::Impl {
         return best;
     }
 
-    int alloc_ring(bool demand, int pass) {
-        int best = -1;
-        double best_score = 1e300;
-        for (int s = 0; s < static_cast<int>(ring.size()); ++s) {
-            Ring& r = ring[static_cast<size_t>(s)];
-            if (r.state == 1) continue;
-            if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) == cudaSuccess) r.state = 2;   // the copy out finished: a plain filled slot
-            double score;
-            if (r.state == 0) score = -1;
-            else if (r.state == 3) continue;
-            else {
-                const bool future = r.promote && r.fwd == fwd_id && r.layer > cur_layer && r.tag < step;   // read in for a later layer, not used yet
-                const bool free_now = r.tag < step || (demand && r.tag == step && r.pass_used < pass);
-                if (!free_now) continue;
-                if (future && !demand) continue;
-                score = future ? 1e12 + static_cast<double>(r.tag) : static_cast<double>(r.tag);
+    int alloc_ring(bool demand, int pass, std::unique_lock<std::mutex>* lk = nullptr) {
+        for (;;) {
+            int best = -1;
+            double best_score = 1e300;
+            for (int s = 0; s < static_cast<int>(ring.size()); ++s) {
+                Ring& r = ring[static_cast<size_t>(s)];
+                if (r.state == 1) continue;
+                if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) == cudaSuccess) {
+                    r.state = 2;   // the copy out finished: a plain filled slot
+                    r.ev_valid = false;
+                    r.zc_hold = false;
+                }
+                double score;
+                if (r.state == 0) score = -1;
+                else if (r.state == 3) continue;
+                else {
+                    const bool future = r.promote && r.fwd == fwd_id && r.layer > cur_layer && r.tag < step;   // read in for a later layer, not used yet
+                    const bool free_now = r.tag < step || (demand && r.tag == step && r.pass_used < pass);
+                    if (!free_now) continue;
+                    if (future && !demand) continue;
+                    score = future ? 1e12 + static_cast<double>(r.tag) : static_cast<double>(r.tag);
+                }
+                if (score < best_score) { best_score = score; best = s; }
             }
-            if (score < best_score) { best_score = score; best = s; }
+            if (best >= 0) {
+                Ring& r = ring[static_cast<size_t>(best)];
+                if (r.gi >= 0 && ring_of[static_cast<size_t>(r.gi)] == best) ring_of[static_cast<size_t>(r.gi)] = -1;
+                cudaEvent_t keep = r.ev;
+                const uint64_t keep_seq = r.ev_seq;
+                r = Ring{};
+                r.ev = keep;
+                r.ev_seq = keep_seq;
+                return best;
+            }
+            if (!demand || !lk) return -1;
+            // No free or ready slot: pick an eligible in-flight copying-out slot (state == 3, ev_valid == true) and wait on its event outside mu.
+            int wait_s = -1;
+            double wait_score = 1e300;
+            for (int s = 0; s < static_cast<int>(ring.size()); ++s) {
+                const Ring& r = ring[static_cast<size_t>(s)];
+                if (r.state != 3 || !r.ev_valid) continue;
+                const bool free_now = r.tag < step || (r.tag == step && r.pass_used < pass);
+                if (!free_now) continue;
+                const bool future = r.promote && r.fwd == fwd_id && r.layer > cur_layer && r.tag < step;
+                double score = future ? 1e12 + static_cast<double>(r.tag) : static_cast<double>(r.tag);
+                if (r.zc_hold) score += 0.5;   // prefer staged copy events over pass-0 compute-kernel events
+                if (score < wait_score) { wait_score = score; wait_s = s; }
+            }
+            if (wait_s < 0) return -1;
+            const cudaEvent_t ev = ring[static_cast<size_t>(wait_s)].ev;
+            const int expected_gi = ring[static_cast<size_t>(wait_s)].gi;
+            const uint64_t expected_seq = ring[static_cast<size_t>(wait_s)].ev_seq;
+            const double w0 = now_s();
+            lk->unlock();
+            cudaEventSynchronize(ev);
+            lk->lock();
+            S.wait_event_s += now_s() - w0;
+            Ring& r = ring[static_cast<size_t>(wait_s)];
+            const bool free_now = r.tag < step || (r.tag == step && r.pass_used < pass);
+            if (r.gi == expected_gi && r.ev_seq == expected_seq && free_now &&
+                ((r.state == 3 && r.ev_valid) || r.state == 2)) {
+                if (r.gi >= 0 && ring_of[static_cast<size_t>(r.gi)] == wait_s) ring_of[static_cast<size_t>(r.gi)] = -1;
+                cudaEvent_t keep = r.ev;
+                const uint64_t keep_seq = r.ev_seq;
+                r = Ring{};
+                r.ev = keep;
+                r.ev_seq = keep_seq;
+                return wait_s;
+            }
+            // Slot ownership changed while mu was released: retry the scan.
         }
-        if (best < 0) return -1;
-        Ring& r = ring[static_cast<size_t>(best)];
-        if (r.gi >= 0 && ring_of[static_cast<size_t>(r.gi)] == best) ring_of[static_cast<size_t>(r.gi)] = -1;
-        cudaEvent_t keep = r.ev;
-        r = Ring{};
-        r.ev = keep;
-        return best;
     }
 
     std::string ring_summary() const {
@@ -1393,7 +1441,8 @@ struct ExpertStore::Impl {
             p = promo_q.front();
             promo_q.pop_front();
             Ring& r = ring[static_cast<size_t>(p.rs)];
-            if (r.gi == p.gi && r.state == 1 && p.tries < 60) { ++p.tries; promo_q.push_back(p); return false; }   // the read is still in flight: look again when it has completed
+            if (r.gi == p.gi && r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) == cudaSuccess) { r.state = 2; r.ev_valid = false; r.zc_hold = false; }
+            if (r.gi == p.gi && (r.state == 1 || (r.state == 3 && r.ev_valid)) && p.tries < 60) { ++p.tries; promo_q.push_back(p); return false; }   // the read or copy out is still in flight: look again when it has completed
             if (r.gi != p.gi || r.state != 2 || ram_slot_of[static_cast<size_t>(p.gi)] >= 0) { ++S.ad_dropped; ++S.ad_drop_ring; return true; }
             bytes = static_cast<uint32_t>(ed[static_cast<size_t>(p.gi)].body_bytes);
             auto sp = cls_spare.find(bytes);
@@ -1462,6 +1511,21 @@ struct ExpertStore::Impl {
         const double t1 = now_s();
         S.sync_s += t1 - t0;
         std::unique_lock<std::mutex> lk(mu);
+        // The stream sync above guarantees any prior-layer pass-0 zero-copy kernels have finished; release any leftover pinned slots defensively.
+        if (!zc_rings.empty()) {
+            for (int rs : zc_rings) {
+                Ring& r = ring[static_cast<size_t>(rs)];
+                if (r.state == 3 && !r.ev_valid) { r.state = 2; r.zc_hold = false; }
+            }
+            zc_rings.clear();
+        }
+        if (!cpu_rings.empty()) {
+            for (int rs : cpu_rings) {
+                Ring& r = ring[static_cast<size_t>(rs)];
+                if (r.state == 3 && !r.ev_valid) r.state = 2;
+            }
+            cpu_rings.clear();
+        }
         ++step;
         cur_layer = il;
         if (gated.load(std::memory_order_acquire)) df.wake();   // the prefetch worker holds lead-gated requests: the layer advanced
@@ -1638,13 +1702,14 @@ struct ExpertStore::Impl {
             if (rs >= 0) {
                 ++S.ring_hit;
                 Ring& r = ring[static_cast<size_t>(rs)];
+                if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) == cudaSuccess) { r.state = 2; r.ev_valid = false; r.zc_hold = false; }
                 r.tag = step;
                 r.pass_used = 0;
                 it.rslot = rs;
             }
             if (!stage_it) {
                 if (rs < 0) {
-                    rs = alloc_ring(true, 0);
+                    rs = alloc_ring(true, 0, &lk);
                     if (rs >= 0) {
                         Ring& r = ring[static_cast<size_t>(rs)];
                         r.gi = it.gi; r.state = 1; r.tag = step; r.pass_used = 0; r.fwd = fwd_id; r.layer = il;
@@ -1725,7 +1790,7 @@ struct ExpertStore::Impl {
                     } else {
                         int rs = it.rslot;
                         if (rs < 0) {
-                            rs = alloc_ring(true, 0);
+                            rs = alloc_ring(true, 0, &lk);
                             if (rs < 0) continue;
                             Ring& r = ring[static_cast<size_t>(rs)];
                             r.gi = it.gi; r.state = 1; r.tag = step; r.pass_used = 0; r.fwd = fwd_id; r.layer = il;
@@ -1766,8 +1831,13 @@ struct ExpertStore::Impl {
             const Ring& r = ring[static_cast<size_t>(s)];
             if (r.state == 0 || (r.state == 2 && r.tag < step) || r.state == 3) ++ringfree0;
         }
+        int cpu_ssd_rings = 0;
+        for (int k = 0; k < ncpu; ++k) {
+            const Item& cit = items[static_cast<size_t>(cpu_it[k].item)];
+            if (!cit.src_host && cit.rslot >= 0) ++cpu_ssd_rings;
+        }
         const int cap_dyn_later = n_small - dyn_dead, cap_big_later = static_cast<int>(dyn.size()) - n_small;
-        int cap_ring_later = static_cast<int>(ring.size());
+        int cap_ring_later = std::max(0, static_cast<int>(ring.size()) - cpu_ssd_rings);
         size_t at = 0;
         int held_ring = 0;
         for (int si : stage) if (!items[static_cast<size_t>(si)].src_host && items[static_cast<size_t>(si)].rslot >= 0) ++held_ring;
@@ -1847,6 +1917,17 @@ struct ExpertStore::Impl {
         const double t0 = now_s();
         pool.wait();
         S.cpu_wait_dn_s += now_s() - t0;
+        if (!cpu_rings.empty()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (int rs : cpu_rings) {
+                    Ring& r = ring[static_cast<size_t>(rs)];
+                    if (r.state == 3 && !r.ev_valid) r.state = 2;
+                }
+                cpu_rings.clear();
+            }
+            cv.notify_all();
+        }
         for (int k = 0; k < ncpu; ++k)
             cudaMemcpyAsync(cd_ye + static_cast<size_t>(cpu_it[k].pair) * Dm, h_ye + static_cast<size_t>(k) * Dm, static_cast<size_t>(Dm) * sizeof(float), cudaMemcpyHostToDevice, st);
     }
@@ -1860,12 +1941,26 @@ struct ExpertStore::Impl {
         std::vector<const void*> srcs;
         std::vector<size_t> sizes;
         std::vector<int> wait_rings;
+        std::vector<int> staged_rings;
         std::vector<cudaEvent_t> waits;
-        // A later pass may reuse the ring slots of an earlier one.  An SSD read into a slot is NOT ordered with the compute stream (it is a host-side DMA), so the kernels
-        // and copies of the earlier passes must have finished before it starts.  (The dynamic slots are overwritten by stream-ordered copies and need no sync.)
-        if (j > 0 && !ring.empty()) cudaStreamSynchronize(st);
+        // Pass-0 zero-copy ring slots (kind == 3) were pinned during pass 0; pass-0 MoE kernels have now been enqueued on `st`,
+        // so record each slot's Ring::ev on `st` before pass-1 copies/kernels and mark ev_valid = true under mu below.
+        if (j == 1 && !zc_rings.empty()) {
+            for (int rs : zc_rings) cudaEventRecord(ring[static_cast<size_t>(rs)].ev, st);
+        }
         {
             std::unique_lock<std::mutex> lk(mu);
+            if (j == 1 && !zc_rings.empty()) {
+                for (int rs : zc_rings) {
+                    Ring& r = ring[static_cast<size_t>(rs)];
+                    if (r.state == 3 && !r.ev_valid) {
+                        r.ev_valid = true;
+                        ++r.ev_seq;
+                    }
+                }
+                zc_rings.clear();
+                cv.notify_all();
+            }
             if (j == 0)
                 for (size_t i = 0; i < items.size(); ++i)
                     if (items[i].kind != 4) mem.push_back(static_cast<int>(i));
@@ -1899,10 +1994,10 @@ struct ExpertStore::Impl {
                 } else {
                     int rs = it.rslot;
                     if (rs < 0) {
-                        rs = alloc_ring(true, j);
+                        rs = alloc_ring(true, j, &lk);
                         for (int tries = 0; rs < 0 && tries < 10000; ++tries) {
                             cv.wait_for(lk, std::chrono::milliseconds(1));
-                            rs = alloc_ring(true, j);
+                            rs = alloc_ring(true, j, &lk);
                         }
                         if (rs < 0) fatal("no ring slot for a staged expert: " + ring_summary() + ", pass " + std::to_string(j) + " of " + std::to_string(n_pass) + ", group " + std::to_string(groups[static_cast<size_t>(j)].size()) + " items, layer " + std::to_string(cur_il) + ", step " + std::to_string(step));
                         Ring& r = ring[static_cast<size_t>(rs)];
@@ -1918,6 +2013,7 @@ struct ExpertStore::Impl {
                     }
                     ++S.miss_stage_ssd;
                     wait_rings.push_back(it.rslot);
+                    staged_rings.push_back(it.rslot);
                     srcs.push_back(ring_ptr(it.rslot));
                 }
                 dsts.push_back(dyn_ptr(ds));
@@ -1930,12 +2026,46 @@ struct ExpertStore::Impl {
                 if ((it.kind == 3 || (it.kind == 5 && !it.src_host)) && it.rslot >= 0) wait_rings.push_back(it.rslot);
                 if (it.kind == 1 && it.wait_ev) waits.push_back(it.wait_ev);
             }
-            // wait for the reads this pass needs
+            // wait for the reads this pass needs (and any in-progress host-side promotion/event-record on the same slot)
             const double w0 = now_s();
             for (int rs : wait_rings) {
-                while (ring[static_cast<size_t>(rs)].state == 1) cv.wait(lk);
+                while (ring[static_cast<size_t>(rs)].state == 1 || (ring[static_cast<size_t>(rs)].state == 3 && !ring[static_cast<size_t>(rs)].ev_valid)) cv.wait(lk);
             }
             if (!wait_rings.empty()) S.wait_ssd_s += now_s() - w0;
+            // Pin staged, pass-0 zero-copy, and CPU co-execution ring slots before releasing mu so neither prefetch nor process_promo can touch them.
+            for (int rs : staged_rings) {
+                Ring& r = ring[static_cast<size_t>(rs)];
+                if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) != cudaSuccess) waits.push_back(r.ev);
+                r.state = 3;
+                r.ev_valid = false;
+                r.zc_hold = false;
+            }
+            if (j == 0 && n_pass > 1) {
+                for (int ii : mem) {
+                    const Item& it = items[static_cast<size_t>(ii)];
+                    if (it.kind == 3 && it.rslot >= 0) {
+                        Ring& r = ring[static_cast<size_t>(it.rslot)];
+                        if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) != cudaSuccess) waits.push_back(r.ev);
+                        r.state = 3;
+                        r.ev_valid = false;
+                        r.zc_hold = true;
+                        zc_rings.push_back(it.rslot);
+                    }
+                }
+            }
+            if (j == 0 && ncpu > 0) {
+                for (int k = 0; k < ncpu; ++k) {
+                    const Item& it = items[static_cast<size_t>(cpu_it[k].item)];
+                    if (!it.src_host && it.rslot >= 0) {
+                        Ring& r = ring[static_cast<size_t>(it.rslot)];
+                        if (r.state == 3 && r.ev_valid && cudaEventQuery(r.ev) != cudaSuccess) waits.push_back(r.ev);
+                        r.state = 3;
+                        r.ev_valid = false;
+                        r.zc_hold = false;
+                        cpu_rings.push_back(it.rslot);
+                    }
+                }
+            }
         }
         const double w1 = now_s();
         if (j == 0 && ncpu)   // the S_xd of the CPU's experts into their stub slabs (the kernels divide by it); the rest of a stub is zero
@@ -1945,6 +2075,19 @@ struct ExpertStore::Impl {
         if (!dsts.empty()) {
             const cudaError_t e = core::copy_blobs(dsts.data(), srcs.data(), sizes.data(), dsts.size(), st, core::dma_batch_mode());
             if (e != cudaSuccess) fatal(std::string("staging copy: ") + cudaGetErrorString(e));
+        }
+        if (!staged_rings.empty()) {
+            for (int rs : staged_rings) cudaEventRecord(ring[static_cast<size_t>(rs)].ev, st);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (int rs : staged_rings) {
+                    Ring& r = ring[static_cast<size_t>(rs)];
+                    r.state = 3;
+                    r.ev_valid = true;
+                    ++r.ev_seq;
+                }
+            }
+            cv.notify_all();
         }
         // the window table of this pass
         while (static_cast<int>(h_tab.size()) <= j) {
@@ -2310,6 +2453,8 @@ struct ExpertStore::Impl {
                     d.gi = r.gi; d.state = 1; d.pf = true; d.used = false; d.ev_valid = false; d.tag = 0; d.pass_used = 0; d.fwd = r.fwd; d.layer = r.layer;
                     dyn_of[static_cast<size_t>(r.gi)] = ds;
                     r.state = 3;
+                    r.ev_valid = false;
+                    r.zc_hold = false;
                     src = ring_ptr(rs);
                     bytes = ed[static_cast<size_t>(r.gi)].body_bytes;
                     S.b_h2d_prefetch += bytes;
@@ -2325,6 +2470,7 @@ struct ExpertStore::Impl {
             dyn[static_cast<size_t>(ds)].ev_valid = true;
             dyn[static_cast<size_t>(ds)].state = 2;
             ring[static_cast<size_t>(rs)].ev_valid = true;
+            ++ring[static_cast<size_t>(rs)].ev_seq;
         }
         cv.notify_all();
     }

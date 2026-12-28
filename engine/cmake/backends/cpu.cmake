@@ -875,6 +875,22 @@ if(STRATA_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
       target_link_libraries(ling32_tier_store_teardown_test PRIVATE strata_artifact strata_zstd_dec Threads::Threads)
       add_test(NAME ling32_tier_store_teardown_test COMMAND ling32_tier_store_teardown_test)
+
+      add_executable(ling32_tier_store_ring_events_test
+        tests/ling32/ling32_tier_store_ring_events_test.cpp
+        src/ling32/ling32_tier_store.cu
+        src/ling32/ling32_file.cpp
+        src/ling32/ling32_cpu_expert.cpp
+        src/artifact/strata_reader.cpp
+        src/quant/sk_codecs.cpp
+        src/platform/direct_file.cpp)
+      target_include_directories(ling32_tier_store_ring_events_test BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/ling32/mock_cuda)
+      target_include_directories(ling32_tier_store_ring_events_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ling32)
+      target_link_libraries(ling32_tier_store_ring_events_test PRIVATE strata_artifact strata_zstd_dec Threads::Threads)
+      add_test(NAME ling32_tier_store_ring_events_test COMMAND ling32_tier_store_ring_events_test)
     endif()
   endif()
   if(WIN32)

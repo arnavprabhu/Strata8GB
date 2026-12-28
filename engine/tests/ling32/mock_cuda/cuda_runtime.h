@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -90,9 +92,14 @@ struct State {
     int stream_create_calls = 0;
     int stream_destroy_calls = 0;
     int invalid_stream_destroys = 0;
+    int stream_sync_calls = 0;
+    int event_record_calls = 0;
+    int event_query_calls = 0;
+    int event_sync_calls = 0;
     int fail_host_alloc_on = -1;
     int fail_device_alloc_on = -1;
     int fail_event_create_on = -1;
+    bool events_start_pending = false;
     size_t mock_free_vram = 8ull << 30;
     size_t mock_total_vram = 8ull << 30;
     bool track_vram_usage = false;
@@ -101,6 +108,9 @@ struct State {
     std::set<void*> live_registered;
     std::set<cudaEvent_t> live_events;
     std::set<cudaStream_t> live_streams;
+    std::set<cudaEvent_t> pending_events;
+    std::map<cudaEvent_t, cudaStream_t> event_streams;
+    std::function<void(cudaEvent_t)> on_event_sync;
 
     void reset() {
         std::lock_guard<std::mutex> lk(mu);
@@ -114,9 +124,14 @@ struct State {
         stream_create_calls = 0;
         stream_destroy_calls = 0;
         invalid_stream_destroys = 0;
+        stream_sync_calls = 0;
+        event_record_calls = 0;
+        event_query_calls = 0;
+        event_sync_calls = 0;
         fail_host_alloc_on = -1;
         fail_device_alloc_on = -1;
         fail_event_create_on = -1;
+        events_start_pending = false;
         mock_free_vram = 8ull << 30;
         mock_total_vram = 8ull << 30;
         track_vram_usage = false;
@@ -125,6 +140,9 @@ struct State {
         live_registered.clear();
         live_events.clear();
         live_streams.clear();
+        pending_events.clear();
+        event_streams.clear();
+        on_event_sync = nullptr;
     }
 };
 
@@ -264,7 +282,17 @@ inline cudaError_t cudaStreamDestroy(cudaStream_t st) {
     delete st;
     return cudaSuccess;
 }
-inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamSynchronize(cudaStream_t st) {
+    auto& s = strata_ling32_mock_cuda::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    ++s.stream_sync_calls;
+    for (auto it = s.pending_events.begin(); it != s.pending_events.end();) {
+        auto es = s.event_streams.find(*it);
+        if (es == s.event_streams.end() || es->second == st) it = s.pending_events.erase(it);
+        else ++it;
+    }
+    return cudaSuccess;
+}
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned = 0) { return cudaSuccess; }
 
 inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* ev, unsigned /*flags*/) {
@@ -285,9 +313,38 @@ inline cudaError_t cudaEventDestroy(cudaEvent_t ev) {
         ++s.invalid_event_destroys;
         return cudaErrorUnknown;
     }
+    s.pending_events.erase(ev);
+    s.event_streams.erase(ev);
     delete ev;
     return cudaSuccess;
 }
-inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t = nullptr) { return cudaSuccess; }
-inline cudaError_t cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
-inline cudaError_t cudaEventQuery(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaEventRecord(cudaEvent_t ev, cudaStream_t st = nullptr) {
+    auto& s = strata_ling32_mock_cuda::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    ++s.event_record_calls;
+    if (ev) {
+        s.event_streams[ev] = st;
+        if (s.events_start_pending) s.pending_events.insert(ev);
+        else s.pending_events.erase(ev);
+    }
+    return cudaSuccess;
+}
+inline cudaError_t cudaEventSynchronize(cudaEvent_t ev) {
+    std::function<void(cudaEvent_t)> cb;
+    {
+        auto& s = strata_ling32_mock_cuda::state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        ++s.event_sync_calls;
+        if (ev) s.pending_events.erase(ev);
+        cb = s.on_event_sync;
+    }
+    if (cb) cb(ev);
+    return cudaSuccess;
+}
+inline cudaError_t cudaEventQuery(cudaEvent_t ev) {
+    auto& s = strata_ling32_mock_cuda::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    ++s.event_query_calls;
+    if (ev && s.pending_events.count(ev)) return cudaErrorNotReady;
+    return cudaSuccess;
+}
