@@ -1186,6 +1186,98 @@ __global__ void k_argmax(const float* x, int n, int32_t* out, float* pv, int32_t
 }
 constexpr int kArgBlocks = 128;   // (the row stride of k_argmax's partials)
 
+// ---- GPU top-128 candidate extraction (exact match for sampling.hpp's logit_gt + smaller-id tie-break) ----
+// 3-pass shared-memory bitonic sort matching ink_topk.cuh, extended with NaN ordering below -Inf and above padding.
+constexpr int kTopkCand = strata::qwen35::kTopkCand;   // 128
+constexpr int kTopkSlices = 128;                       // pass-1 blocks per row
+constexpr int kTopkSortN = 2048;                       // keys sorted per block (16 KiB shared memory)
+constexpr int kTopkThreads = 256;
+constexpr int kTopkMaxVocab = kTopkSlices * kTopkSortN;   // 262144 (>= 248320 for Qwen3.5 / Qwen3.6)
+
+struct TopkRowList {
+    int r[8];   // up to Engine::kVerify = 8 source row indices in Engine::logits
+};
+
+__device__ __forceinline__ uint64_t q36_topk_key(float v, int idx) {
+    const uint32_t id_key = 0xFFFFFFFFu - (uint32_t) idx;
+    if (v != v) return (1ull << 32) | (uint64_t) id_key;   // NaN: below -Inf (0x007FFFFF), above padding (0); smaller id first
+    if (v == 0.0f) v = __uint_as_float(0u);                // -0.0f -> +0.0f (equal logits tie-break by id)
+    uint32_t b = __float_as_uint(v);
+    b ^= (b & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return ((uint64_t) b << 32) | (uint64_t) id_key;
+}
+
+__device__ __forceinline__ strata::qwen35::Candidate q36_topk_decode(uint64_t key) {
+    const uint32_t hi = (uint32_t) (key >> 32);
+    const int32_t id = (int32_t) (0xFFFFFFFFu - (uint32_t) (key & 0xFFFFFFFFu));
+    if (hi == 1u) return {__uint_as_float(0x7fc00000u), id};
+    const uint32_t b = hi ^ ((hi & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu);
+    return {__uint_as_float(b), id};
+}
+
+__device__ __forceinline__ void q36_topk_sort2048(uint64_t* a) {
+    for (int k = 2; k <= kTopkSortN; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = threadIdx.x; i < kTopkSortN; i += kTopkThreads) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const uint64_t x = a[i], y = a[ixj];
+                    const bool desc = ((i & k) == 0);
+                    if (desc ? (x < y) : (x > y)) { a[i] = y; a[ixj] = x; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/// Pass 1: slice selected rows of logits[row][0..V) into kTopkSlices chunks of <= 2048, sort, keep top 128 per slice.
+__global__ void __launch_bounds__(kTopkThreads) k_q36_topk_pass1(const float* __restrict__ logits, int V,
+                                                                 TopkRowList rows, uint64_t* __restrict__ out) {
+    __shared__ uint64_t s_key[kTopkSortN];
+    const int out_row = blockIdx.y, slice = blockIdx.x;
+    const int src_row = rows.r[out_row];
+    const int S = (V + kTopkSlices - 1) / kTopkSlices;
+    const int base = slice * S;
+    const float* r = logits + (size_t) src_row * (size_t) V;
+    for (int i = threadIdx.x; i < kTopkSortN; i += kTopkThreads) {
+        const int g = base + i;
+        s_key[i] = (i < S && g < V) ? q36_topk_key(r[g], g) : 0ull;
+    }
+    __syncthreads();
+    q36_topk_sort2048(s_key);
+    uint64_t* o = out + ((size_t) out_row * kTopkSlices + slice) * kTopkCand;
+    for (int i = threadIdx.x; i < kTopkCand; i += kTopkThreads) o[i] = s_key[i];
+}
+
+/// Pass 2: merge groups of m (= 16) sorted lists of 128 keys -> 8 sorted lists of 128 keys per row.
+__global__ void __launch_bounds__(kTopkThreads) k_q36_topk_merge(const uint64_t* __restrict__ in, int lists, int m,
+                                                                 uint64_t* __restrict__ out, int groups) {
+    __shared__ uint64_t s_key[kTopkSortN];
+    const int row = blockIdx.y, g = blockIdx.x;
+    const uint64_t* src = in + ((size_t) row * lists + (size_t) g * m) * kTopkCand;
+    const int n = m * kTopkCand;
+    for (int i = threadIdx.x; i < kTopkSortN; i += kTopkThreads) s_key[i] = (i < n) ? src[i] : 0ull;
+    __syncthreads();
+    q36_topk_sort2048(s_key);
+    uint64_t* o = out + ((size_t) row * groups + g) * kTopkCand;
+    for (int i = threadIdx.x; i < kTopkCand; i += kTopkThreads) o[i] = s_key[i];
+}
+
+/// Pass 3: merge 8 sorted lists of 128 keys per row -> top 128 decoded (logit, id) Candidate pairs.
+__global__ void __launch_bounds__(kTopkThreads) k_q36_topk_final(const uint64_t* __restrict__ in,
+                                                                 strata::qwen35::Candidate* __restrict__ out) {
+    __shared__ uint64_t s_key[kTopkSortN];
+    const int row = blockIdx.y;
+    const uint64_t* src = in + (size_t) row * 8 * kTopkCand;
+    constexpr int n = 8 * kTopkCand;
+    for (int i = threadIdx.x; i < kTopkSortN; i += kTopkThreads) s_key[i] = (i < n) ? src[i] : 0ull;
+    __syncthreads();
+    q36_topk_sort2048(s_key);
+    strata::qwen35::Candidate* o = out + (size_t) row * kTopkCand;
+    for (int i = threadIdx.x; i < kTopkCand; i += kTopkThreads) o[i] = q36_topk_decode(s_key[i]);
+}
+
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
 /// out[t][o] = W[o] . x[t] in FP32 for a prompt chunk's small F32 projections (the router, the GDN alpha / beta,
@@ -1878,6 +1970,102 @@ struct Engine {
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
+    // GPU top-128 candidate extraction scratch (lazily allocated on first sampled decode; falls back cleanly on OOM)
+    struct TopkScratch {
+        uint64_t* d_p1 = nullptr;                  // kVerify * kTopkSlices * kTopkCand
+        uint64_t* d_p2 = nullptr;                  // kVerify * 8 * kTopkCand
+        strata::qwen35::Candidate* d_out = nullptr;   // kVerify * kTopkCand
+        strata::qwen35::Candidate* h_out = nullptr;   // kVerify * kTopkCand (pinned optional, pageable fallback)
+        bool h_pinned = false;
+        bool ready = false;
+        bool failed = false;
+
+        ~TopkScratch() { free_all(); }
+
+        void free_all() {
+            if (d_p1) cudaFree(d_p1);
+            if (d_p2) cudaFree(d_p2);
+            if (d_out) cudaFree(d_out);
+            if (h_out) strata::qwen35::host_free_optional(h_out, h_pinned);
+            d_p1 = d_p2 = nullptr;
+            d_out = h_out = nullptr;
+            h_pinned = false;
+            ready = false;
+        }
+
+        bool ensure() {
+            if (ready) return true;
+            if (failed) return false;
+            const size_t p1_bytes = (size_t) kVerify * kTopkSlices * kTopkCand * sizeof(uint64_t);
+            const size_t p2_bytes = (size_t) kVerify * 8 * kTopkCand * sizeof(uint64_t);
+            const size_t out_bytes = (size_t) kVerify * kTopkCand * sizeof(strata::qwen35::Candidate);
+            if (cudaMalloc(&d_p1, p1_bytes) != cudaSuccess ||
+                cudaMalloc(&d_p2, p2_bytes) != cudaSuccess ||
+                cudaMalloc(&d_out, out_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                free_all();
+                failed = true;
+                return false;
+            }
+            h_out = (strata::qwen35::Candidate*) strata::qwen35::host_alloc_optional_or_pageable(out_bytes, h_pinned);
+            if (!h_out) {
+                free_all();
+                failed = true;
+                return false;
+            }
+            ready = true;
+            return true;
+        }
+    };
+    TopkScratch topk;
+    // Reusable pinned host buffer of kVerify * n_vocab floats for full-row fallback (penalized slots / top_k > 128).
+    struct HostLogitsBuf {
+        float* p = nullptr;
+        size_t n = 0;
+        bool pinned = false;
+
+        ~HostLogitsBuf() { drop(); }
+
+        void drop() {
+            if (p) strata::qwen35::host_free_optional(p, pinned);
+            p = nullptr;
+            n = 0;
+            pinned = false;
+        }
+
+        float* ensure(size_t floats) {
+            if (p != nullptr && n >= floats) return p;
+            drop();
+            if (floats == 0) return nullptr;
+            const size_t bytes = floats * sizeof(float);
+            void* ptr = nullptr;
+            const cudaError_t e = strata::qwen35::pin_alloc_optional(&ptr, bytes, cudaHostAllocDefault);
+            if (e == cudaSuccess) {
+                p = (float*) ptr;
+                n = floats;
+                pinned = true;
+                return p;
+            }
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "strata-q36: host logits pinned buffer (%.2f MiB) failed (%s); falling back to "
+                             "pageable host RAM (%s)\n", (double) bytes / 1048576.0, cudaGetErrorString(e),
+                             strata::core::pin_exhausted_hint().c_str());
+            }
+            ptr = strata::qwen35::alloc_aligned_host(bytes);
+            if (!ptr) {
+                std::fprintf(stderr, "strata-q36: host logits buffer allocation (%.2f MiB) failed\n",
+                             (double) bytes / 1048576.0);
+                std::exit(1);
+            }
+            p = (float*) ptr;
+            n = floats;
+            pinned = false;
+            return p;
+        }
+    };
+    HostLogitsBuf h_logits_buf;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
@@ -4616,6 +4804,51 @@ struct Engine {
         CK(cudaStreamSynchronize(st));
     }
 
+    bool can_use_topk() const { return !topk.failed && m->g.n_vocab > 0 && m->g.n_vocab <= kTopkMaxVocab; }
+    int topk_cand_count() const { return (int) std::min<int64_t>(m->g.n_vocab, kTopkCand); }
+
+    /// Enqueue GPU top-128 candidate extraction and async D2H copy for `n_rows` selected rows of `logits` (caller syncs).
+    bool launch_topk_async(const int* row_ids, int n_rows) {
+        if (!can_use_topk() || n_rows <= 0 || n_rows > kVerify) return false;
+        if (!topk.ensure()) return false;
+        TopkRowList rl = {};
+        for (int i = 0; i < n_rows; ++i) rl.r[i] = row_ids[i];
+        const int V = (int) m->g.n_vocab;
+        k_q36_topk_pass1<<<dim3(kTopkSlices, n_rows), kTopkThreads, 0, st>>>(logits, V, rl, topk.d_p1);
+        k_q36_topk_merge<<<dim3(8, n_rows), kTopkThreads, 0, st>>>(topk.d_p1, kTopkSlices, 16, topk.d_p2, 8);
+        k_q36_topk_final<<<dim3(1, n_rows), kTopkThreads, 0, st>>>(topk.d_p2, topk.d_out);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        const size_t bytes = (size_t) n_rows * kTopkCand * sizeof(strata::qwen35::Candidate);
+        if (cudaMemcpyAsync(topk.h_out, topk.d_out, bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+
+    const strata::qwen35::Candidate* topk_row(int idx) const { return topk.h_out + (size_t) idx * kTopkCand; }
+
+    float* host_logits_row_ptr(int r) const { return h_logits_buf.p + (size_t) r * (size_t) m->g.n_vocab; }
+
+    /// Enqueue async D2H copy of row `r` into the reusable pinned host buffer (caller calls sync_stream()).
+    float* copy_logits_row_async(int r) {
+        const size_t V = (size_t) m->g.n_vocab;
+        float* base = h_logits_buf.ensure((size_t) kVerify * V);
+        float* dst = base + (size_t) r * V;
+        CK(cudaMemcpyAsync(dst, logits + (size_t) r * V, V * sizeof(float), cudaMemcpyDeviceToHost, st));
+        return dst;
+    }
+
+    /// Enqueue a single contiguous async D2H copy of rows [0 .. n_rows) into the reusable pinned host buffer.
+    float* copy_logits_rows_async(int n_rows) {
+        const size_t V = (size_t) m->g.n_vocab;
+        float* base = h_logits_buf.ensure((size_t) kVerify * V);
+        CK(cudaMemcpyAsync(base, logits, (size_t) n_rows * V * sizeof(float), cudaMemcpyDeviceToHost, st));
+        return base;
+    }
+
+    void sync_stream() { CK(cudaStreamSynchronize(st)); }
+
     /// Session dst takes session src's state: the recurrent state, the cache's first src.pos cells, the position, the
     /// pictures' offset (for a conversation read in one session that continues in another).
     void copy_session(int src, int dst) {
@@ -5524,12 +5757,25 @@ struct Serve {
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
+    Dist sample_dist;
     // decode windows of the other slots between two chunks of a prompt read: STRATA_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
 
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+    }
+
+    /// Sample row 0 of `E.logits`: GPU top-128 candidates when non-penalized with top_k <= 128, else pinned full-row.
+    int sample_row0(const Sampling& smp, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+        const int r0 = 0;
+        if (smp.can_use_candidates(kTopkCand) && E.launch_topk_async(&r0, 1)) {
+            E.sync_stream();
+            return strata::qwen35::sample_candidates(E.topk_row(0), (size_t) E.topk_cand_count(), smp, rng, sample_dist);
+        }
+        float* row = E.copy_logits_row_async(0);
+        E.sync_stream();
+        return strata::qwen35::sample(row, (size_t) E.m->g.n_vocab, smp, hist.data(), hist.size(), rng, sample_dist);
     }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
@@ -5612,6 +5858,48 @@ struct Serve {
             T += gr[(size_t) i].n;
         }
         E.run_rows(gr.data(), S, true);
+        // Batch all required candidate extractions and full-row pinned D2H transfers before a single stream sync.
+        int cand_rows[Engine::kVerify];
+        int full_rows[Engine::kVerify];
+        int cand_slot[Engine::kVerify];
+        for (int r = 0; r < Engine::kVerify; ++r) cand_slot[r] = -1;
+        int n_cand_rows = 0, n_full_rows = 0;
+        for (int i = 0; i < S; ++i) {
+            const int b = act[(size_t) i];
+            const Slot& sl = slots[(size_t) b];
+            if (!sl.smp.needs_logits()) continue;
+            const Engine::Sess& ss = E.sess[(size_t) b];
+            const int n = gr[(size_t) i].n, r0 = row0[(size_t) i];
+            const bool need_r1 = (n == 2 && !sl.stop && sl.produced + 2 <= sl.max_new && ss.pos + 3 <= E.ctx);
+            if (sl.smp.can_use_candidates(kTopkCand) && E.can_use_topk()) {
+                cand_slot[r0] = n_cand_rows;
+                cand_rows[n_cand_rows++] = r0;
+                if (need_r1) {
+                    cand_slot[r0 + 1] = n_cand_rows;
+                    cand_rows[n_cand_rows++] = r0 + 1;
+                }
+            } else {
+                full_rows[n_full_rows++] = r0;
+                if (need_r1) full_rows[n_full_rows++] = r0 + 1;
+            }
+        }
+        if (n_cand_rows > 0 && !E.launch_topk_async(cand_rows, n_cand_rows)) {
+            for (int k = 0; k < n_cand_rows; ++k) {
+                cand_slot[cand_rows[k]] = -1;
+                full_rows[n_full_rows++] = cand_rows[k];
+            }
+            n_cand_rows = 0;
+        }
+        for (int k = 0; k < n_full_rows; ++k) E.copy_logits_row_async(full_rows[k]);
+        if (n_cand_rows > 0 || n_full_rows > 0) E.sync_stream();
+        const size_t V = (size_t) E.m->g.n_vocab;
+        const size_t n_cand = (size_t) E.topk_cand_count();
+        auto sample_fetched = [&](int r, Slot& sl) -> int {
+            if (cand_slot[r] >= 0)
+                return strata::qwen35::sample_candidates(E.topk_row(cand_slot[r]), n_cand, sl.smp, sl.rng, sample_dist);
+            return strata::qwen35::sample(E.host_logits_row_ptr(r), V, sl.smp, sl.hist.data(), sl.hist.size(), sl.rng,
+                                          sample_dist);
+        };
         // the picks: emit, decide how many rows each slot keeps
         std::vector<int> keep((size_t) S, 1);
         std::vector<int32_t> last((size_t) S, 0);
@@ -5622,10 +5910,7 @@ struct Serve {
             Engine::Sess& ss = E.sess[(size_t) b];
             const int n = gr[(size_t) i].n, r0 = row0[(size_t) i];
             int y0 = E.rows_pick[r0];
-            if (sl.smp.needs_logits()) {
-                E.host_logits_row(r0, lg);
-                y0 = sample(lg, sl.smp, sl.hist, sl.rng);
-            }
+            if (sl.smp.needs_logits()) y0 = sample_fetched(r0, sl);
             bool two = n == 2 && y0 == sl.draft && !is_eos(y0) && !sl.stop && sl.produced + 2 <= sl.max_new &&
                        ss.pos + 3 <= E.ctx;   // (ss.pos: the position of the slot's next token: the window did not move it)
             if (n == 2) { ++sl.offered; if (two) ++sl.accepted; }
@@ -5636,12 +5921,8 @@ struct Serve {
             int y = y0;
             for (int j = 0; j < rows_kept; ++j) {
                 if (j == 1) {
-                    if (sl.smp.needs_logits()) {
-                        E.host_logits_row(r0 + 1, lg);
-                        y = sample(lg, sl.smp, sl.hist, sl.rng);
-                    } else {
-                        y = E.rows_pick[r0 + 1];
-                    }
+                    if (sl.smp.needs_logits()) y = sample_fetched(r0 + 1, sl);
+                    else y = E.rows_pick[r0 + 1];
                 }
                 ss.live.push_back(fed[j]);
                 std::printf("BT %d %d\n", b, y);
@@ -5747,6 +6028,33 @@ struct Serve {
             }
         }
         E.step_rows(rows.data(), (int) rows.size());
+        // Batch all required GPU top-128 candidate extractions and pinned full-row D2H transfers before one sync.
+        int cand_rows[Engine::kVerify];
+        int full_rows[Engine::kVerify];
+        int cand_slot[Engine::kVerify];
+        for (int r = 0; r < Engine::kVerify; ++r) cand_slot[r] = -1;
+        int n_cand_rows = 0, n_full_rows = 0;
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const Slot& sl = slots[(size_t) rows[r].slot];
+            if (!sl.smp.needs_logits()) continue;
+            if (sl.smp.can_use_candidates(kTopkCand) && E.can_use_topk()) {
+                cand_slot[r] = n_cand_rows;
+                cand_rows[n_cand_rows++] = (int) r;
+            } else {
+                full_rows[n_full_rows++] = (int) r;
+            }
+        }
+        if (n_cand_rows > 0 && !E.launch_topk_async(cand_rows, n_cand_rows)) {
+            for (int k = 0; k < n_cand_rows; ++k) {
+                cand_slot[cand_rows[k]] = -1;
+                full_rows[n_full_rows++] = cand_rows[k];
+            }
+            n_cand_rows = 0;
+        }
+        for (int k = 0; k < n_full_rows; ++k) E.copy_logits_row_async(full_rows[k]);
+        if (n_cand_rows > 0 || n_full_rows > 0) E.sync_stream();
+        const size_t V = (size_t) E.m->g.n_vocab;
+        const size_t n_cand = (size_t) E.topk_cand_count();
         const size_t Nb = (size_t) E.m->g.n_embd * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
@@ -5758,8 +6066,12 @@ struct Serve {
             ss.live.push_back(sl.x);
             int y;
             if (sl.smp.needs_logits()) {
-                E.host_logits_row((int) r, lg);
-                y = sample(lg, sl.smp, sl.hist, sl.rng);
+                if (cand_slot[r] >= 0) {
+                    y = strata::qwen35::sample_candidates(E.topk_row(cand_slot[r]), n_cand, sl.smp, sl.rng, sample_dist);
+                } else {
+                    y = strata::qwen35::sample(E.host_logits_row_ptr((int) r), V, sl.smp, sl.hist.data(), sl.hist.size(),
+                                               sl.rng, sample_dist);
+                }
             } else {
                 y = E.rows_pick[r];
             }
@@ -6017,28 +6329,41 @@ struct Serve {
             if (r == 0) {
                 spec_h = hist;
                 spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+                E.copy_logits_rows_async((int) drafts.size() + 1);
+                E.sync_stream();
             }
-            E.host_logits_row(r, lg);
-            apply_penalties(lg, smp, spec_h.data(), hist.size() + (size_t) r);
-            return (int32_t) strata::qwen35::argmax_logit(lg);
+            float* row = E.host_logits_row_ptr(r);
+            const size_t V = (size_t) E.m->g.n_vocab;
+            apply_penalties(row, V, smp, spec_h.data(), hist.size() + (size_t) r, spec_dist.pen);
+            return (int32_t) strata::qwen35::argmax_logit(row, V);
         };
         // sampled (temperature > 0): exact speculative sampling; row r returns draft[r] iff accepted, else replacement, or bonus at r == D
+        bool spec_used_topk = false;
         const std::function<int32_t(int)> repick_s = [&](int r) -> int32_t {
             if (r == 0) {
-                spec_h = hist;
-                spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+                const int T = (int) drafts.size() + 1;
+                int rows_idx[Engine::kVerify];
+                for (int i = 0; i < T; ++i) rows_idx[i] = i;
+                spec_used_topk = smp.can_use_candidates(kTopkCand) && E.launch_topk_async(rows_idx, T);
+                if (!spec_used_topk) {
+                    spec_h = hist;
+                    spec_h.insert(spec_h.end(), drafts.begin(), drafts.end());
+                    E.copy_logits_rows_async(T);
+                }
+                E.sync_stream();
             }
-            E.host_logits_row(r, lg);
-            return (int32_t) spec_row(lg, smp, spec_h.data(), hist.size() + (size_t) r,
-                                      r < (int) drafts.size() ? drafts[(size_t) r] : -1, rng, spec_dist);
+            const int draft = r < (int) drafts.size() ? drafts[(size_t) r] : -1;
+            if (spec_used_topk) {
+                return (int32_t) strata::qwen35::spec_row_candidates(
+                    E.topk_row(r), (size_t) E.topk_cand_count(), smp, draft, rng, spec_dist);
+            }
+            return (int32_t) spec_row(E.host_logits_row_ptr(r), (size_t) E.m->g.n_vocab, smp, spec_h.data(),
+                                      hist.size() + (size_t) r, draft, rng, spec_dist);
         };
         int32_t picks[16];
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
-            if (smp.needs_logits()) {
-                E.host_logits(lg);
-                nx = sample(lg, smp, hist, rng);
-            }
+            if (smp.needs_logits()) nx = sample_row0(smp, hist, rng);
             std::printf("T %d\n", nx);
             ++produced;
             hist.push_back(nx);
@@ -6070,10 +6395,7 @@ struct Serve {
         }
         bool need_sample = smp.needs_logits();
         for (;;) {
-            if (need_sample) {
-                E.host_logits(lg);
-                nx = sample(lg, smp, hist, rng);
-            }
+            if (need_sample) nx = sample_row0(smp, hist, rng);
             need_sample = smp.needs_logits();
             auto emit = [&](int t) {   // false: the answer ends here
                 std::printf("T %d\n", t);
