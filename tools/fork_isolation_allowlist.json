@@ -3,6 +3,15 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/q4lite/q4_mtp_reserve.hpp",
+      "reason": "Parameterize MTP VRAM reserve by active KV format and embed_on_host 131 MiB cache and add --vram-cap-mib clamp helper for 8 GB MTP startup safety"
+    },
+    {
+      "path": "engine/tests/q4lite/q4_mtp_reserve_test.cpp",
+      "reason": "Add CPU-only unit tests for KV-format MTP slopes, embed_on_host 131 MiB accounting, Blackwell Q8 trunk reserves, and --vram-cap-mib clamping"
+    }
+  ],
   "allowed_default_flips": []
 }

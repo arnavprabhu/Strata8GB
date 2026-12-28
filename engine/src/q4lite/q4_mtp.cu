@@ -805,6 +805,7 @@ struct Q4Mtp::Impl {
     uint8_t* emb_dev = nullptr;
     int emb_rows = 0;
     int* d_embids = nullptr;
+    size_t emb_bytes = 0;
     DevMat screen;                  // the owner's 64K screen head (S4_K [65536, 2048], Section 2 of the target file) + its token ids
     int* d_screen_ids = nullptr;
     void* screen_buf = nullptr;
@@ -1161,11 +1162,14 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     if (!target.embed.p) {
         const int rows = std::min(c.V, 65536);
         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
-        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
-            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
-            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
+        const size_t emb_dev_bytes = static_cast<size_t>(rows) * rb;
+        const size_t emb_ids_bytes = static_cast<size_t>(I.M) * sizeof(int);
+        if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), emb_dev_bytes), "MTP embedding rows", err) ||
+            !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, emb_dev_bytes, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
+            !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), emb_ids_bytes), "MTP ids", err))
             return false;
         I.emb_rows = rows;
+        I.emb_bytes = emb_dev_bytes + emb_ids_bytes;
     }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
@@ -1206,6 +1210,7 @@ void Q4Mtp::destroy() {
     if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
     if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
     I.emb_rows = 0;
+    I.emb_bytes = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
@@ -1231,7 +1236,7 @@ void Q4Mtp::reset() {
     I.last_n = 0;
 }
 
-uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes + p_->shortlist_q4.bytes; }
+uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes + p_->shortlist_q4.bytes + p_->emb_bytes; }
 std::string Q4Mtp::report() const {
     char b[256];
     const double w_mib = (p_->warena_bytes + p_->qarena_bytes) / 1048576.0;

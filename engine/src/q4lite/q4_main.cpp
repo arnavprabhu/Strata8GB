@@ -469,6 +469,23 @@ int main(int argc, char** argv) {
     if (want_df2 && o.draft_fallback == "none" && !o.mtp.empty()) {
         o.mtp.clear();
     }
+    auto resolve_embed_on_host = [&](uint64_t free_bytes, uint64_t total_bytes, uint64_t model_bytes, bool allow_gpu_fit) -> bool {
+        uint64_t eff_total = total_bytes;
+        if (o.vram_cap_mib > 0 && free_bytes > (static_cast<uint64_t>(o.vram_cap_mib) << 20)) {
+            eff_total = static_cast<uint64_t>(o.vram_cap_mib) << 20;
+        }
+        bool auto_eh = (eff_total < (20ull << 30));
+        if (auto_eh) {
+            // Keep embed_tokens on GPU on 16 GB cards when the entire model fits in VRAM with >= 1.5 GiB headroom
+            // (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080). On 12 GB or partial-VRAM runs, embed_tokens stays
+            // in pinned host memory (preserving 520 MiB VRAM for hot experts) and Q4Dflash2 reads its rows via UVA.
+            const uint64_t eff_free = (o.vram_cap_mib > 0) ? std::min(free_bytes, eff_total) : free_bytes;
+            if (allow_gpu_fit && model_bytes > 0 && eff_free > model_bytes + (1536ull << 20)) {
+                auto_eh = false;
+            }
+        }
+        return o.embed_host == 1 || (o.embed_host < 0 && auto_eh);
+    };
     if (!o.mtp.empty()) {   // CUDA and HIP
         // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
         // and the reserve of 1000 MiB above (measured with chunk 256 and a short context on a 12 GB RTX 3060) does not cover them once the chunk is 512 / 1024 or the context is 128K ("MTP init: cudaMalloc (MTP
@@ -476,12 +493,16 @@ int main(int argc, char** argv) {
         // The reserve is computed from the settings chosen (q4_mtp_reserve.hpp); when the card cannot hold even that beside the trunk the ladder lowers the slots, then the chunk, then drops the drafter.
         uint64_t tot_b = 0;
         const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+        const uint64_t plan_free_mib = q4_clamp_plan_free_mib(free_b >> 20, o.vram_cap_mib);
         std::error_code fec;
         const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+        const uint64_t model_b = (!fec && file_b > 0) ? static_cast<uint64_t>(file_b) : 0;
+        const bool plan_embed_on_host = resolve_embed_on_host(free_b, tot_b, model_b, want_df2 || bw::enabled(o.device));
         std::string tier_lc = man.tier;
         for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
-                                             tier_lc.find("ultra") != std::string::npos, halo == 2 ? kHaloLazyPerTokenMib : 0.0);   // halo fast: the lazily allocated workspaces of the 4096-token chunk are part of the plan (REVIEW-STRIX M4)
+        const Q4MtpPlan plan_m = q4_mtp_plan(plan_free_mib, model_b >> 20, o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
+                                             tier_lc.find("ultra") != std::string::npos, halo == 2 ? kHaloLazyPerTokenMib : 0.0,
+                                             o.kv_format, plan_embed_on_host);   // halo fast: the lazily allocated workspaces of the 4096-token chunk are part of the plan (REVIEW-STRIX M4)
         for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
         o.max_tokens = plan_m.chunk;
         if (o.parallel > plan_m.slots) o.parallel = plan_m.slots;
@@ -489,7 +510,7 @@ int main(int argc, char** argv) {
         else {
             uint64_t res = plan_m.reserve_mib;
             if (bw::mtp_q8_on(o.device)) {
-                const uint64_t bw_res = q4_mtp_reserve_mib_bw(o.max_tokens, o.max_ctx, std::max(1, o.parallel), true);
+                const uint64_t bw_res = q4_mtp_reserve_mib_bw(o.max_tokens, o.max_ctx, std::max(1, o.parallel), true, o.kv_format, plan_embed_on_host);
                 res = std::max<uint64_t>(o.vram_reserve_mb, bw_res);
             }
             o.vram_reserve_mb = res;
@@ -502,10 +523,7 @@ int main(int argc, char** argv) {
         if (o.mtp.empty()) {
             uint64_t tot_b = 0;
             const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
-            uint64_t plan_free_mib = free_b >> 20;
-            if (o.vram_cap_mib > 0 && plan_free_mib > static_cast<uint64_t>(o.vram_cap_mib)) {
-                plan_free_mib = static_cast<uint64_t>(o.vram_cap_mib);
-            }
+            const uint64_t plan_free_mib = q4_clamp_plan_free_mib(free_b >> 20, o.vram_cap_mib);
             std::error_code fec;
             const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
             const Q4Dflash2Plan plan_d = q4_dflash2_plan(plan_free_mib, fec ? 0 : static_cast<uint64_t>(file_b >> 20),
@@ -580,19 +598,10 @@ int main(int argc, char** argv) {
         total0 = static_cast<uint64_t>(o.vram_cap_mib) << 20;
         std::printf("vram cap: the card is held to %d MiB (ballast %llu MiB)\n", o.vram_cap_mib, static_cast<unsigned long long>(hold >> 20));
     }
-    bool auto_embed_host = (total0 < (20ull << 30));
-    if (auto_embed_host) {
-        // Keep embed_tokens on GPU on 16 GB cards when the entire model fits in VRAM with >= 1.5 GiB headroom
-        // (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080). On 12 GB or partial-VRAM runs, embed_tokens stays
-        // in pinned host memory (preserving 520 MiB VRAM for hot experts) and Q4Dflash2 reads its rows via UVA.
-        std::error_code ef_ec;
-        const std::uintmax_t ef_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, ef_ec);
-        const uint64_t eff_free0 = (o.vram_cap_mib > 0) ? std::min(free0, total0) : free0;
-        if ((want_df2 || bw::enabled(o.device)) && !ef_ec && ef_b > 0 && eff_free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20)) {
-            auto_embed_host = false;
-        }
-    }
-    lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && auto_embed_host);   // 12 GB partial-VRAM cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
+    std::error_code ef_ec;
+    const std::uintmax_t ef_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, ef_ec);
+    const uint64_t ef_model_b = (!ef_ec && ef_b > 0) ? static_cast<uint64_t>(ef_b) : 0;
+    lo.embed_on_host = resolve_embed_on_host(free0, total0, ef_model_b, want_df2 || bw::enabled(o.device));   // 12 GB partial-VRAM cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     strata::core::HostMemoryReading host_reading{};
     const bool host_reading_ok = strata::core::sample_host_memory(host_reading, strata::core::HostMemoryPolicy::Startup);
     const uint64_t host_phys_bytes = strata::platform::total_physical_memory();

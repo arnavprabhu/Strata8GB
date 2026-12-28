@@ -126,6 +126,59 @@ int main() {
         const Q4Dflash2Plan tiny = q4_dflash2_plan(2500, kCompact, 256, false, 640, 213);
         CHECK(tiny.drop_df2);
     }
+    {   // KV-format context slopes, embed_on_host 131 MiB cache, Blackwell Q8 trunk, and --vram-cap-mib clamping
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvFp16) == 2433.0);
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvInt8) == 1441.0);
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvFp8) == 1441.0);
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvK8V4) == 1201.0);
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvQ4) == 961.0);
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvSeal4) == 953.0);
+        CHECK(q4_mtp_ctx_bytes_per_tok(kMtpKvSeal2) == 697.0);
+
+        constexpr long long k262k = 262144;
+        const uint64_t base_i8 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvInt8, false);
+        const uint64_t base_fp8 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvFp8, false);
+        const uint64_t base_fp16 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvFp16, false);
+        const uint64_t base_k8v4 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvK8V4, false);
+        const uint64_t base_q4 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvQ4, false);
+        const uint64_t base_s4 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvSeal4, false);
+        const uint64_t base_s2 = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvSeal2, false);
+        CHECK(base_i8 == q4_mtp_reserve_mib(256, k262k, 1));
+        CHECK(base_fp8 == base_i8);
+        CHECK(base_s2 < base_s4 && base_s4 < base_q4 && base_q4 < base_k8v4 && base_k8v4 < base_i8 && base_i8 < base_fp16);
+        CHECK(base_fp16 - base_i8 == 248);
+
+        // embed_on_host adds exact 131 MiB I.emb_dev budget so kMtpMarginMib keeps full 143 MiB headroom
+        const uint64_t i8_eh = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvInt8, true);
+        const uint64_t fp16_eh = q4_mtp_reserve_mib(256, k262k, 1, 0.0, kMtpKvFp16, true);
+        CHECK(i8_eh - base_i8 == 131);
+        CHECK(fp16_eh - base_i8 >= 379);
+        CHECK(fp16_eh - base_fp16 == 131);
+        CHECK(q4_mtp_resident_mib(256, k262k, 1, 0.0, kMtpKvFp16, true) - q4_mtp_resident_mib(256, k262k, 1, 0.0, kMtpKvInt8, false) >= 379);
+
+        // Blackwell Q8_G64 trunk reserve respects kv_format and embed_on_host
+        const uint64_t bw_i8 = q4_mtp_reserve_mib_bw(256, k262k, 1, true, kMtpKvInt8, false);
+        const uint64_t bw_i8_eh = q4_mtp_reserve_mib_bw(256, k262k, 1, true, kMtpKvInt8, true);
+        const uint64_t bw_fp16_eh = q4_mtp_reserve_mib_bw(256, k262k, 1, true, kMtpKvFp16, true);
+        CHECK(bw_i8 < base_i8);
+        CHECK(bw_i8_eh - bw_i8 == 131);
+        CHECK(bw_fp16_eh - bw_i8 >= 379);
+        CHECK(q4_mtp_reserve_mib_bw(256, k262k, 1, false, kMtpKvFp16, true) == fp16_eh);
+
+        // --vram-cap-mib clamping makes a 24 GB / 32 GB GPU match a native 8192 MiB card
+        CHECK(q4_clamp_plan_free_mib(23599, 8192) == 8192);
+        CHECK(q4_clamp_plan_free_mib(31000, 8192) == 8192);
+        CHECK(q4_clamp_plan_free_mib(7807, 8192) == 7807);
+        CHECK(q4_clamp_plan_free_mib(23599, 0) == 23599);
+        CHECK(q4_clamp_plan_free_mib(0, 8192) == 0);
+        const Q4MtpPlan native_8g = q4_mtp_plan(8192, kCompact, 1024, false, k262k, 4, 1000, false, 0.0, kMtpKvFp16, true);
+        const Q4MtpPlan capped_24g = q4_mtp_plan(q4_clamp_plan_free_mib(23599, 8192), kCompact, 1024, false, k262k, 4, 1000, false, 0.0, kMtpKvFp16, true);
+        CHECK(capped_24g.chunk == native_8g.chunk && capped_24g.slots == native_8g.slots &&
+              capped_24g.reserve_mib == native_8g.reserve_mib && capped_24g.drop_mtp == native_8g.drop_mtp);
+        // User-supplied --vram-reserve remains authoritative when larger than the computed reserve
+        const Q4MtpPlan u_override = q4_mtp_plan(8192, kCompact, 256, false, k262k, 1, 2500, false, 0.0, kMtpKvFp16, true);
+        CHECK(!u_override.drop_mtp && u_override.reserve_mib == 2500);
+    }
     if (g_bad == 0) std::printf("q4_mtp_reserve_test: ok (1024/128K %llu MiB, 512/128K %llu, 256/128K %llu, 256/8K %llu)\n", static_cast<unsigned long long>(q4_mtp_reserve_mib(1024, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(512, 131072)), static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 8192)));

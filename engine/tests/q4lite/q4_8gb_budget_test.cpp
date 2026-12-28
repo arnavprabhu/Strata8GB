@@ -150,6 +150,36 @@ int main() {
     CHECK(p8.reserve_mib >= q4_mtp_reserve_mib(256, k256kMaxCells, 1));
     CHECK(q4_mtp_resident_mib(p8.chunk, k256kMaxCells, p8.slots) <= k8GbAllocatableVramMib);
 
+    // 9. 8 GB 262K MTP reserve parameterized by KV format, embed_on_host (131 MiB I.emb_dev), and --vram-cap-mib
+    {
+        const uint64_t r_i8 = q4_mtp_reserve_mib(256, k256kMaxCells, 1, 0.0, kMtpKvInt8, false);
+        const uint64_t r_i8_eh = q4_mtp_reserve_mib(256, k256kMaxCells, 1, 0.0, kMtpKvInt8, true);
+        const uint64_t r_fp16_eh = q4_mtp_reserve_mib(256, k256kMaxCells, 1, 0.0, kMtpKvFp16, true);
+        const uint64_t r_k8v4_eh = q4_mtp_reserve_mib(256, k256kMaxCells, 1, 0.0, kMtpKvK8V4, true);
+        const uint64_t r_q4_eh = q4_mtp_reserve_mib(256, k256kMaxCells, 1, 0.0, kMtpKvQ4, true);
+        CHECK(r_i8_eh - r_i8 == 131);
+        CHECK(r_fp16_eh - r_i8 >= 379);
+        CHECK(r_q4_eh < r_k8v4_eh && r_k8v4_eh < r_i8_eh && r_i8_eh < r_fp16_eh);
+
+        // Default FP16 KV + embed_on_host on an 8 GB card still fits at chunk 256 with the full +379 MiB budgeted
+        const Q4MtpPlan p8_fp16 = q4_mtp_plan(k8GbAllocatableVramMib, kCompactMib, 1024, false, k256kMaxCells, 1,
+                                              k8GbDefaultReserveMib, false, 0.0, kMtpKvFp16, true);
+        CHECK(!p8_fp16.drop_mtp);
+        CHECK(p8_fp16.chunk == 256);
+        CHECK(p8_fp16.slots == 1);
+        CHECK(p8_fp16.reserve_mib == r_fp16_eh);
+        CHECK(q4_mtp_resident_mib(p8_fp16.chunk, k256kMaxCells, p8_fp16.slots, 0.0, kMtpKvFp16, true) <= k8GbAllocatableVramMib);
+
+        // --vram-cap-mib 8192 on a 24 GB / 32 GB card matches a native 8192 MiB card (slots, chunk, reserve, drop)
+        const Q4MtpPlan native_cap = q4_mtp_plan(8192, kCompactMib, 1024, false, k256kMaxCells, 8,
+                                                 k8GbDefaultReserveMib, false, 0.0, kMtpKvFp16, true);
+        const Q4MtpPlan emul_32g = q4_mtp_plan(q4_clamp_plan_free_mib(31000, 8192), kCompactMib, 1024, false, k256kMaxCells, 8,
+                                               k8GbDefaultReserveMib, false, 0.0, kMtpKvFp16, true);
+        CHECK(emul_32g.chunk == native_cap.chunk && emul_32g.slots == native_cap.slots &&
+              emul_32g.reserve_mib == native_cap.reserve_mib && emul_32g.drop_mtp == native_cap.drop_mtp);
+        CHECK(!emul_32g.drop_mtp && emul_32g.chunk == 256 && emul_32g.slots < 8);
+    }
+
     if (g_bad == 0) {
         std::printf("q4_8gb_budget_test: ok (256K int8 KV: %.2f MiB VRAM pools / %.2f GiB host, QSA state %.1f MiB, 8 GB ceiling %llu/%llu MiB)\n",
                     total_vram_kv_mib, total_host_kv_gib, session_qsa_vram_mib,
