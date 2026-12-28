@@ -3,6 +3,15 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/nc_tekken.hpp",
+      "reason": "Replace O(L^2) BPE merge and per-pair string allocations with O(L log L) min-heap and transparent string_view lookups (token-identical)"
+    },
+    {
+      "path": "engine/src/nemochonk/nc_unit_test.cpp",
+      "reason": "Add Tekken BPE parity and scaling regression unit tests"
+    }
+  ],
   "allowed_default_flips": []
 }

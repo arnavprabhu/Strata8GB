@@ -9,6 +9,7 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <functional>
 #include <random>
 #include <set>
+#include <string_view>
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -2424,6 +2426,243 @@ static bool test_tekken_available_tools_placement() {
     return pass;
 }
 
+static bool test_tekken_bpe_parity() {
+    // Reference O(L^2) linear-scan BPE merge matching the original TekkenTokenizer::bpe_encode_piece.
+    auto ref_bpe_encode_piece = [](const TekkenTokenizer& tok, std::string_view piece) -> std::vector<int> {
+        std::vector<int> out;
+        if (piece.empty()) return out;
+        auto direct = tok.bytes_to_rank.find(piece);
+        if (direct != tok.bytes_to_rank.end()) {
+            out.push_back(tok.num_special_tokens + direct->second);
+            return out;
+        }
+        struct Part { size_t start; size_t len; int rank; };
+        std::vector<Part> parts;
+        parts.reserve(piece.size());
+        for (size_t i = 0; i < piece.size(); ++i) parts.push_back({i, 1, INT_MAX});
+        auto pair_rank = [&](size_t idx) -> int {
+            if (idx + 1 >= parts.size()) return INT_MAX;
+            auto it = tok.bytes_to_rank.find(piece.substr(parts[idx].start, parts[idx].len + parts[idx + 1].len));
+            return it == tok.bytes_to_rank.end() ? INT_MAX : it->second;
+        };
+        for (size_t i = 0; i + 1 < parts.size(); ++i) parts[i].rank = pair_rank(i);
+        while (parts.size() > 1) {
+            int best_rank = INT_MAX;
+            size_t best_idx = 0;
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                if (parts[i].rank < best_rank) {
+                    best_rank = parts[i].rank;
+                    best_idx = i;
+                }
+            }
+            if (best_rank == INT_MAX) break;
+            parts[best_idx].len += parts[best_idx + 1].len;
+            parts.erase(parts.begin() + (ptrdiff_t)(best_idx + 1));
+            if (best_idx > 0) parts[best_idx - 1].rank = pair_rank(best_idx - 1);
+            parts[best_idx].rank = pair_rank(best_idx);
+        }
+        for (const auto& pt : parts) {
+            std::string_view sub = piece.substr(pt.start, pt.len);
+            auto it = tok.bytes_to_rank.find(sub);
+            if (it != tok.bytes_to_rank.end()) {
+                out.push_back(tok.num_special_tokens + it->second);
+            } else {
+                for (size_t i = 0; i < sub.size(); ++i) {
+                    auto bit = tok.bytes_to_rank.find(sub.substr(i, 1));
+                    out.push_back(bit != tok.bytes_to_rank.end() ? (tok.num_special_tokens + bit->second) : TekkenTokenizer::ID_UNK);
+                }
+            }
+        }
+        return out;
+    };
+
+    auto check_piece = [&](const TekkenTokenizer& tok, std::string_view piece) -> bool {
+        std::vector<int> got;
+        tok.bpe_encode_piece(piece, got);
+        const std::vector<int> ref = ref_bpe_encode_piece(tok, piece);
+        return got == ref;
+    };
+
+    bool pass = true;
+
+    // 1. Empty tokenizer: empty string, single-byte, multi-byte, and encode_plain -> ID_UNK per byte
+    {
+        TekkenTokenizer empty_tok;
+        pass &= check_piece(empty_tok, "");
+        pass &= check_piece(empty_tok, "a");
+        pass &= check_piece(empty_tok, "hello");
+        auto ids = empty_tok.encode_plain("hi!");
+        pass &= (ids == std::vector<int>{TekkenTokenizer::ID_UNK, TekkenTokenizer::ID_UNK, TekkenTokenizer::ID_UNK});
+    }
+
+    // 2. Short pieces, cascading merges, same-token leftmost tie-breaking, and multi-byte UTF-8 (unique ranks -> decode round-trips)
+    {
+        TekkenTokenizer tok;
+        tok.num_special_tokens = 1000;
+        tok.vocab_size = 4096;
+        tok.id_to_bytes.assign((size_t)tok.vocab_size, "");
+        tok.is_control.assign((size_t)tok.vocab_size, false);
+        auto put = [&](const std::string& s, int rank) {
+            tok.bytes_to_rank[s] = rank;
+            if (tok.num_special_tokens + rank < tok.vocab_size) {
+                tok.id_to_bytes[(size_t)(tok.num_special_tokens + rank)] = s;
+            }
+        };
+        for (int b = 0; b < 256; ++b) put(std::string(1, (char)b), b);
+        // Cascading merges & same-token repeated-occurrence tie-breaking
+        put("aa", 260);
+        put("ab", 300);
+        put("cd", 301);
+        put("abcd", 302);
+        put("abcde", 303);
+        put("ba", 304);
+        put("bc", 305);
+        put("ca", 306);
+        put("aba", 310);
+        put("bab", 311);
+        // Multi-byte UTF-8 merges: 2-byte "é" (C3 A9), 3-byte "中" (E4 B8 AD), 4-byte "😀" (F0 9F 98 80)
+        put("\xC3\xA9", 400);
+        put("\xE4\xB8", 401);
+        put("\xE4\xB8\xAD", 402);
+        put("\xF0\x9F", 403);
+        put("\x98\x80", 404);
+        put("\xF0\x9F\x98\x80", 405);
+        put("caf\xC3\xA9", 410);
+
+        const std::vector<std::string> cases = {
+            "", "a", "ab", "abcde", "abcdef", "aaaa", "aaaaa", "ababa", "babab",
+            "abcabc", "abcbca", "caf\xC3\xA9", "caf\xC3\xA9s", "\xE4\xB8\xAD\xE4\xB8\xAD",
+            "\xF0\x9F\x98\x80\xF0\x9F\x98\x80!",
+        };
+        for (const auto& s : cases) {
+            pass &= check_piece(tok, s);
+            auto plain_ids = tok.encode_plain(s);
+            pass &= (tok.decode(plain_ids) == s);
+        }
+
+        // Explicit leftmost tie-break verification on "aaa": must merge (0,1)->"aa" + "a", not "a" + (1,2)->"aa"
+        std::vector<int> aaa_ids;
+        tok.bpe_encode_piece("aaa", aaa_ids);
+        pass &= (aaa_ids == std::vector<int>{1000 + 260, 1000 + (unsigned char)'a'});
+    }
+
+    // 2b. Equal-rank distinct pairs (exercises leftmost tie-breaking and stale heap entry skipping across distinct tokens)
+    {
+        TekkenTokenizer tie_tok;
+        tie_tok.num_special_tokens = 1000;
+        for (int b = 0; b < 256; ++b) tie_tok.bytes_to_rank[std::string(1, (char)b)] = b;
+        tie_tok.bytes_to_rank["ab"] = 300;
+        tie_tok.bytes_to_rank["ba"] = 300;
+        tie_tok.bytes_to_rank["bc"] = 300;
+        tie_tok.bytes_to_rank["ca"] = 300;
+        tie_tok.bytes_to_rank["aba"] = 310;
+        tie_tok.bytes_to_rank["bab"] = 310;
+        for (const char* s : {"ababa", "babab", "abcabc", "abcbca"}) {
+            pass &= check_piece(tie_tok, s);
+        }
+    }
+
+    // 3. Missing-byte ID_UNK fallbacks (both single-byte and mixed pieces)
+    {
+        TekkenTokenizer partial;
+        partial.num_special_tokens = 1000;
+        partial.bytes_to_rank["a"] = 1;
+        partial.bytes_to_rank["b"] = 2;
+        partial.bytes_to_rank["ab"] = 3;
+        // 'z' is intentionally omitted from bytes_to_rank
+        pass &= check_piece(partial, "z");
+        pass &= check_piece(partial, "zz");
+        pass &= check_piece(partial, "azb");
+        pass &= check_piece(partial, "zabz");
+        std::vector<int> zabz_ids;
+        partial.bpe_encode_piece("zabz", zabz_ids);
+        pass &= (zabz_ids == std::vector<int>{
+            TekkenTokenizer::ID_UNK, 1000 + 3, TekkenTokenizer::ID_UNK});
+    }
+
+    // 4. Randomized fuzz parity with duplicate ranks over lengths 1..64
+    {
+        std::mt19937 rng(20261227u);
+        TekkenTokenizer ftok;
+        ftok.num_special_tokens = 1000;
+        const std::string alpha = "abcd";
+        for (size_t i = 0; i < alpha.size(); ++i) {
+            ftok.bytes_to_rank[std::string(1, alpha[i])] = (int)i;
+        }
+        // Populate 2- and 3-byte merges with intentional rank collisions
+        std::uniform_int_distribution<int> rank_dist(10, 25);
+        for (char c0 : alpha) {
+            for (char c1 : alpha) {
+                if ((rng() & 1u) != 0u) {
+                    ftok.bytes_to_rank[std::string{c0, c1}] = rank_dist(rng);
+                }
+                for (char c2 : alpha) {
+                    if ((rng() % 3u) == 0u) {
+                        ftok.bytes_to_rank[std::string{c0, c1, c2}] = rank_dist(rng);
+                    }
+                }
+            }
+        }
+        std::uniform_int_distribution<int> len_dist(1, 64);
+        std::uniform_int_distribution<int> ch_dist(0, (int)alpha.size() - 1);
+        for (int trial = 0; trial < 200; ++trial) {
+            const int len = len_dist(rng);
+            std::string piece((size_t)len, 'a');
+            for (int i = 0; i < len; ++i) piece[(size_t)i] = alpha[(size_t)ch_dist(rng)];
+            if (!check_piece(ftok, piece)) {
+                pass = false;
+                break;
+            }
+        }
+    }
+
+    std::printf("[%s] Tekken BPE heap+string_view parity (short, ties, UTF-8, ID_UNK, empty, 200 fuzz)\n",
+                pass ? "PASS/CHECK" : "FAIL");
+    return pass;
+}
+
+static bool test_tekken_bpe_scaling() {
+    TekkenTokenizer tok;
+    tok.num_special_tokens = 1000;
+    tok.vocab_size = 4096;
+    tok.id_to_bytes.assign((size_t)tok.vocab_size, "");
+    tok.is_control.assign((size_t)tok.vocab_size, false);
+    int rank = 0;
+    auto add = [&](const std::string& bytes) {
+        tok.bytes_to_rank[bytes] = rank;
+        tok.id_to_bytes[(size_t)(tok.num_special_tokens + rank)] = bytes;
+        ++rank;
+    };
+    for (int b = 0; b < 256; ++b) add(std::string(1, (char)b));
+    for (char ch : {'a', ' ', '!'}) {
+        for (size_t len = 2; len <= 16; len *= 2) {
+            add(std::string(len, ch));
+        }
+    }
+
+    bool pass = true;
+    double max_32k_ms = 0.0;
+    for (char ch : {'a', ' ', '!'}) {
+        for (size_t sz : {size_t{256}, size_t{1024}, size_t{4096}, size_t{16384}, size_t{32768}}) {
+            const std::string text(sz, ch);
+            auto t0 = std::chrono::steady_clock::now();
+            auto ids = tok.encode_plain(text);
+            auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (sz == 32768) max_32k_ms = std::max(max_32k_ms, ms);
+            // Each 16-byte run merges cleanly to 1 token
+            pass &= (ids.size() == sz / 16u);
+            pass &= (tok.decode(ids) == text);
+        }
+    }
+    // O(L^2) baseline took ~581-647 ms at 32 KiB; O(L log L) runs in ~10-15 ms (-O3).
+    // Use a generous 250 ms ceiling to prevent CI flake while catching quadratic regressions.
+    pass &= (max_32k_ms < 250.0);
+    std::printf("[%s] Tekken BPE scaling 256B..32KiB (letter/space/punct): max_32KiB=%.2f ms\n",
+                pass ? "PASS/CHECK" : "FAIL", max_32k_ms);
+    return pass;
+}
+
 static bool test_f32_to_bf16_cpu() {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
@@ -2992,6 +3231,8 @@ int main() {
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
+    ok &= test_tekken_bpe_parity();
+    ok &= test_tekken_bpe_scaling();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
     ok &= test_max_verify_drafts();
