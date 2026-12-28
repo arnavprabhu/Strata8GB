@@ -2544,6 +2544,190 @@ static bool test_http_json_escape_utf8() {
     return pass;
 }
 
+namespace nc_http_test_helpers {
+
+struct TestResp {
+    int status_code = 0;
+    std::string headers_raw;
+    std::string body;
+    double elapsed_ms = 0.0;
+    bool ok = false;
+};
+
+static nc_sock_t connect_lo(int port, int timeout_ms = 5000) {
+    nc_sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s == NC_INVALID_SOCK) return NC_INVALID_SOCK;
+    int nodelay = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    http_detail::set_sock_timeouts(s, timeout_ms, timeout_ms);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        nc_close_sock(s);
+        return NC_INVALID_SOCK;
+    }
+    return s;
+}
+
+static TestResp send_req(int port, const std::string& raw, int timeout_ms = 5000) {
+    TestResp r;
+    auto t0 = std::chrono::steady_clock::now();
+    nc_sock_t s = connect_lo(port, timeout_ms);
+    if (s == NC_INVALID_SOCK) return r;
+    if (!http_detail::send_str(s, raw)) { nc_close_sock(s); return r; }
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+#ifdef _WIN32
+        int n = ::recv(s, buf, (int)sizeof(buf), 0);
+#else
+        ssize_t n = ::recv(s, buf, sizeof(buf), 0);
+#endif
+        if (n <= 0) break;
+        resp.append(buf, (size_t)n);
+    }
+    nc_close_sock(s);
+    r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    size_t he = resp.find("\r\n\r\n");
+    if (he == std::string::npos) return r;
+    r.headers_raw = resp.substr(0, he);
+    r.body = resp.substr(he + 4);
+    size_t sp = r.headers_raw.find(' ');
+    if (sp != std::string::npos) r.status_code = std::atoi(r.headers_raw.c_str() + sp + 1);
+    r.ok = (r.status_code > 0);
+    return r;
+}
+
+static std::string make_chat(const std::string& msg) {
+    std::string body = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"" + http_detail::json_escape(msg) + "\"}]}";
+    std::ostringstream oss;
+    oss << "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: "
+        << body.size() << "\r\nConnection: close\r\n\r\n" << body;
+    return oss.str();
+}
+
+static bool has_cors(const std::string& h) {
+    return http_detail::to_lower_ascii(h).find("access-control-allow-origin:") != std::string::npos;
+}
+
+static bool valid_json(const std::string& s, http_detail::JVal& out) {
+    http_detail::JParser p{s, 0};
+    return p.parse_value(out) && out.type == http_detail::JVal::Obj;
+}
+
+} // namespace nc_http_test_helpers
+
+static bool test_http_server_decoupled_concurrency() {
+    using namespace nc_http_test_helpers;
+    bool ok = true;
+
+    // 1) Control endpoints finish in < 100 ms during a 2 s blocking inference turn
+    {
+        NcHttpServerConfig cfg;
+        cfg.host = "127.0.0.1"; cfg.port = 0; cfg.http_workers = 4; cfg.max_inference_queue = 4; cfg.socket_timeout_ms = 5000;
+        NcHttpServerMetadata meta; meta.model_id = "nemochonk-ut"; meta.max_ctx = 8192;
+        std::atomic<bool> entered{false};
+        std::mutex mu; std::condition_variable cv;
+        NcHttpServer srv(cfg, meta, [&](NcHttpInferenceJob& job, uint64_t req_id, int64_t) {
+            { std::lock_guard<std::mutex> lk(mu); entered.store(true, std::memory_order_release); }
+            cv.notify_all();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            http_detail::send_json_response(job.cli, 200, "OK", "{\"id\":" + std::to_string(req_id) + "}", job.req.cors_hdrs);
+        });
+        if (!srv.start_async(false)) return false;
+        const int port = srv.bound_port();
+        TestResp chat_r;
+        std::thread chat_t([&]() { chat_r = send_req(port, make_chat("slow"), 10000); });
+        { std::unique_lock<std::mutex> lk(mu); cv.wait_for(lk, std::chrono::seconds(5), [&]() { return entered.load(std::memory_order_acquire); }); }
+
+        const std::pair<std::string, int> probes[] = {
+            {"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 204},
+            {"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 200},
+            {"GET /props HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 200},
+            {"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 200},
+        };
+        std::vector<TestResp> rs(4);
+        std::vector<std::thread> ts;
+        for (int i = 0; i < 4; ++i) ts.emplace_back([&, i]() { rs[i] = send_req(port, probes[i].first, 2000); });
+        for (auto& t : ts) t.join();
+        chat_t.join();
+        srv.stop();
+
+        for (int i = 0; i < 4; ++i) {
+            ok &= rs[i].ok && rs[i].status_code == probes[i].second && rs[i].elapsed_ms < 100.0 && has_cors(rs[i].headers_raw);
+        }
+        ok &= chat_r.ok && chat_r.status_code == 200;
+    }
+
+    // 2) Slow stalled TCP client does not block /health or /v1/models
+    {
+        NcHttpServerConfig cfg;
+        cfg.host = "127.0.0.1"; cfg.port = 0; cfg.http_workers = 4; cfg.socket_timeout_ms = 5000;
+        NcHttpServerMetadata meta; meta.model_id = "nemochonk-ut";
+        NcHttpServer srv(cfg, meta, [](NcHttpInferenceJob& job, uint64_t, int64_t) {
+            http_detail::send_json_response(job.cli, 200, "OK", "{}", job.req.cors_hdrs);
+        });
+        if (!srv.start_async(false)) return false;
+        const int port = srv.bound_port();
+        nc_sock_t slow = connect_lo(port, 5000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        auto rh = send_req(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 2000);
+        auto rm = send_req(port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 2000);
+        srv.stop();
+        nc_close_sock(slow);
+        ok &= rh.ok && rh.status_code == 200 && rh.elapsed_ms < 100.0 &&
+              rm.ok && rm.status_code == 200 && rm.elapsed_ms < 100.0;
+    }
+
+    // 3) Bounded inference queue FIFO + HTTP 503 with valid JSON and CORS headers
+    {
+        NcHttpServerConfig cfg;
+        cfg.host = "127.0.0.1"; cfg.port = 0; cfg.http_workers = 6; cfg.max_inference_queue = 2; cfg.socket_timeout_ms = 5000;
+        NcHttpServerMetadata meta; meta.model_id = "nemochonk-ut";
+        std::mutex mu, omu; std::condition_variable cv;
+        bool entered = false, release = false;
+        std::vector<std::string> order;
+        NcHttpServer srv(cfg, meta, [&](NcHttpInferenceJob& job, uint64_t, int64_t) {
+            std::string tag = job.req.msgs.empty() ? "" : job.req.msgs[0].content;
+            { std::lock_guard<std::mutex> lk(omu); order.push_back(tag); }
+            if (tag == "req-1") {
+                { std::lock_guard<std::mutex> lk(mu); entered = true; }
+                cv.notify_all();
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::seconds(5), [&]() { return release; });
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            http_detail::send_json_response(job.cli, 200, "OK", "{\"tag\":\"" + tag + "\"}", job.req.cors_hdrs);
+        });
+        if (!srv.start_async(false)) return false;
+        const int port = srv.bound_port();
+        TestResp r1, r2, r3, r4;
+        std::thread t1([&]() { r1 = send_req(port, make_chat("req-1"), 10000); });
+        { std::unique_lock<std::mutex> lk(mu); cv.wait_for(lk, std::chrono::seconds(5), [&]() { return entered; }); }
+        std::thread t2([&]() { r2 = send_req(port, make_chat("req-2"), 10000); });
+        for (int i = 0; i < 200 && srv.inference_queue_depth() < 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::thread t3([&]() { r3 = send_req(port, make_chat("req-3"), 10000); });
+        for (int i = 0; i < 200 && srv.inference_queue_depth() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        r4 = send_req(port, make_chat("req-4"), 2000);
+        { std::lock_guard<std::mutex> lk(mu); release = true; }
+        cv.notify_all();
+        t1.join(); t2.join(); t3.join();
+        srv.stop();
+
+        http_detail::JVal j4;
+        ok &= r1.ok && r1.status_code == 200 && r2.ok && r2.status_code == 200 && r3.ok && r3.status_code == 200;
+        ok &= r4.ok && r4.status_code == 503 && has_cors(r4.headers_raw) && valid_json(r4.body, j4) && j4.get("error") != nullptr;
+        ok &= order.size() == 3 && order[0] == "req-1" && order[1] == "req-2" && order[2] == "req-3";
+    }
+
+    std::printf("[%s] HTTP server decoupled workers, slow-client isolation, FIFO queue + 503\n",
+                ok ? "PASS/CHECK" : "FAIL");
+    return ok;
+}
+
 static bool test_gdp_wy_prefill_parity() {
     const int H = 24, dk = 128, dv = 64, hh = 3;
     const float decay_lb = -0.35f;
@@ -2993,6 +3177,7 @@ int main() {
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
+    ok &= test_http_server_decoupled_concurrency();
     ok &= test_peer_link_decision();
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
