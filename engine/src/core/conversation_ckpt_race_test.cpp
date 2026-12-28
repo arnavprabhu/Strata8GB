@@ -9,9 +9,9 @@
 // (it cannot pass while the other owns the buffer) makes the hook's wait time out after 1.5 s, and the test goes on.
 // Without STRATA_CKPT_ASYNC=1, or without a card, the test is skipped (77).
 #include "strata/core/conversation_cache.hpp"
+#include "conversation_copy.hpp"
 #if !defined(STRATA_CKPT_RACE_CPU_ONLY)
 #include "strata/core/conversation_snapshot.hpp"
-#include "conversation_copy.hpp"
 #include <cuda_runtime.h>
 #endif
 
@@ -266,6 +266,182 @@ void cpu_raii_lifecycle_tests() {
     eng.reset();
 }
 
+#if defined(STRATA_CKPT_RACE_CPU_ONLY)
+void cpu_stream_drain_guard_tests() {
+    using namespace strata::core::conversation_detail;
+    auto& c = strata_mock_cuda::counters();
+
+    auto reset_mock = [&] {
+        c.stream_sync_calls = 0;
+        c.get_last_error_calls = 0;
+        c.last_synced_stream = nullptr;
+        c.on_stream_sync = nullptr;
+        c.on_event_destroy = nullptr;
+        test_copy_fail_countdown().store(0, std::memory_order_relaxed);
+    };
+
+    // 1. Explicit stream: armed early exit syncs the exact stream and clears sticky error.
+    reset_mock();
+    {
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && st != nullptr,
+              "stream drain guard: create explicit stream");
+        {
+            StreamDrainGuard guard(st);
+            check(guard.armed(), "stream drain guard: explicit stream armed by default");
+        }
+        check(c.stream_sync_calls == 1, "stream drain guard: armed explicit stream syncs once on scope exit");
+        check(c.last_synced_stream == st, "stream drain guard: synced the exact explicit stream");
+        check(c.get_last_error_calls == 1, "stream drain guard: clears sticky CUDA error on destructor drain");
+        check(cudaStreamDestroy(st) == cudaSuccess, "stream drain guard: destroy explicit stream");
+    }
+
+    // 2. Explicit stream: disarmed success path adds zero extra CUDA synchronizations.
+    reset_mock();
+    {
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && st != nullptr,
+              "stream drain guard success: create explicit stream");
+        {
+            StreamDrainGuard guard(st);
+            guard.disarm();
+            check(!guard.armed(), "stream drain guard success: disarmed");
+        }
+        check(c.stream_sync_calls == 0, "stream drain guard success: zero syncs when disarmed");
+        check(c.get_last_error_calls == 0, "stream drain guard success: zero getLastError when disarmed");
+        check(cudaStreamDestroy(st) == cudaSuccess, "stream drain guard success: destroy explicit stream");
+    }
+
+    // 3. Explicit stream: nullptr or arm_now=false never syncs unless armed.
+    reset_mock();
+    {
+        StreamDrainGuard null_guard(nullptr, true);
+        check(!null_guard.armed(), "stream drain guard null: stays unarmed for nullptr");
+        null_guard.arm();
+        check(!null_guard.armed(), "stream drain guard null: arm() is no-op for nullptr");
+    }
+    {
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "stream drain guard deferred: create");
+        {
+            StreamDrainGuard guard(st, false);
+            check(!guard.armed(), "stream drain guard deferred: unarmed when arm_now=false");
+        }
+        check(c.stream_sync_calls == 0, "stream drain guard deferred: zero syncs when never armed");
+        check(cudaStreamDestroy(st) == cudaSuccess, "stream drain guard deferred: destroy");
+    }
+
+    // 4. Ordering: stream sync runs BEFORE cudaEventDestroy on error exit (mirrors park_async & ckpt_async).
+    reset_mock();
+    {
+        cudaStream_t st = nullptr;
+        cudaEvent_t done[2] = {nullptr, nullptr};
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "order test: stream");
+        check(cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming) == cudaSuccess, "order test: events");
+        std::vector<std::string> log;
+        c.on_stream_sync = [&](cudaStream_t s) { if (s == st) log.push_back("sync"); };
+        c.on_event_destroy = [&](cudaEvent_t) { log.push_back("destroy"); };
+        cudaError_t original_err = cudaSuccess;
+        {
+            StreamDrainGuard drain_guard(st, false);
+            drain_guard.arm();
+            original_err = cudaErrorMemoryAllocation;   // simulated copy/event error: leave armed
+        }
+        for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+        c.on_stream_sync = nullptr;
+        c.on_event_destroy = nullptr;
+        check(original_err == cudaErrorMemoryAllocation, "order test: original cudaError_t preserved");
+        check(log.size() == 3 && log[0] == "sync" && log[1] == "destroy" && log[2] == "destroy",
+              "order test: cudaStreamSynchronize(st) runs before cudaEventDestroy(done[0..1])");
+        check(cudaStreamDestroy(st) == cudaSuccess, "order test: destroy stream");
+    }
+
+    // 5. Private-stream guard: drains private_stream while mutex is still held (mirrors ckpt_gather_small),
+    //    and performs zero extra syncs when disarmed.
+    reset_mock();
+    {
+        std::mutex mu;
+        bool synced_under_lock = false;
+        c.on_stream_sync = [&](cudaStream_t) {
+            // try_lock must fail if `mu` is still held by the current scope's lock_guard.
+            synced_under_lock = !mu.try_lock();
+            if (!synced_under_lock) mu.unlock();
+        };
+        auto gather_like = [&](bool fail_midway) -> int {
+            std::lock_guard<std::mutex> lk(mu);
+            StreamDrainGuard drain_guard;
+            drain_guard.arm();
+            if (fail_midway) return -1;
+            drain_guard.disarm();
+            return 1;
+        };
+        check(gather_like(true) == -1, "private guard lock order: early return on error");
+        check(c.stream_sync_calls == 1, "private guard lock order: sync_private_stream called on error");
+        check(synced_under_lock, "private guard lock order: stream drained before mutex unlocked");
+        check(c.get_last_error_calls == 1, "private guard lock order: sticky error cleared");
+
+        reset_mock();
+        check(gather_like(false) == 1, "private guard success: succeeds");
+        check(c.stream_sync_calls == 0, "private guard success: zero extra syncs when disarmed");
+    }
+
+    // 6. drain() syncs once and disarms; destructor does not double-sync.
+    reset_mock();
+    {
+        StreamDrainGuard guard;
+        guard.arm();
+        check(guard.drain() == cudaSuccess, "guard drain(): explicit drain succeeds");
+        check(!guard.armed(), "guard drain(): disarmed after explicit drain");
+    }
+    check(c.stream_sync_calls == 1, "guard drain(): exactly one sync total");
+
+    // 7. copy_nonblocking countdown fault injection triggers StreamDrainGuard drain on 2nd queued copy.
+    reset_mock();
+    {
+        std::vector<uint8_t> src(64, 0x5A), dst(64, 0);
+        test_copy_fail_countdown().store(2, std::memory_order_release);
+        cudaError_t err = cudaSuccess;
+        {
+            StreamDrainGuard guard;
+            guard.arm();
+            err = copy_nonblocking(dst.data(), src.data(), src.size(), true);
+            if (err == cudaSuccess) err = copy_nonblocking(dst.data(), src.data(), src.size(), true);
+            if (err == cudaSuccess) guard.disarm();
+        }
+        check(err == cudaErrorMemoryAllocation, "copy_nonblocking countdown: 2nd copy fails with OOM");
+        check(c.stream_sync_calls == 1, "copy_nonblocking countdown: armed guard drained private_stream");
+    }
+
+    // 8. Multi-threaded TSan/ASan check: worker thread drains via StreamDrainGuard before main thread frees buffer.
+    reset_mock();
+    {
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "mt drain: stream");
+        std::vector<uint8_t> buf(4096, 0);
+        std::atomic<bool> drained{false};
+        c.on_stream_sync = [&](cudaStream_t s) {
+            if (s == st) {
+                std::fill(buf.begin(), buf.end(), 0x7E);
+                drained.store(true, std::memory_order_release);
+            }
+        };
+        std::thread worker([&] {
+            StreamDrainGuard guard(st);
+            // Simulated failure: leave guard armed so destructor drains before thread completes.
+        });
+        worker.join();
+        c.on_stream_sync = nullptr;
+        check(drained.load(std::memory_order_acquire), "mt drain: worker drained stream before join");
+        check(buf[0] == 0x7E && buf.back() == 0x7E, "mt drain: buffer writes visible before teardown");
+        buf.clear();
+        buf.shrink_to_fit();
+        check(cudaStreamDestroy(st) == cudaSuccess, "mt drain: destroy stream");
+    }
+    reset_mock();
+}
+#endif
+
 #if !defined(STRATA_CKPT_RACE_CPU_ONLY)
 void cuda_check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "CUDA (%s): %s\n", what, cudaGetErrorString(e)); std::exit(1); }
@@ -507,12 +683,129 @@ void multistage_stage_parts_copy_and_evict(const ModelGeometry& g, int dev, int6
     const cudaError_t e = cudaDeviceSynchronize();
     check(e == cudaSuccess, std::string("stage_parts: card healthy (") + cudaGetErrorString(e) + ")");
 }
+
+std::atomic<int> async_fail_target_point{0};
+std::atomic<int> async_fail_hits{0};
+
+cudaError_t inject_ckpt_async_fail(int point) {
+    if (point == async_fail_target_point.load(std::memory_order_acquire)) {
+        if (async_fail_hits.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            return cudaErrorUnknown;
+        }
+    }
+    return cudaSuccess;
+}
+
+void ckpt_async_event_fail_drain_test(const ModelGeometry& g, int dev, int64_t rows) {
+    // Inject cudaEventRecord (point 4) and cudaEventSynchronize (point 5) failures inside STRATA_CKPT_ASYNC,
+    // then immediately resize/free a.stage, a.host, and a.stream on a larger checkpoint save.
+    for (int point : {4, 5}) {
+        Session small_s(g, dev, rows, (uint8_t) (20 + point));
+        Session big_s(g, dev, rows + 1, (uint8_t) (80 + point));
+        async_fail_target_point.store(point, std::memory_order_release);
+        async_fail_hits.store(0, std::memory_order_release);
+        conversation_detail::async_copy_fail_hook().store(inject_ckpt_async_fail, std::memory_order_release);
+
+        ConversationCheckpoint failed_ckpt;
+        failed_ckpt.ids = {1, 2, 3};
+        std::string err;
+        const bool launched = conversation_checkpoint_save(failed_ckpt, small_s.ss, g, err);
+        check(launched, "ckpt async event fail: save launched background copy (" + err + ")");
+        // Next save joins the failed future (which must have drained st before resolving) and frees/reallocates
+        // a.stage, a.host, and a.stream for big_s.
+        conversation_detail::async_copy_fail_hook().store(nullptr, std::memory_order_release);
+        ConversationCheckpoint ok_ckpt;
+        ok_ckpt.ids = {1, 2, 3, 4};
+        const bool ok_next = conversation_checkpoint_save(ok_ckpt, big_s.ss, g, err);
+        conversation_checkpoint_join(nullptr);
+        check(async_fail_hits.load(std::memory_order_acquire) >= 1,
+              "ckpt async event fail: injected error hit for point " + std::to_string(point));
+        check(ok_next, "ckpt async event fail: subsequent larger save succeeds (" + err + ")");
+        check(ok_ckpt.gdn == big_s.want, "ckpt async event fail: subsequent save bytes intact");
+        cudaSetDevice(dev);
+        const cudaError_t e = cudaDeviceSynchronize();
+        check(e == cudaSuccess, std::string("ckpt async event fail: card healthy (") + cudaGetErrorString(e) + ")");
+    }
+}
+
+void ckpt_gather_fail_drain_test(const ModelGeometry& g, int dev, int64_t rows) {
+    const char* gather_env = std::getenv("STRATA_CKPT_GATHER");
+    if (gather_env == nullptr || gather_env[0] != '1') {
+        std::puts("ckpt_gather_fail_drain_test skipped: STRATA_CKPT_GATHER=1 not set");
+        return;
+    }
+    Session S(g, dev, rows, 55);
+    ConversationStateSizes z;
+    std::string err;
+    check(conversation_session_sizes(g, S.ss, z, err), "ckpt gather fail: sizes");
+    cuda_check(cudaMalloc(&S.ss.ple_hist, z.ple), "ckpt gather fail: ple_hist");
+    std::vector<uint8_t> want_ple(z.ple, 0x3C);
+    cuda_check(cudaMemcpy(S.ss.ple_hist, want_ple.data(), z.ple, cudaMemcpyHostToDevice), "ckpt gather fail: fill ple");
+
+    QsaState qsa{};
+    qsa.max_cells = 96;
+    qsa.idx_pooled_rows = 32;
+    cuda_check(cudaMalloc(&qsa.idx_tail, z.tail), "ckpt gather fail: idx_tail");
+    cuda_check(cudaMalloc(&qsa.idx_dead, z.dead), "ckpt gather fail: idx_dead");
+    cuda_check(cudaMalloc(&qsa.idx_block_pos, z.block_pos), "ckpt gather fail: idx_block_pos");
+    cuda_check(cudaMalloc(&qsa.idx_pooled, (size_t) qsa.idx_pooled_rows * g.idx_key_dim * sizeof(float)),
+               "ckpt gather fail: idx_pooled");
+    std::vector<uint8_t> want_tail(z.tail, 0x4D), want_dead(z.dead, 0x5E), want_bpos(z.block_pos, 0x6F);
+    cuda_check(cudaMemcpy(qsa.idx_tail, want_tail.data(), z.tail, cudaMemcpyHostToDevice), "ckpt gather fail: fill tail");
+    cuda_check(cudaMemcpy(qsa.idx_dead, want_dead.data(), z.dead, cudaMemcpyHostToDevice), "ckpt gather fail: fill dead");
+    cuda_check(cudaMemcpy(qsa.idx_block_pos, want_bpos.data(), z.block_pos, cudaMemcpyHostToDevice), "ckpt gather fail: fill bpos");
+    cuda_check(cudaDeviceSynchronize(), "ckpt gather fail: fill sync");
+
+    S.ss.qsa_states = &qsa;
+    S.ss.qsa_alloc = 1;
+    S.ss.qsa_ord0 = 0;
+
+    // Copies during save with STRATA_CKPT_ASYNC=1 + STRATA_CKPT_GATHER=1:
+    //   #1: GDN D2D into staging buffer
+    //   #2: ple_hist queued D2D into gather stage
+    //   #3: idx_tail queued D2D into gather stage
+    //   #4: idx_dead queued D2D into gather stage
+    //   #5: idx_block_pos queued D2D into gather stage
+    //   #6: gather stage -> pinned host (final D2H copy)
+    // Fail at #3 (mid-gather queued D2D) and #6 (final D2H copy).
+    for (long fail_at : {3L, 6L}) {
+        conversation_detail::test_copy_fail_countdown().store(fail_at, std::memory_order_release);
+        ConversationCheckpoint failed_c;
+        failed_c.ids = {1, 2, 3};
+        err.clear();
+        const bool ok_fail = conversation_checkpoint_save(failed_c, S.ss, g, err);
+        conversation_detail::test_copy_fail_countdown().store(0, std::memory_order_release);
+        check(!ok_fail, "ckpt gather fail #" + std::to_string(fail_at) + ": save reports failure");
+        check(!err.empty(), "ckpt gather fail #" + std::to_string(fail_at) + ": error message preserved");
+
+        // Immediately run a clean save (reuses/reallocates gather staging buffer) and verify bytes & device health.
+        ConversationCheckpoint ok_c;
+        ok_c.ids = {1, 2, 3};
+        err.clear();
+        const bool ok_recover = conversation_checkpoint_save(ok_c, S.ss, g, err);
+        conversation_checkpoint_join(nullptr);
+        check(ok_recover, "ckpt gather fail #" + std::to_string(fail_at) + ": recovery save succeeds (" + err + ")");
+        check(ok_c.ple == want_ple && ok_c.tails == want_tail && ok_c.dead == want_dead && ok_c.block_pos == want_bpos,
+              "ckpt gather fail #" + std::to_string(fail_at) + ": recovered small-state bytes intact");
+        cudaSetDevice(dev);
+        const cudaError_t e = cudaDeviceSynchronize();
+        check(e == cudaSuccess, std::string("ckpt gather fail: card healthy (") + cudaGetErrorString(e) + ")");
+    }
+
+    cudaSetDevice(dev);
+    cudaFree(S.ss.ple_hist);
+    cudaFree(qsa.idx_tail);
+    cudaFree(qsa.idx_dead);
+    cudaFree(qsa.idx_block_pos);
+    cudaFree(qsa.idx_pooled);
+}
 #endif
 }  // namespace
 
 int main() {
     cpu_raii_lifecycle_tests();
 #if defined(STRATA_CKPT_RACE_CPU_ONLY)
+    cpu_stream_drain_guard_tests();
     std::printf("conversation_ckpt_raii_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 #else
@@ -532,6 +825,8 @@ int main() {
     fail_after_async_launch(g, 0, 2);
     vram_slot_save_restore_destroy(g, 0, 2);
     multistage_stage_parts_copy_and_evict(g, 0, 2);
+    ckpt_async_event_fail_drain_test(g, 0, 2);
+    ckpt_gather_fail_drain_test(g, 0, 2);
     std::printf("conversation_ckpt_race_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 #endif

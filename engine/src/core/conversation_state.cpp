@@ -279,6 +279,8 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
         if (a.stage == nullptr) return 0;
     }
     // the pieces in the vectors' order, queued on the private stream (in order), then the one copy to the host
+    conversation_detail::StreamDrainGuard drain_guard;
+    drain_guard.arm();
     uint8_t* s = (uint8_t*) a.stage;
     if (!copy(s, ss.ple_hist, ple, error, true)) return -1;
     for (size_t j = 0; j < layers; ++j) {
@@ -288,6 +290,7 @@ int ckpt_gather_small(ConversationCheckpoint& c, const SessionState& ss, const C
             !copy(s + ple + tails + dead + j * z.block_pos, st.idx_block_pos, z.block_pos, error, true)) return -1;
     }
     if (!copy(a.host, a.stage, total, error)) return -1;
+    drain_guard.disarm();
     const uint8_t* h = (const uint8_t*) a.host;
     if (ple) std::memcpy(c.ple.data(), h, ple);
     if (tails) std::memcpy(c.tails.data(), h + ple, tails);
@@ -400,13 +403,20 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
                 ckpt_test_point(2);
                 cudaEvent_t done = nullptr;
                 cudaError_t e = cudaEventCreateWithFlags(&done, cudaEventDisableTiming | cudaEventBlockingSync);
-                constexpr size_t PIECE = (size_t) 4 << 20;
-                for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
-                    const size_t k = std::min(PIECE, n - o);
-                    e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
-                    if (e == cudaSuccess) e = cudaEventRecord(done, st);
-                    if (e == cudaSuccess) e = cudaEventSynchronize(done);
-                    if (e == cudaSuccess) std::memcpy(dst + o, (const uint8_t*) host + o, k);
+                {
+                    conversation_detail::StreamDrainGuard drain_guard(st, /*arm_now=*/false);
+                    if (e == cudaSuccess) drain_guard.arm();
+                    constexpr size_t PIECE = (size_t) 4 << 20;
+                    for (size_t o = 0; e == cudaSuccess && o < n; o += PIECE) {
+                        const size_t k = std::min(PIECE, n - o);
+                        e = cudaMemcpyAsync((uint8_t*) host + o, stage + o, k, cudaMemcpyDeviceToHost, st);
+                        if (e == cudaSuccess) e = conversation_detail::test_async_copy_fail(4);
+                        if (e == cudaSuccess) e = cudaEventRecord(done, st);
+                        if (e == cudaSuccess) e = conversation_detail::test_async_copy_fail(5);
+                        if (e == cudaSuccess) e = cudaEventSynchronize(done);
+                        if (e == cudaSuccess) std::memcpy(dst + o, (const uint8_t*) host + o, k);
+                    }
+                    if (e == cudaSuccess) drain_guard.disarm();
                 }
                 if (done) (void) cudaEventDestroy(done);
                 return e;

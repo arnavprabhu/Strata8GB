@@ -111,8 +111,12 @@ struct Counters {
     int fail_event_record_on = -1;
     int fail_event_sync_on = -1;
     std::set<cudaEvent_t> live_events;
+    int get_last_error_calls = 0;
+    cudaStream_t last_synced_stream = nullptr;
     std::function<cudaError_t(int)> on_set_device;
     std::function<cudaError_t(cudaStream_t)> on_stream_query;
+    std::function<void(cudaStream_t)> on_stream_sync;
+    std::function<void(cudaEvent_t)> on_event_destroy;
     std::function<cudaError_t(cudaGraphExec_t, cudaStream_t)> on_graph_launch;
     std::function<void(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t)> on_memcpy_async;
     size_t mem_free_bytes = 0;
@@ -127,7 +131,10 @@ inline Counters& counters() {
 }
 }  // namespace strata_mock_cuda
 
-inline cudaError_t cudaGetLastError() { return cudaSuccess; }
+inline cudaError_t cudaGetLastError() {
+    ++strata_mock_cuda::counters().get_last_error_calls;
+    return cudaSuccess;
+}
 inline cudaError_t cudaFree(void* p) {
     if (p == nullptr) return cudaSuccess;
     auto& c = strata_mock_cuda::counters();
@@ -277,9 +284,11 @@ inline cudaError_t cudaStreamDestroy(cudaStream_t s) {
     }
     return cudaSuccess;
 }
-inline cudaError_t cudaStreamSynchronize(cudaStream_t) {
+inline cudaError_t cudaStreamSynchronize(cudaStream_t s) {
     auto& c = strata_mock_cuda::counters();
     ++c.stream_sync_calls;
+    c.last_synced_stream = s;
+    if (c.on_stream_sync) c.on_stream_sync(s);
     if (c.fail_stream_sync_on == c.stream_sync_calls) return cudaErrorUnknown;
     return cudaSuccess;
 }
@@ -374,6 +383,7 @@ inline cudaError_t cudaEventDestroy(cudaEvent_t e) {
     if (e == nullptr) return cudaSuccess;
     auto& c = strata_mock_cuda::counters();
     ++c.event_destroy_calls;
+    if (c.on_event_destroy) c.on_event_destroy(e);
     if (c.live_events.erase(e) == 0) {
         ++c.invalid_event_destroy_calls;
         return cudaErrorUnknown;
