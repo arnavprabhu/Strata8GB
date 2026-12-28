@@ -4416,30 +4416,33 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     NC_CUDA_CHECK(cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
 
-    std::vector<std::pair<float, int>> cands;
-    if (cnt > 0 && cnt <= MAX_CAND) {
-        std::vector<float> vals((size_t)cnt);
-        std::vector<int32_t> ids((size_t)cnt);
-        NC_CUDA_CHECK(cudaMemcpyAsync(vals.data(), gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(ids.data(), gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        cands.reserve((size_t)cnt);
-        for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
-    } else {
-        std::vector<float> logits((size_t)V);
+    if (cnt <= 0 || cnt > MAX_CAND) {
+        std::vector<float>& logits = impl_->h_spec_logits;
+        logits.resize((size_t)V);
         NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        float max_l = logits[0];
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-        float cut = (min_p > 0.0f && min_p < 1.0f) ? (max_l + temp * std::log(min_p)) : -1e30f;
-        cands.reserve(4096);
-        for (int i = 0; i < V; ++i) {
-            if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
-        }
+        std::mt19937_64 rgen(rng_seed);
+        *out_id = nc_sample_logits(logits.data(), V, NcSamplingParams{temp, top_p, min_p, top_k}, rgen);
+        return true;
     }
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
+    std::vector<float> vals((size_t)cnt);
+    std::vector<int32_t> ids((size_t)cnt);
+    NC_CUDA_CHECK(cudaMemcpyAsync(vals.data(), gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaMemcpyAsync(ids.data(), gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+    std::vector<std::pair<float, int>> cands;
+    cands.reserve((size_t)cnt);
+    for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+
+    auto cand_gt = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    if (top_k > 0 && (int)cands.size() > top_k) {
+        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(), cand_gt);
+        cands.resize((size_t)top_k);
+    }
+    std::sort(cands.begin(), cands.end(), cand_gt);
 
     const float max_l = cands.empty() ? 0.0f : cands[0].first;
     const float inv_t = 1.0f / temp;

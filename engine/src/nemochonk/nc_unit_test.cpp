@@ -9,6 +9,7 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -2222,6 +2223,225 @@ static double ut_total_variation(const std::vector<double>& p, const std::vector
     return 0.5 * tv;
 }
 
+// Brute-force full-vocabulary sort reference for nc_sampling_dist equivalence tests.
+static void ut_ref_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+    d.ids.clear();
+    d.w.clear();
+    d.total = 0.0;
+    d.greedy = false;
+    if (!logits || V <= 0) return;
+    auto set_greedy = [&]() {
+        d.ids.assign(1, nc_argmax_logits(logits, V));
+        d.w.assign(1, 1.0);
+        d.total = 1.0;
+        d.greedy = true;
+    };
+    if (sp.temp <= 0.0f) { set_greedy(); return; }
+
+    float max_l = logits[0];
+    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
+    if (!std::isfinite(max_l)) { set_greedy(); return; }
+    const float inv_t = 1.0f / sp.temp;
+
+    float min_logit_cut = -1e30f;
+    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
+    std::vector<std::pair<float, int>> cands;
+    cands.reserve((size_t)V);
+    for (int i = 0; i < V; ++i) {
+        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+    }
+    if (cands.empty()) { set_greedy(); return; }
+
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    });
+    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
+
+    double sum = 0.0;
+    std::vector<double> probs(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
+        sum += probs[i];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) { set_greedy(); return; }
+    const double inv_sum = 1.0 / sum;
+    for (auto& p : probs) p *= inv_sum;
+
+    size_t keep = probs.size();
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+        double cum = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            cum += probs[i];
+            if (cum >= (double)sp.top_p) { keep = i + 1; break; }
+        }
+    }
+    d.ids.resize(keep);
+    d.w.resize(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        d.ids[i] = cands[i].second;
+        d.w[i] = probs[i];
+        d.total += probs[i];
+    }
+}
+
+static bool test_sampling_dist_equivalence() {
+    bool ok = true;
+    double worst_err = 0.0;
+    int cases = 0;
+
+    auto check_case = [&](const std::vector<float>& lg, const NcSamplingParams& sp, const char* label) {
+        const int V = (int)lg.size();
+        NcSamplingDist got, ref;
+        nc_sampling_dist(lg.data(), V, sp, got);
+        ut_ref_sampling_dist(lg.data(), V, sp, ref);
+
+        bool pass = (got.greedy == ref.greedy);
+        if (V == 0) {
+            pass &= got.ids.empty() && got.w.empty() && got.total == 0.0;
+        } else {
+            pass &= !got.ids.empty() && (got.ids.size() == got.w.size()) && (got.total > 0.0);
+            if (pass) {
+                pass &= (got.ids[0] == ref.ids[0]);
+                const bool expect_sorted = (sp.temp > 0.0f && !got.greedy) &&
+                                           ((sp.top_k > 0 && sp.top_k < V) || (sp.top_p > 0.0f && sp.top_p < 1.0f));
+                if (expect_sorted) {
+                    for (size_t i = 1; i < got.ids.size(); ++i) {
+                        const float prev = lg[(size_t)got.ids[i - 1]];
+                        const float cur = lg[(size_t)got.ids[i]];
+                        if (cur > prev || (cur == prev && got.ids[i] <= got.ids[i - 1])) pass = false;
+                    }
+                }
+                std::vector<double> pg((size_t)V, 0.0), pr((size_t)V, 0.0);
+                for (size_t i = 0; i < got.ids.size(); ++i) pg[(size_t)got.ids[i]] += got.w[i] / got.total;
+                for (size_t i = 0; i < ref.ids.size(); ++i) pr[(size_t)ref.ids[i]] += ref.w[i] / ref.total;
+                double max_diff = 0.0;
+                for (int t = 0; t < V; ++t) max_diff = std::max(max_diff, std::fabs(pg[(size_t)t] - pr[(size_t)t]));
+                worst_err = std::max(worst_err, max_diff);
+                if (!(max_diff < 1e-12)) pass = false;
+            }
+        }
+        if (!pass) {
+            std::printf("[FAIL] sampling_dist equivalence (%s, V=%d, T=%.2f, top_p=%.3f, min_p=%.4f, top_k=%d): "
+                        "got_n=%zu ref_n=%zu\n",
+                        label, V, sp.temp, sp.top_p, sp.min_p, sp.top_k, got.ids.size(), ref.ids.size());
+        }
+        ok &= pass;
+        ++cases;
+    };
+
+    // Edge cases: empty, single token, all logits below -1e30f cutoff
+    check_case({}, {0.8f, 0.95f, 0.0f, 64}, "empty");
+    check_case({3.5f}, {0.8f, 0.95f, 0.0f, 64}, "single");
+    check_case(std::vector<float>(128, -1e35f), {0.8f, 0.95f, 0.0f, 0}, "all_below_cut");
+    check_case(std::vector<float>(128, -1e35f), {0.8f, 0.95f, 0.0f, 32}, "all_below_cut_topk");
+
+    const NcSamplingParams cfgs[] = {
+        {0.0f, 1.0f,  0.0f,   0},      // greedy
+        {0.8f, 1.0f,  0.0f,  64},      // bounded top-k (heap), top_p off
+        {0.8f, 0.95f, 0.0f,  64},      // bounded top-k (heap) + top_p
+        {0.8f, 0.95f, 0.005f, 64},     // min_p + top-k + top_p
+        {0.8f, 0.95f, 0.0f,   0},      // progressive top-p, min_p off
+        {0.8f, 1.0f,  0.0f,   0},      // unsorted full-softmax, min_p off
+        {0.8f, 1.0f,  0.005f, 0},      // unsorted full-softmax, min_p on
+        {0.8f, 0.95f, 0.005f, 0},      // progressive top-p, min_p on
+        {1.0f, 0.95f, 0.0f, 5000},     // large top_k > HEAP_K_LIMIT (nth_element)
+        {1.0f, 0.95f, 0.0f, 10000},    // top_k >= V
+        {5.0f, 0.95f, 0.0f,   0},      // high temperature (flat softmax)
+    };
+
+    std::mt19937_64 rng(9001);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    const int V = 6000;
+
+    // 1. Gaussian N(0, 3) logits
+    std::vector<float> lg_norm((size_t)V);
+    for (auto& x : lg_norm) x = nd(rng);
+    for (const auto& sp : cfgs) check_case(lg_norm, sp, "normal");
+
+    // 2. Peaked logits
+    std::vector<float> lg_peaked = lg_norm;
+    lg_peaked[17] = 24.0f;
+    lg_peaked[2048] = 23.2f;
+    lg_peaked[4095] = 22.1f;
+    for (const auto& sp : cfgs) check_case(lg_peaked, sp, "peaked");
+
+    // 3. Completely flat logits (forces weighted quickselect fallback with all ties)
+    std::vector<float> lg_flat((size_t)V, 1.25f);
+    for (const auto& sp : cfgs) check_case(lg_flat, sp, "flat_exact");
+
+    // 4. Near-flat logits (forces weighted quickselect fallback with slight spread)
+    std::vector<float> lg_near_flat((size_t)V);
+    std::uniform_real_distribution<float> ud(-12.0f, 0.0f);
+    for (auto& x : lg_near_flat) x = ud(rng);
+    lg_near_flat[0] = 0.0f;
+    for (const auto& sp : cfgs) check_case(lg_near_flat, sp, "near_flat");
+
+    // 5. Tied logits right at the top_k (64) and top_p boundaries
+    std::vector<float> lg_tied((size_t)V, -5.0f);
+    for (int i = 0; i < 40; ++i) lg_tied[(size_t)(i * 7 + 3)] = 10.0f;
+    for (int i = 0; i < 60; ++i) lg_tied[(size_t)(i * 11 + 5)] = 9.0f;
+    for (int i = 0; i < 200; ++i) lg_tied[(size_t)(i * 13 + 1)] = 5.0f;
+    for (const auto& sp : cfgs) check_case(lg_tied, sp, "tied_boundary");
+
+    std::printf("[%s] nc_sampling_dist equivalence (%d cases): max |p - p_ref| = %.2e\n",
+                ok ? "PASS/CHECK" : "FAIL", cases, worst_err);
+    return ok;
+}
+
+static bool test_sampling_dist_large_vocab_perf() {
+    constexpr int V = 262144;
+    std::mt19937_64 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> lg((size_t)V);
+    for (auto& x : lg) x = nd(rng);
+    lg[100] = 18.0f;
+    lg[200] = 17.4f;
+    lg[300] = 16.9f;
+
+    const NcSamplingParams sp_topk{0.8f, 1.0f, 0.0f, 64};
+    const NcSamplingParams sp_topp{0.8f, 0.95f, 0.0f, 0};
+
+    // Correctness check at full 262,144 vocab against full-sort reference
+    bool ok = true;
+    auto check_equiv = [&](const NcSamplingParams& sp) {
+        NcSamplingDist got, ref;
+        nc_sampling_dist(lg.data(), V, sp, got);
+        ut_ref_sampling_dist(lg.data(), V, sp, ref);
+        std::vector<double> pg((size_t)V, 0.0), pr((size_t)V, 0.0);
+        for (size_t i = 0; i < got.ids.size(); ++i) pg[(size_t)got.ids[i]] += got.w[i] / got.total;
+        for (size_t i = 0; i < ref.ids.size(); ++i) pr[(size_t)ref.ids[i]] += ref.w[i] / ref.total;
+        double max_diff = 0.0;
+        for (int t = 0; t < V; ++t) max_diff = std::max(max_diff, std::fabs(pg[(size_t)t] - pr[(size_t)t]));
+        return got.ids.size() == ref.ids.size() && max_diff < 1e-12;
+    };
+    ok &= check_equiv(sp_topk);
+    ok &= check_equiv(sp_topp);
+
+    // Regression latency check: compare against a full-sort baseline threshold (30+ ms on full sort)
+    auto measure_ms = [&](const NcSamplingParams& sp, int iters) {
+        NcSamplingDist d;
+        for (int i = 0; i < 2; ++i) nc_sampling_dist(lg.data(), V, sp, d);
+        auto t0 = std::chrono::steady_clock::now();
+        volatile size_t sink = 0;
+        for (int i = 0; i < iters; ++i) {
+            nc_sampling_dist(lg.data(), V, sp, d);
+            sink += d.ids.size();
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        (void)sink;
+        return std::chrono::duration<double, std::milli>(t1 - t0).count() / (double)iters;
+    };
+    const double ms_topk = measure_ms(sp_topk, 10);
+    const double ms_topp = measure_ms(sp_topp, 10);
+#if defined(__OPTIMIZE__) || defined(NDEBUG)
+    // Full-vocab std::sort at V=262,144 takes ~31-36 ms/call; optimized paths run in ~1-5 ms/call.
+    ok &= (ms_topk < 12.0) && (ms_topp < 18.0);
+#endif
+    std::printf("[%s] nc_sampling_dist V=%d perf (min_p=0): top_k=64 %.2f ms/call, top_p=0.95 %.2f ms/call\n",
+                ok ? "PASS/CHECK" : "FAIL", V, ms_topk, ms_topp);
+    return ok;
+}
+
 static bool test_mtp_spec_sampling_single_step() {
     const int V = 64;
     const long N = 400000;
@@ -2988,6 +3208,8 @@ int main() {
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
+    ok &= test_sampling_dist_equivalence();
+    ok &= test_sampling_dist_large_vocab_perf();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();

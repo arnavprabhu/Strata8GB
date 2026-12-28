@@ -3,6 +3,19 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/nc_sampling.hpp",
+      "reason": "Replace full-vocabulary host sort with bounded top-k, progressive top-p, and unsorted full-softmax."
+    },
+    {
+      "path": "engine/src/nemochonk/nc_engine.cu",
+      "reason": "Delegate forward_and_sample host overflow fallback to nc_sample_logits with reusable h_spec_logits and nth_element on fast path."
+    },
+    {
+      "path": "engine/src/nemochonk/nc_unit_test.cpp",
+      "reason": "Add equivalence and large-vocabulary latency regression tests for nc_sampling_dist."
+    }
+  ],
   "allowed_default_flips": []
 }
