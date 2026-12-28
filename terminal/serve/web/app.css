@@ -27,8 +27,9 @@ main { flex: 1; min-height: 0; display: flex; }
 .st-msg--assistant { align-self: flex-start; }
 .st-msg--assistant .st-bubble { width: 100%; overflow-wrap: anywhere; }
 .st-msg--user .st-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
-.st-bubble > :first-child { margin-top: 0; }
-.st-bubble > :last-child { margin-bottom: 0; }
+.st-seg { display: contents; }
+.st-bubble > :first-child, .st-bubble > .st-seg:first-child > :first-child { margin-top: 0; }
+.st-bubble > :last-child, .st-bubble > .st-seg:last-child > :last-child { margin-bottom: 0; }
 .st-bubble p, .st-bubble ul, .st-bubble ol { margin: 0 0 var(--st-s-3); }
 .st-bubble ul, .st-bubble ol { padding-left: var(--st-s-6); }
 .st-bubble li + li { margin-top: var(--st-s-1); }

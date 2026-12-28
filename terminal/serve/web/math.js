@@ -7,6 +7,8 @@
   const escape = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
   const escaped = (s, i) => { let n = 0; while (i > 0 && s[--i] === "\\") n++; return n % 2 === 1; };
 
+  const FENCE_OPEN = / {0,3}(`{3,}|~{3,})[^\n]*\n/y;
+
   // split(text) -> [{raw}, {source, display, raw}, {raw, incomplete: true}, ...]
   // \( \) and $x$ are inline, \[ \] and $$ $$ are display. Code (fences, `spans`), Markdown link targets and prices ($5 and
   // $10) are not math. A formula that is still being written (no closing delimiter yet) stays plain text.
@@ -15,14 +17,23 @@
     const push = (end, math) => { if (start < i) parts.push({raw: text.slice(start, i)}); parts.push(math); start = i = end; };
     while (i < text.length) {
       // Code takes precedence, including incomplete fences while streaming.
-      const fence = (i === 0 || text[i - 1] === "\n") && text.slice(i).match(/^ {0,3}(`{3,}|~{3,})[^\n]*\n/);
+      let fence = null;
+      if (i === 0 || text[i - 1] === "\n") {
+        FENCE_OPEN.lastIndex = i;
+        fence = FENCE_OPEN.exec(text);
+      }
       if (fence) {
         const marker = fence[1][0], count = fence[1].length;
-        const end = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "m").exec(text.slice(i + fence[0].length));
-        i = end ? i + fence[0].length + end.index + end[0].length : text.length; continue;
+        const closeRe = new RegExp("^ {0,3}" + marker + "{" + count + ",}[ \\t]*(?:\\n|$)", "gm");
+        closeRe.lastIndex = i + fence[0].length;
+        const end = closeRe.exec(text);
+        i = end ? end.index + end[0].length : text.length; continue;
       }
       if (text[i] === "`" && !escaped(text, i)) {
-        const ticks = text.slice(i).match(/^`+/)[0]; let end = text.indexOf(ticks, i + ticks.length);
+        let j = i;
+        while (j < text.length && text[j] === "`") j++;
+        const ticks = text.slice(i, j);
+        let end = text.indexOf(ticks, j);
         while (end >= 0 && (text[end - 1] === "`" || text[end + ticks.length] === "`")) end = text.indexOf(ticks, end + ticks.length);
         i = end < 0 ? text.length : end + ticks.length; continue;
       }
@@ -40,11 +51,15 @@
       if (!open) { i++; continue; }
       let end = text.indexOf(close, i + open.length);
       while (end >= 0 && (escaped(text, end) || (close === "$" && (/\s/.test(text[end - 1]) || /[\d$]/.test(text[end + 1] || ""))))) end = text.indexOf(close, end + close.length);
-      const source = end >= 0 ? text.slice(i + open.length, end) : text.slice(i + open.length);
-      // Numeric prices are text, even when separated by a second dollar amount.
-      if (open === "$" && (/\n/.test(source) || /\$/.test(source) ||
-          /^\d[\d,.]*(?:\s*[A-Za-z]|\s*$)/.test(source))) { i++; continue; }
+      if (open === "$") {
+        if (end < 0 && text.indexOf("\n", i + 1) >= 0) { i++; continue; }
+        const source = end >= 0 ? text.slice(i + 1, end) : text.slice(i + 1);
+        // Numeric prices are text, even when separated by a second dollar amount.
+        if (/\n/.test(source) || /\$/.test(source) ||
+            /^\d[\d,.]*(?:\s*[A-Za-z]|\s*$)/.test(source)) { i++; continue; }
+      }
       if (end < 0) { push(text.length, {raw: text.slice(i), incomplete: true}); break; }
+      const source = text.slice(i + open.length, end);
       push(end + close.length, {source, display, raw: text.slice(i, end + close.length)});
     }
     if (start < text.length) parts.push({raw: text.slice(start)});
@@ -61,12 +76,14 @@
       const key = prefix + slots.length + "END";
       slots.push(p); return key;
     }).join("");
-    let html = format(protectedText);
-    slots.forEach((p, i) => {
-      const body = p.incomplete ? escape(p.raw) : `<span class="chat-math${p.display ? " chat-math--display" : ""}" data-math="${escape(encodeURIComponent(p.source))}" data-display="${p.display ? "1" : "0"}">${escape(p.raw)}</span>`;
-      html = html.replaceAll(prefix + i + "END", () => body);
+    const html = format(protectedText);
+    if (!slots.length) return html;
+    const re = new RegExp(prefix + "(\\d+)END", "g");
+    return html.replace(re, (match, idx) => {
+      const p = slots[+idx];
+      if (!p) return match;
+      return p.incomplete ? escape(p.raw) : `<span class="chat-math${p.display ? " chat-math--display" : ""}" data-math="${escape(encodeURIComponent(p.source))}" data-display="${p.display ? "1" : "0"}">${escape(p.raw)}</span>`;
     });
-    return html;
   }
 
   // drawing: one formula at a time (an engine may keep state between formulas), 256 results cached, a 10 s deadline for the
