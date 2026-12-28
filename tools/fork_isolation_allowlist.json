@@ -3,6 +3,12 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/cmake/backends/clean_p2.cmake",
+      "reason": "Register dot_avx512_verify CTest target in strata_clean_p2_quant_tests()",
+      "owner": "quant-tests"
+    }
+  ],
   "allowed_default_flips": []
 }
