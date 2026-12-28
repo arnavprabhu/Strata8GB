@@ -216,6 +216,12 @@ int main() {
         const PleRamRoom ple_exp = plan_ple_ram_room(r, true, 64 * kGiB, 16384, 2048, pinned_experts + embed_host_bytes);
         CHECK(ple_exp.cap_bytes == 16 * kGiB);
         CHECK(ple_exp.room_bytes == 16 * kGiB - pinned_experts - embed_host_bytes);
+
+        // Incremental evict_segs budget gate (unlimited 0, exact fit, over-budget, overflow-safe)
+        CHECK(can_pin_within_budget(pinned_experts, 64 * kGiB, 0));
+        CHECK(can_pin_within_budget(pinned_experts, 512 * kMiB, pinned_experts + 512 * kMiB));
+        CHECK(!can_pin_within_budget(pinned_experts, 512 * kMiB + 1, pinned_experts + 512 * kMiB));
+        CHECK(!can_pin_within_budget(pinned_experts, ~uint64_t{0}, pinned_experts + 512 * kMiB));
     }
 
     // 8. Sector-aligned ring stride and pointer alignment for 4 KiB, 8 KiB, and 16 KiB sectors

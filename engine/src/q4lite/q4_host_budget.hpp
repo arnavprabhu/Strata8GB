@@ -131,6 +131,17 @@ inline uint64_t sum_pinned_bytes(uint64_t arena_bytes, uint64_t ring_bytes, cons
     return total;
 }
 
+/// Returns true if pinning `add_bytes` on top of `current_pinned` stays within `ram_budget_bytes`.
+/// `ram_budget_bytes == 0` means unlimited (matching ElasticOptions::ram_budget_bytes).
+/// Overflow-safe: large `add_bytes` or `current_pinned` values never wrap uint64_t.
+constexpr bool can_pin_within_budget(uint64_t current_pinned,
+                                     uint64_t add_bytes,
+                                     uint64_t ram_budget_bytes) noexcept {
+    if (ram_budget_bytes == 0 || add_bytes == 0) return true;
+    if (current_pinned > ram_budget_bytes) return false;
+    return add_bytes <= (ram_budget_bytes - current_pinned);
+}
+
 /// Sector alignment floor (>= 4096 bytes) for O_DIRECT / FILE_FLAG_NO_BUFFERING ring I/O.
 constexpr uint32_t effective_sector_alignment(uint32_t reported_alignment) noexcept {
     return reported_alignment > 4096u ? reported_alignment : 4096u;

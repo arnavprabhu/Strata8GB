@@ -1,6 +1,7 @@
 // src/q4lite/q4_elastic.cu - see q4_elastic.hpp.
 #include "q4_elastic.hpp"
 #include "q4_bw.hpp"
+#include "q4_elastic_async_guard.hpp"
 #include "q4_elastic_pin_plan.hpp"
 #include "q4_halo.hpp"
 #include "q4_host_budget.hpp"
@@ -140,11 +141,12 @@ struct ElasticExperts::Impl {
     double tokens_pending = 0, tokens_seen = 0;
     uint64_t rounds = 0, swaps = 0, picks = 0, picks_card = 0, picks_card_first = 0, picks_first = 0, picks_last = 0, picks_card_last = 0;
     uint64_t kv_reserve = 0;
+    uint64_t ram_budget_bytes = 0;
     std::string usage_path;
     bool track_on = false;
     // ---- SpecMoEOff++ (STRATA_Q4_ASYNC_ELASTIC): non-blocking async tick() state machine on promo_stream
     static constexpr int kMaxAsyncSwaps = 8;
-    enum class AsyncState { Idle, UsageInFlight, DemoteCopy, PromoteCopy, FinalizeA };
+    using AsyncState = ElasticAsyncState;
     struct AsyncSwapPair { uint32_t A = 0, B = 0; size_t sz = 0; uint64_t offA = 0, offB = 0; };
     AsyncState async_st = AsyncState::Idle;
     bool async_inited = false;
@@ -158,8 +160,9 @@ struct ElasticExperts::Impl {
     std::vector<AsyncSwapPair> active_swaps;
     double async_tokens_pending = 0.0;
 
-    void drain_async() {
-        if (async_st == AsyncState::Idle) return;
+    bool drain_async() {
+        if (async_st == AsyncState::Idle) return false;
+        const bool dirty = async_drain_needs_republish(async_st, !active_swaps.empty());
         if (promo_stream) cudaStreamSynchronize(promo_stream);
         cudaDeviceSynchronize();
         if (async_st == AsyncState::DemoteCopy || async_st == AsyncState::PromoteCopy) {
@@ -185,6 +188,7 @@ struct ElasticExperts::Impl {
         }
         active_swaps.clear();
         async_st = AsyncState::Idle;
+        return dirty;
     }
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
@@ -257,6 +261,7 @@ void ElasticExperts::release() {
     if (p_->arena) { cudaFreeHost(p_->arena); p_->arena = nullptr; }
     p_->arena_dev = nullptr;
     p_->halo_uma = false;
+    p_->ram_budget_bytes = 0;
     if (p_->ring_raw) { cudaFreeHost(p_->ring_raw); p_->ring_raw = nullptr; }
     p_->ring = nullptr;
     p_->ring_alloc_bytes = 0;
@@ -526,6 +531,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         std::fprintf(stderr, "q4lite tier: pinning %llu MiB of RAM failed for %s: the RAM tier shrinks to %llu MiB and the coldest experts stay on the drive\n", static_cast<unsigned long long>(held >> 20), what, static_cast<unsigned long long>(budget >> 20));
     }
     if (mapped_ >= total_chunks_ && !I.arena) err.clear();
+    I.ram_budget_bytes = budget;
     I.kv_reserve = opt.kv_reserve_bytes;
     if (!opt.quiet) {   // the slab size classes: the swaps pair slabs of the same size, so a class with nothing on the card cannot swap
         std::map<uint32_t, std::pair<int, int>> cls;
@@ -609,7 +615,13 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     Impl& I = *p_;
     if (n <= 0) return true;
     if (n > mapped_) return false;
-    I.drain_async();
+    const bool need_republish = I.drain_async();
+    auto republish_guard = make_async_republish_guard(need_republish, [&] {
+        std::string pub_err;
+        if (!I.publish(I.prefix_bytes(mapped_, gran_), pub_err) && !I.quiet) {
+            std::fprintf(stderr, "q4lite elastic: republish after drained async swap failed: %s\n", pub_err.c_str());
+        }
+    });
     {
         const cudaError_t se = cudaDeviceSynchronize();             // nothing may read the chunks that go
         if (se != cudaSuccess) { std::fprintf(stderr, "q4lite elastic: the card reports %s before the KV takes its chunks\n", cudaGetErrorString(se)); return false; }
@@ -622,12 +634,16 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
         const uint64_t seg_lo = I.slab_floor(lo);
         const uint64_t seg_hi = hi >= I.total ? I.total : I.slab_floor(hi);
         if (seg_hi > seg_lo) {
+            const uint64_t seg_bytes = seg_hi - seg_lo;
+            if (!can_pin_within_budget(pinned_bytes(), seg_bytes, I.ram_budget_bytes)) {
+                return false;
+            }
             uint8_t* seg_ptr = nullptr;
-            if (cudaMallocHost(reinterpret_cast<void**>(&seg_ptr), static_cast<size_t>(seg_hi - seg_lo)) != cudaSuccess) {
+            if (cudaMallocHost(reinterpret_cast<void**>(&seg_ptr), static_cast<size_t>(seg_bytes)) != cudaSuccess) {
                 (void)cudaGetLastError();
                 return false;
             }
-            if (cudaMemcpy(seg_ptr, I.range.base() + seg_lo, static_cast<size_t>(seg_hi - seg_lo), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (cudaMemcpy(seg_ptr, I.range.base() + seg_lo, static_cast<size_t>(seg_bytes), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 cudaFreeHost(seg_ptr);
                 return false;
             }
@@ -635,6 +651,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
         }
         std::string err;
         if (!I.publish(lo, err)) return false;
+        republish_guard.dismiss();
         for (int64_t i = mapped_ - 1; i >= new_mapped; --i) {
             const unsigned long long h = I.range.unmap(i);
             if (h) out.push_back(h);
@@ -683,6 +700,7 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     lo = I.prefix_bytes(new_mapped, gran_);
     std::string err;
     if (!I.publish(lo, err)) return false;
+    republish_guard.dismiss();
     for (int64_t i = mapped_ - 1; i >= new_mapped; --i) {
         const unsigned long long h = I.range.unmap(i);
         if (h) out.push_back(h);

@@ -275,6 +275,11 @@ target_include_directories(q4_host_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(q4_host_budget_test PRIVATE q4lite_core)
 add_test(NAME q4_host_budget_test COMMAND q4_host_budget_test)
 
+# Async-drain republish guard on early elastic take exits and evict_segs RAM-budget gate (header only, no GPU)
+add_executable(q4_elastic_async_guard_test ${engine_root}/tests/q4lite/q4_elastic_async_guard_test.cpp)
+target_include_directories(q4_elastic_async_guard_test PRIVATE ${engine_root}/include ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_elastic_async_guard_test COMMAND q4_elastic_async_guard_test)
+
 # PleHash parity against strata::kernels::ngram_rows (normal, EOS, negative sentinels; no GPU, no weights)
 add_executable(q4_ple_test ${engine_root}/tests/q4lite/q4_ple_test.cpp)
 target_link_libraries(q4_ple_test PRIVATE q4lite_core)
