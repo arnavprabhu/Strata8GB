@@ -39,6 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 FORK_REGISTER = ROOT / "terminal" / "data" / "settings-register-fork.json"
+FORK_ALLOWLIST = ROOT / "tools" / "fork_isolation_allowlist.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 FORK_SETTINGS_PAGE = "docs/SETTINGS_FORK.md"
 
@@ -693,17 +694,27 @@ def render_page(entries, launch_doc=None):
     return "\n".join(out)
 
 
-def render_fork_page(entries):
-    """Render docs/SETTINGS_FORK.md from terminal/data/settings-register-fork.json (all non-retired fork settings)."""
+def load_fork_default_overrides(allowlist_path: Path | None = None) -> list[dict]:
+    """Load approved fork default overrides from tools/fork_isolation_allowlist.json."""
+    path = FORK_ALLOWLIST if allowlist_path is None else allowlist_path
+    if not path.exists():
+        return []
+    entries = _load_json(path).get("allowed_default_flips") or []
+    return [e for e in entries if isinstance(e, dict) and e.get("symbol") and e.get("path")]
+
+
+def render_fork_page(entries, *, default_overrides: list[dict] | None = None):
+    """Render docs/SETTINGS_FORK.md from terminal/data/settings-register-fork.json and tools/fork_isolation_allowlist.json."""
     active = [e for e in entries if e.get("status") != "retired"]
     defaults = [e for e in active if e.get("status") == "default"]
     optin = [e for e in active if e.get("status") == "opt-in"]
     roll = [e for e in active if e.get("status") == "rollback"]
     other = [e for e in active if e.get("status") not in ("default", "opt-in", "rollback")]
+    overrides = load_fork_default_overrides() if default_overrides is None else list(default_overrides)
     out = [
         "# Strata8GB fork engine settings",
         "",
-        "<!-- Generated from terminal/data/settings-register-fork.json by tools/settings_register.py --docs. Do not edit by hand; change the fork register. -->",
+        "<!-- Generated from terminal/data/settings-register-fork.json and tools/fork_isolation_allowlist.json by tools/settings_register.py --docs. Do not edit by hand; change the fork register or allowlist. -->",
         "",
         "This page lists every non-retired engine environment variable added by Strata8GB in `terminal/data/settings-register-fork.json`.",
         "Upstream engine settings live untouched in [SETTINGS.md](SETTINGS.md). See [FORK_CHANGES.md](FORK_CHANGES.md) and",
@@ -711,11 +722,22 @@ def render_fork_page(entries):
         "",
         "## Fork default overrides of upstream switches",
         "",
-        "Strata8GB changes two engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):",
-        "",
-        "- **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path.",
-        "- **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check.",
     ]
+    if overrides:
+        count = len(overrides)
+        noun = "engine default" if count == 1 else "engine defaults"
+        out.append(
+            f"Strata8GB has {count} approved {noun} overridden relative to upstream `Niko1221/Strata` "
+            "(sourced from `tools/fork_isolation_allowlist.json`; each has a `=0` opt-out):"
+        )
+        out.append("")
+        for ov in overrides:
+            sym = str(ov["symbol"]).strip()
+            path = str(ov["path"]).strip()
+            desc = str(ov.get("doc") or ov.get("reason") or "").replace("\n", " ").strip()
+            out.append(f"- **`{sym}`** (`{path}`): {desc}" if desc else f"- **`{sym}`** (`{path}`)")
+    else:
+        out.append("None (sourced from `tools/fork_isolation_allowlist.json`).")
 
     def _add_table(heading: str, intro: str, rows: list[dict]):
         out.extend([
@@ -832,10 +854,12 @@ def register_key_problems(register_path: Path | None = None, fork_path: Path | N
 
 def settings_page_problems(entries=None, page_path: Path | None = None, *,
                            fork_entries=None, fork_page_path: Path | None = None,
-                           check_upstream_exact: bool | None = None) -> list[str]:
+                           check_upstream_exact: bool | None = None,
+                           allowlist_path: Path | None = None,
+                           default_overrides: list[dict] | None = None) -> list[str]:
     """Verify docs/SETTINGS.md and docs/SETTINGS_FORK.md.
 
-    - docs/SETTINGS_FORK.md (when fork entries exist) must exist and match render_fork_page(fork_entries).
+    - docs/SETTINGS_FORK.md (when fork entries exist) must exist and match render_fork_page(fork_entries, default_overrides=...).
     - docs/SETTINGS.md must exist, must not contain any fork-only setting names, and when check_upstream_exact
       is True (default when page_path is passed explicitly or no fork register exists) must match render_page(base_entries).
       In fork overlay mode, upstream docs/SETTINGS.md is kept untouched at the upstream base commit to avoid merge conflicts.
@@ -846,6 +870,7 @@ def settings_page_problems(entries=None, page_path: Path | None = None, *,
     base_path = (ROOT / SETTINGS_PAGE) if page_path is None else page_path
     fork_path = (ROOT / FORK_SETTINGS_PAGE) if fork_page_path is None else fork_page_path
     strict_base = (page_path is not None or not f_entries) if check_upstream_exact is None else check_upstream_exact
+    overrides = load_fork_default_overrides(allowlist_path) if default_overrides is None else list(default_overrides)
 
     try:
         actual = base_path.read_text(encoding="utf-8")
@@ -866,7 +891,7 @@ def settings_page_problems(entries=None, page_path: Path | None = None, *,
                 problems.append(f"{SETTINGS_PAGE} is out of date (run: python tools/settings_register.py --docs --upstream-docs)")
 
     if f_entries or fork_page_path is not None:
-        expected_fork = render_fork_page(f_entries)
+        expected_fork = render_fork_page(f_entries, default_overrides=overrides)
         try:
             actual_fork = fork_path.read_text(encoding="utf-8")
         except OSError:

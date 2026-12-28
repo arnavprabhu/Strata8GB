@@ -4,5 +4,27 @@
     "upstream-sync"
   ],
   "allowed_upstream_files": [],
-  "allowed_default_flips": []
+  "allowed_default_flips": [
+    {
+      "path": "engine/src/kernels/cpu/native_expert.cpp",
+      "symbol": "STRATA_KQ256",
+      "owner": "arnavprabhu",
+      "reason": "Benchmarked bit-exact AVX2 multi-token CPU expert kernel enabled by default from STRATA_KQ256_MIN tokens per expert",
+      "doc": "enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path."
+    },
+    {
+      "path": "engine/include/strata/core/batch_vram_budget.hpp",
+      "symbol": "STRATA_SLOT_VRAM_RESERVE_MIB",
+      "owner": "arnavprabhu",
+      "reason": "Pre-carve --batch GPU VRAM admission clamping enabled by default for multi-session startups",
+      "doc": "pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check."
+    },
+    {
+      "path": "engine/src/ling32/ling32_engine.cu",
+      "symbol": "STRATA_L32_ALLOC_MARGIN_MB",
+      "owner": "arnavprabhu",
+      "reason": "PR #232 propagates the Windows discrete CUDA WDDM headroom reserve (1536 MiB default from engine/src/ling32/ling32_main.cpp) into Ling32Engine::StageCtx::effective_vram_reserve() when STRATA_L32_ALLOC_MARGIN_MB is unset",
+      "doc": "when unset, enforces the propagated runtime VRAM reserve (`E.opt.vram_reserve_bytes`) instead of `0`, which `engine/src/ling32/ling32_main.cpp` sets to `1536 MiB` (`STRATA_L32_WDDM_HEADROOM_MB`) on Windows discrete CUDA (Linux/HIP and `--tier vram` remain `0`). Set `STRATA_L32_ALLOC_MARGIN_MB=0` to disable the runtime reserve floor."
+    }
+  ]
 }
