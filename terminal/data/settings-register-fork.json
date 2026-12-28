@@ -294,8 +294,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/FORK_CHANGES.md:38",
-    "docs/QWEN4_8GB.md:103",
+    "docs/FORK_CHANGES.md:46",
+    "docs/QWEN4_8GB.md:105",
     "README.md:43"
    ],
    "first_commit": "fe1fbf601f",
@@ -331,7 +331,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:112",
+    "docs/QWEN4_8GB.md:114",
     "README.md:45"
    ],
    "first_commit": "58c5f90dff",
@@ -367,9 +367,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/FORK_CHANGES.md:49",
-    "docs/FORK_CHANGES.md:52",
-    "docs/QWEN4_8GB.md:99",
+    "docs/FORK_CHANGES.md:57",
+    "docs/FORK_CHANGES.md:60",
+    "docs/QWEN4_8GB.md:101",
     "README.md:42"
    ],
    "first_commit": "5eb6212f7b",
@@ -405,10 +405,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/FORK_CHANGES.md:49",
-    "docs/FORK_CHANGES.md:51",
-    "docs/QWEN4_8GB.md:95",
-    "docs/QWEN4_8GB.md:237",
+    "docs/FORK_CHANGES.md:57",
+    "docs/FORK_CHANGES.md:59",
+    "docs/QWEN4_8GB.md:97",
+    "docs/QWEN4_8GB.md:239",
     "README.md:42"
    ],
    "first_commit": "abfd740697",
@@ -451,8 +451,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/FORK_CHANGES.md:54",
-    "docs/QWEN4_8GB.md:108",
+    "docs/FORK_CHANGES.md:62",
+    "docs/QWEN4_8GB.md:110",
     "README.md:44"
    ],
    "first_commit": "59499c1028",
@@ -496,7 +496,7 @@
    "doc_mentions": [
     "docs/FORK_CHANGES.md:18",
     "docs/QWEN4_8GB.md:81",
-    "docs/QWEN4_8GB.md:86",
+    "docs/QWEN4_8GB.md:88",
     "README.md:30",
     "README.md:39"
    ],
@@ -533,7 +533,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:116",
+    "docs/FORK_CHANGES.md:31",
+    "docs/FORK_CHANGES.md:33",
+    "docs/QWEN4_8GB.md:84",
+    "docs/QWEN4_8GB.md:118",
+    "README.md:30",
     "README.md:47"
    ],
    "first_commit": "4f15b67096",
@@ -541,9 +545,9 @@
    "since": null,
    "last_commit": "4f15b67096",
    "last_date": "2026-12-21",
-   "status": "opt-in",
+   "status": "default",
    "owner": "ling32",
-   "note": "opt-in: clamp Ling-3.2-Air host RAM probe to cgroup v2/v1 available headroom on Linux; off by default (engine/include/strata/ling32/ling32_tier_planner.hpp)",
+   "note": "clamp Ling-3.2-Air host RAM probe to cgroup v2/v1 available headroom on Linux (default on; STRATA_L32_CGROUP_RAM_LIMIT=0 disables clamping and uses host /proc/meminfo MemAvailable) (engine/include/strata/ling32/ling32_tier_planner.hpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -569,7 +573,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:116",
+    "docs/FORK_CHANGES.md:27",
+    "docs/FORK_CHANGES.md:29",
+    "docs/QWEN4_8GB.md:83",
+    "docs/QWEN4_8GB.md:118",
+    "README.md:30",
     "README.md:47"
    ],
    "first_commit": "4f15b67096",
@@ -577,9 +585,9 @@
    "since": null,
    "last_commit": "4f15b67096",
    "last_date": "2026-12-21",
-   "status": "opt-in",
+   "status": "default",
    "owner": "ling32",
-   "note": "opt-in: keep 600 MiB reserve, full vram_fixed, and 2.5% margin on <= 9 GiB cards in strata-ling32; off by default (engine/include/strata/ling32/ling32_tier_planner.hpp)",
+   "note": "keep 600 MiB reserve, full vram_fixed, and 2.5% margin on <= 9 GiB cards and propagate plan.vram_reserve to runtime make_room()/kv_grow_staged() on Linux in strata-ling32 (default on; STRATA_L32_SAFE_LOW_VRAM=0 restores tight-pool mode and 0 MiB default Linux reserve) (engine/include/strata/ling32/ling32_tier_planner.hpp, engine/src/ling32/ling32_main.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -636,7 +644,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:114",
+    "docs/QWEN4_8GB.md:116",
     "README.md:46"
    ],
    "first_commit": "d35fa06f74",
@@ -672,7 +680,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_8GB.md:101",
+    "docs/QWEN4_8GB.md:103",
     "README.md:41"
    ],
    "first_commit": "c376c45c04",
@@ -741,9 +749,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/FORK_CHANGES.md:44",
-    "docs/FORK_CHANGES.md:47",
-    "docs/QWEN4_8GB.md:97",
+    "docs/FORK_CHANGES.md:52",
+    "docs/FORK_CHANGES.md:55",
+    "docs/QWEN4_8GB.md:99",
     "README.md:40"
    ],
    "first_commit": "4d447e1e77",
@@ -782,7 +790,7 @@
     "docs/FORK_CHANGES.md:22",
     "docs/FORK_CHANGES.md:25",
     "docs/QWEN4_8GB.md:82",
-    "docs/QWEN4_8GB.md:110",
+    "docs/QWEN4_8GB.md:112",
     "README.md:30",
     "README.md:49"
    ],

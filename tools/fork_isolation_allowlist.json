@@ -4,5 +4,21 @@
     "upstream-sync"
   ],
   "allowed_upstream_files": [],
-  "allowed_default_flips": []
+  "allowed_default_flips": [
+    {
+      "path": "engine/include/strata/ling32/ling32_tier_planner.hpp",
+      "symbol": "safe_low_vram_reserve",
+      "reason": "Enable <= 9 GiB low-VRAM safety reserve by default with STRATA_L32_SAFE_LOW_VRAM=0 opt-out"
+    },
+    {
+      "path": "engine/include/strata/ling32/ling32_tier_planner.hpp",
+      "symbol": "STRATA_L32_SAFE_LOW_VRAM",
+      "reason": "Enable <= 9 GiB low-VRAM safety reserve by default with STRATA_L32_SAFE_LOW_VRAM=0 opt-out"
+    },
+    {
+      "path": "engine/include/strata/ling32/ling32_tier_planner.hpp",
+      "symbol": "STRATA_L32_CGROUP_RAM_LIMIT",
+      "reason": "Enable Linux cgroup RAM clamping by default with STRATA_L32_CGROUP_RAM_LIMIT=0 opt-out"
+    }
+  ]
 }

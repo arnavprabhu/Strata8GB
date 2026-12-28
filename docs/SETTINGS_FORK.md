@@ -8,21 +8,25 @@ Upstream engine settings live untouched in [SETTINGS.md](SETTINGS.md). See [FORK
 
 ## Fork default overrides of upstream switches
 
-Strata8GB changes two engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):
+Strata8GB changes four engine defaults relative to upstream `Niko1221/Strata` (each has a `=0` opt-out):
 
 - **`STRATA_KQ256`** (`engine/src/kernels/cpu/native_expert.cpp`): enabled by default from `STRATA_KQ256_MIN` tokens per expert (default `2`) for register-tiled multi-token AVX2 `Q4_K`/`Q5_K`/`Q6_K`/`Q5_1`/`Q8_0` CPU expert kernels (bit-exact against ggml's per-token dot). Set `STRATA_KQ256=0` to restore the per-token `dot_x4`/`dot` path.
 - **`STRATA_SLOT_VRAM_RESERVE_MIB`** (`engine/include/strata/core/batch_vram_budget.hpp`): pre-carve `--batch` VRAM admission clamping is enabled by default for multi-session `--batch` startups (single-session runs unchanged). Set `STRATA_SLOT_VRAM_RESERVE_MIB=0` to disable the pre-carve check.
+- **`STRATA_L32_SAFE_LOW_VRAM`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`): enabled by default in `strata-ling32` to keep the 600 MiB reserve, full `vram_fixed`, and 2.5% margin on `<= 9 GiB` cards and propagate `plan.vram_reserve` to runtime `make_room()`/`kv_grow_staged()` on Linux (`> 9 GiB` cards retain tight-pool mode). Set `STRATA_L32_SAFE_LOW_VRAM=0` to restore tight-pool mode and a 0 MiB default Linux reserve.
+- **`STRATA_L32_CGROUP_RAM_LIMIT`** (`engine/include/strata/ling32/ling32_tier_planner.hpp`, `engine/src/ling32/ling32_main.cpp`): enabled by default on Linux in `strata-ling32` to clamp host `MemAvailable` probes to cgroup v2/v1 available memory headroom (unlimited cgroups fall back to `/proc/meminfo`). Set `STRATA_L32_CGROUP_RAM_LIMIT=0` to ignore cgroup memory limits.
 
-## Default-on fork settings (2)
+## Default-on fork settings (4)
 
 Active by default in Strata8GB without setting an environment variable.
 
 | Setting | Value | Applies to | Described in | Notes |
 |---|---|---|---|---|
 | `STRATA_KQ256_MIN` | number | CPU | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | fewest tokens per expert for the register-tiled multi-token AVX2 Q4_K/Q5_K/Q6_K/Q5_1/Q8_0 expert kernels (default 2; STRATA_KQ256=0 turns them off and goes back to the per-token dot_x4/dot path, same bits) (engine/src/kernels/cpu/native_expert.cpp, engine/src/kernels/cpu/kq_dots_avx2.cpp) |
+| `STRATA_L32_CGROUP_RAM_LIMIT` | on / off | NVIDIA and AMD | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | clamp Ling-3.2-Air host RAM probe to cgroup v2/v1 available headroom on Linux (default on; STRATA_L32_CGROUP_RAM_LIMIT=0 disables clamping and uses host /proc/meminfo MemAvailable) (engine/include/strata/ling32/ling32_tier_planner.hpp) |
+| `STRATA_L32_SAFE_LOW_VRAM` | on / off | NVIDIA and AMD | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | keep 600 MiB reserve, full vram_fixed, and 2.5% margin on <= 9 GiB cards and propagate plan.vram_reserve to runtime make_room()/kv_grow_staged() on Linux in strata-ling32 (default on; STRATA_L32_SAFE_LOW_VRAM=0 restores tight-pool mode and 0 MiB default Linux reserve) (engine/include/strata/ling32/ling32_tier_planner.hpp, engine/src/ling32/ling32_main.cpp) |
 | `STRATA_SLOT_VRAM_RESERVE_MIB` | text | NVIDIA and AMD | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | override for the pre-carve --batch GPU VRAM admission planner: unset/empty enforces the automatic WDDM safety floor / --vram-reserve-mib + late-alloc + downstream drafter/head/prefill reserve; positive MiB sets a custom reserve floor; 0 disables the pre-carve VRAM check (engine/include/strata/core/batch_vram_budget.hpp, engine/src/program/generate.cpp) |
 
-## Opt-in fork switches (16)
+## Opt-in fork switches (14)
 
 Off unless you set them.
 
@@ -39,8 +43,6 @@ Off unless you set them.
 | `STRATA_DF2_MAPPED_RING` | on / off | NVIDIA and AMD | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: map the DFlash2 deferred-rows ring and replay it in contiguous batched runs in catch_up(); falls back to the default 8-row replay if mapping fails (engine/src/core/dflash2.cpp) |
 | `STRATA_DF2_MAX_DRAFTS` | number | NVIDIA and AMD | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/include/strata/core/dflash2_draft_limit.hpp) |
 | `STRATA_DIRECT_FILE_AIO` | on / off | NVIDIA and AMD, Intel Arc | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: on Linux, use native kernel AIO (io_setup/io_submit/io_getevents/io_destroy + eventfd) instead of the blocking pread thread pool in DirectFile, with automatic fallback to the POSIX thread pool if io_setup fails with EAGAIN or ENOSYS (engine/src/platform/direct_file.cpp, engine/sycl/src/platform/direct_file.cpp) |
-| `STRATA_L32_CGROUP_RAM_LIMIT` | on / off | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: clamp Ling-3.2-Air host RAM probe to cgroup v2/v1 available headroom on Linux; off by default (engine/include/strata/ling32/ling32_tier_planner.hpp) |
-| `STRATA_L32_SAFE_LOW_VRAM` | on / off | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: keep 600 MiB reserve, full vram_fixed, and 2.5% margin on <= 9 GiB cards in strata-ling32; off by default (engine/include/strata/ling32/ling32_tier_planner.hpp) |
 | `STRATA_PARK_BATCH_SYNC` | on / off | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: batch non-fast_host K/V save/restore CUDA copies onto the thread's private copy stream with a single stream sync and use resize_for_overwrite() to skip payload zero-fill; off by default (engine/src/core/conversation_snapshot.cpp) |
 | `STRATA_PLE_TOKEN_MADVISE` | number | NVIDIA and AMD | [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: MADV_WILLNEED for a single token's 16 PLE rows (prefetch_rows/issue/gather, mmap/ram table) on POSIX; unmeasured, off by default (engine/src/kernels/ngram.cpp) |
 | `STRATA_POOL_HYBRID_WORKERS` | on / off | CPU | [FORK_CHANGES.md](FORK_CHANGES.md), [QWEN4_8GB.md](QWEN4_8GB.md), [README.md](../README.md) | opt-in: with STRATA_POOL_STATIC=0 and STRATA_POOL_DEP on, the default CPU worker count on a hybrid CPU with more E- than P-cores counts every non-LP E-core instead of half (6P+8E: 9 to 13); unmeasured as a default, never written by the 8 GB setup profile (engine/include/strata/kernels/cpu/pool_plan.hpp) |
