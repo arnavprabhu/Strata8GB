@@ -12,8 +12,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <functional>
+#include <queue>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -44,9 +47,22 @@ struct TekkenTokenizer {
     static constexpr int ID_SETTINGS = 36;     // [MODEL_SETTINGS]
     static constexpr int ID_SETTINGS_END = 37; // [/MODEL_SETTINGS]
 
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+    struct TransparentStringEqual {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept {
+            return a == b;
+        }
+    };
+
     std::vector<std::string> id_to_bytes;
     std::vector<bool> is_control;
-    std::unordered_map<std::string, int> bytes_to_rank;
+    std::unordered_map<std::string, int, TransparentStringHash, TransparentStringEqual> bytes_to_rank;
     std::unordered_map<std::string, int> special_to_id;
 
     static std::string json_escape_str(const std::string& in) {
@@ -442,54 +458,111 @@ struct TekkenTokenizer {
         return i + 1;
     }
 
-    void bpe_encode_piece(const std::string& piece, std::vector<int>& out) const {
-        if (piece.empty()) return;
+    void bpe_encode_piece(std::string_view piece, std::vector<int>& out) const {
+        const size_t n = piece.size();
+        if (n == 0) return;
+        if (bytes_to_rank.empty()) {
+            out.insert(out.end(), n, ID_UNK);
+            return;
+        }
         auto direct = bytes_to_rank.find(piece);
         if (direct != bytes_to_rank.end()) {
             out.push_back(num_special_tokens + direct->second);
             return;
         }
-        struct Part { size_t start; size_t len; int rank; };
-        std::vector<Part> parts;
-        parts.reserve(piece.size() + 1);
-        for (size_t i = 0; i < piece.size(); ++i) {
-            parts.push_back({i, 1, INT_MAX});
+        if (n == 1) {
+            out.push_back(ID_UNK);
+            return;
         }
-        auto pair_rank = [&](size_t idx) -> int {
-            if (idx + 1 >= parts.size()) return INT_MAX;
-            std::string merged = piece.substr(parts[idx].start, parts[idx].len + parts[idx + 1].len);
-            auto it = bytes_to_rank.find(merged);
-            return it == bytes_to_rank.end() ? INT_MAX : it->second;
-        };
-        for (size_t i = 0; i + 1 < parts.size(); ++i) parts[i].rank = pair_rank(i);
 
-        while (parts.size() > 1) {
-            int best_rank = INT_MAX;
-            size_t best_idx = 0;
-            for (size_t i = 0; i + 1 < parts.size(); ++i) {
-                if (parts[i].rank < best_rank) {
-                    best_rank = parts[i].rank;
-                    best_idx = i;
-                }
+        // Doubly-linked byte-span list + min-heap O(L log L) BPE merge
+        struct BpeNode {
+            int      tok_id  = ID_UNK;
+            uint32_t start   = 0u;
+            uint32_t end     = 0u;
+            int32_t  prev    = -1;
+            int32_t  next    = -1;
+            uint32_t version = 0u;
+            bool     alive   = true;
+        };
+
+        struct MergeCand {
+            int      rank      = INT_MAX;
+            uint32_t start     = 0u;
+            int32_t  left_idx  = -1;
+            uint32_t left_ver  = 0u;
+            uint32_t right_ver = 0u;
+
+            bool operator>(const MergeCand& o) const noexcept {
+                if (rank != o.rank) return rank > o.rank;
+                return start > o.start;
             }
-            if (best_rank == INT_MAX) break;
-            parts[best_idx].len += parts[best_idx + 1].len;
-            parts.erase(parts.begin() + (ptrdiff_t)(best_idx + 1));
-            if (best_idx > 0) parts[best_idx - 1].rank = pair_rank(best_idx - 1);
-            parts[best_idx].rank = pair_rank(best_idx);
+        };
+
+        std::vector<BpeNode> nodes(n);
+        for (size_t i = 0; i < n; ++i) {
+            auto bit = bytes_to_rank.find(piece.substr(i, 1));
+            nodes[i].tok_id = (bit != bytes_to_rank.end()) ? (num_special_tokens + bit->second) : ID_UNK;
+            nodes[i].start  = static_cast<uint32_t>(i);
+            nodes[i].end    = static_cast<uint32_t>(i + 1u);
+            nodes[i].prev   = (i > 0) ? static_cast<int32_t>(i - 1u) : -1;
+            nodes[i].next   = (i + 1u < n) ? static_cast<int32_t>(i + 1u) : -1;
         }
-        for (const auto& pt : parts) {
-            std::string sub = piece.substr(pt.start, pt.len);
-            auto it = bytes_to_rank.find(sub);
-            if (it != bytes_to_rank.end()) {
-                out.push_back(num_special_tokens + it->second);
-            } else {
-                for (unsigned char b : sub) {
-                    std::string sb(1, (char)b);
-                    auto bit = bytes_to_rank.find(sb);
-                    out.push_back(bit != bytes_to_rank.end() ? (num_special_tokens + bit->second) : ID_UNK);
-                }
+
+        std::vector<MergeCand> heap_buf;
+        heap_buf.reserve(n * 2u);
+        std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq(
+            std::greater<MergeCand>{}, std::move(heap_buf));
+        auto push_pair = [&](int32_t left) {
+            if (left < 0 || !nodes[static_cast<size_t>(left)].alive) return;
+            const int32_t right = nodes[static_cast<size_t>(left)].next;
+            if (right < 0 || !nodes[static_cast<size_t>(right)].alive) return;
+            const uint32_t s = nodes[static_cast<size_t>(left)].start;
+            const uint32_t e = nodes[static_cast<size_t>(right)].end;
+            auto it = bytes_to_rank.find(piece.substr(s, e - s));
+            if (it != bytes_to_rank.end() && it->second < INT_MAX) {
+                pq.push(MergeCand{
+                    it->second,
+                    s,
+                    left,
+                    nodes[static_cast<size_t>(left)].version,
+                    nodes[static_cast<size_t>(right)].version
+                });
             }
+        };
+
+        for (size_t i = 0; i + 1u < n; ++i) {
+            push_pair(static_cast<int32_t>(i));
+        }
+
+        while (!pq.empty()) {
+            const MergeCand cand = pq.top();
+            pq.pop();
+            BpeNode& ln = nodes[static_cast<size_t>(cand.left_idx)];
+            if (!ln.alive || ln.version != cand.left_ver) continue;
+            const int32_t right_idx = ln.next;
+            if (right_idx < 0) continue;
+            BpeNode& rn = nodes[static_cast<size_t>(right_idx)];
+            if (!rn.alive || rn.version != cand.right_ver) continue;
+
+            ln.tok_id = num_special_tokens + cand.rank;
+            ln.end    = rn.end;
+            ++ln.version;
+            rn.alive = false;
+            const int32_t rr = rn.next;
+            ln.next = rr;
+            if (rr >= 0) {
+                nodes[static_cast<size_t>(rr)].prev = cand.left_idx;
+            }
+
+            if (ln.prev >= 0) push_pair(ln.prev);
+            push_pair(cand.left_idx);
+        }
+
+        int32_t cur = 0;
+        while (cur >= 0) {
+            out.push_back(nodes[static_cast<size_t>(cur)].tok_id);
+            cur = nodes[static_cast<size_t>(cur)].next;
         }
     }
 
@@ -499,6 +572,7 @@ struct TekkenTokenizer {
         std::vector<uint32_t> cps;
         std::vector<size_t> byte_offs;
         decode_utf8_codepoints(text, cps, byte_offs);
+        const std::string_view text_sv(text);
         size_t i = 0;
         const size_t n = cps.size();
         while (i < n) {
@@ -506,7 +580,7 @@ struct TekkenTokenizer {
             if (next_i <= i) next_i = i + 1;
             size_t b0 = byte_offs[i];
             size_t b1 = byte_offs[next_i];
-            bpe_encode_piece(text.substr(b0, b1 - b0), out);
+            bpe_encode_piece(text_sv.substr(b0, b1 - b0), out);
             i = next_i;
         }
         return out;
