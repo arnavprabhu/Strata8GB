@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <set>
 
 enum cudaError_t {
@@ -125,26 +126,39 @@ inline Counters& counters() {
     static Counters c;
     return c;
 }
+inline std::mutex& counters_mutex() {
+    static std::mutex m;
+    return m;
+}
 }  // namespace strata_mock_cuda
 
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }
 inline cudaError_t cudaFree(void* p) {
     if (p == nullptr) return cudaSuccess;
     auto& c = strata_mock_cuda::counters();
-    ++c.device_free_calls;
-    if (c.fail_device_free_on == c.device_free_calls) return cudaErrorUnknown;
-    c.live_device_allocs.erase(p);
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.device_free_calls;
+        if (c.fail_device_free_on == c.device_free_calls) return cudaErrorUnknown;
+        c.live_device_allocs.erase(p);
+    }
     std::free(p);
     return cudaSuccess;
 }
 
 inline cudaError_t cudaHostAlloc(void** p, size_t bytes, unsigned /*flags*/) {
     auto& c = strata_mock_cuda::counters();
-    ++c.host_alloc_calls;
-    if (c.fail_host_alloc_on == c.host_alloc_calls) return cudaErrorMemoryAllocation;
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.host_alloc_calls;
+        if (c.fail_host_alloc_on == c.host_alloc_calls) return cudaErrorMemoryAllocation;
+    }
     void* q = std::malloc(bytes > 0 ? bytes : 1);
     if (q == nullptr) return cudaErrorMemoryAllocation;
-    c.live_host_allocs.insert(q);
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        c.live_host_allocs.insert(q);
+    }
     *p = q;
     return cudaSuccess;
 }
@@ -152,14 +166,18 @@ inline cudaError_t cudaHostAlloc(void** p, size_t bytes, unsigned /*flags*/) {
 inline cudaError_t cudaFreeHost(void* p) {
     if (p == nullptr) return cudaSuccess;
     auto& c = strata_mock_cuda::counters();
-    ++c.host_free_calls;
-    c.live_host_allocs.erase(p);
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.host_free_calls;
+        c.live_host_allocs.erase(p);
+    }
     std::free(p);
     return cudaSuccess;
 }
 
 inline cudaError_t cudaHostRegister(void* p, size_t /*bytes*/, unsigned /*flags*/) {
     auto& c = strata_mock_cuda::counters();
+    std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
     ++c.host_register_calls;
     if (c.fail_host_register_on == c.host_register_calls) return cudaErrorMemoryAllocation;
     c.live_registered.insert(p);
@@ -168,6 +186,7 @@ inline cudaError_t cudaHostRegister(void* p, size_t /*bytes*/, unsigned /*flags*
 
 inline cudaError_t cudaHostUnregister(void* p) {
     auto& c = strata_mock_cuda::counters();
+    std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
     ++c.host_unregister_calls;
     c.live_registered.erase(p);
     return cudaSuccess;
@@ -195,33 +214,51 @@ inline cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr, int) {
 inline cudaError_t cudaMallocHost(void** p, size_t bytes) { return cudaHostAlloc(p, bytes, cudaHostAllocDefault); }
 inline cudaError_t cudaMalloc(void** p, size_t bytes) {
     auto& c = strata_mock_cuda::counters();
-    ++c.device_alloc_calls;
-    if (c.fail_device_alloc_on == c.device_alloc_calls) return cudaErrorMemoryAllocation;
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.device_alloc_calls;
+        if (c.fail_device_alloc_on == c.device_alloc_calls) return cudaErrorMemoryAllocation;
+    }
     void* q = std::calloc(bytes > 0 ? bytes : 1, 1);
     if (q == nullptr) return cudaErrorMemoryAllocation;
-    c.live_device_allocs.insert(q);
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        c.live_device_allocs.insert(q);
+    }
     *p = q;
     return cudaSuccess;
 }
 inline cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) {
-    ++strata_mock_cuda::counters().host_get_device_ptr_calls;
+    auto& c = strata_mock_cuda::counters();
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.host_get_device_ptr_calls;
+    }
     *d = h;
     return cudaSuccess;
 }
 inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, cudaMemcpyKind) {
     auto& c = strata_mock_cuda::counters();
-    ++c.memcpy_sync_calls;
-    if (c.fail_memcpy_sync_on == c.memcpy_sync_calls) return cudaErrorUnknown;
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.memcpy_sync_calls;
+        if (c.fail_memcpy_sync_on == c.memcpy_sync_calls) return cudaErrorUnknown;
+    }
     if (n) std::memmove(d, s, n);
     return cudaSuccess;
 }
 inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t stream = nullptr) {
     auto& c = strata_mock_cuda::counters();
-    ++c.memcpy_async_calls;
-    if (stream != nullptr) ++c.memcpy_async_nonnull_stream_calls;
-    if (c.fail_memcpy_async_on == c.memcpy_async_calls) return cudaErrorUnknown;
+    std::function<void(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t)> cb;
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.memcpy_async_calls;
+        if (stream != nullptr) ++c.memcpy_async_nonnull_stream_calls;
+        if (c.fail_memcpy_async_on == c.memcpy_async_calls) return cudaErrorUnknown;
+        cb = c.on_memcpy_async;
+    }
     if (n) std::memmove(d, s, n);
-    if (c.on_memcpy_async) c.on_memcpy_async(d, s, n, k, stream);
+    if (cb) cb(d, s, n, k, stream);
     return cudaSuccess;
 }
 inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind,
@@ -231,6 +268,7 @@ inline cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t s
 }
 inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
     auto& c = strata_mock_cuda::counters();
+    std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
     ++c.mem_get_info_calls;
     if (c.mem_get_info_err != cudaSuccess) return c.mem_get_info_err;
     if (free_b) *free_b = c.mem_free_bytes;
@@ -238,7 +276,11 @@ inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
     return cudaSuccess;
 }
 inline cudaError_t cudaMemset(void* d, int v, size_t n) {
-    ++strata_mock_cuda::counters().memset_calls;
+    auto& c = strata_mock_cuda::counters();
+    {
+        std::lock_guard<std::mutex> lk(strata_mock_cuda::counters_mutex());
+        ++c.memset_calls;
+    }
     if (n) std::memset(d, v, n);
     return cudaSuccess;
 }
