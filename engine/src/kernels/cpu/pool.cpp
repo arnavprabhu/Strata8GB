@@ -5,6 +5,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
+#include "strata/kernels/cpu/hybrid_topology.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
 #include <algorithm>
@@ -400,112 +401,21 @@ int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, 
 static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo;
     topo.affinity = affinity;
+    ProbedHybridTopology probed;
 #if defined(_WIN32)
     // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
     // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
     // workers on each physical core and halve the bandwidth the expert kernel is bound by.
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) {
-        // Preserve group identity even when detailed core topology is unavailable.
-        const WORD groups = GetActiveProcessorGroupCount();
-        for (WORD group = 0; group < groups; ++group) {
-            const DWORD count = GetActiveProcessorCount(group);
-            if (count == 0 || count == (DWORD) -1 || count > 64) continue;
-            for (DWORD i = 0; i < count; ++i) topo.worker_cores.push_back((int) group * 64 + (int) i);
+    probed = probe_windows_hybrid_topology(/*probe_l3_domains=*/false);
+    topo.layout_known = probed.layout_known;
+    if (!probed.layout_known) {
+        for (const auto& c : probed.cores) {
+            if (!c.lps.empty()) topo.worker_cores.push_back(c.lps[0]);
         }
         if (skip_first && !topo.worker_cores.empty()) {
             topo.host_core = topo.worker_cores.front();
             topo.worker_cores.erase(topo.worker_cores.begin());
         }
-        // The OS did not say which logical processors share a core, and every one is listed as a core above: the default
-        // worker count must not count them as cores (30 workers on a 16c/32t PC would sit two to a core).  With the layout
-        // unknown the plan takes half the logical processors (pool_plan.hpp), as on Linux without sysfs.
-        topo.layout_known = false;
-        return topo;
-    }
-    std::vector<char> buf(len);
-    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                         (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len)) {
-        const char* p = buf.data();
-        const char* end = p + len;
-        struct CoreDesc {
-            uint8_t efficiency = 0;
-            bool has_smt = false;
-            std::vector<int> lps;
-        };
-        std::vector<CoreDesc> descs;
-        while (p < end) {
-            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) p;
-            if (e->Relationship == RelationProcessorCore) {
-                CoreDesc cd;
-                cd.efficiency = e->Processor.EfficiencyClass;
-                cd.has_smt = (e->Processor.Flags & LTP_PC_SMT) != 0;
-                for (WORD group = 0; group < e->Processor.GroupCount; ++group) {
-                    const GROUP_AFFINITY& g = e->Processor.GroupMask[group];
-                    for (int bit = 0; bit < 64; ++bit) {
-                        if (g.Mask & (KAFFINITY(1) << bit)) {
-                            cd.lps.push_back((int) (g.Group * 64 + bit));
-                        }
-                    }
-                }
-                if (!cd.lps.empty()) {
-                    descs.push_back(std::move(cd));
-                }
-            }
-            p += e->Size;
-        }
-
-        uint8_t min_eff = 255, max_eff = 0;
-        for (const auto& c : descs) {
-            min_eff = (std::min)(min_eff, c.efficiency);
-            max_eff = (std::max)(max_eff, c.efficiency);
-        }
-
-        topo.is_hybrid = (max_eff > min_eff);
-        if (topo.is_hybrid) {
-            for (const auto& c : descs) {
-                if (c.efficiency == max_eff) {
-                    topo.p_cores++;
-                    topo.p_threads += (int) c.lps.size();
-                } else {
-                    topo.e_cores++;
-                }
-            }
-        } else {
-            topo.p_cores = (int) descs.size();
-            for (const auto& c : descs) topo.p_threads += (int) c.lps.size();
-        }
-
-        if (!topo.is_hybrid) {
-            for (const auto& c : descs) topo.worker_cores.push_back(c.lps[0]);
-            if (skip_first && !topo.worker_cores.empty()) {
-                topo.host_core = topo.worker_cores.front();
-                topo.worker_cores.erase(topo.worker_cores.begin());
-                if (descs.front().lps.size() > 1) topo.host_sibling = descs.front().lps[1];
-            }
-            return topo;
-        }
-
-        uint8_t max_e_eff = 0;
-        for (const auto& c : descs) {
-            if (c.efficiency < max_eff) max_e_eff = (std::max)(max_e_eff, c.efficiency);
-        }
-        std::vector<HybridCoreDesc> hybrid_cores;
-        hybrid_cores.reserve(descs.size());
-        for (const auto& c : descs) {
-            HybridCoreDesc hc;
-            hc.lps = c.lps;
-            hc.perf = (long) c.efficiency;
-            hc.is_efficiency = (c.efficiency < max_eff);
-            hc.is_lowpower = hc.is_efficiency && (max_e_eff > min_eff) && (c.efficiency < max_e_eff);
-            if (hc.is_lowpower) topo.lp_e_cores++;
-            hybrid_cores.push_back(std::move(hc));
-        }
-        const HybridOrderResult ordered = order_hybrid_cores(hybrid_cores, skip_first, affinity);
-        topo.host_core = ordered.host_core;
-        topo.host_sibling = ordered.host_sibling;
-        topo.worker_cores = ordered.worker_cores;
         return topo;
     }
 #else
@@ -513,175 +423,47 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
     // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
     // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
-    const std::string root = sysfs_root();
-    auto topo_read = [&root](int cpu, const char* what) -> long {
-        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + what;
-        long v = -1;
-        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-    auto cap_read = [&root](int cpu) -> long {
-        const std::string path = root + "/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity";
-        long v = -1;
-        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-
-    // #798: a cpulist ("0-7,16") of one of the hybrid PMU's CPU sets: /sys/devices/cpu_core/cpus and cpu_atom/cpus
-    auto cpulist_read = [](const char* path, std::vector<int>& out) -> bool {
-        std::FILE* f = std::fopen(path, "r");
-        if (!f) return false;
-        char text[1024] = {0};
-        const size_t n = std::fread(text, 1, sizeof text - 1, f);
-        std::fclose(f);
-        text[n] = '\0';
-        for (const char* p = text; *p;) {
-            char* end = nullptr;
-            const long lo = std::strtol(p, &end, 10);
-            if (end == p) break;
-            long hi = lo;
-            if (*end == '-') {
-                p = end + 1;
-                hi = std::strtol(p, &end, 10);
-            }
-            for (long c = lo; c <= hi && c < 4096; ++c) out.push_back((int) c);
-            p = end;
-            while (*p == ',' || *p == ' ' || *p == '\n')  ++p;
-        }
-        return !out.empty();
-    };
-
     std::vector<int> allowed;
     std::vector<unsigned long> allowed_mask;
     if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
         for (unsigned i = 0; i < std::thread::hardware_concurrency(); ++i) allowed.push_back((int) i);
     }
-
-    struct CoreLinux {
-        int cpu = -1;
-        long pkg = -1;
-        long core = -1;
-        long cap = -1;
-        bool is_sibling = false;
-    };
-    std::vector<CoreLinux> all_cpus;
-    std::vector<std::pair<long, long>> seen_phys;
-    long max_cap = 0, min_cap = 1000000;
-
-    for (int cpu : allowed) {
-        CoreLinux cl;
-        cl.cpu = cpu;
-        cl.pkg = topo_read(cpu, "physical_package_id");
-        cl.core = topo_read(cpu, "core_id");
-        cl.cap = cap_read(cpu);
-        if (cl.cap > 0) {
-            max_cap = (std::max)(max_cap, cl.cap);
-            min_cap = (std::min)(min_cap, cl.cap);
-        }
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
-            if (std::find(seen_phys.begin(), seen_phys.end(), key) != seen_phys.end()) {
-                cl.is_sibling = true;
-            } else {
-                seen_phys.push_back(key);
-            }
-        }
-        all_cpus.push_back(cl);
-    }
-
-    // #798: which CPUs are E-cores.  Intel's hybrid PMU lists them (cpu_atom/cpus beside cpu_core/cpus); without it a
-    // CPU is an E-core when its capacity is under 90% of the largest.  Turbo Boost Max 3.0 gives the "favored"
-    // P-cores a slightly higher capacity (1024 against 1012 on a Core Ultra 7 270K Plus): "capacity == the maximum"
-    // counted 2 of its 8 P-cores and started 1 pool worker.
-    // #3262: Meteor Lake and Arrow Lake-H list their LP-E cores (SoC tile, no L3, ~2.5 GHz) in a third set,
-    // /sys/devices/cpu_lowpower/cpus, that is in neither of the other two; they are E-cores too (and sort last).
-    std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
-    const bool pmu = cpulist_read((root + "/devices/cpu_core/cpus").c_str(), pmu_core) &&
-                     cpulist_read((root + "/devices/cpu_atom/cpus").c_str(), pmu_atom);
-    cpulist_read((root + "/devices/cpu_lowpower/cpus").c_str(), pmu_lowpower);
-    auto is_e = [&](const CoreLinux& cl) {
-        return hybrid_cpu_is_efficiency(cl.cpu, cl.cap, max_cap, pmu, pmu_core, pmu_atom, pmu_lowpower);
-    };
-    bool any_e = false, any_p = false;
-    for (const auto& cl : all_cpus) (is_e(cl) ? any_e : any_p) = true;
-    topo.is_hybrid = any_e && any_p;
-    if (topo.is_hybrid) {
-        for (const auto& cl : all_cpus) {
-            if (!is_e(cl)) {
-                if (!cl.is_sibling) topo.p_cores++;
-                topo.p_threads++;
-            } else {
-                if (!cl.is_sibling) topo.e_cores++;
-            }
-        }
-    } else {
-        topo.p_cores = (int) seen_phys.size();
-        topo.p_threads = (int) all_cpus.size();
-    }
-
-    // the host core's SMT sibling, an allowed CPU of the same (package, core) (--host-core sibling)
-    auto sibling_of = [&](int cpu) {
-        for (const auto& h : all_cpus)
-            if (h.cpu == cpu && h.pkg >= 0 && h.core >= 0)
-                for (const auto& cl : all_cpus)
-                    if (cl.cpu != cpu && cl.pkg == h.pkg && cl.core == h.core) return cl.cpu;
-        return -1;
-    };
+    probed = probe_linux_hybrid_topology(sysfs_root(), allowed, /*probe_l3_domains=*/false);
+#endif
+    topo.is_hybrid = probed.is_hybrid;
+    topo.p_cores = probed.p_cores;
+    topo.p_threads = probed.p_threads;
+    topo.e_cores = probed.e_cores;
+    topo.lp_e_cores = probed.lp_e_cores;
 
     if (!topo.is_hybrid) {
-        for (const auto& cl : all_cpus) {
-            if (!cl.is_sibling) topo.worker_cores.push_back(cl.cpu);
+        for (const auto& c : probed.cores) {
+            if (!c.lps.empty()) topo.worker_cores.push_back(c.lps[0]);
         }
         if (skip_first && !topo.worker_cores.empty()) {
             topo.host_core = topo.worker_cores.front();
             topo.worker_cores.erase(topo.worker_cores.begin());
-            topo.host_sibling = sibling_of(topo.host_core);
+            if (!probed.cores.empty() && probed.cores.front().lps.size() > 1) {
+                topo.host_sibling = probed.cores.front().lps[1];
+            }
         }
         return topo;
     }
 
-    long max_e_cap = 0;
-    for (const auto& cl : all_cpus) {
-        if (is_e(cl) && cl.cap > 0) max_e_cap = (std::max)(max_e_cap, cl.cap);
-    }
     std::vector<HybridCoreDesc> hybrid_cores;
-    std::vector<std::pair<long, long>> hybrid_keys;
-    for (const auto& cl : all_cpus) {
-        const bool eff = is_e(cl);
-        const bool lp = eff && hybrid_cpu_is_lowpower(cl.cpu, cl.cap, max_e_cap, pmu_lowpower);
-        if (cl.pkg >= 0 && cl.core >= 0) {
-            const std::pair<long, long> key{cl.pkg, cl.core};
-            auto it = std::find(hybrid_keys.begin(), hybrid_keys.end(), key);
-            if (it != hybrid_keys.end()) {
-                auto& hc = hybrid_cores[(size_t) (it - hybrid_keys.begin())];
-                hc.lps.push_back(cl.cpu);
-                if (cl.cap > hc.perf) hc.perf = cl.cap;
-                continue;
-            }
-            hybrid_keys.push_back(key);
-        } else {
-            hybrid_keys.emplace_back(-1, -1);
-        }
+    hybrid_cores.reserve(probed.cores.size());
+    for (const auto& c : probed.cores) {
         HybridCoreDesc hc;
-        hc.lps.push_back(cl.cpu);
-        hc.perf = cl.cap;
-        hc.is_efficiency = eff;
-        hc.is_lowpower = lp;
-        if (lp) topo.lp_e_cores++;
+        hc.lps = c.lps;
+        hc.perf = c.perf;
+        hc.is_efficiency = c.is_efficiency;
+        hc.is_lowpower = c.is_lowpower;
         hybrid_cores.push_back(std::move(hc));
     }
     const HybridOrderResult ordered = order_hybrid_cores(hybrid_cores, skip_first, affinity);
     topo.host_core = ordered.host_core;
     topo.host_sibling = ordered.host_sibling;
     topo.worker_cores = ordered.worker_cores;
-    return topo;
-#endif
     return topo;
 }
 

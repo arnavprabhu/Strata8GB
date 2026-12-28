@@ -13,11 +13,13 @@
 #include <mutex>
 #include <thread>
 
+#include "hy4_cgroup_mem.h"
 #include "hy4_io.h"
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
+#include "strata/kernels/cpu/hybrid_topology.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -1649,10 +1651,7 @@ struct CpuExperts::Impl {
 
 // ==================================================================================================== load
 namespace {
-struct CpuTarget {
-    uint16_t group = 0;
-    int cpu = 0;
-};
+using strata::kernels::cpu::CpuTarget;
 std::vector<CpuTarget> pin_list(int want);
 void pin_current_thread(const CpuTarget& t);
 }  // namespace
@@ -1912,123 +1911,33 @@ void pin_current_thread(const CpuTarget& t) {
 #endif
 }
 
-// physical-core-first list of logical CPU targets to pin to, spread round-robin across L3/CCD/NUMA domains
-// so multi-CCD / multi-socket CPUs (EPYC / Threadripper / dual Xeon, including Windows >64 logical CPUs) engage all memory channels.
+static strata::kernels::cpu::ProbedHybridTopology probe_hy4_topology(bool probe_l3_domains) {
+#ifdef _WIN32
+    return strata::kernels::cpu::probe_windows_hybrid_topology(probe_l3_domains);
+#else
+    std::vector<int> allowed;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(0, sizeof(cs), &cs) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &cs)) allowed.push_back(c);
+        }
+    }
+    if (allowed.empty()) {
+        const int n = total_logical_cpus();
+        for (int c = 0; c < n; ++c) allowed.push_back(c);
+    }
+    return strata::kernels::cpu::probe_linux_hybrid_topology("/sys", allowed, probe_l3_domains);
+#endif
+}
+
+// physical-core-first list of logical CPU targets to pin to: reserves one host P-core, sorts into P / E / LP-E tiers,
+// and spreads round-robin across L3/CCD/NUMA domains within each tier (including Windows >64 logical CPUs).
 std::vector<CpuTarget> pin_list(int want) {
     const char* pe = std::getenv("STRATA_CPUEXP_PIN");
     const bool linear = pe && !std::strcmp(pe, "linear");
-    std::vector<std::vector<CpuTarget>> prim_g, sec_g;
-#ifdef _WIN32
-    auto get_ex = [](LOGICAL_PROCESSOR_RELATIONSHIP rel, std::vector<uint8_t>& buf) -> bool {
-        DWORD len = 0;
-        GetLogicalProcessorInformationEx(rel, nullptr, &len);
-        if (!len) return false;
-        buf.resize(len);
-        return GetLogicalProcessorInformationEx(rel, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len) != FALSE;
-    };
-    struct L3Dom { uint16_t group; KAFFINITY mask; };
-    std::vector<L3Dom> l3_doms;
-    std::vector<uint8_t> cbuf, pbuf;
-    if (!linear && get_ex(RelationCache, cbuf)) {
-        size_t off = 0;
-        while (off < cbuf.size()) {
-            auto* ex = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(cbuf.data() + off);
-            if (ex->Size == 0) break;
-            if (ex->Relationship == RelationCache && ex->Cache.Level == 3) {
-                l3_doms.push_back({ex->Cache.GroupMask.Group, ex->Cache.GroupMask.Mask});
-            }
-            off += ex->Size;
-        }
-    }
-    if (get_ex(RelationProcessorCore, pbuf)) {
-        const size_t ng = std::max<size_t>(1, l3_doms.size());
-        prim_g.resize(ng);
-        sec_g.resize(ng);
-        size_t off = 0;
-        while (off < pbuf.size()) {
-            auto* ex = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(pbuf.data() + off);
-            if (ex->Size == 0) break;
-            if (ex->Relationship == RelationProcessorCore) {
-                const uint16_t gc = std::max<uint16_t>(1, ex->Processor.GroupCount);
-                for (uint16_t gi = 0; gi < gc; ++gi) {
-                    const GROUP_AFFINITY& gm = ex->Processor.GroupMask[gi];
-                    size_t g = 0;
-                    for (size_t k = 0; k < l3_doms.size(); ++k) {
-                        if (l3_doms[k].group == gm.Group && (l3_doms[k].mask & gm.Mask)) { g = k; break; }
-                    }
-                    bool first = true;
-                    for (int b = 0; b < (int)(8 * sizeof(KAFFINITY)); ++b) {
-                        if ((gm.Mask >> b) & 1ull) {
-                            (first ? prim_g[g] : sec_g[g]).push_back({gm.Group, b});
-                            first = false;
-                        }
-                    }
-                }
-            }
-            off += ex->Size;
-        }
-    }
-#else
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    if (sched_getaffinity(0, sizeof(cs), &cs) != 0) return {};
-    std::unordered_map<std::string, size_t> dom_id;
-    auto domain_of = [&](int c) -> size_t {
-        if (linear) {
-            if (prim_g.empty()) { prim_g.emplace_back(); sec_g.emplace_back(); }
-            return 0;
-        }
-        char fn[160], buf[128] = {0};
-        std::string key = "0";
-        std::snprintf(fn, sizeof(fn), "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", c);
-        if (std::FILE* f = std::fopen(fn, "r")) {
-            if (std::fgets(buf, sizeof(buf), f)) key = buf;
-            std::fclose(f);
-        } else {
-            std::snprintf(fn, sizeof(fn), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", c);
-            if (std::FILE* f = std::fopen(fn, "r")) {
-                if (std::fgets(buf, sizeof(buf), f)) key = buf;
-                std::fclose(f);
-            }
-        }
-        auto it = dom_id.find(key);
-        if (it != dom_id.end()) return it->second;
-        const size_t id = dom_id.size();
-        dom_id[key] = id;
-        prim_g.emplace_back();
-        sec_g.emplace_back();
-        return id;
-    };
-    for (int c = 0; c < CPU_SETSIZE; ++c) {
-        if (!CPU_ISSET(c, &cs)) continue;
-        int first = c;
-        char fn[128];
-        std::snprintf(fn, sizeof(fn), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
-        if (std::FILE* f = std::fopen(fn, "r")) {
-            int a = -1;
-            if (std::fscanf(f, "%d", &a) == 1) first = a;
-            std::fclose(f);
-        }
-        const size_t g = domain_of(c);
-        (first == c ? prim_g[g] : sec_g[g]).push_back({0, c});
-    }
-#endif
-    std::vector<CpuTarget> all;
-    auto spread = [&](const std::vector<std::vector<CpuTarget>>& groups) {
-        if (linear) {
-            for (const auto& v : groups) all.insert(all.end(), v.begin(), v.end());
-            return;
-        }
-        size_t mx = 0;
-        for (const auto& v : groups) mx = std::max(mx, v.size());
-        for (size_t r = 0; r < mx; ++r)
-            for (const auto& v : groups)
-                if (r < v.size()) all.push_back(v[r]);
-    };
-    spread(prim_g);
-    spread(sec_g);
-    if (all.empty() || want > (int)all.size()) return {};
-    return all;
+    const auto topo = probe_hy4_topology(/*probe_l3_domains=*/!linear);
+    return strata::kernels::cpu::build_hybrid_pin_list(topo.cores, want, linear);
 }
 // Linux cgroup CPU quota in cores (> 0 when limited, else 0.0)
 static double cgroup_cpu_limit() {
@@ -2817,12 +2726,13 @@ uint64_t CpuExperts::ram_available_bytes() {
     ms.dwLength = sizeof(ms);
     return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
 #else
-    uint64_t avail = 0, mfree = 0, mbuf = 0, mcache = 0;
+    uint64_t total = 0, avail = 0, mfree = 0, mbuf = 0, mcache = 0;
     if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         unsigned long long kb = 0;
         while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail = kb * 1024ull;
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) total = kb * 1024ull;
+            else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail = kb * 1024ull;
             else if (std::sscanf(line, "MemFree: %llu kB", &kb) == 1) mfree = kb * 1024ull;
             else if (std::sscanf(line, "Buffers: %llu kB", &kb) == 1) mbuf = kb * 1024ull;
             else if (std::sscanf(line, "Cached: %llu kB", &kb) == 1) mcache = kb * 1024ull;
@@ -2830,66 +2740,15 @@ uint64_t CpuExperts::ram_available_bytes() {
         std::fclose(f);
     }
     if (avail == 0) avail = mfree + mbuf + mcache;
-    // Cap by cgroup v2 headroom: memory.max - (memory.current - inactive_file)
-    if (std::FILE* fm = std::fopen("/sys/fs/cgroup/memory.max", "r")) {
-        char buf[64] = {0};
-        if (std::fgets(buf, sizeof(buf), fm) && buf[0] >= '0' && buf[0] <= '9') {
-            const uint64_t lim = std::strtoull(buf, nullptr, 10);
-            uint64_t cur = 0, inact_file = 0;
-            if (std::FILE* fc = std::fopen("/sys/fs/cgroup/memory.current", "r")) {
-                if (std::fscanf(fc, "%llu", (unsigned long long*)&cur) != 1) cur = 0;
-                std::fclose(fc);
-            }
-            if (std::FILE* fs = std::fopen("/sys/fs/cgroup/memory.stat", "r")) {
-                char line[256];
-                unsigned long long v = 0;
-                while (std::fgets(line, sizeof(line), fs))
-                    if (std::sscanf(line, "inactive_file %llu", &v) == 1) { inact_file = v; break; }
-                std::fclose(fs);
-            }
-            const uint64_t used = cur > inact_file ? (cur - inact_file) : 0;
-            const uint64_t cg_avail = lim > used ? (lim - used) : 0;
-            if (lim > 0 && (avail == 0 || cg_avail < avail)) avail = cg_avail;
-        }
-        std::fclose(fm);
-    }
-    // Cap by cgroup v1 headroom if present
-    if (std::FILE* fm = std::fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) {
-        char buf[64] = {0};
-        if (std::fgets(buf, sizeof(buf), fm) && buf[0] >= '0' && buf[0] <= '9') {
-            const uint64_t lim = std::strtoull(buf, nullptr, 10);
-            if (lim > 0 && lim < (1ull << 60)) {
-                uint64_t cur = 0, inact_file = 0;
-                if (std::FILE* fc = std::fopen("/sys/fs/cgroup/memory/memory.usage_in_bytes", "r")) {
-                    if (std::fscanf(fc, "%llu", (unsigned long long*)&cur) != 1) cur = 0;
-                    std::fclose(fc);
-                }
-                if (std::FILE* fs = std::fopen("/sys/fs/cgroup/memory/memory.stat", "r")) {
-                    char line[256];
-                    unsigned long long v = 0;
-                    while (std::fgets(line, sizeof(line), fs))
-                        if (std::sscanf(line, "total_inactive_file %llu", &v) == 1) { inact_file = v; break; }
-                    std::fclose(fs);
-                }
-                const uint64_t used = cur > inact_file ? (cur - inact_file) : 0;
-                const uint64_t cg_avail = lim > used ? (lim - used) : 0;
-                if (avail == 0 || cg_avail < avail) avail = cg_avail;
-            }
-        }
-        std::fclose(fm);
-    }
-    return avail;
+    return cap_ram_avail_bytes_with_cgroup(avail, total);
 #endif
 }
 
 int CpuExperts::default_threads() {
     const int host_cpus = total_logical_cpus();
-    const int phys_cap = std::max(1, host_cpus / 2);
     const double cg = cgroup_cpu_limit();
-    if (cg > 0.0 && cg < (double)host_cpus) return std::max(1, std::min(phys_cap, (int)std::floor(cg) - 2));
-    if (phys_cap >= 28) return phys_cap - 6;  // leave headroom on 28+ core Threadripper/EPYC for GPU submission & DMA threads
-    if (phys_cap >= 20) return phys_cap - 2;
-    return phys_cap;
+    const auto topo = probe_hy4_topology(/*probe_l3_domains=*/false);
+    return strata::kernels::cpu::plan_hy4_default_threads(topo, host_cpus, cg);
 }
 
 bool CpuExperts::read_rank_table(const std::string& path, std::vector<uint16_t>& expert_of_rank, std::vector<uint16_t>& codes, std::string& err) {
