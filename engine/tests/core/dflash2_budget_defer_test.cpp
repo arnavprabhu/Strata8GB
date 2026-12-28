@@ -488,6 +488,43 @@ int main() {
               "ple_resident_admit rejects 1 byte below table + experts + df2_total + headroom");
     }
 
+    // ---- 6. bind_raw() logit VRAM accounting (single-row-set, double-row-set, and rebind) ----
+    std::printf("6 bind_raw() logit VRAM accounting\n");
+    {
+        std::vector<int32_t> vocab(1024);
+        for (size_t i = 0; i < vocab.size(); ++i) vocab[i] = static_cast<int32_t>(i);
+        uint32_t dummy_head = 0;
+        Dflash2Drafter::EmbedFn noop_embed = [](const int32_t*, int, float*, cudaStream_t) {};
+
+        // Single-row-set (kDrafts = 7 rows)
+        Dflash2Drafter d1;
+        check(d1.load(pack_path.string(), 0, err), "load drafter for single-row-set bind_raw()");
+        d1.debug_set_double_logits(0);
+        const uint64_t vram1_before = d1.vram_bytes();
+        check(d1.bind_raw(noop_embed, &dummy_head, 0, 2048, vocab, err), "bind_raw() succeeds on single-row-set path");
+        const uint64_t expect1 = (uint64_t) vocab.size() * 4ull +
+                                 (uint64_t) Dflash2Drafter::kDrafts * (uint64_t) vocab.size() * 4ull;
+        check(d1.n_draft_vocab() == (int64_t) vocab.size() && d1.vram_bytes() - vram1_before == expect1,
+              "single-row-set bind_raw() accounts for dvocab + kDrafts * n_dvocab * 4");
+        const uint64_t vram1_after = d1.vram_bytes();
+        check(d1.bind_raw(noop_embed, &dummy_head, 0, (int64_t) vocab.size(), {}, err) && d1.vram_bytes() == vram1_after,
+              "single-row-set rebind does not double-count logits_ VRAM");
+
+        // Double-row-set (2 * kDrafts = 14 rows, active under r9700_q4_draft_active())
+        Dflash2Drafter d2;
+        check(d2.load(pack_path.string(), 0, err), "load drafter for double-row-set bind_raw()");
+        d2.debug_set_double_logits(1);
+        const uint64_t vram2_before = d2.vram_bytes();
+        check(d2.bind_raw(noop_embed, &dummy_head, 0, 2048, vocab, err), "bind_raw() succeeds on double-row-set path");
+        const uint64_t expect2 = (uint64_t) vocab.size() * 4ull +
+                                 (uint64_t) (2 * Dflash2Drafter::kDrafts) * (uint64_t) vocab.size() * 4ull;
+        check(d2.n_draft_vocab() == (int64_t) vocab.size() && d2.vram_bytes() - vram2_before == expect2,
+              "double-row-set bind_raw() accounts for dvocab + 2 * kDrafts * n_dvocab * 4");
+        const uint64_t vram2_after = d2.vram_bytes();
+        check(d2.bind_raw(noop_embed, &dummy_head, 0, (int64_t) vocab.size(), {}, err) && d2.vram_bytes() == vram2_after,
+              "double-row-set rebind does not double-count logits_ VRAM");
+    }
+
     std::printf(g_fail == 0 ? "dflash2_budget_defer_test: ok\n" : "dflash2_budget_defer_test: FAILED (%d)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

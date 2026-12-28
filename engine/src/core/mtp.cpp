@@ -1396,24 +1396,30 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             }
         }
         if (have_vocab) {
+            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+            const int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : n_vocab_;
+            {
+                const size_t n_all = raw.size() / 4;
+                const int32_t* ids_all = reinterpret_cast<const int32_t*>(raw.data());
+                if (std::any_of(ids_all, ids_all + n_all, [&](int32_t id) { return id < 0 || id >= head_rows; })) {
+                    err = "mtp: token outside the target vocabulary in the draft subset";
+                    return false;
+                }
+            }
             // R9700 L3-resident draft vocab cap (49152 Q4_0 = 54.0 MiB, fits in 64 MiB Infinity Cache!)
             if (strata::core::r9700_q4_draft_active()) {
                 const char* ve = std::getenv("STRATA_R9700_Q4_MTP_VOCAB");
                 const int64_t vcap = (ve && ve[0]) ? std::atoll(ve) : 49152LL;
                 const size_t n_all = raw.size() / 4;
                 if (vcap > 0 && (int64_t) n_all > vcap) {
-                    const int32_t* ids_all = reinterpret_cast<const int32_t*>(raw.data());
-                    std::vector<int32_t> pruned;
-                    pruned.reserve((size_t) vcap + 512);
-                    for (size_t i = 0; i < n_all; ++i) {
-                        if ((int64_t) pruned.size() < vcap || ids_all[i] >= 247000) pruned.push_back(ids_all[i]);
-                    }
+                    std::vector<int32_t> ids_all(n_all);
+                    std::memcpy(ids_all.data(), raw.data(), raw.size());
+                    const std::vector<int32_t> pruned = strata::core::prune_draft_vocab(ids_all, vcap, n_vocab_);
                     raw.resize(pruned.size() * 4);
                     std::memcpy(raw.data(), pruned.data(), raw.size());
                 }
             }
             n_dvocab_ = (int64_t) (raw.size() / 4);
-            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
             const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
             const bool ok_dh =

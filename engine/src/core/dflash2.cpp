@@ -5,6 +5,7 @@
 #include "strata/core/dflash2_draft_limit.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/kqp_amd.hpp"
+#include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -751,12 +752,13 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    const size_t logits_rows = r9700_q4_draft_active() ? (size_t) (2 * kDrafts) : (size_t) kDrafts;
+    const bool double_logits = (debug_double_logits_ >= 0) ? (debug_double_logits_ != 0) : r9700_q4_draft_active();
+    const size_t logits_rows = double_logits ? (size_t) (2 * kDrafts) : (size_t) kDrafts;
     if (!logits_) {
         if (cudaMalloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
         owned_.logits.adopt(logits_, device_);
+        vram_ += (uint64_t) logits_rows * (uint64_t) n_dvocab_ * 4;
     }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
     return true;
 }
@@ -778,6 +780,13 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                                           (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), out, cs);
         }
     };
+    const void* hw = head->weights();
+    const int64_t row_bytes = (int64_t) head->row_bytes();
+    int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
+    if (head_rows != vocab_ || kernels::native_mmvq_weight_bytes(head->type(), N_, 1) != head->row_bytes()) {
+        err = "dflash2: the target head and drafter have different hidden or vocabulary sizes";
+        return false;
+    }
     std::vector<int32_t> vocab;
     // STRATA_DF2_HEAD=native: the drafter runs its head on the target's own resident head (every vocabulary row, no 213 MiB pruned copy, no vocabulary file read)
     // (a head on another card, a layer split's last stage, is not read in place: the pruned copy is gathered there and copied over, as before)
@@ -793,31 +802,19 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
             std::fclose(vf);
         }
+        if (std::any_of(vocab.begin(), vocab.end(), [&](int32_t id) { return id < 0 || id >= head_rows; })) {
+            err = "dflash2: token outside the target vocabulary in the draft subset";
+            return false;
+        }
         // R9700 L3-resident Q4_0 draft head vocab cap (default 49152 + specials ~= 55.1 MiB fits in 64 MiB L3,
         // halving native_mmvq 0.340->0.169ms and accelerating all 4 classes incl. multilingual; set =0 for full vocab).
         if (!vocab.empty() && !strata::core::kqp_strix_active() && (r9700_q4_draft_active() || strata::core::kqp_r9700_active())) {
             const char* ve = std::getenv("STRATA_R9700_Q4_DF2_VOCAB");
             const int cap = (ve && ve[0]) ? std::atoi(ve) : 49152;
             if (cap >= 8192 && (size_t) cap < vocab.size()) {
-                std::vector<int32_t> pruned;
-                pruned.reserve((size_t) cap + 512);
-                for (int32_t id : vocab) {
-                    if ((int) pruned.size() < cap || id >= 247000) pruned.push_back(id);
-                }
-                vocab.swap(pruned);
+                vocab = strata::core::prune_draft_vocab(vocab, cap, vocab_, {mask_token_});
             }
         }
-    }
-    const void* hw = head->weights();
-    const int64_t row_bytes = (int64_t) head->row_bytes();
-    int64_t head_rows = row_bytes > 0 ? (int64_t) (head->weight_bytes() / (uint64_t) row_bytes) : 0;
-    if (head_rows != vocab_ || kernels::native_mmvq_weight_bytes(head->type(), N_, 1) != head->row_bytes()) {
-        err = "dflash2: the target head and drafter have different hidden or vocabulary sizes";
-        return false;
-    }
-    if (std::any_of(vocab.begin(), vocab.end(), [&](int32_t id) { return id < 0 || id >= head_rows; })) {
-        err = "dflash2: token outside the target vocabulary in the draft subset";
-        return false;
     }
     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
