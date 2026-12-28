@@ -73,36 +73,12 @@ static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// available host RAM in bytes (reclaimable page cache counts as available): /proc/meminfo MemAvailable on Linux, GlobalMemoryStatusEx on Windows
-// (the Windows build used to read /proc/meminfo, got 0 and had no pinned RAM tier at all: every expert outside VRAM came from the file)
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX  // std::min / std::max are used all over this file
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+// available host RAM in bytes (reclaimable page cache counts as available, clamped by Linux cgroup v1/v2 limits)
 static double ncx_host_avail_bytes() {
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof ms;
-    if (!GlobalMemoryStatusEx(&ms)) return 0.0;
-    return (double)ms.ullAvailPhys;
+    return static_cast<double>(ncx::probe_host_avail().avail_bytes);
 }
-#else
-static double ncx_host_avail_bytes() {
-    std::ifstream mi("/proc/meminfo");
-    std::string k, unit;
-    double v;
-    while (mi >> k >> v >> unit)
-        if (k == "MemAvailable:") return v * 1024.0;
-    return 0.0;
-}
-#endif
 
-// cudaMemGetInfo, made right for unified memory (nc-spark lane). On the GB10 (DGX Spark) the GPU's "free" memory is the system's
-// MemFree: the page cache of the pack just read (47 GiB) counts as used, so the planner saw 54 of 122 GiB, picked a 20 GiB expert
-// POOL and then read experts from SSD. The cache is reclaimable, so on an integrated GPU free = max(cudaMemGetInfo, MemAvailable).
+// cudaMemGetInfo, made right for unified memory (nc-spark lane) with Linux cgroup memory clamping.
 static void ncx_mem_info(size_t* fb, size_t* tb) {
     CK(cudaMemGetInfo(fb, tb));
     static int integrated = -1;
@@ -115,11 +91,8 @@ static void ncx_mem_info(size_t* fb, size_t* tb) {
 #if defined(_WIN32)
     return;  // Windows UMA (Strix): cudaMemGetInfo follows the WDDM budget, left as it was
 #endif
-    const double avb = ncx_host_avail_bytes();
-    if (avb > 0) {
-        const size_t av = (size_t)avb;
-        if (av > *fb) *fb = std::min(av, *tb);
-    }
+    const ncx::HostAvailInfo info = ncx::probe_host_avail();
+    ncx::clamp_uma_mem_info(*fb, *tb, info);
 }
 
 static inline float bf2f_host(uint16_t b) {
@@ -891,6 +864,8 @@ struct Engine {
 
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
+    void ensure_stage_ring(bool prefer_par = false);
+    ncx::CpuTopologyPlan cpu_topo;
     void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
@@ -945,7 +920,30 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb0 = 0, tb0 = 0;
         ncx_mem_info(&fb0, &tb0);
-        if (!arch_ready) { ncx::detect_arch(0, arch); acfg = ncx::arch_table(arch.cls); ncx::arch_vram_rules(acfg, arch); ncx::arch_apply_env(acfg); if (g_vram_reserve_mib >= 0 && vram_cap_gib <= 0) acfg.reserve_gib = g_vram_reserve_mib / 1024.0;  /* with --vram-gib the host has already taken the person's reserve out of the cap (card less reserve): counting it again cut the pool 61% on a 5070 (0 slots with vision + 128K) */ ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
+        if (!arch_ready) {
+            ncx::detect_arch(0, arch);
+            acfg = ncx::arch_table(arch.cls);
+            ncx::ArchInfo arch_eff = arch;
+            arch_eff.vram_bytes = static_cast<size_t>(ncx::effective_vram_bytes(arch.vram_bytes, vram_cap_gib));
+            ncx::arch_vram_rules(acfg, arch_eff);
+            ncx::arch_apply_env(acfg);
+#if defined(_WIN32)
+            constexpr bool kIsWindows = true;
+#else
+            constexpr bool kIsWindows = false;
+#endif
+            acfg.reserve_gib = ncx::effective_reserve_gib(
+                acfg.reserve_gib,
+                static_cast<uint64_t>(arch_eff.vram_bytes),
+                kIsWindows,
+                arch.integrated,
+                arch.tcc_driver,
+                vision_gib_plan > 0.0,
+                g_vram_reserve_mib,
+                std::getenv("NCX_RESERVE_GIB"),
+                std::getenv("STRATA_WDDM_VRAM_FLOOR"),
+                vram_cap_gib > 0.0);
+            ncx::set_expert_shapes(acfg.w1_rows_per_warp, acfg.w2_passes, acfg.expert_int8 ? 1 : 0); ncx::g_expert_i8 = acfg.expert_i8; ncx::g_trunk_dp = acfg.trunk_dp ? 1 : 0;
 #if defined(STRATA_USE_HIP)
             ncx::set_gemm_wmma(acfg.wmma_gemm);
 #endif
@@ -1294,6 +1292,7 @@ void Engine::setup_experts() {
             std::atomic<uint64_t> next{0};
             for (int t = 0; t < NT; ++t)
                 th.emplace_back([&]() {
+                    strata::aux_cpus::pin_current_thread();
                     CK(cudaSetDevice(0));
                     uint8_t* hb = nullptr;
                     cudaStream_t s2;
@@ -1363,9 +1362,17 @@ void Engine::setup_experts() {
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
     {
-        int thr = cpu_threads;
-        if (thr < 0) thr = (std::thread::hardware_concurrency() >= 16) ? (int)std::min<unsigned>(16, std::thread::hardware_concurrency() / 2) : 0;
-        if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
+        cpu_topo = ncx::probe_cpu_topology();
+        {
+            std::string aux_err;
+            const char* aux_env = std::getenv("STRATA_AUX_CPUS");
+            const std::string aux_spec = (aux_env != nullptr && aux_env[0] != '\0') ? std::string(aux_env) : std::string("auto");
+            if (!strata::aux_cpus::configure(aux_spec, aux_err) && !aux_err.empty()) {
+                std::fprintf(stderr, "[ncx] aux_cpus config warning: %s\n", aux_err.c_str());
+            }
+        }
+        int thr = ncx::plan_ncx_cpu_expert_threads(
+            cpu_threads, std::getenv("NCX_CPU_EXPERTS"), cpu_topo, acfg.cpu_on_pool_frac, tier.nslots, total_experts);
 #if defined(STRATA_USE_HIP)
         // AMD / HIP: computing misses on the CPU only pays when the host link is slow. Measured on the R9700 (PCIe 5.0 x16, 28 GB/s pinned H2D):
         // decode 51.4 tok/s with the CPU pool off, 41.7 with 4 threads, 35.6 with 10 (a 3.2 MiB slab copy is ~0.12 ms, cheaper than a CPU expert).
@@ -1420,7 +1427,11 @@ void Engine::setup_experts() {
         if (const char* v = std::getenv("NCX_CPU_EXPERTS")) thr = std::atoi(v);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
-            cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+            const std::vector<int> wcores = ncx::select_worker_cores(cpu_topo, std::max(0, thr - 1));
+            if (cpu_topo.host_core >= 0) (void)ncx::pin_current_thread_to_cpu(cpu_topo.host_core);
+            strata::aux_cpus::note_owned_thread();
+            cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p, wcores));
+            const std::string aux_msg = strata::aux_cpus::set_topology(cpu_topo.host_core, wcores);
             h_lat.assign((size_t)Tmax * LAT, 0);
             h_zf.assign((size_t)Tmax * LAT, 0.f);
             h_ycpu.assign((size_t)Tmax * TOPK * LAT, 0.f);
@@ -1439,14 +1450,32 @@ void Engine::setup_experts() {
                     cpu_mapped = false;
                 }
             }
-            std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
+            std::fprintf(stderr,
+                         "[ncx] CPU experts: %d threads (%s; planned %d workers, host core %d, worker cores %s%s); promotion after %d misses | %s\n",
+                         thr, cpool->isa(), cpu_topo.pool_plan.workers, cpu_topo.host_core,
+                         strata::kernels::cpu::format_cpu_list(wcores).c_str(),
+                         cpu_topo.cpu_quota > 0.0 ? (", cgroup quota " + std::to_string(cpu_topo.cpu_quota)).c_str() : "",
+                         cpu_admit, aux_msg.c_str());
+        } else {
+            (void)strata::aux_cpus::set_topology(cpu_topo.host_core, {});
+            std::fprintf(stderr, "[ncx] CPU experts: off (planned %d workers, host core %d, %s)\n",
+                         cpu_topo.pool_plan.workers, cpu_topo.host_core, cpu_topo.pool_plan.limit);
         }
     }
     // pinned host copy of the hottest slabs (RAM tier); the rest is read from the mmap'd pack (page cache / SSD)
     {
+        const ncx::HostAvailInfo host_mem = ncx::probe_host_avail();
+        if (host_mem.cgroup_limited) {
+            std::fprintf(stderr, "[ncx] host RAM: %.2f GiB available (cgroup limit %.2f GiB, cgroup avail %.2f GiB, raw MemAvailable %.2f GiB)\n",
+                         host_mem.avail_bytes / 1073741824.0, host_mem.cgroup_limit_bytes / 1073741824.0,
+                         host_mem.cgroup_avail_bytes / 1073741824.0, host_mem.mem_available_bytes / 1073741824.0);
+        } else {
+            std::fprintf(stderr, "[ncx] host RAM: %.2f GiB available\n", host_mem.avail_bytes / 1073741824.0);
+        }
+        tier.nstage = ncx::plan_stage_ring_depth(tier.nstage, Tier::NSTAGE_MAX, std::getenv("NCX_NSTAGE"), std::getenv("NCX_SSD_PAR"));
         double ram_budget_gib = ram_gib;
         if (ram_budget_gib < 0) {
-            const double avail_gib = ncx_host_avail_bytes() / 1073741824.0;
+            const double avail_gib = host_mem.avail_bytes / 1073741824.0;
             // owner policy 12-19: "Full performance" keeps 2 GiB of RAM free (the host passes --ram-gib itself for "Leave room for my work", 20% of RAM free)
             const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : 2.0;
             ram_budget_gib = std::max(0.0, avail_gib - keep_gib);
@@ -1456,28 +1485,50 @@ void Engine::setup_experts() {
             if (arch.integrated && !std::getenv("NCX_UMA_RAM_TIER")) ram_budget_gib = 0;
 #endif
         }
-        uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
+        const uint64_t raw_budget = strata::platform::cgroup_mem::gib_to_bytes(ram_budget_gib);
+        const uint64_t budget = ncx::pin_budget_after_stage(raw_budget, tier.nstage, tier.slot_bytes);
         uint64_t off = 0;
         std::vector<int> pinned;
+        std::vector<uint64_t> slab_sizes;
         for (int g : order) {
-            if (off + pack.experts[(size_t)g].bytes > budget) break;
+            const uint64_t sb = pack.experts[(size_t)g].bytes;
+            if (off + sb > budget) break;
             tier.pin_off[(size_t)g] = (int64_t)off;
-            off += pack.experts[(size_t)g].bytes;
+            off += sb;
             pinned.push_back(g);
+            slab_sizes.push_back(sb);
         }
-        tier.pin_bytes = off;
-        if (off > 0) {
-            CK(cudaMallocHost(&tier.h_pin, (size_t)off));
-            const int nth = 16;
-            std::vector<std::thread> th;
-            for (int t = 0; t < nth; ++t)
-                th.emplace_back([&, t]() {
-                    for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
-                        const ncx::Expert& x = pack.experts[(size_t)pinned[i]];
-                        if (!pack.pread_all(tier.h_pin + tier.pin_off[(size_t)pinned[i]], x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
-                    }
-                });
-            for (auto& x : th) x.join();
+        if (!slab_sizes.empty()) {
+            auto pin_res = ncx::alloc_pin_pool_with_shrink(slab_sizes, [](size_t bytes) -> void* {
+                void* p = nullptr;
+                if (cudaMallocHost(&p, bytes) == cudaSuccess) return p;
+                (void)cudaGetLastError();
+                return nullptr;
+            });
+            for (size_t i = pin_res.count; i < pinned.size(); ++i) tier.pin_off[(size_t)pinned[i]] = -1;
+            pinned.resize(pin_res.count);
+            tier.h_pin = static_cast<uint8_t*>(pin_res.ptr);
+            tier.pin_bytes = pin_res.bytes;
+            if (pin_res.shrunk) {
+                std::fprintf(stderr, "[ncx] pinned RAM tier shrunk from %.2f GiB (%zu experts) to %.2f GiB (%zu experts)\n",
+                             pin_res.requested_bytes / 1073741824.0, pin_res.requested_count,
+                             pin_res.bytes / 1073741824.0, pin_res.count);
+            }
+            if (tier.h_pin && !pinned.empty()) {
+                const int nth = std::max(1, std::min(16, cpu_topo.pool_plan.workers));
+                std::vector<std::thread> th;
+                for (int t = 0; t < nth; ++t)
+                    th.emplace_back([&, t]() {
+                        strata::aux_cpus::pin_current_thread();
+                        for (size_t i = (size_t)t; i < pinned.size(); i += (size_t)nth) {
+                            const ncx::Expert& x = pack.experts[(size_t)pinned[i]];
+                            if (!pack.pread_all(tier.h_pin + tier.pin_off[(size_t)pinned[i]], x.off, x.bytes)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
+                        }
+                    });
+                for (auto& x : th) x.join();
+            }
+        } else {
+            tier.pin_bytes = 0;
         }
     }
     if (cpu_calib && cpool) {
@@ -1651,6 +1702,31 @@ void Engine::pp_end() {
     pp_ev.clear();
 }
 
+void Engine::ensure_stage_ring(bool prefer_par) {
+    if (tier.h_stage) return;
+    const int req = ncx::plan_stage_ring_depth(
+        tier.nstage, Tier::NSTAGE_MAX, std::getenv("NCX_NSTAGE"),
+        prefer_par ? "1" : std::getenv("NCX_SSD_PAR"));
+    auto res = ncx::alloc_stage_ring_with_shrink(req, tier.slot_bytes, [](size_t bytes) -> void* {
+        void* p = nullptr;
+        if (cudaMallocHost(&p, bytes) == cudaSuccess) return p;
+        (void)cudaGetLastError();
+        return nullptr;
+    });
+    if (!res.ptr || res.nstage <= 0) {
+        std::fprintf(stderr, "[ncx] failed to allocate pinned staging ring even at 1 slab (%.1f MiB)\n",
+                     tier.slot_bytes / 1048576.0);
+        std::exit(2);
+    }
+    tier.h_stage = static_cast<uint8_t*>(res.ptr);
+    tier.nstage = res.nstage;
+    if (res.shrunk) {
+        std::fprintf(stderr, "[ncx] staging ring shrunk from %d to %d slabs (%.1f MiB)\n",
+                     res.requested_nstage, tier.nstage, (tier.nstage * tier.slot_bytes) / 1048576.0);
+    }
+    for (int i = 0; i < tier.nstage; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
+}
+
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
     const ncx::Expert& x = pack.experts[(size_t)g];
@@ -1659,12 +1735,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     else {
         // not in the pinned RAM tier: read the slab from the pack (page cache or SSD) through a pinned staging ring
         ++tier.ssd_reads;
-        if (!tier.h_stage) {
-            if (const char* ns = std::getenv("NCX_NSTAGE")) tier.nstage = std::max(16, std::min(Tier::NSTAGE_MAX, std::atoi(ns)));
-            else if (std::getenv("NCX_SSD_PAR") && std::atoi(std::getenv("NCX_SSD_PAR")) > 0) tier.nstage = 32;
-            CK(cudaMallocHost(&tier.h_stage, (size_t)tier.nstage * tier.slot_bytes));
-            for (int i = 0; i < tier.nstage; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
-        }
+        ensure_stage_ring(false);
         const int si = tier.stage_cur;
         tier.stage_cur = (tier.stage_cur + 1) % tier.nstage;
         if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));
@@ -1845,7 +1916,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (pf_next >= missing.size()) { pf_grp[h].clear(); ++pf_gi; return; }
         if (pf_gi >= 2) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));  // the compute of group pf_gi-2 has finished reading this half
         pf_grp[h].clear();
-        static const int ssd_par = std::getenv("NCX_SSD_PAR") ? std::max(0, std::min(64, std::atoi(std::getenv("NCX_SSD_PAR")))) : 0;
+        static const int ssd_par = ncx::plan_ssd_pool_workers(std::getenv("NCX_SSD_PAR"), cpu_topo);
         static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;  // timing probe only (wrong tokens): the prefill expert uploads are skipped = the compute-only bound
         std::vector<std::pair<int, int>> batch_ram, batch_ssd;
         for (int n = 0; pf_next < missing.size() && n < pf_half; ++n) {
@@ -1870,12 +1941,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             // Queue pinned-RAM H2D copies first so the PCIe copy engine runs while the CPU reads SSD slabs in parallel.
             for (const auto& gs : batch_ram) fetch_expert(gs.first, gs.second, stc);
             if (!batch_ssd.empty()) {
-                if (!tier.h_stage) {
-                    if (const char* ns = std::getenv("NCX_NSTAGE")) tier.nstage = std::max(16, std::min(Tier::NSTAGE_MAX, std::atoi(ns)));
-                    else tier.nstage = 32;
-                    CK(cudaMallocHost(&tier.h_stage, (size_t)tier.nstage * tier.slot_bytes));
-                    for (int i = 0; i < tier.nstage; ++i) CK(cudaEventCreateWithFlags(&tier.stage_ev[i], cudaEventDisableTiming));
-                }
+                ensure_stage_ring(true);
                 // Persistent parallel pread worker helper (reads up to tier.nstage slabs per wave)
                 struct SsdPool {
                     std::vector<std::thread> th;
@@ -1891,6 +1957,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                     std::atomic<bool> ok{true};
                     explicit SsdPool(int n) {
                         for (int i = 0; i < n; ++i) th.emplace_back([this]() {
+                            strata::aux_cpus::pin_current_thread();
                             uint64_t seen = 0;
                             for (;;) {
                                 std::unique_lock<std::mutex> lk(mu);
@@ -2828,7 +2895,12 @@ int main(int argc, char** argv) {
     if (tmax <= 0) {
         ncx::ArchInfo ai0;
         tmax = 512;
-        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; if (!std::getenv("NCX_TMAX") && ai0.vram_bytes < (size_t)10 << 30) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
+        if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) {
+            ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls);
+            tmax = ncx::resolve_startup_tmax(
+                /*cli_tmax=*/0, std::getenv("NCX_TMAX"), ncx::to_vram_rule_arch(ai0.cls),
+                ac0.default_tmax, static_cast<uint64_t>(ai0.vram_bytes), vram_cap);
+        }
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);

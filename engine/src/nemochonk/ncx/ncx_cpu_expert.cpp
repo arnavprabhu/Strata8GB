@@ -4,6 +4,7 @@
 #include "ncx_cpu_expert.hpp"
 
 #include "ncx_cpu_expert_impl.hpp"
+#include "ncx_guardrails.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -189,6 +190,7 @@ struct NcxCpuExpertPool::Impl {
     int nthreads = 1;
     int spin_us = 200;
     int items_per_thread = 4;  // row-split layout: target items per thread per phase (env NCX_CPU_ITEMS)
+    std::vector<int> worker_cores;
     std::vector<std::thread> workers;
 
     // unclaimed items of the open batch; CLOSED (negative) between batches (see work())
@@ -328,7 +330,11 @@ struct NcxCpuExpertPool::Impl {
         }
     }
 
-    void worker_main() {
+    void worker_main(int worker_idx) {
+        strata::aux_cpus::note_owned_thread();
+        if (worker_idx >= 0 && static_cast<size_t>(worker_idx) < worker_cores.size()) {
+            (void)ncx::pin_current_thread_to_cpu(worker_cores[static_cast<size_t>(worker_idx)]);
+        }
         uint32_t seen = wake_gen.load(std::memory_order_acquire);
         for (;;) {
             // spin, then sleep on wake_gen
@@ -363,10 +369,11 @@ struct NcxCpuExpertPool::Impl {
     }
 };
 
-NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Impl) {
+NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p, const std::vector<int>& worker_cores) : p_(new Impl) {
     Impl& I = *p_;
     I.T.build(e8p);
     I.nthreads = std::max(1, threads);
+    I.worker_cores = worker_cores;
     if (const char* s = std::getenv("NCX_CPU_SPIN_US")) I.spin_us = std::max(0, std::atoi(s));
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
@@ -375,7 +382,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, wi = i - 1] { I.worker_main(wi); });
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {

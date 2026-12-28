@@ -10,6 +10,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace ncx {
 
@@ -26,7 +27,8 @@ struct NcxCpuExpertJob {
 class NcxCpuExpertPool {
 public:
     // threads: total compute threads including the caller of run() (>= 1). e8p: the pack's sq.e8p_tables [256][8].
-    NcxCpuExpertPool(int threads, const uint8_t* e8p);
+    // worker_cores: optional logical CPU ids to pin each background worker thread to (non-host cores from topology plan).
+    NcxCpuExpertPool(int threads, const uint8_t* e8p, const std::vector<int>& worker_cores = {});
     ~NcxCpuExpertPool();
     NcxCpuExpertPool(const NcxCpuExpertPool&) = delete;
     NcxCpuExpertPool& operator=(const NcxCpuExpertPool&) = delete;

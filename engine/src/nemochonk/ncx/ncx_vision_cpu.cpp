@@ -3,6 +3,7 @@
 // the reference stores a bf16 tensor; matmuls accumulate in fp32.
 #include "ncx_vision_cpu.hpp"
 
+#include "ncx_guardrails.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_vision.hpp"
 
@@ -46,6 +47,7 @@ Pool::~Pool() {
     for (auto& t : th) t.join();
 }
 void Pool::worker(int id) {
+    strata::aux_cpus::pin_current_thread();
     int seen = 0;
     for (;;) {
         const std::function<void(int, int)>* f;
@@ -573,7 +575,8 @@ static const ncx::Tensor* need(const ncx::Pack& pk, const std::string& name, int
 }
 
 bool CpuVision::load(const ncx::Pack& pk, std::string& err) {
-    const int nth = threads > 0 ? threads : (int)std::max(1u, std::thread::hardware_concurrency());
+    const auto topo = ncx::probe_cpu_topology();
+    const int nth = ncx::plan_vision_cpu_threads(threads, topo);
     pool.reset(new Pool(nth));
     if (const char* e = std::getenv("NCXV_ATTN_GEMM_MIN")) attn_gemm_min_n = std::atoi(e);
     auto f32 = [&](const std::string& name, std::vector<float>& v) {
