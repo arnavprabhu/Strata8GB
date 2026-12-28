@@ -420,14 +420,60 @@ static inline bool send_str(nc_sock_t fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
+static inline std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
 static inline bool is_loopback_host(const std::string& host) {
-    if (host == "localhost" || host == "::1") return true;
-    if (host.empty() || host == "0.0.0.0") return false;
+    const std::string lower = to_lower_ascii(host);
+    if (lower == "localhost" || lower == "::1") return true;
+    if (lower.empty() || lower == "0.0.0.0") return false;
     in_addr ia{};
-    if (::inet_pton(AF_INET, host.c_str(), &ia) == 1) {
+    if (::inet_pton(AF_INET, lower.c_str(), &ia) == 1) {
         return (ntohl(ia.s_addr) >> 24) == 127u;
     }
     return false;
+}
+
+static inline bool is_loopback_host_header(const std::string& host_header) {
+    size_t b = host_header.find_first_not_of(" \t");
+    if (b == std::string::npos) return false;
+    size_t e = host_header.find_last_not_of(" \t");
+    const std::string trimmed = host_header.substr(b, e - b + 1);
+    if (trimmed.empty() || trimmed.size() > 256) return false;
+    for (unsigned char c : trimmed) {
+        if (c <= 0x20 || c == 0x7F) return false; // reject control chars and embedded whitespace
+    }
+    std::string host_part;
+    if (trimmed[0] == '[') {
+        const size_t rb = trimmed.find(']');
+        if (rb == std::string::npos) return false;
+        host_part = trimmed.substr(1, rb - 1);
+        if (rb + 1 < trimmed.size()) {
+            if (trimmed[rb + 1] != ':') return false;
+            const size_t port_start = rb + 2;
+            if (port_start >= trimmed.size()) return false;
+            for (size_t i = port_start; i < trimmed.size(); ++i) {
+                if (trimmed[i] < '0' || trimmed[i] > '9') return false;
+            }
+        }
+    } else {
+        const size_t colon = trimmed.find(':');
+        if (colon == std::string::npos || trimmed.rfind(':') != colon) {
+            host_part = trimmed;
+        } else {
+            host_part = trimmed.substr(0, colon);
+            const size_t port_start = colon + 1;
+            if (port_start >= trimmed.size()) return false;
+            for (size_t i = port_start; i < trimmed.size(); ++i) {
+                if (trimmed[i] < '0' || trimmed[i] > '9') return false;
+            }
+        }
+    }
+    return is_loopback_host(host_part);
 }
 
 static inline bool is_loopback_origin(const std::string& origin) {
@@ -435,6 +481,7 @@ static inline bool is_loopback_origin(const std::string& origin) {
     for (unsigned char c : origin) {
         if (c < 0x20 || c == 0x7F) return false; // reject CR/LF/control chars
     }
+    const std::string lower = to_lower_ascii(origin);
     static const char* const kPrefixes[] = {
         "http://localhost", "https://localhost",
         "http://127.0.0.1", "https://127.0.0.1",
@@ -442,15 +489,15 @@ static inline bool is_loopback_origin(const std::string& origin) {
     };
     for (const char* pref : kPrefixes) {
         const size_t n = std::strlen(pref);
-        if (origin.size() >= n && origin.compare(0, n, pref) == 0) {
-            if (origin.size() == n) return true;
-            const char next = origin[n];
+        if (lower.size() >= n && lower.compare(0, n, pref) == 0) {
+            if (lower.size() == n) return true;
+            const char next = lower[n];
             if (next == ':') {
                 // Verify port digits only
                 size_t i = n + 1;
-                if (i >= origin.size()) return false;
-                while (i < origin.size() && origin[i] >= '0' && origin[i] <= '9') ++i;
-                return i == origin.size();
+                if (i >= lower.size()) return false;
+                while (i < lower.size() && lower[i] >= '0' && lower[i] <= '9') ++i;
+                return i == lower.size();
             }
         }
     }
@@ -458,23 +505,19 @@ static inline bool is_loopback_origin(const std::string& origin) {
 }
 
 static inline std::string build_cors_headers(bool bind_loopback, const std::string& req_origin) {
-    if (bind_loopback) {
-        return "Access-Control-Allow-Origin: *\r\n"
-               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-               "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
-    }
+    (void)bind_loopback;
     if (is_loopback_origin(req_origin)) {
         return "Access-Control-Allow-Origin: " + req_origin + "\r\n"
                "Vary: Origin\r\n"
                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
     }
-    // Non-loopback bind: never emit wildcard Access-Control-Allow-Origin: *
+    // Never emit wildcard Access-Control-Allow-Origin: *
     return "Vary: Origin\r\n";
 }
 
-static inline void send_json_response(nc_sock_t fd, int status_code, const char* status_text,
-                                      const std::string& body, const std::string& cors_hdrs = "") {
+static inline std::string format_json_response(int status_code, const char* status_text,
+                                               const std::string& body, const std::string& cors_hdrs = "") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status_code << " " << status_text << "\r\n"
         << "Content-Type: application/json; charset=utf-8\r\n"
@@ -482,7 +525,12 @@ static inline void send_json_response(nc_sock_t fd, int status_code, const char*
         << cors_hdrs
         << "Connection: close\r\n\r\n"
         << body;
-    send_str(fd, oss.str());
+    return oss.str();
+}
+
+static inline void send_json_response(nc_sock_t fd, int status_code, const char* status_text,
+                                      const std::string& body, const std::string& cors_hdrs = "") {
+    send_str(fd, format_json_response(status_code, status_text, body, cors_hdrs));
 }
 
 struct HttpRequest {
@@ -492,11 +540,25 @@ struct HttpRequest {
     std::string body;
 };
 
-static inline std::string to_lower_ascii(std::string s) {
-    for (char& c : s) {
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+static inline bool check_loopback_request(bool bind_loopback, const HttpRequest& req, std::string& out_error_response) {
+    if (!bind_loopback) return true;
+    const auto hit = req.headers.find("host");
+    if (hit == req.headers.end() || !is_loopback_host_header(hit->second)) {
+        out_error_response = format_json_response(
+            403, "Forbidden",
+            "{\"error\":{\"message\":\"Forbidden: non-loopback Host header\",\"type\":\"forbidden\"}}",
+            "Vary: Origin\r\n");
+        return false;
     }
-    return s;
+    const auto oit = req.headers.find("origin");
+    if (oit != req.headers.end() && !is_loopback_origin(oit->second)) {
+        out_error_response = format_json_response(
+            403, "Forbidden",
+            "{\"error\":{\"message\":\"Forbidden: non-loopback Origin header\",\"type\":\"forbidden\"}}",
+            "Vary: Origin\r\n");
+        return false;
+    }
+    return true;
 }
 
 static inline bool decode_chunked_body(const std::string& raw, std::string& out) {
@@ -554,7 +616,12 @@ static inline bool read_http_request(nc_sock_t fd, HttpRequest& req) {
             std::string k = to_lower_ascii(line.substr(0, colon));
             std::string v = line.substr(colon + 1);
             size_t b = v.find_first_not_of(" \t");
-            v = (b == std::string::npos) ? "" : v.substr(b);
+            if (b == std::string::npos) {
+                v.clear();
+            } else {
+                size_t e = v.find_last_not_of(" \t");
+                v = v.substr(b, e - b + 1);
+            }
             req.headers[k] = v;
         }
     }
@@ -732,6 +799,13 @@ inline int run_openai_http_server(NcEngine& eng,
 
         HttpRequest req;
         if (!read_http_request(cli, req)) {
+            nc_close_sock(cli);
+            continue;
+        }
+
+        std::string forbidden_resp;
+        if (!check_loopback_request(bind_loopback, req, forbidden_resp)) {
+            send_str(cli, forbidden_resp);
             nc_close_sock(cli);
             continue;
         }

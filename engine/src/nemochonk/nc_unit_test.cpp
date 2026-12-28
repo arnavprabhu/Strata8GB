@@ -2544,6 +2544,92 @@ static bool test_http_json_escape_utf8() {
     return pass;
 }
 
+static bool test_http_loopback_cors_and_host_origin() {
+    bool ok = true;
+
+    // 1. build_cors_headers must never emit wildcard '*' on loopback binds
+    const std::string untrusted_cors = http_detail::build_cors_headers(true, "https://untrusted.example");
+    ok &= (untrusted_cors.find("Access-Control-Allow-Origin") == std::string::npos);
+    ok &= (untrusted_cors.find("Vary: Origin\r\n") != std::string::npos);
+
+    const std::string empty_cors = http_detail::build_cors_headers(true, "");
+    ok &= (empty_cors.find("Access-Control-Allow-Origin") == std::string::npos);
+    ok &= (empty_cors.find("Vary: Origin\r\n") != std::string::npos);
+
+    const std::string loopback_cors = http_detail::build_cors_headers(true, "http://127.0.0.1:8791");
+    ok &= (loopback_cors.find("Access-Control-Allow-Origin: http://127.0.0.1:8791\r\n") != std::string::npos);
+    ok &= (loopback_cors.find("Access-Control-Allow-Origin: *") == std::string::npos);
+    ok &= (loopback_cors.find("Vary: Origin\r\n") != std::string::npos);
+
+    const std::string upper_origin_cors = http_detail::build_cors_headers(true, "http://LOCALHOST:5199");
+    ok &= (upper_origin_cors.find("Access-Control-Allow-Origin: http://LOCALHOST:5199\r\n") != std::string::npos);
+    ok &= (upper_origin_cors.find("Vary: Origin\r\n") != std::string::npos);
+
+    // 2. Host header validation edge cases (IPv4, IPv6 bracketed, missing port, uppercase, invalid)
+    ok &=  http_detail::is_loopback_host_header("127.0.0.1:8080");
+    ok &=  http_detail::is_loopback_host_header("127.0.0.1");
+    ok &=  http_detail::is_loopback_host_header("127.0.1.1:8791");
+    ok &=  http_detail::is_loopback_host_header("localhost");
+    ok &=  http_detail::is_loopback_host_header("LOCALHOST");
+    ok &=  http_detail::is_loopback_host_header("LOCALHOST:8080");
+    ok &=  http_detail::is_loopback_host_header("[::1]:8080");
+    ok &=  http_detail::is_loopback_host_header("[::1]");
+    ok &= !http_detail::is_loopback_host_header("");
+    ok &= !http_detail::is_loopback_host_header("untrusted.example");
+    ok &= !http_detail::is_loopback_host_header("untrusted.example:8080");
+    ok &= !http_detail::is_loopback_host_header("localhost.evil.com:8080");
+    ok &= !http_detail::is_loopback_host_header("127.0.0.1.evil.com");
+    ok &= !http_detail::is_loopback_host_header("0.0.0.0:8080");
+    ok &= !http_detail::is_loopback_host_header("localhost:");
+    ok &= !http_detail::is_loopback_host_header("[::1]:abc");
+    ok &= !http_detail::is_loopback_host_header("[::1");
+
+    // 3. Request enforcement on loopback binds: non-loopback Host or foreign Origin -> HTTP 403
+    auto expect_403 = [](const http_detail::HttpRequest& req) -> bool {
+        std::string resp;
+        const bool allowed = http_detail::check_loopback_request(true, req, resp);
+        return !allowed &&
+               resp.rfind("HTTP/1.1 403 Forbidden\r\n", 0) == 0 &&
+               resp.find("Vary: Origin\r\n") != std::string::npos &&
+               resp.find("Access-Control-Allow-Origin") == std::string::npos;
+    };
+
+    http_detail::HttpRequest bad_preflight{"OPTIONS", "/v1/chat/completions",
+        {{"host", "untrusted.example"}, {"origin", "https://untrusted.example"}}, ""};
+    ok &= expect_403(bad_preflight);
+
+    http_detail::HttpRequest bad_get{"GET", "/health",
+        {{"host", "untrusted.example"}, {"origin", "https://untrusted.example"}}, ""};
+    ok &= expect_403(bad_get);
+
+    http_detail::HttpRequest bad_origin_only{"POST", "/v1/chat/completions",
+        {{"host", "127.0.0.1:8080"}, {"origin", "https://untrusted.example"}}, "{}"};
+    ok &= expect_403(bad_origin_only);
+
+    http_detail::HttpRequest null_origin{"GET", "/v1/models",
+        {{"host", "localhost:8080"}, {"origin", "null"}}, ""};
+    ok &= expect_403(null_origin);
+
+    http_detail::HttpRequest missing_host{"GET", "/health", {}, ""};
+    ok &= expect_403(missing_host);
+
+    // Valid loopback requests (non-browser without Origin, and local Web UI with loopback Origin)
+    std::string resp;
+    http_detail::HttpRequest cli_req{"GET", "/health", {{"host", "127.0.0.1:8080"}}, ""};
+    ok &= http_detail::check_loopback_request(true, cli_req, resp);
+
+    http_detail::HttpRequest ui_req{"OPTIONS", "/v1/chat/completions",
+        {{"host", "[::1]:8080"}, {"origin", "http://127.0.0.1:8791"}}, ""};
+    ok &= http_detail::check_loopback_request(true, ui_req, resp);
+
+    // Non-loopback bind does not enforce loopback-only Host check
+    ok &= http_detail::check_loopback_request(false, bad_get, resp);
+
+    std::printf("[%s] HTTP loopback CORS & Host/Origin enforcement: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_gdp_wy_prefill_parity() {
     const int H = 24, dk = 128, dv = 64, hh = 3;
     const float decay_lb = -0.35f;
@@ -2993,6 +3079,7 @@ int main() {
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
     ok &= test_http_json_escape_utf8();
+    ok &= test_http_loopback_cors_and_host_origin();
     ok &= test_peer_link_decision();
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();

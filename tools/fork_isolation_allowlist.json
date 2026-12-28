@@ -3,6 +3,17 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/nc_http_server.hpp",
+      "reason": "Security fix: remove wildcard CORS on loopback binds and validate Host and Origin headers per .github/SECURITY.md",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/src/nemochonk/nc_unit_test.cpp",
+      "reason": "Unit tests for Nemochonk loopback CORS and Host/Origin header enforcement",
+      "owner": "strata8gb"
+    }
+  ],
   "allowed_default_flips": []
 }
