@@ -3,6 +3,32 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "app/host/server/artifacts.mjs",
+      "reason": "Security fix: restrict action=open allowlist to non-executable formats",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "app/host/src/lib/artifacts.ts",
+      "reason": "Security fix: share non-executable open allowlist helper with UI",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "app/host/src/components/ArtifactCard.tsx",
+      "reason": "Security fix: disable Open in default app for reveal-only artifact extensions",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "app/host/tests/artifact-open-refused.test.mjs",
+      "reason": "Security fix: regression tests for restricted artifact open allowlist",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "app/host/tests/chat-shell.test.mjs",
+      "reason": "Security fix: regression tests for artifact open/reveal policy and UI helper",
+      "owner": "strata8gb"
+    }
+  ],
   "allowed_default_flips": []
 }

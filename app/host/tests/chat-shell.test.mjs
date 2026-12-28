@@ -10,6 +10,8 @@ const {code:js}=await transform(code,{loader:'ts',format:'esm'});
 const {chatMetrics}=await import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`);
 const {code:previewJs}=await transform(await readFile(new URL('../src/lib/preview-tabs.ts',import.meta.url),'utf8'),{loader:'ts',format:'esm'});
 const {closePreviewTab}=await import(`data:text/javascript;base64,${Buffer.from(previewJs).toString('base64')}`);
+const {code:artifactsJs}=await transform(await readFile(new URL('../src/lib/artifacts.ts',import.meta.url),'utf8'),{loader:'ts',format:'esm'});
+const {canOpenArtifactInDefaultApp}=await import(`data:text/javascript;base64,${Buffer.from(artifactsJs).toString('base64')}`);
 test('closing a preview preserves selection or selects its nearest remaining neighbor',()=>{
  const tabs=[{id:'a'},{id:'b'},{id:'c'}];
  assert.deepEqual(closePreviewTab(tabs,'b','a'),{items:[{id:'b'},{id:'c'}],selected:'b'});
@@ -43,6 +45,36 @@ test('native file actions use explicit argument arrays and reject traversal and 
   await assert.rejects(openArtifact({action:'open',path:'/etc/passwd'},deps));
   await assert.rejects(openArtifact({action:'open',name:'bad.app',content:'No'},deps));
   assert.equal(calls.length,2);
+ } finally {await rm(root,{recursive:true,force:true});}
+});
+
+test('native file open restricts executable scripts and active web formats while keeping reveal and UI allowlist aligned',async()=>{
+ const root=await mkdtemp(join(tmpdir(),'strata-artifact-allowlist-test-'));
+ try {
+  const examplesDir=join(root,'examples'),previewsDir=join(root,'copies');await mkdir(examplesDir);
+  await writeFile(join(examplesDir,'demo.html'),'<h1>hi</h1>');
+  await writeFile(join(examplesDir,'cover.svg'),'<svg/>');
+  await writeFile(join(examplesDir,'snippet.ts'),'export const x = 1;');
+  await writeFile(join(examplesDir,'brief.md'),'# brief');
+  const calls=[];const deps={examplesDir,previewsDir,platform:'win32',launch:async(...args)=>calls.push(args)};
+  for(const bad of ['script.js','script.py','run.sh','page.html','page.htm','icon.svg','UPPER.JS','win.js.','win.html ']){
+   await assert.rejects(openArtifact({action:'open',name:bad,content:'// inert'},deps),e=>e.status===400,bad);
+   assert.equal(canOpenArtifactInDefaultApp(bad),false,bad);
+  }
+  for(const path of ['/examples/demo.html','/examples/cover.svg','/examples/snippet.ts']){
+   await assert.rejects(openArtifact({action:'open',path},deps),e=>e.status===400,path);
+   assert.equal(canOpenArtifactInDefaultApp(path),false,path);
+  }
+  assert.equal(calls.length,0);
+  await openArtifact({action:'reveal',path:'/examples/demo.html'},deps);
+  await openArtifact({action:'reveal',name:'script.js',content:'// inert'},deps);
+  await openArtifact({action:'open',path:'/examples/brief.md'},deps);
+  await openArtifact({action:'open',name:'REPORT.PDF ',content:'%PDF-1.4'},deps);
+  assert.equal(calls.length,4);
+  assert.equal(canOpenArtifactInDefaultApp('/examples/brief.md'),true);
+  assert.equal(canOpenArtifactInDefaultApp('REPORT.PDF '),true);
+  assert.equal(canOpenArtifactInDefaultApp('.md'),false);
+  assert.equal(canOpenArtifactInDefaultApp('Fieldnotes — website'),false);
  } finally {await rm(root,{recursive:true,force:true});}
 });
 
