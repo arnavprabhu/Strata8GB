@@ -638,7 +638,7 @@ const uploads = createUploads({ dir: join(store.DATA_DIR, 'uploads'), folderOf: 
 const PREVIEWS_DIR = join(store.HOME, 'previews');
 const INCOMING_ENGINE_DIR = join(store.DATA_DIR, 'incoming-engine');
 function runHousekeeping() {
-  try { uploads.sweep(); } catch { /* best effort */ }
+  try { void uploads.sweep().catch(() => { /* best effort */ }); } catch { /* best effort */ }
   try { sweepPreviews(PREVIEWS_DIR); } catch { /* best effort */ }
   try { sweepIncomingEngines(INCOMING_ENGINE_DIR); } catch { /* best effort */ }
 }
@@ -2265,12 +2265,12 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/upload' && method === 'POST') {
     const sid = url.searchParams.get('sessionId') ?? '';
     if (!sid) return error(res, 400, 'sessionId is required');
-    try { const body = await readRaw(req); return json(res, 200, { files: uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name') }) }); }
+    try { const body = await readRaw(req); return json(res, 200, { files: await uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name') }) }); }
     catch (e) { return error(res, e.code === 'too-big' ? 413 : e.code === 'outside' ? 403 : 400, e.message); }
   }
   const uploadGet = /^\/api\/chat\/upload\/([0-9a-f-]{36})$/.exec(path);
   if (uploadGet && method === 'GET') {
-    const img = uploads.image(uploadGet[1]);
+    const img = await uploads.image(uploadGet[1]);
     if (!img) return error(res, 404, 'That picture is no longer available.');
     res.writeHead(200, { 'content-type': img.type, 'content-length': img.bytes.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(img.bytes); return undefined;
   }
@@ -2741,7 +2741,7 @@ async function api(req, res, path, method, url) {
   if ((path === '/api/chat/stream' || path === '/api/plan/start-goal') && method === 'POST') {
     const body = await readBody(req,12*1024*1024);
     if (path === '/api/plan/start-goal') { body.message = '/plan start'; if (typeof body.planId !== 'string') return error(res, 400, 'planId is required'); }
-    let images;try{const named=Array.isArray(body.imageIds)&&body.imageIds.length?uploads.dataUrls(typeof body.sessionId==='string'?body.sessionId:'',body.imageIds):[];images=validateChatImages([...(Array.isArray(body.images)?body.images:[]),...named]);}catch(e){return error(res,400,e.message);}
+    let images;try{const named=Array.isArray(body.imageIds)&&body.imageIds.length?await uploads.dataUrls(typeof body.sessionId==='string'?body.sessionId:'',body.imageIds):[];images=validateChatImages([...(Array.isArray(body.images)?body.images:[]),...named]);}catch(e){return error(res,400,e.message);}
     if(images.length&&body.remoteModel){const own=modelProviders.withSecrets().find(c=>c.id===body.remoteModel.connectionId);const row=own?.models.find(m=>m.id===body.remoteModel.modelId);const refused=await pictureRefusal(own,row);if(refused)return error(res,409,refused);}
     else if(images.length){let selected;try{selected=native.resolveInstance(body.nativeModelId??native.state().defaultId);}catch(e){return error(res,409,e.message);}if(!selected.vision)return error(res,409,selected.visionReady===false?'Picture reading for this version comes later.':'This model was started without picture reading. Open Models, turn on Read pictures and load it again, or choose a model that reads pictures.');}
     // The goal bar's Resume has no words of its own: it is the same turn as "/goal resume".

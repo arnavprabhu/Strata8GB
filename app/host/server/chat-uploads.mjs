@@ -8,7 +8,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { constants as fsConstants, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { constants as fsConstants, mkdirSync } from 'node:fs';
+import { lstat, mkdir, open, readFile, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { isInside } from './chat-files.mjs';
 
@@ -28,23 +29,23 @@ const safeName = name => String(name ?? 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g
 
 const outsideError = () => Object.assign(new Error("That file is outside this chat's folder, so it was not saved."), { code: 'outside' });
 
-function ensureContainedSubdir(realRoot, parent, segment) {
+async function ensureContainedSubdir(realRoot, parent, segment) {
   const next = join(parent, segment);
   let st;
   try {
-    st = lstatSync(next);
+    st = await lstat(next);
   } catch (err) {
     if (err?.code !== 'ENOENT') {
       if (err?.code === 'ELOOP') throw outsideError();
       throw err;
     }
     try {
-      mkdirSync(next);
+      await mkdir(next);
     } catch (mkErr) {
       if (mkErr?.code !== 'EEXIST') throw mkErr;
     }
     try {
-      st = lstatSync(next);
+      st = await lstat(next);
     } catch (stErr) {
       if (stErr?.code === 'ELOOP') throw outsideError();
       throw stErr;
@@ -52,19 +53,19 @@ function ensureContainedSubdir(realRoot, parent, segment) {
   }
   if (st.isSymbolicLink() || !st.isDirectory()) throw outsideError();
   let realNext;
-  try { realNext = realpathSync(next); } catch { throw outsideError(); }
+  try { realNext = await realpath(next); } catch { throw outsideError(); }
   if (!isInside(realRoot, realNext)) throw outsideError();
   return realNext;
 }
 
-function ensureAttachmentsDir(root) {
+async function ensureAttachmentsDir(root) {
   if (!root) throw Object.assign(new Error('This chat has no folder yet. Choose one first.'), { code: 'no-folder' });
   let realRoot;
-  try { realRoot = realpathSync(root); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
+  try { realRoot = await realpath(root); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
   let rootStat;
-  try { rootStat = statSync(realRoot); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
+  try { rootStat = await stat(realRoot); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
   if (!rootStat.isDirectory()) throw outsideError();
-  const strataDir = ensureContainedSubdir(realRoot, realRoot, '.strata');
+  const strataDir = await ensureContainedSubdir(realRoot, realRoot, '.strata');
   return ensureContainedSubdir(realRoot, strataDir, 'attachments');
 }
 
@@ -79,9 +80,9 @@ function makeCollisionName(baseSafe, n) {
   return safeName(candidate);
 }
 
-function entryExists(filePath) {
+async function entryExists(filePath) {
   try {
-    lstatSync(filePath);
+    await lstat(filePath);
     return true;
   } catch (err) {
     if (err?.code === 'ENOENT') return false;
@@ -123,22 +124,22 @@ export function createUploads({ dir, folderOf, attachments }) {
   const rootPrefix = rootDir.endsWith(sep) ? rootDir : rootDir + sep;
   mkdirSync(rootDir, { recursive: true });
   const index = new Map();   // id -> { id, chatId, name, type, size, file }
-  const isContainedRegularFile = filePath => {
+  const isContainedRegularFile = async filePath => {
     const resolved = resolve(filePath);
     if (!resolved.startsWith(rootPrefix)) return false;
     try {
-      const st = lstatSync(resolved);
+      const st = await lstat(resolved);
       return st.isFile() && !st.isSymbolicLink();
     } catch { return false; }
   };
   const metaFile = id => join(rootDir, id + '.json');
-  const load = id => {
+  const load = async id => {
     if (!isUploadId(id)) return null;
     if (index.has(id)) return index.get(id);
     const path = metaFile(id);
-    if (!isContainedRegularFile(path)) return null;
+    if (!await isContainedRegularFile(path)) return null;
     try {
-      const m = JSON.parse(readFileSync(path, 'utf8'));
+      const m = JSON.parse(await readFile(path, 'utf8'));
       if (!m || typeof m !== 'object') return null;
       index.set(id, m);
       return m;
@@ -146,7 +147,7 @@ export function createUploads({ dir, folderOf, attachments }) {
   };
 
   /** Store one file; returns what the page needs to show it. */
-  function saveOne(chatId, f) {
+  async function saveOne(chatId, f) {
     if (f.bytes.length > MAX_UPLOAD_BYTES) throw Object.assign(new Error(`"${safeName(f.name)}" is bigger than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB.`), { code: 'too-big' });
     // A picture is recognised by its first bytes, not by the name or the type the sender claimed.
     const real = typeFromBytes(f.bytes);
@@ -154,27 +155,28 @@ export function createUploads({ dir, folderOf, attachments }) {
       if (f.bytes.length > MAX_IMAGE_BYTES) throw Object.assign(new Error(`The picture "${safeName(f.name)}" is bigger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB. Choose a smaller one.`), { code: 'too-big' });
       const id = randomUUID();
       const file = join(rootDir, id + '.' + IMAGE_TYPES[real]);
-      writeFileSync(file, f.bytes);
+      await writeFile(file, f.bytes);
       const meta = { id, chatId, name: safeName(f.name), type: real, size: f.bytes.length, file, kind: 'image' };
-      writeFileSync(metaFile(id), JSON.stringify(meta)); index.set(id, meta);
+      await writeFile(metaFile(id), JSON.stringify(meta));
+      index.set(id, meta);
       return { id, kind: 'image', name: meta.name, type: real, size: meta.size, url: `/api/chat/upload/${id}` };
     }
     if (/^image\//i.test(f.type)) throw Object.assign(new Error(`"${safeName(f.name)}" is a picture type the model cannot read. Use PNG, JPEG or WebP.`), { code: 'bad-image' });
     const root = folderOf(chatId);
-    const realTarget = ensureAttachmentsDir(root);
+    const realTarget = await ensureAttachmentsDir(root);
     const baseSafe = safeName(f.name);
     let name = baseSafe;
     let n = 1;
     let written = false;
     while (n <= MAX_COLLISION_ATTEMPTS) {
       const dest = join(realTarget, name);
-      if (entryExists(dest)) {
+      if (await entryExists(dest)) {
         name = makeCollisionName(baseSafe, ++n);
         continue;
       }
-      let fd;
+      let handle;
       try {
-        fd = openSync(dest, EXCLUSIVE_WRITE_FLAGS);
+        handle = await open(dest, EXCLUSIVE_WRITE_FLAGS);
       } catch (err) {
         if (err?.code === 'EEXIST') {
           name = makeCollisionName(baseSafe, ++n);
@@ -184,9 +186,9 @@ export function createUploads({ dir, folderOf, attachments }) {
         throw err;
       }
       try {
-        writeFileSync(fd, f.bytes);
+        await handle.writeFile(f.bytes);
       } finally {
-        closeSync(fd);
+        await handle.close();
       }
       written = true;
       break;
@@ -199,7 +201,7 @@ export function createUploads({ dir, folderOf, attachments }) {
 
   return {
     /** Accept a request body in any of the three forms. */
-    accept(chatId, { body, contentType, name }) {
+    async accept(chatId, { body, contentType, name }) {
       const ct = String(contentType ?? '');
       let files;
       if (/^multipart\/form-data/i.test(ct)) files = parseMultipart(body, ct);
@@ -213,38 +215,50 @@ export function createUploads({ dir, folderOf, attachments }) {
         });
       } else files = [{ name: name ?? 'file', type: ct || 'application/octet-stream', bytes: body }];
       if (files.length > 10) throw new Error('Drop up to ten files at a time.');
-      return files.map(f => saveOne(chatId, f));
+      const out = [];
+      for (const f of files) out.push(await saveOne(chatId, f));
+      return out;
     },
     /** The picture of an upload as { bytes, type, name }, for the page and for the model. */
-    image(id) {
+    async image(id) {
       if (!isUploadId(id)) return null;
-      const m = load(id);
+      const m = await load(id);
       if (!m || m.kind !== 'image') return null;
       if (m.id !== undefined && m.id !== id) return null;
       if (typeof m.type !== 'string' || !Object.hasOwn(IMAGE_TYPES, m.type)) return null;
       const expectedFile = join(rootDir, `${id}.${IMAGE_TYPES[m.type]}`);
       if (typeof m.file !== 'string' || resolve(m.file) !== expectedFile) return null;
-      if (!isContainedRegularFile(expectedFile)) return null;
-      try { return { bytes: readFileSync(expectedFile), type: m.type, name: m.name, chatId: m.chatId }; } catch { return null; }
+      if (!await isContainedRegularFile(expectedFile)) return null;
+      try { return { bytes: await readFile(expectedFile), type: m.type, name: m.name, chatId: m.chatId }; } catch { return null; }
     },
     /** The pictures a message names (imageIds), as data addresses the engine and the agent take. */
-    dataUrls(chatId, ids) {
+    async dataUrls(chatId, ids) {
       const list = Array.isArray(ids) ? ids : [];
       if (list.length > MAX_IMAGES) throw new Error(`Attach up to ${MAX_IMAGES} pictures per message.`);
       const expectedChatId = typeof chatId === 'string' && chatId.length > 0 ? chatId : null;
-      return list.map(id => {
+      return Promise.all(list.map(async id => {
         if (!isUploadId(id)) throw new Error('A picture is no longer available. Attach it again.');
-        const img = this.image(id);
+        const img = await this.image(id);
         if (!img || typeof img.chatId !== 'string' || !img.chatId || !expectedChatId || img.chatId !== expectedChatId) {
           throw new Error('A picture is no longer available. Attach it again.');
         }
         return { url: `data:${img.type};base64,${img.bytes.toString('base64')}`, name: img.name };
-      });
+      }));
     },
     /** Remove uploads older than a day (the folder never grows without end). */
-    sweep(maxAgeMs = 24 * 3600_000) {
+    async sweep(maxAgeMs = 24 * 3600_000) {
       let removed = 0;
-      for (const f of readdirSync(rootDir)) { const p = join(rootDir, f); try { if (Date.now() - statSync(p).mtimeMs > maxAgeMs) { unlinkSync(p); removed += 1; } } catch { /* gone already */ } }
+      let entries;
+      try { entries = await readdir(rootDir); } catch { return 0; }
+      for (const f of entries) {
+        const p = join(rootDir, f);
+        try {
+          if (Date.now() - (await stat(p)).mtimeMs > maxAgeMs) {
+            await unlink(p);
+            removed += 1;
+          }
+        } catch { /* gone already */ }
+      }
       return removed;
     },
   };
