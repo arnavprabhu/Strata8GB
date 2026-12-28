@@ -3,6 +3,15 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/nc_http_server.hpp",
+      "reason": "Decouple standalone NemoChonk HTTP workers from single-slot inference queue so control routes stay responsive during active generation"
+    },
+    {
+      "path": "engine/src/nemochonk/nc_unit_test.cpp",
+      "reason": "Add concurrency, slow-client isolation, and bounded FIFO inference queue + 503 unit tests for decoupled NcHttpServer"
+    }
+  ],
   "allowed_default_flips": []
 }

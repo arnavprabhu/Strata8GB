@@ -2,21 +2,29 @@
 // Connects directly to Strata Web UI (app/host openai-chat provider), strata bench, and any OpenAI client with zero third-party deps.
 #pragma once
 
-#include "nc_engine.hpp"
+#ifndef NC_HTTP_SERVER_NO_ENGINE
+#  include "nc_engine.hpp"
+#endif
 #include "nc_tekken.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -32,10 +40,12 @@
 using nc_sock_t = SOCKET;
 static constexpr nc_sock_t NC_INVALID_SOCK = INVALID_SOCKET;
 static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closesocket(s); }
+static inline void nc_shutdown_sock(nc_sock_t s) { if (s != INVALID_SOCKET) ::shutdown(s, SD_BOTH); }
 #else
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
+#  include <poll.h>
 #  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/types.h>
@@ -43,6 +53,7 @@ static inline void nc_close_sock(nc_sock_t s) { if (s != INVALID_SOCKET) closeso
 using nc_sock_t = int;
 static constexpr nc_sock_t NC_INVALID_SOCK = -1;
 static inline void nc_close_sock(nc_sock_t s) { if (s >= 0) ::close(s); }
+static inline void nc_shutdown_sock(nc_sock_t s) { if (s >= 0) ::shutdown(s, SHUT_RDWR); }
 #endif
 
 namespace strata::nemochonk {
@@ -58,7 +69,51 @@ struct NcHttpServerConfig {
     int default_top_k = 0;
     uint64_t default_seed = 42;
     int default_max_tokens = 2048;
+    int http_workers = 8;           // bounded HTTP worker thread count
+    int max_pending_sockets = 32;   // bounded socket handoff queue depth before HTTP 503
+    int max_inference_queue = 8;    // bounded waiting FIFO queue depth for /v1/chat/completions before HTTP 503
+    int socket_timeout_ms = 30000;  // SO_RCVTIMEO / SO_SNDTIMEO in milliseconds
 };
+
+struct NcHttpServerMetadata {
+    std::string model_id = "nemochonk-nano-95b";
+    int num_gpus = 1;
+    int peer_device = -1;
+    int peer_direct_signal = -1;
+    bool mtp_loaded = false;
+    int mtp_depth = 0;
+    int max_ctx = 8192;
+    int vram_experts = 0;
+    int total_experts = 0;
+};
+
+struct NcHttpChatRequest {
+    std::vector<TekkenTokenizer::ChatMessage> msgs;
+    std::vector<std::string> image_urls;
+    std::string tools_json;
+    bool stream = false;
+    int max_tokens = 2048;
+    float temp = 0.0f;
+    float top_p = 0.95f;
+    float min_p = 0.005f;
+    int top_k = 0;
+    uint64_t seed = 42;
+    std::string reasoning_effort = "low";
+    std::vector<std::string> stop_seqs;
+    std::string cors_hdrs;
+    std::vector<int> prompt_ids;
+};
+
+struct NcHttpInferenceJob {
+    nc_sock_t cli = NC_INVALID_SOCK;
+    NcHttpChatRequest req;
+};
+
+using NcHttpTokenizeFn = std::function<std::vector<int>(
+    const std::vector<TekkenTokenizer::ChatMessage>&,
+    const std::string&,
+    const std::string&)>;
+using NcHttpInferenceHandler = std::function<void(NcHttpInferenceJob&, uint64_t req_id, int64_t created_ts)>;
 
 using NcSampleFn = std::function<int(const std::vector<float>&, float, float, float, int, std::mt19937_64&)>;
 
@@ -634,111 +689,381 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
     return {};
 }
 
+static inline void set_sock_timeouts(nc_sock_t fd, int rcv_ms, int snd_ms) {
+#ifdef _WIN32
+    DWORD r_to = (DWORD)std::max(1, rcv_ms);
+    DWORD s_to = (DWORD)std::max(1, snd_ms);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&r_to), sizeof(r_to));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&s_to), sizeof(s_to));
+#else
+    timeval r_to{std::max(1, rcv_ms) / 1000, (std::max(1, rcv_ms) % 1000) * 1000};
+    timeval s_to{std::max(1, snd_ms) / 1000, (std::max(1, snd_ms) % 1000) * 1000};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &r_to, sizeof(r_to));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &s_to, sizeof(s_to));
+#endif
+}
+
+static inline bool wait_sock_readable(nc_sock_t fd, int timeout_ms) {
+#ifdef _WIN32
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    return ::select(0, &rfds, nullptr, nullptr, &tv) > 0;
+#else
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    return ::poll(&pfd, 1, timeout_ms) > 0;
+#endif
+}
+
 } // namespace http_detail
 
-inline int run_openai_http_server(NcEngine& eng,
-                                  const TekkenTokenizer& tok,
-                                  const NcEngineOpts& opts,
-                                  const NcHttpServerConfig& scfg,
-                                  const NcSampleFn& sample_fn) {
-    using namespace http_detail;
+// Decoupled cross-platform HTTP server:
+//  - 1 dedicated accept thread (listen backlog = SOMAXCONN)
+//  - N bounded HTTP worker threads (socket reads, HTTP/CORS/JSON parsing, control routes, validation)
+//  - 1 single-slot inference execution loop (FIFO bounded queue; runs on caller thread or dedicated thread)
+class NcHttpServer {
+public:
+    NcHttpServer(NcHttpServerConfig scfg,
+                 NcHttpServerMetadata meta,
+                 NcHttpInferenceHandler inference_handler,
+                 NcHttpTokenizeFn tokenize_fn = nullptr)
+        : scfg_(std::move(scfg)),
+          meta_(std::move(meta)),
+          inference_handler_(std::move(inference_handler)),
+          tokenize_fn_(std::move(tokenize_fn)),
+          bind_loopback_(http_detail::is_loopback_host(scfg_.host)),
+          http_workers_(std::max(1, scfg_.http_workers)),
+          max_pending_sockets_(std::max(1, scfg_.max_pending_sockets)),
+          max_inference_queue_(std::max(1, scfg_.max_inference_queue)),
+          socket_timeout_ms_(std::max(100, scfg_.socket_timeout_ms)) {}
+
+    ~NcHttpServer() {
+        stop();
+    }
+
+    NcHttpServer(const NcHttpServer&) = delete;
+    NcHttpServer& operator=(const NcHttpServer&) = delete;
+
+    bool start_listener(bool log_banner = true) {
+        using namespace http_detail;
 #ifdef _WIN32
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        std::fprintf(stderr, "ERROR: WSAStartup failed\n");
-        return 1;
-    }
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            std::fprintf(stderr, "ERROR: WSAStartup failed\n");
+            return false;
+        }
+        wsa_started_ = true;
 #else
-    ::signal(SIGPIPE, SIG_IGN);
+        ::signal(SIGPIPE, SIG_IGN);
 #endif
+        srv_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv_ == NC_INVALID_SOCK) {
+            std::fprintf(stderr, "ERROR: failed to create TCP socket\n");
+            cleanup_wsa();
+            return false;
+        }
+        int yes = 1;
+        ::setsockopt(srv_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 
-    nc_sock_t srv = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (srv == NC_INVALID_SOCK) {
-        std::fprintf(stderr, "ERROR: failed to create TCP socket\n");
-        return 1;
-    }
-    int yes = 1;
-    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((uint16_t)scfg_.port);
+        if (scfg_.host == "0.0.0.0" || scfg_.host.empty()) {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else if (::inet_pton(AF_INET, scfg_.host.c_str(), &addr.sin_addr) != 1) {
+            std::fprintf(stderr, "ERROR: invalid --host IPv4 address: %s\n", scfg_.host.c_str());
+            nc_close_sock(srv_);
+            srv_ = NC_INVALID_SOCK;
+            cleanup_wsa();
+            return false;
+        }
+        if (::bind(srv_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            std::fprintf(stderr, "ERROR: bind(%s:%d) failed\n", scfg_.host.c_str(), scfg_.port);
+            nc_close_sock(srv_);
+            srv_ = NC_INVALID_SOCK;
+            cleanup_wsa();
+            return false;
+        }
+        if (::listen(srv_, SOMAXCONN) != 0) {
+            std::fprintf(stderr, "ERROR: listen(%s:%d) failed\n", scfg_.host.c_str(), scfg_.port);
+            nc_close_sock(srv_);
+            srv_ = NC_INVALID_SOCK;
+            cleanup_wsa();
+            return false;
+        }
 
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)scfg.port);
-    if (scfg.host == "0.0.0.0" || scfg.host.empty()) {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (::inet_pton(AF_INET, scfg.host.c_str(), &addr.sin_addr) != 1) {
-        std::fprintf(stderr, "ERROR: invalid --host IPv4 address: %s\n", scfg.host.c_str());
-        nc_close_sock(srv);
-        return 1;
-    }
-    if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        std::fprintf(stderr, "ERROR: bind(%s:%d) failed\n", scfg.host.c_str(), scfg.port);
-        nc_close_sock(srv);
-        return 1;
-    }
-    if (::listen(srv, 16) != 0) {
-        std::fprintf(stderr, "ERROR: listen(%s:%d) failed\n", scfg.host.c_str(), scfg.port);
-        nc_close_sock(srv);
-        return 1;
-    }
-
-    const auto& pl = eng.placement();
-    std::string model_id = scfg.served_model_name;
-    if (model_id.empty()) {
-        std::string p = opts.model_dir;
-        while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
-        size_t sl = p.find_last_of("/\\");
-        model_id = (sl == std::string::npos) ? p : p.substr(sl + 1);
-        if (model_id.empty()) model_id = "nemochonk-nano-95b";
-    }
-
-    const bool bind_loopback = is_loopback_host(scfg.host);
-    std::fprintf(stderr,
-        "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
-        "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d vram_experts=%d/%d\n"
-        "[nc-http] Strata Web UI: add OpenAI-compatible connection with base URL http://%s:%d/v1\n",
-        scfg.host.c_str(), scfg.port, model_id.c_str(), pl.num_gpus, opts.peer_device,
-        (int)pl.mtp_loaded, opts.mtp_depth, opts.max_ctx, pl.total_vram_experts, pl.total_moe_experts,
-        scfg.host.c_str(), scfg.port);
-    if (!bind_loopback) {
-        std::fprintf(stderr,
-            "[nc-http] WARNING: binding to non-loopback host '%s' without authentication! "
-            "Wildcard CORS disabled (loopback Origin only); protect this port with a firewall or reverse proxy.\n",
-            scfg.host.c_str());
-    }
-    std::fflush(stderr);
-
-    uint64_t req_counter = 0;
-
-    for (;;) {
-        sockaddr_in cli_addr{};
+        sockaddr_in bound{};
 #ifdef _WIN32
-        int cli_len = sizeof(cli_addr);
+        int bound_len = sizeof(bound);
 #else
-        socklen_t cli_len = sizeof(cli_addr);
+        socklen_t bound_len = sizeof(bound);
 #endif
-        nc_sock_t cli = ::accept(srv, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
-        if (cli == NC_INVALID_SOCK) continue;
-        int nodelay = 1;
-        ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        if (::getsockname(srv_, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0) {
+            bound_port_ = (int)ntohs(bound.sin_port);
+        } else {
+            bound_port_ = scfg_.port;
+        }
+
+        if (log_banner) {
+            std::fprintf(stderr,
+                "[nc-http] OpenAI-compatible HTTP+SSE server listening on http://%s:%d/v1\n"
+                "[nc-http] model=%s gpus=%d peer=%d mtp=%d (depth=%d) max_ctx=%d vram_experts=%d/%d workers=%d queue=%d\n"
+                "[nc-http] Strata Web UI: add OpenAI-compatible connection with base URL http://%s:%d/v1\n",
+                scfg_.host.c_str(), bound_port_, meta_.model_id.c_str(), meta_.num_gpus, meta_.peer_device,
+                (int)meta_.mtp_loaded, meta_.mtp_depth, meta_.max_ctx, meta_.vram_experts, meta_.total_experts,
+                http_workers_, max_inference_queue_,
+                scfg_.host.c_str(), bound_port_);
+            if (!bind_loopback_) {
+                std::fprintf(stderr,
+                    "[nc-http] WARNING: binding to non-loopback host '%s' without authentication! "
+                    "Wildcard CORS disabled (loopback Origin only); protect this port with a firewall or reverse proxy.\n",
+                    scfg_.host.c_str());
+            }
+            std::fflush(stderr);
+        }
+
+        stopping_.store(false, std::memory_order_release);
+        worker_threads_.reserve((size_t)http_workers_);
+        for (int i = 0; i < http_workers_; ++i) {
+            worker_threads_.emplace_back([this]() { worker_loop(); });
+        }
+        accept_thread_ = std::thread([this]() { accept_loop(); });
+        started_ = true;
+        return true;
+    }
+
+    // Start listener, accept loop, worker pool, AND a dedicated inference thread (used in tests).
+    bool start_async(bool log_banner = false) {
+        if (!start_listener(log_banner)) return false;
+        inference_thread_ = std::thread([this]() { run_inference_loop(); });
+        return true;
+    }
+
+    // Run single-slot inference loop on the caller thread (preserves CUDA/HIP context affinity with eng.load).
+    void run_inference_loop() {
+        for (;;) {
+            NcHttpInferenceJob job;
+            {
+                std::unique_lock<std::mutex> lk(inf_mu_);
+                inf_cv_.wait(lk, [this]() {
+                    return !inf_queue_.empty() || stopping_.load(std::memory_order_acquire);
+                });
+                if (stopping_.load(std::memory_order_acquire)) break;
+                if (inf_queue_.empty()) continue;
+                job = std::move(inf_queue_.front());
+                inf_queue_.pop_front();
+                inf_busy_.store(true, std::memory_order_release);
+            }
+
+            {
+                std::lock_guard<std::mutex> alk(active_mu_);
+                active_inf_sock_ = job.cli;
+            }
+
+            const uint64_t req_id = requests_served_.fetch_add(1, std::memory_order_relaxed) + 1;
+            const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
+            if (inference_handler_) {
+                inference_handler_(job, req_id, created_ts);
+            }
+
+            {
+                std::lock_guard<std::mutex> alk(active_mu_);
+                active_inf_sock_ = NC_INVALID_SOCK;
+            }
+            if (job.cli != NC_INVALID_SOCK) {
+                nc_close_sock(job.cli);
+                job.cli = NC_INVALID_SOCK;
+            }
+            inf_busy_.store(false, std::memory_order_release);
+        }
+
+        // Drain any remaining queued jobs on shutdown with HTTP 503 + CORS headers
+        std::deque<NcHttpInferenceJob> leftover;
+        {
+            std::lock_guard<std::mutex> lk(inf_mu_);
+            leftover.swap(inf_queue_);
+        }
+        for (auto& job : leftover) {
+            if (job.cli != NC_INVALID_SOCK) {
+                http_detail::set_sock_timeouts(job.cli, 250, 250);
+                http_detail::send_json_response(
+                    job.cli, 503, "Service Unavailable",
+                    "{\"error\":{\"message\":\"Server shutting down\",\"type\":\"server_busy\"}}",
+                    job.req.cors_hdrs);
+                nc_close_sock(job.cli);
+            }
+        }
+    }
+
+    void stop() {
+        const bool was_started = started_;
+        stopping_.store(true, std::memory_order_release);
+
+        if (srv_ != NC_INVALID_SOCK) {
+            nc_shutdown_sock(srv_);
+        }
+        sock_cv_.notify_all();
+        inf_cv_.notify_all();
+
+        // Unblock any active worker sockets (e.g. stalled slow clients) without closing their fds
+        {
+            std::lock_guard<std::mutex> alk(active_mu_);
+            for (nc_sock_t s : active_worker_socks_) {
+                nc_shutdown_sock(s);
+            }
+            if (active_inf_sock_ != NC_INVALID_SOCK) {
+                nc_shutdown_sock(active_inf_sock_);
+            }
+        }
+
+        if (accept_thread_.joinable()) accept_thread_.join();
+        if (srv_ != NC_INVALID_SOCK) {
+            nc_close_sock(srv_);
+            srv_ = NC_INVALID_SOCK;
+        }
+
+        for (auto& t : worker_threads_) {
+            if (t.joinable()) t.join();
+        }
+        worker_threads_.clear();
+
+        if (inference_thread_.joinable()) inference_thread_.join();
+
+        // Drain any pending sockets left in the handoff queue
+        {
+            std::lock_guard<std::mutex> lk(sock_mu_);
+            while (!pending_sockets_.empty()) {
+                nc_sock_t s = pending_sockets_.front();
+                pending_sockets_.pop_front();
+                nc_close_sock(s);
+            }
+        }
+        // Drain any queued inference jobs if run_inference_loop was never called
+        {
+            std::lock_guard<std::mutex> lk(inf_mu_);
+            while (!inf_queue_.empty()) {
+                nc_sock_t s = inf_queue_.front().cli;
+                inf_queue_.pop_front();
+                nc_close_sock(s);
+            }
+        }
+
+        started_ = false;
+        if (was_started) cleanup_wsa();
+    }
+
+    int bound_port() const { return bound_port_; }
+    uint64_t requests_served() const { return requests_served_.load(std::memory_order_relaxed); }
+    bool inference_busy() const { return inf_busy_.load(std::memory_order_acquire); }
+    size_t inference_queue_depth() const {
+        std::lock_guard<std::mutex> lk(inf_mu_);
+        return inf_queue_.size();
+    }
+
+private:
+    void cleanup_wsa() {
 #ifdef _WIN32
-        DWORD rcv_to = 30000;
-        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rcv_to), sizeof(rcv_to));
-#else
-        timeval rcv_to{30, 0};
-        ::setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
-        ::setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rcv_to, sizeof(rcv_to));
+        if (wsa_started_) {
+            WSACleanup();
+            wsa_started_ = false;
+        }
 #endif
+    }
+
+    void accept_loop() {
+        using namespace http_detail;
+        const std::string fallback_cors = build_cors_headers(bind_loopback_, "");
+        while (!stopping_.load(std::memory_order_acquire)) {
+            if (!wait_sock_readable(srv_, 50)) continue;
+            if (stopping_.load(std::memory_order_acquire)) break;
+
+            sockaddr_in cli_addr{};
+#ifdef _WIN32
+            int cli_len = sizeof(cli_addr);
+#else
+            socklen_t cli_len = sizeof(cli_addr);
+#endif
+            nc_sock_t cli = ::accept(srv_, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+            if (cli == NC_INVALID_SOCK) {
+                if (stopping_.load(std::memory_order_acquire)) break;
+                continue;
+            }
+            int nodelay = 1;
+            ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+            bool accepted = false;
+            {
+                std::lock_guard<std::mutex> lk(sock_mu_);
+                if (!stopping_.load(std::memory_order_acquire) &&
+                    (int)pending_sockets_.size() < max_pending_sockets_) {
+                    set_sock_timeouts(cli, socket_timeout_ms_, socket_timeout_ms_);
+                    pending_sockets_.push_back(cli);
+                    accepted = true;
+                }
+            }
+            if (accepted) {
+                sock_cv_.notify_one();
+            } else {
+                set_sock_timeouts(cli, 250, 250);
+                send_json_response(
+                    cli, 503, "Service Unavailable",
+                    "{\"error\":{\"message\":\"Server busy: HTTP worker pool saturated\",\"type\":\"server_busy\"}}",
+                    fallback_cors);
+                nc_close_sock(cli);
+            }
+        }
+    }
+
+    void worker_loop() {
+        for (;;) {
+            nc_sock_t cli = NC_INVALID_SOCK;
+            {
+                std::unique_lock<std::mutex> lk(sock_mu_);
+                sock_cv_.wait(lk, [this]() {
+                    return !pending_sockets_.empty() || stopping_.load(std::memory_order_acquire);
+                });
+                if (pending_sockets_.empty()) {
+                    if (stopping_.load(std::memory_order_acquire)) break;
+                    continue;
+                }
+                cli = pending_sockets_.front();
+                pending_sockets_.pop_front();
+            }
+            handle_client(cli);
+        }
+    }
+
+    void handle_client(nc_sock_t cli) {
+        using namespace http_detail;
+        {
+            std::lock_guard<std::mutex> alk(active_mu_);
+            active_worker_socks_.insert(cli);
+        }
+        bool transferred = false;
+        auto cleanup = [&]() {
+            {
+                std::lock_guard<std::mutex> alk(active_mu_);
+                active_worker_socks_.erase(cli);
+            }
+            if (!transferred && cli != NC_INVALID_SOCK) {
+                nc_close_sock(cli);
+            }
+        };
 
         HttpRequest req;
         if (!read_http_request(cli, req)) {
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         std::string req_origin;
         if (auto oit = req.headers.find("origin"); oit != req.headers.end()) req_origin = oit->second;
-        const std::string cors_hdrs = build_cors_headers(bind_loopback, req_origin);
+        const std::string cors_hdrs = build_cors_headers(bind_loopback_, req_origin);
 
         if (req.method == "OPTIONS") {
             std::string resp =
@@ -746,65 +1071,65 @@ inline int run_openai_http_server(NcEngine& eng,
                 cors_hdrs +
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
             send_str(cli, resp);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
             std::ostringstream oss;
-            oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(model_id)
-                << "\",\"gpus\":" << pl.num_gpus
-                << ",\"peer_device\":" << opts.peer_device
-                << ",\"peer_direct\":" << opts.peer_direct_signal
-                << ",\"mtp\":" << (pl.mtp_loaded ? "true" : "false")
-                << ",\"mtp_depth\":" << opts.mtp_depth
-                << ",\"max_ctx\":" << opts.max_ctx
-                << ",\"vram_experts\":" << pl.total_vram_experts
-                << ",\"total_experts\":" << pl.total_moe_experts
-                << ",\"requests_served\":" << req_counter << "}";
+            oss << "{\"status\":\"ok\",\"arch\":\"nemochonk\",\"model\":\"" << json_escape(meta_.model_id)
+                << "\",\"gpus\":" << meta_.num_gpus
+                << ",\"peer_device\":" << meta_.peer_device
+                << ",\"peer_direct\":" << meta_.peer_direct_signal
+                << ",\"mtp\":" << (meta_.mtp_loaded ? "true" : "false")
+                << ",\"mtp_depth\":" << meta_.mtp_depth
+                << ",\"max_ctx\":" << meta_.max_ctx
+                << ",\"vram_experts\":" << meta_.vram_experts
+                << ",\"total_experts\":" << meta_.total_experts
+                << ",\"requests_served\":" << requests_served_.load(std::memory_order_relaxed) << "}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         if (req.method == "GET" && req.path == "/props") {
             std::ostringstream oss;
-            oss << "{\"default_generation_settings\":{\"n_ctx\":" << opts.max_ctx
+            oss << "{\"default_generation_settings\":{\"n_ctx\":" << meta_.max_ctx
                 << "},\"total_slots\":1,\"arch\":\"nemochonk\",\"model_path\":\""
-                << json_escape(model_id) << "\"}";
+                << json_escape(meta_.model_id) << "\"}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
             std::ostringstream oss;
-            oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(model_id)
+            oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(meta_.model_id)
                 << "\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"strata-nemochonk\"}]}";
             send_json_response(cli, 200, "OK", oss.str(), cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/chat/completions")) {
             send_json_response(cli, 404, "Not Found", "{\"error\":{\"message\":\"Not found\",\"type\":\"not_found\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         JVal jreq;
         JParser parser{req.body, 0};
         if (!parser.parse_value(jreq) || jreq.type != JVal::Obj) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
 
         const JVal* jmsgs = jreq.get("messages");
         if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            cleanup();
+            return;
         }
         if (const JVal* jrf = jreq.get("response_format"); jrf && jrf->type != JVal::Null) {
             const bool is_text = (jrf->type == JVal::Obj && jrf->get("type") && jrf->get("type")->as_str() == "text");
@@ -812,19 +1137,19 @@ inline int run_openai_http_server(NcEngine& eng,
                 send_json_response(cli, 400, "Bad Request",
                     "{\"error\":{\"message\":\"response_format is not supported by standalone --port; use serve.server for structured outputs\",\"type\":\"invalid_request_error\"}}",
                     cors_hdrs);
-                nc_close_sock(cli);
-                continue;
+                cleanup();
+                return;
             }
         }
 
-        std::vector<TekkenTokenizer::ChatMessage> msgs;
-        std::vector<std::string> image_urls;
-        msgs.reserve(jmsgs->arr.size());
+        NcHttpChatRequest creq;
+        creq.cors_hdrs = cors_hdrs;
+        creq.msgs.reserve(jmsgs->arr.size());
         for (const auto& jm : jmsgs->arr) {
             if (jm.type != JVal::Obj) continue;
             TekkenTokenizer::ChatMessage m;
             if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
+            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &creq.image_urls);
             if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
             if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
                 for (const auto& jtc : tcs->arr) {
@@ -840,69 +1165,187 @@ inline int run_openai_http_server(NcEngine& eng,
                     if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
                 }
             }
-            msgs.push_back(std::move(m));
+            creq.msgs.push_back(std::move(m));
         }
 
-        std::string tools_json;
         const JVal* jtc_choice = jreq.get("tool_choice");
         const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
         if (!tools_disabled) {
             if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
+                creq.tools_json = jtools->dump();
             }
         }
 
-        bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
-        int max_tokens = scfg.default_max_tokens;
-        if (const auto* mt = jreq.get("max_completion_tokens")) max_tokens = mt->as_int(max_tokens);
-        else if (const auto* mt2 = jreq.get("max_tokens")) max_tokens = mt2->as_int(max_tokens);
-        if (max_tokens < 1) max_tokens = 1;
+        creq.stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
+        creq.max_tokens = scfg_.default_max_tokens;
+        if (const auto* mt = jreq.get("max_completion_tokens")) creq.max_tokens = mt->as_int(creq.max_tokens);
+        else if (const auto* mt2 = jreq.get("max_tokens")) creq.max_tokens = mt2->as_int(creq.max_tokens);
+        if (creq.max_tokens < 1) creq.max_tokens = 1;
 
-        float temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(scfg.default_temp) : scfg.default_temp;
-        float top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg.default_top_p) : scfg.default_top_p;
-        float min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg.default_min_p) : scfg.default_min_p;
-        int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
-        uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
+        creq.temp = jreq.get("temperature") ? (float)jreq.get("temperature")->as_num(scfg_.default_temp) : scfg_.default_temp;
+        creq.top_p = jreq.get("top_p") ? (float)jreq.get("top_p")->as_num(scfg_.default_top_p) : scfg_.default_top_p;
+        creq.min_p = jreq.get("min_p") ? (float)jreq.get("min_p")->as_num(scfg_.default_min_p) : scfg_.default_min_p;
+        creq.top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg_.default_top_k) : scfg_.default_top_k;
+        creq.seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg_.default_seed)) : scfg_.default_seed;
 
-        std::string reasoning_effort = scfg.default_reasoning_effort;
-        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
+        creq.reasoning_effort = scfg_.default_reasoning_effort;
+        if (const auto* re = jreq.get("reasoning_effort")) creq.reasoning_effort = re->as_str(creq.reasoning_effort);
         if (const auto* ctk = jreq.get("chat_template_kwargs")) {
             if (const auto* et = ctk->get("enable_thinking")) {
-                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
+                if (et->type == JVal::Bool && !et->b) creq.reasoning_effort = "none";
             }
-            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
+            if (const auto* re2 = ctk->get("reasoning_effort")) creq.reasoning_effort = re2->as_str(creq.reasoning_effort);
         }
 
-        std::vector<std::string> stop_seqs;
         if (const auto* js = jreq.get("stop")) {
-            if (js->type == JVal::Str && !js->s.empty()) stop_seqs.push_back(js->s);
+            if (js->type == JVal::Str && !js->s.empty()) creq.stop_seqs.push_back(js->s);
             else if (js->type == JVal::Arr) {
                 for (const auto& it : js->arr) {
-                    if (it.type == JVal::Str && !it.s.empty()) stop_seqs.push_back(it.s);
+                    if (it.type == JVal::Str && !it.s.empty()) creq.stop_seqs.push_back(it.s);
                 }
             }
         }
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
-        if ((int)prompt_ids.size() >= opts.max_ctx) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+        if (tokenize_fn_) {
+            creq.prompt_ids = tokenize_fn_(creq.msgs, creq.reasoning_effort, creq.tools_json);
+            if ((int)creq.prompt_ids.size() >= meta_.max_ctx) {
+                send_json_response(cli, 400, "Bad Request",
+                    "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}",
+                    cors_hdrs);
+                cleanup();
+                return;
+            }
+            int room = meta_.max_ctx - (int)creq.prompt_ids.size();
+            if (creq.max_tokens > room) creq.max_tokens = room;
         }
-        int room = opts.max_ctx - (int)prompt_ids.size();
-        if (max_tokens > room) max_tokens = room;
 
-        ++req_counter;
-        const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        // Enqueue validated chat completion job onto the bounded FIFO inference queue.
+        // Unregister from active_worker_socks_ before transferring ownership so stop() never touches a closed fd.
+        {
+            std::lock_guard<std::mutex> alk(active_mu_);
+            active_worker_socks_.erase(cli);
+        }
+        bool enqueued = false;
+        {
+            std::lock_guard<std::mutex> lk(inf_mu_);
+            if (!stopping_.load(std::memory_order_acquire) &&
+                (int)inf_queue_.size() < max_inference_queue_) {
+                NcHttpInferenceJob job;
+                job.cli = cli;
+                job.req = std::move(creq);
+                inf_queue_.push_back(std::move(job));
+                enqueued = true;
+            }
+        }
+        if (enqueued) {
+            transferred = true;
+            inf_cv_.notify_one();
+            return;
+        }
+
+        send_json_response(
+            cli, 503, "Service Unavailable",
+            "{\"error\":{\"message\":\"Server busy: inference queue is full\",\"type\":\"server_busy\"}}",
+            cors_hdrs);
+        nc_close_sock(cli);
+    }
+
+    NcHttpServerConfig scfg_;
+    NcHttpServerMetadata meta_;
+    NcHttpInferenceHandler inference_handler_;
+    NcHttpTokenizeFn tokenize_fn_;
+    bool bind_loopback_ = true;
+    int http_workers_ = 8;
+    int max_pending_sockets_ = 32;
+    int max_inference_queue_ = 8;
+    int socket_timeout_ms_ = 30000;
+
+    nc_sock_t srv_ = NC_INVALID_SOCK;
+    int bound_port_ = 0;
+    bool started_ = false;
+#ifdef _WIN32
+    bool wsa_started_ = false;
+#endif
+    std::atomic<bool> stopping_{false};
+    std::atomic<uint64_t> requests_served_{0};
+    std::atomic<bool> inf_busy_{false};
+
+    std::mutex sock_mu_;
+    std::condition_variable sock_cv_;
+    std::deque<nc_sock_t> pending_sockets_;
+
+    mutable std::mutex inf_mu_;
+    std::condition_variable inf_cv_;
+    std::deque<NcHttpInferenceJob> inf_queue_;
+
+    std::mutex active_mu_;
+    std::set<nc_sock_t> active_worker_socks_;
+    nc_sock_t active_inf_sock_ = NC_INVALID_SOCK;
+
+    std::thread accept_thread_;
+    std::vector<std::thread> worker_threads_;
+    std::thread inference_thread_;
+};
+
+#ifndef NC_HTTP_SERVER_NO_ENGINE
+
+inline int run_openai_http_server(NcEngine& eng,
+                                  const TekkenTokenizer& tok,
+                                  const NcEngineOpts& opts,
+                                  const NcHttpServerConfig& scfg,
+                                  const NcSampleFn& sample_fn) {
+    using namespace http_detail;
+    (void)sample_fn;
+
+    const auto& pl = eng.placement();
+    std::string model_id = scfg.served_model_name;
+    if (model_id.empty()) {
+        std::string p = opts.model_dir;
+        while (!p.empty() && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+        size_t sl = p.find_last_of("/\\");
+        model_id = (sl == std::string::npos) ? p : p.substr(sl + 1);
+        if (model_id.empty()) model_id = "nemochonk-nano-95b";
+    }
+
+    NcHttpServerMetadata meta;
+    meta.model_id = model_id;
+    meta.num_gpus = pl.num_gpus;
+    meta.peer_device = opts.peer_device;
+    meta.peer_direct_signal = opts.peer_direct_signal;
+    meta.mtp_loaded = pl.mtp_loaded;
+    meta.mtp_depth = opts.mtp_depth;
+    meta.max_ctx = opts.max_ctx;
+    meta.vram_experts = pl.total_vram_experts;
+    meta.total_experts = pl.total_moe_experts;
+
+    auto tokenize_fn = [&tok](const std::vector<TekkenTokenizer::ChatMessage>& msgs,
+                              const std::string& reasoning_effort,
+                              const std::string& tools_json) {
+        return tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
+    };
+
+    auto inference_handler = [&](NcHttpInferenceJob& job, uint64_t req_counter, int64_t created_ts) {
+        nc_sock_t cli = job.cli;
+        const auto& creq = job.req;
+        const auto& prompt_ids = creq.prompt_ids;
+        const auto& image_urls = creq.image_urls;
+        const auto& stop_seqs = creq.stop_seqs;
+        const auto& cors_hdrs = creq.cors_hdrs;
+        const bool stream = creq.stream;
+        const int max_tokens = creq.max_tokens;
+        const float temp = creq.temp;
+        const float top_p = creq.top_p;
+        const float min_p = creq.min_p;
+        const int top_k = creq.top_k;
+        const uint64_t seed = creq.seed;
+
         std::string comp_id = "chatcmpl-nc-" + std::to_string(created_ts) + "-" + std::to_string(req_counter);
 
         std::string err;
         const int cache_n = eng.reuse_prefix(prompt_ids.data(), (int)prompt_ids.size(), err);
         if (cache_n < 0) {
             send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-            nc_close_sock(cli);
-            continue;
+            return;
         }
         const int delta_n = (int)prompt_ids.size() - cache_n;
         eng.reset_stats();
@@ -920,15 +1363,13 @@ inline int run_openai_http_server(NcEngine& eng,
         if (split_pos > cache_n && split_pos < (int)prompt_ids.size()) {
             if (!eng.forward_tokens(prompt_ids.data() + cache_n, split_pos - cache_n, false, nullptr, nullptr, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                continue;
+                return;
             }
             eng.save_prefix_checkpoint();
             if (!eng.forward_and_sample(prompt_ids.data() + split_pos, (int)prompt_ids.size() - split_pos,
                                         temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                continue;
+                return;
             }
         } else {
             if (!image_urls.empty() && eng.has_mmproj() && cache_n == 0) {
@@ -954,14 +1395,12 @@ inline int run_openai_http_server(NcEngine& eng,
                 }
                 if (!img_ok) {
                     send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                    nc_close_sock(cli);
-                    continue;
+                    return;
                 }
             } else if (!eng.forward_and_sample(prompt_ids.data() + cache_n, delta_n,
                                                temp, top_p, min_p, top_k, rng(), &next_id, err)) {
                 send_json_response(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(err) + "\",\"type\":\"server_error\"}}", cors_hdrs);
-                nc_close_sock(cli);
-                continue;
+                return;
             }
         }
         auto t_pp1 = std::chrono::steady_clock::now();
@@ -1279,14 +1718,18 @@ inline int run_openai_http_server(NcEngine& eng,
             (unsigned long long)req_counter, stream ? "SSE" : "JSON",
             pp_n, pp_tps, gen_cnt, tg_tps, hit_pct, mtp_pct, finish_reason);
         std::fflush(stderr);
-        nc_close_sock(cli);
-    }
+    };
 
-    nc_close_sock(srv);
-#ifdef _WIN32
-    WSACleanup();
-#endif
+    NcHttpServer server(scfg, std::move(meta), std::move(inference_handler), std::move(tokenize_fn));
+    if (!server.start_listener(true)) {
+        return 1;
+    }
+    // Run the single-slot inference loop on the calling thread (which called eng.load) to preserve CUDA/HIP context affinity.
+    server.run_inference_loop();
+    server.stop();
     return 0;
 }
+
+#endif // NC_HTTP_SERVER_NO_ENGINE
 
 } // namespace strata::nemochonk
