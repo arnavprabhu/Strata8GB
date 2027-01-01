@@ -3,6 +3,15 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/q4lite/q4_spec_sample_gpu.cuh",
+      "reason": "Fix short penalty-window eviction parity and non-finite logit handling in-place for GPU speculative sampling."
+    },
+    {
+      "path": "engine/tests/qwen4/test_q4_phase1_logic.cpp",
+      "reason": "Exercise shared penalty-window helper and short-window / non-finite logit parity in CPU test suite."
+    }
+  ],
   "allowed_default_flips": []
 }

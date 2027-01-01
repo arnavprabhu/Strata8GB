@@ -2202,6 +2202,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 keep = rep[0];
                 if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
                 next_tok = rep[keep];
+                if (next_tok < 0 || next_tok >= V) { err = "spec: bad sampled token " + std::to_string(next_tok); return false; }
                 if (st && src == kSrcMtp) {
                     const int lim_t = std::min<int>(std::min<int>(keep - 1, mtp_used - 1), 7);
                     for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
