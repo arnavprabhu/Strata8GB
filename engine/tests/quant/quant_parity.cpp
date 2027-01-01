@@ -23,7 +23,8 @@
 // on the failing build and the same on a GCC 13 build of the same tree (or ask for its file): every row of the group, ours per kernel and ggml's, as
 // output bits (hex bytes), with the row's input digest.  `diff` of the two files shows which rows moved and on which side.
 //
-// usage: quant_parity [--rows N] [--type NAME] [--verbose] [--golden FILE] [--dump-group KEY] [--write-golden FILE] [--regen-check]
+// usage: quant_parity [--rows N] [--type NAME] [--flavour avx2|avx|generic] [--verbose] [--golden FILE] [--dump-group KEY] [--write-golden FILE] [--regen-check]
+//   --flavour FLAVOUR    override the arithmetic contract (avx2, avx, or generic); when it differs from the linked ggml-cpu oracle, leg 1 (golden digests) runs and leg 2 (live ggml-cpu) is disabled
 //   --write-golden FILE  write this flavour's golden lines (the reference digests of the linked ggml) to FILE; tests/quant/make_golden.sh uses it
 //   --regen-check        GCC 13.x / MSVC 19.4x on x86 with a pinned non-native ggml-cpu contract only (exit 77 = skipped elsewhere): the linked ggml regenerates this flavour's stored lines byte for byte
 // exit 0 = every comparison of the gate leg bit-identical
@@ -140,11 +141,29 @@ sq::Arith oracle_arith() {
 #endif
 }
 
+bool parse_flavour(const char* s, sq::Arith& out) {
+    if (!std::strcmp(s, "avx2")) {
+        out = sq::Arith::Avx2;
+        return true;
+    }
+    if (!std::strcmp(s, "avx")) {
+        out = sq::Arith::Avx;
+        return true;
+    }
+    if (!std::strcmp(s, "generic")) {
+        out = sq::Arith::Generic;
+        return true;
+    }
+    return false;
+}
+
 int g_fail = 0, g_checked = 0, g_live_diff = 0, g_group_checks = 0;   // rows compared (x kernels), live rows that differ, golden group checks
 bool g_info_only = false;   // the oracle is a flavour the layer does not claim (arm64 with SVE): count the differences, do not fail
 bool g_verbose = false;
 bool g_golden_leg = false;   // leg 1 runs (a golden section for this flavour, default --rows)
+bool g_live_leg = true;      // leg 2 runs (target flavour matches the linked ggml-cpu oracle)
 bool g_live_strict = false;  // leg 2's differences fail (no golden here, or QUANT_PARITY_LIVE_STRICT=1)
+sq::Arith g_arith = sq::Arith::Generic;   // target arithmetic contract checked
 std::string g_flavour;       // arith_name of the contract checked
 std::string g_dump_key;      // --dump-group
 
@@ -264,7 +283,7 @@ void close_group(Group& g, const std::vector<std::pair<std::string, uint64_t>>& 
                                  "; golden " + std::to_string(gl.rows) + " rows, " + hex64(gl.in) + "): ggml's quantizers that make the test rows moved here");
         return;
     }
-    if (gl.out != g.ref) g_ref_moved.push_back(g.key);
+    if (g_live_leg && gl.out != g.ref) g_ref_moved.push_back(g.key);
     for (const auto& k : ours) {
         ++g_group_checks;
         if (k.second != gl.out)
@@ -304,7 +323,7 @@ void test_dot(sq::Type st, int rows) {
     const sq::TypeInfo* ti = sq::type_info(st);
     const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu(gt);
     if (ti == nullptr || tr == nullptr || tr->vec_dot == nullptr) return;
-    const sq::Arith ar = oracle_arith();
+    const sq::Arith ar = g_arith;
     // ggml's SSE4.2-only flavour (STRATA_ISA_FLOOR=none) has an SSSE3 branch for Q4_0 that is neither the generic C code nor AVX: not a contract of the layer
     if (ar == sq::Arith::Generic && st == sq::Type::Q4_0) {
         std::printf("  dot q4_0      skipped: ggml's SSSE3 branch is not the Generic contract\n");
@@ -344,18 +363,21 @@ void test_dot(sq::Type st, int rows) {
             ta->from_float(xf.data(), act.data() + arow * rep, n);
         }
         Group& g = open_group("dot", ti->name, n);
-        std::vector<float> want((size_t) 3 * rows);
+        std::vector<float> want;
+        if (g_live_leg) want.resize((size_t) 3 * rows);
         for (int rep = 0; rep < 3; ++rep)
             for (int row = 0; row < rows; ++row) {
                 const uint8_t* wr = w.data() + (size_t) row * wrow;
                 const uint8_t* ar_ = act.data() + arow * rep;
-                float& o = want[(size_t) rep * rows + row];
-                tr->vec_dot(n, &o, 0, wr, 0, ar_, 0, 1);
                 const uint64_t rin = golden_fnv1a64(ar_, arow, golden_fnv1a64(wr, wrow));
                 g.in = golden_fnv1a64(ar_, arow, golden_fnv1a64(wr, wrow, g.in));
-                g.ref = golden_fnv1a64(&o, 4, g.ref);
+                if (g_live_leg) {
+                    float& o = want[(size_t) rep * rows + row];
+                    tr->vec_dot(n, &o, 0, wr, 0, ar_, 0, 1);
+                    g.ref = golden_fnv1a64(&o, 4, g.ref);
+                    dump_row(g, "ggml", rep * 1000 + row, rin, &o, 4);
+                }
                 ++g.rows;
-                dump_row(g, "ggml", rep * 1000 + row, rin, &o, 4);
             }
         std::vector<std::pair<std::string, uint64_t>> ours;
         for (size_t ki = 0; ki < run.size(); ++ki) {
@@ -369,15 +391,17 @@ void test_dot(sq::Type st, int rows) {
                     k->fn(n, &got, wr, ar_);
                     h = golden_fnv1a64(&got, 4, h);
                     if (!g_dump_key.empty()) dump_row(g, k->name, rep * 1000 + row, golden_fnv1a64(ar_, arow, golden_fnv1a64(wr, wrow)), &got, 4);
-                    const float wv = want[(size_t) rep * rows + row];
                     ++g_checked;
-                    if (!bits_equal(wv, got) && live_bad[ki]++ < 1) {
-                        char b[220];
-                        std::snprintf(b, sizeof b, "kernel %s n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + row, wv,
-                                      float_bits(wv), got, float_bits(got));
-                        live_diff(ti->name, b);
-                    } else if (!bits_equal(wv, got)) {
-                        live_diff(ti->name, std::string("kernel ") + k->name + " n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + row));
+                    if (g_live_leg) {
+                        const float wv = want[(size_t) rep * rows + row];
+                        if (!bits_equal(wv, got) && live_bad[ki]++ < 1) {
+                            char b[220];
+                            std::snprintf(b, sizeof b, "kernel %s n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + row, wv,
+                                          float_bits(wv), got, float_bits(got));
+                            live_diff(ti->name, b);
+                        } else if (!bits_equal(wv, got)) {
+                            live_diff(ti->name, std::string("kernel ") + k->name + " n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + row));
+                        }
                     }
                 }
             ours.emplace_back(k->name, h);
@@ -406,24 +430,29 @@ void test_dot(sq::Type st, int rows) {
                                 const uint64_t rin = golden_fnv1a64(ar_, arow, golden_fnv1a64(wr, wrow));
                                 dump_row(g, k->name, rep * 1000 + ridx, rin, &got[r4], 4);
                             }
-                            const float wv = want[(size_t) rep * rows + ridx];
                             ++g_checked;
-                            if (!bits_equal(wv, got[r4]) && live_bad4[ki]++ < 1) {
-                                char b[220];
-                                std::snprintf(b, sizeof b, "kernel %s n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + ridx, wv,
-                                              float_bits(wv), got[r4], float_bits(got[r4]));
-                                live_diff(ti->name, b);
-                            } else if (!bits_equal(wv, got[r4])) {
-                                live_diff(ti->name, std::string("kernel ") + k->name + " n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + ridx));
+                            if (g_live_leg) {
+                                const float wv = want[(size_t) rep * rows + ridx];
+                                if (!bits_equal(wv, got[r4]) && live_bad4[ki]++ < 1) {
+                                    char b[220];
+                                    std::snprintf(b, sizeof b, "kernel %s n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + ridx, wv,
+                                                  float_bits(wv), got[r4], float_bits(got[r4]));
+                                    live_diff(ti->name, b);
+                                } else if (!bits_equal(wv, got[r4])) {
+                                    live_diff(ti->name, std::string("kernel ") + k->name + " n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + ridx));
+                                }
                             }
                             ++g_checked;
-                            if (!bits_equal(wv, got_pad[r4]) && live_bad4_pad[ki]++ < 1) {
-                                char b[240];
-                                std::snprintf(b, sizeof b, "kernel %s (padded) n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + ridx, wv,
-                                              float_bits(wv), got_pad[r4], float_bits(got_pad[r4]));
-                                live_diff(ti->name, b);
-                            } else if (!bits_equal(wv, got_pad[r4])) {
-                                live_diff(ti->name, std::string("kernel ") + k->name + " (padded) n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + ridx));
+                            if (g_live_leg) {
+                                const float wv = want[(size_t) rep * rows + ridx];
+                                if (!bits_equal(wv, got_pad[r4]) && live_bad4_pad[ki]++ < 1) {
+                                    char b[240];
+                                    std::snprintf(b, sizeof b, "kernel %s (padded) n=%d row %d: ggml %.9g (%08x) ours %.9g (%08x)", k->name, n, rep * 1000 + ridx, wv,
+                                                  float_bits(wv), got_pad[r4], float_bits(got_pad[r4]));
+                                    live_diff(ti->name, b);
+                                } else if (!bits_equal(wv, got_pad[r4])) {
+                                    live_diff(ti->name, std::string("kernel ") + k->name + " (padded) n=" + std::to_string(n) + " row " + std::to_string(rep * 1000 + ridx));
+                                }
                             }
                         }
                     }
@@ -449,7 +478,7 @@ void test_act(sq::Type act, int rows) {
     const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu(gt);
     const sq::TypeInfo* ti = sq::type_info(act);
     if (tr == nullptr || tr->from_float == nullptr || ti == nullptr) return;
-    const sq::Arith ar = oracle_arith();
+    const sq::Arith ar = g_arith;
     const sq::ActKernel* k = sq::act_kernel(act, ar);
     if (k == nullptr || k->arith != ar) {
         fail(ti->name, std::string("no activation quantizer of contract ") + sq::arith_name(ar));
@@ -482,19 +511,21 @@ void test_act(sq::Type act, int rows) {
                 if (act == sq::Type::Q8_K) for (int bI = 0; bI < nbk; ++bI) x[(size_t) bI * ti->blck + r.next() % ti->blck] = 127.f;
             }
             // pre-filled: Q8_K leaves an all-zero block's 16 block sums unwritten (ggml and the layer alike); without this they carry an earlier row's bytes
-            std::memset(a.data(), 0, a.size());
             std::memset(b.data(), 0, b.size());
-            tr->from_float(x.data(), a.data(), n);
             k->fn(x.data(), b.data(), n);
             const uint64_t rin = golden_fnv1a64(x.data(), x.size() * 4);
             g.in = golden_fnv1a64(x.data(), x.size() * 4, g.in);
-            g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
             h = golden_fnv1a64(b.data(), b.size(), h);
             ++g.rows;
-            dump_row(g, "ggml", it, rin, a.data(), a.size());
+            if (g_live_leg) {
+                std::memset(a.data(), 0, a.size());
+                tr->from_float(x.data(), a.data(), n);
+                g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
+                dump_row(g, "ggml", it, rin, a.data(), a.size());
+            }
             dump_row(g, k->name, it, rin, b.data(), b.size());
             ++g_checked;
-            if (std::memcmp(a.data(), b.data(), a.size()) != 0 && !reported) {
+            if (g_live_leg && std::memcmp(a.data(), b.data(), a.size()) != 0 && !reported) {
                 reported = true;
                 size_t at = 0;
                 while (a[at] == b[at]) ++at;
@@ -583,22 +614,24 @@ void test_dequant(int rows) {
             std::vector<float> a((size_t) n), b((size_t) n);
             for (int row = 0; row < rows; ++row) {
                 const uint8_t* wr = w.data() + (size_t) row * ggml_row_size(gt, n);
-                tr->to_float(wr, a.data(), n);
                 std::memset(b.data(), 0, b.size() * 4);
                 const bool ok = sq::dequant_row(st, wr, b.data(), n);
                 const uint64_t rin = golden_fnv1a64(wr, ggml_row_size(gt, n));
                 g.in = golden_fnv1a64(wr, ggml_row_size(gt, n), g.in);
-                g.ref = golden_fnv1a64(a.data(), a.size() * 4, g.ref);
                 h = golden_fnv1a64(b.data(), b.size() * 4, h);
                 ++g.rows;
                 ++g_checked;
-                dump_row(g, "ggml", row, rin, a.data(), a.size() * 4);
+                if (g_live_leg) {
+                    tr->to_float(wr, a.data(), n);
+                    g.ref = golden_fnv1a64(a.data(), a.size() * 4, g.ref);
+                    dump_row(g, "ggml", row, rin, a.data(), a.size() * 4);
+                }
                 dump_row(g, "dequant_row", row, rin, b.data(), b.size() * 4);
                 if (!ok) {
                     fail(ti->name, "dequant_row refused n=" + std::to_string(n));
                     break;
                 }
-                if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0 && !reported) {
+                if (g_live_leg && std::memcmp(a.data(), b.data(), a.size() * 4) != 0 && !reported) {
                     reported = true;
                     live_diff(ti->name, "dequant_row differs from ggml's to_float, n=" + std::to_string(n) + " row " + std::to_string(row));
                 }
@@ -618,17 +651,19 @@ void test_dequant(int rows) {
         for (int it = 0; it < rows * 4; ++it) {
             for (float& v : f) v = r.gauss() * (it % 3 == 0 ? 1.f : (it % 3 == 1 ? 1e-3f : 200.f));
             if (it % 9 == 0) std::memset(f.data(), 0, f.size() * 4);
-            ggml_quantize_chunk(GGML_TYPE_Q4_0, f.data(), a.data(), 0, 1, n, nullptr);
             sq::quantize_q4_0_ref(f.data(), b.data(), n);
             const uint64_t rin = golden_fnv1a64(f.data(), f.size() * 4);
             g.in = golden_fnv1a64(f.data(), f.size() * 4, g.in);
-            g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
             h = golden_fnv1a64(b.data(), b.size(), h);
             ++g.rows;
-            dump_row(g, "ggml", it, rin, a.data(), a.size());
+            if (g_live_leg) {
+                ggml_quantize_chunk(GGML_TYPE_Q4_0, f.data(), a.data(), 0, 1, n, nullptr);
+                g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
+                dump_row(g, "ggml", it, rin, a.data(), a.size());
+            }
             dump_row(g, "quantize_q4_0_ref", it, rin, b.data(), b.size());
             ++g_checked;
-            if (a != b && !reported) {
+            if (g_live_leg && a != b && !reported) {
                 reported = true;
                 live_diff("q4_0", "quantize_q4_0_ref differs from ggml_quantize_chunk, n=" + std::to_string(n) + " iteration " + std::to_string(it));
             }
@@ -642,7 +677,7 @@ void test_dequant(int rows) {
 // ggml-base does so on arm64 under GCC (not on x86), so random data finds the mismatch only after millions of values: this finds it in a few thousand.
 void test_boundary(int rows) {
     Rng r(4242);
-    const sq::Arith ar = oracle_arith();
+    const sq::Arith ar = g_arith;
     const sq::ActKernel* k8 = sq::act_kernel(sq::Type::Q8_K, ar);
     const ggml_type_traits_cpu* t8 = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K);
     auto jitter = [&r](float v) {
@@ -663,19 +698,21 @@ void test_boundary(int rows) {
             const float step = -1.f / (-127.f / x0);
             x[0] = x0;
             for (int j = 1; j < 256; ++j) x[(size_t) j] = jitter(((int) (r.next() % 253) - 126 + 0.5f) * step);
-            std::memset(a.data(), 0, a.size());
             std::memset(b.data(), 0, b.size());
-            t8->from_float(x.data(), a.data(), 256);
             k8->fn(x.data(), b.data(), 256);
             const uint64_t rin = golden_fnv1a64(x.data(), x.size() * 4);
             g.in = golden_fnv1a64(x.data(), x.size() * 4, g.in);
-            g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
             h = golden_fnv1a64(b.data(), b.size(), h);
             ++g.rows;
-            dump_row(g, "ggml", it, rin, a.data(), a.size());
+            if (g_live_leg) {
+                std::memset(a.data(), 0, a.size());
+                t8->from_float(x.data(), a.data(), 256);
+                g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
+                dump_row(g, "ggml", it, rin, a.data(), a.size());
+            }
             dump_row(g, k8->name, it, rin, b.data(), b.size());
             ++g_checked;
-            if (a != b && !reported) {
+            if (g_live_leg && a != b && !reported) {
                 reported = true;
                 live_diff("q8_K", "boundary values: the quantizer differs from ggml's (a fused multiply-add on one side), iteration " + std::to_string(it));
             }
@@ -693,17 +730,19 @@ void test_boundary(int rows) {
         const float dd = std::ldexp(m, e);
         x[0] = -8.f * dd;
         for (int j = 1; j < 32; ++j) x[(size_t) j] = jitter(((int) (r.next() % 15) + 1 - 8.5f) * dd);
-        ggml_quantize_chunk(GGML_TYPE_Q4_0, x.data(), a.data(), 0, 1, 32, nullptr);
         sq::quantize_q4_0_ref(x.data(), b.data(), 32);
         const uint64_t rin = golden_fnv1a64(x.data(), x.size() * 4);
         g.in = golden_fnv1a64(x.data(), x.size() * 4, g.in);
-        g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
         h = golden_fnv1a64(b.data(), b.size(), h);
         ++g.rows;
-        dump_row(g, "ggml", it, rin, a.data(), a.size());
+        if (g_live_leg) {
+            ggml_quantize_chunk(GGML_TYPE_Q4_0, x.data(), a.data(), 0, 1, 32, nullptr);
+            g.ref = golden_fnv1a64(a.data(), a.size(), g.ref);
+            dump_row(g, "ggml", it, rin, a.data(), a.size());
+        }
         dump_row(g, "quantize_q4_0_ref", it, rin, b.data(), b.size());
         ++g_checked;
-        if (a != b && !reported) {
+        if (g_live_leg && a != b && !reported) {
             reported = true;
             live_diff("q4_0", "boundary values: quantize_q4_0_ref differs from ggml's (a fused multiply-add on one side), iteration " + std::to_string(it));
         }
@@ -718,12 +757,14 @@ void test_fp16() {
     uint64_t h = kFnvBasis;
     for (uint32_t hv = 0; hv < 65536; ++hv) {
         const uint16_t u = (uint16_t) hv;
-        const float a = ggml_fp16_to_fp32((ggml_fp16_t) u);
         const float b = sq::fp16_to_fp32(u);
         g.in = golden_fnv1a64(&u, 2, g.in);
-        g.ref = golden_fnv1a64(&a, 4, g.ref);
         h = golden_fnv1a64(&b, 4, h);
-        if (std::isnan(a) ? !std::isnan(b) : !bits_equal(a, b)) ++bad;
+        if (g_live_leg) {
+            const float a = ggml_fp16_to_fp32((ggml_fp16_t) u);
+            g.ref = golden_fnv1a64(&a, 4, g.ref);
+            if (std::isnan(a) ? !std::isnan(b) : !bits_equal(a, b)) ++bad;
+        }
     }
     ++g.rows;
     Rng r(5);
@@ -732,15 +773,18 @@ void test_fp16() {
         float f;
         std::memcpy(&f, &w, 4);
         if (std::isnan(f)) continue;
-        const uint16_t a = ggml_fp32_to_fp16(f), b = sq::fp32_to_fp16(f);
+        const uint16_t b = sq::fp32_to_fp16(f);
         g.in = golden_fnv1a64(&f, 4, g.in);
-        g.ref = golden_fnv1a64(&a, 2, g.ref);
         h = golden_fnv1a64(&b, 2, h);
-        if (a != b) ++bad;
+        if (g_live_leg) {
+            const uint16_t a = ggml_fp32_to_fp16(f);
+            g.ref = golden_fnv1a64(&a, 2, g.ref);
+            if (a != b) ++bad;
+        }
     }
     ++g.rows;
     ++g_checked;
-    if (bad) live_diff("fp16", std::to_string(bad) + " conversions differ from ggml's");
+    if (g_live_leg && bad) live_diff("fp16", std::to_string(bad) + " conversions differ from ggml's");
     close_group(g, {{"fp16", h}});
 }
 
@@ -755,11 +799,13 @@ std::string golden_lines_of_this_run() {
 int main(int argc, char** argv) {
     int rows = kGoldenRows;
     const char* only = nullptr;
+    const char* flavour_arg = nullptr;
     std::string golden_path = STRATA_QUANT_GOLDEN_FILE, write_golden;
     bool regen_check = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--rows") && i + 1 < argc) rows = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--type") && i + 1 < argc) only = argv[++i];
+        else if (!std::strcmp(argv[i], "--flavour") && i + 1 < argc) flavour_arg = argv[++i];
         else if (!std::strcmp(argv[i], "--verbose")) g_verbose = true;
         else if (!std::strcmp(argv[i], "--golden") && i + 1 < argc) golden_path = argv[++i];
         else if (!std::strcmp(argv[i], "--dump-group") && i + 1 < argc) g_dump_key = argv[++i];
@@ -774,6 +820,28 @@ int main(int argc, char** argv) {
         std::printf("quant_parity: FAIL: the golden digest (FNV-1a 64) does not give its test vectors\n");
         return 1;
     }
+    ggml_cpu_init();
+    const sq::Arith oracle_ar = oracle_arith();
+    sq::Arith ar = oracle_ar;
+    if (flavour_arg != nullptr && !parse_flavour(flavour_arg, ar)) {
+        std::printf("quant_parity: unknown --flavour %s (expected avx2, avx, or generic)\n", flavour_arg);
+        return 2;
+    }
+    g_arith = ar;
+    g_flavour = sq::arith_name(ar);
+    g_live_leg = (ar == oracle_ar);
+    if (!g_live_leg) {
+        if (!write_golden.empty()) {
+            std::printf("quant_parity --write-golden: FAIL: --flavour %s does not match linked ggml-cpu oracle flavour %s (cannot write golden digests for a different flavour)\n",
+                        g_flavour.c_str(), sq::arith_name(oracle_ar));
+            return 2;
+        }
+        if (regen_check) {
+            std::printf("quant_parity --regen-check: FAIL: --flavour %s does not match linked ggml-cpu oracle flavour %s (cannot regenerate golden digests for a different flavour)\n",
+                        g_flavour.c_str(), sq::arith_name(oracle_ar));
+            return 2;
+        }
+    }
     if (regen_check && !kRegenHere) {
         std::printf("quant_parity --regen-check: SKIPPED: the golden lines are made by GCC 13.x (family gcc) and MSVC 19.4x (family msvc) on x86; this is %s\n",
                     compiler_name().c_str());
@@ -783,29 +851,53 @@ int main(int argc, char** argv) {
         std::printf("quant_parity --regen-check: SKIPPED: ggml-cpu was built with GGML_NATIVE=ON, which does not match the pinned portable golden contract (configure with -DSTRATA_PORTABLE=ON or -DSTRATA_ISA_FLOOR=avx|none)\n");
         return 77;
     }
-    ggml_cpu_init();
-    const sq::Arith ar = oracle_arith();
-    g_flavour = sq::arith_name(ar);
-    std::printf("quant_parity: oracle flavour %s (ggml avx=%d avx2=%d fma=%d f16c=%d avx512=%d), layer best isa %s, default contract %s, compiler %s\n",
-                sq::arith_name(ar), ggml_cpu_has_avx(), ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c(), ggml_cpu_has_avx512(),
-                sq::isa_name(sq::best_isa()), sq::arith_name(sq::default_arith()), compiler_name().c_str());
+    if (ar == sq::Arith::Avx && !sq::isa_ok(sq::Isa::Avx1)) {
+        std::printf("quant_parity: SKIPPED, this CPU does not support AVX1 (flavour avx)\n");
+        return 77;
+    }
+    if (ar == sq::Arith::Avx2 && !sq::isa_ok(sq::Isa::Avx2)) {
+        std::printf("quant_parity: SKIPPED, this CPU does not support AVX2 (flavour avx2)\n");
+        return 77;
+    }
+    if (g_live_leg) {
+        std::printf("quant_parity: oracle flavour %s (ggml avx=%d avx2=%d fma=%d f16c=%d avx512=%d), layer best isa %s, default contract %s, compiler %s\n",
+                    sq::arith_name(ar), ggml_cpu_has_avx(), ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c(), ggml_cpu_has_avx512(),
+                    sq::isa_name(sq::best_isa()), sq::arith_name(sq::default_arith()), compiler_name().c_str());
+    } else {
+        std::printf("quant_parity: flavour %s (overridden; linked ggml-cpu oracle %s, ggml avx=%d avx2=%d fma=%d f16c=%d avx512=%d), layer best isa %s, default contract %s, compiler %s\n",
+                    g_flavour.c_str(), sq::arith_name(oracle_ar), ggml_cpu_has_avx(), ggml_cpu_has_avx2(), ggml_cpu_has_fma(), ggml_cpu_has_f16c(), ggml_cpu_has_avx512(),
+                    sq::isa_name(sq::best_isa()), sq::arith_name(sq::default_arith()), compiler_name().c_str());
+    }
 #if defined(__aarch64__)
     // The Neon contract is ggml-cpu's arm64 flavour with the dot product extension (the shipped STRATA_PORTABLE build and the Mac's native build).  A ggml-cpu without it
     // (GCC's -mcpu=native on the Spark's mixed X925 + A725 cores resolves to plain armv8-a) runs other code, and one with SVE other branches of the Q4_0 / Q8_0 /
     // K-quant dots: those flavours are not the contract.  The first is skipped, the second is run for information and its differences do not fail the test.
-    if (!ggml_cpu_has_dotprod()) {
-        std::printf("quant_parity: SKIPPED, this ggml-cpu is built without the dot product extension (not the Neon contract)\n");
-        return 77;
-    }
-    if (ggml_cpu_has_sve()) {
-        g_info_only = true;
-        std::printf("quant_parity: this ggml-cpu is built with SVE (not the Neon contract): differences are reported, not failed\n");
+    if (g_live_leg) {
+        if (!ggml_cpu_has_dotprod()) {
+            std::printf("quant_parity: SKIPPED, this ggml-cpu is built without the dot product extension (not the Neon contract)\n");
+            return 77;
+        }
+        if (ggml_cpu_has_sve()) {
+            g_info_only = true;
+            std::printf("quant_parity: this ggml-cpu is built with SVE (not the Neon contract): differences are reported, not failed\n");
+        }
     }
 #endif
     const bool have_golden = !golden_path.empty() && load_golden(golden_path, g_flavour) && !g_golden.empty();
     g_golden_leg = have_golden && rows == kGoldenRows && write_golden.empty();
+    if (!g_live_leg && !g_golden_leg) {
+        if (!have_golden) {
+            std::printf("quant_parity: FAIL: --flavour %s differs from linked ggml-cpu oracle %s, and no golden reference for flavour %s was found%s\n",
+                        g_flavour.c_str(), sq::arith_name(oracle_ar), g_flavour.c_str(),
+                        golden_path.empty() ? "" : (" in " + golden_path).c_str());
+        } else {
+            std::printf("quant_parity: FAIL: --flavour %s differs from linked ggml-cpu oracle %s, which requires leg 1 golden verification at --rows %d (got --rows %d)\n",
+                        g_flavour.c_str(), sq::arith_name(oracle_ar), kGoldenRows, rows);
+        }
+        return 1;
+    }
     const char* strict_env = std::getenv("QUANT_PARITY_LIVE_STRICT");
-    g_live_strict = !g_golden_leg || (strict_env != nullptr && std::strcmp(strict_env, "0") != 0 && *strict_env != '\0');
+    g_live_strict = g_live_leg && (!g_golden_leg || (strict_env != nullptr && std::strcmp(strict_env, "0") != 0 && *strict_env != '\0'));
     if (regen_check && !have_golden) {
         std::printf("quant_parity --regen-check: FAIL: no golden lines for flavour %s in %s\n", g_flavour.c_str(), golden_path.c_str());
         return 1;
@@ -815,8 +907,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (g_golden_leg) {
-        std::printf("quant_parity: leg 1 (gate): ours against the golden reference, %zu groups of flavour %s (%s); leg 2 (%s): ours against the ggml-cpu linked here\n",
-                    g_golden.size(), g_flavour.c_str(), golden_path.c_str(), g_live_strict ? "FATAL, QUANT_PARITY_LIVE_STRICT" : "information");
+        if (g_live_leg) {
+            std::printf("quant_parity: leg 1 (gate): ours against the golden reference, %zu groups of flavour %s (%s); leg 2 (%s): ours against the ggml-cpu linked here\n",
+                        g_golden.size(), g_flavour.c_str(), golden_path.c_str(), g_live_strict ? "FATAL, QUANT_PARITY_LIVE_STRICT" : "information");
+        } else {
+            std::printf("quant_parity: leg 1 (gate): ours against the golden reference, %zu groups of flavour %s (%s); leg 2: disabled (flavour %s != linked ggml-cpu oracle %s)\n",
+                        g_golden.size(), g_flavour.c_str(), golden_path.c_str(), g_flavour.c_str(), sq::arith_name(oracle_ar));
+        }
         if (!g_golden_own.empty()) {
             std::printf("quant_parity: toolchain family %s has its own golden lines for %zu groups of flavour %s:", kFamily, g_golden_own.size(), g_flavour.c_str());
             for (const auto& kv : g_golden_own) std::printf(" %s;", kv.first.c_str());
@@ -902,10 +999,14 @@ int main(int argc, char** argv) {
         for (const auto& kv : g_golden)   // every stored group of this flavour was met: a case that vanished does not pass silently
             if (g_groups_by_key.find(kv.first) == g_groups_by_key.end()) fail("golden", "group \"" + kv.first + "\" of the golden file was not run");
     if (g_golden_leg) {
-        std::printf("quant_parity: leg 2 (%s): %d rows differ from the ggml-cpu linked here (%s); that ggml differs from the golden reference in %zu groups%s",
-                    g_live_strict ? "FATAL" : "information", g_live_diff, compiler_name().c_str(), g_ref_moved.size(), g_ref_moved.empty() ? "\n" : ":");
-        for (size_t i = 0; i < g_ref_moved.size(); ++i) std::printf("%s %s", i ? "," : "", g_ref_moved[i].c_str());
-        if (!g_ref_moved.empty()) std::printf("\n");
+        if (g_live_leg) {
+            std::printf("quant_parity: leg 2 (%s): %d rows differ from the ggml-cpu linked here (%s); that ggml differs from the golden reference in %zu groups%s",
+                        g_live_strict ? "FATAL" : "information", g_live_diff, compiler_name().c_str(), g_ref_moved.size(), g_ref_moved.empty() ? "\n" : ":");
+            for (size_t i = 0; i < g_ref_moved.size(); ++i) std::printf("%s %s", i ? "," : "", g_ref_moved[i].c_str());
+            if (!g_ref_moved.empty()) std::printf("\n");
+        } else {
+            std::printf("quant_parity: leg 2: disabled (flavour %s != linked ggml-cpu oracle %s)\n", g_flavour.c_str(), sq::arith_name(oracle_ar));
+        }
     }
     std::printf("quant_parity: %d comparisons, %d golden group checks, %d failures -> %s\n", g_checked, g_group_checks, g_fail, g_fail ? (g_info_only ? "DIFFERENCES (information only)" : "FAIL") : "PASS");
     return (g_fail && !g_info_only) ? 1 : 0;

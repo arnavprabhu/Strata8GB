@@ -686,6 +686,7 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(q2_bitplane_parity PRIVATE strata_kernels_cpu)
     add_test(NAME q2_bitplane_parity COMMAND q2_bitplane_parity)
     set_tests_properties(q2_bitplane_parity PROPERTIES ENVIRONMENT "STRATA_Q2_BITPLANE=1")
+    add_test(NAME q2_bitplane_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_Q2_BITPLANE=1 STRATA_FORCE_ISA=avx $<TARGET_FILE:q2_bitplane_parity>)
   endif()
 
   if(STRATA_NATIVE_EXPERTS)
