@@ -165,7 +165,7 @@ class ForkIsolationTests(unittest.TestCase):
             self.assertIn("engine/src/untouched_upstream.cpp", buf.getvalue())
             self.assertIn("fork_isolation_allowlist.json", buf.getvalue())
 
-            # Adding an allowlist entry makes it pass
+            # Self-allowlisting in the same PR must STILL fail
             _write(
                 repo,
                 "tools/fork_isolation_allowlist.json",
@@ -181,12 +181,46 @@ class ForkIsolationTests(unittest.TestCase):
                     indent=2,
                 ) + "\n",
             )
-            head_sha2 = _commit_all(repo, "allowlist untouched upstream file")
+            head_sha_self = _commit_all(repo, "self-allowlist untouched upstream file")
+            buf_self = io.StringIO()
+            with redirect_stdout(buf_self):
+                rc_self = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha_self,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc_self, 1, buf_self.getvalue())
+            self.assertIn("Self-allowlisting violation", buf_self.getvalue())
+            self.assertIn("engine/src/untouched_upstream.cpp", buf_self.getvalue())
+
+            # Merging the allowlist entry onto main first makes the feature PR pass
+            _git(repo, "checkout", "main")
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [
+                            {"path": "engine/src/untouched_upstream.cpp", "reason": "reviewed exception", "owner": "test"}
+                        ],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+            main_sha2 = _commit_all(repo, "allowlist untouched upstream file on main")
+
+            _git(repo, "checkout", "-b", "pr/new-upstream-after-allowlist")
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 42; }\n")
+            head_sha2 = _commit_all(repo, "edit allowlisted upstream file")
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
                 rc2 = cfi.main([
                     "--root", str(repo),
-                    "--base", main_sha,
+                    "--base", main_sha2,
                     "--head", head_sha2,
                     "--upstream-commit", upstream_sha,
                 ])
@@ -260,7 +294,7 @@ class ForkIsolationTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("STRATA_PARK_HOST_MEMCPY", buf.getvalue())
 
-            # Allowlist the default flip -> passes
+            # Self-allowlisting the default flip in the same PR must STILL fail
             _write(
                 repo,
                 "tools/fork_isolation_allowlist.json",
@@ -281,12 +315,64 @@ class ForkIsolationTests(unittest.TestCase):
                     indent=2,
                 ) + "\n",
             )
-            head_sha2 = _commit_all(repo, "allowlist default flip")
+            head_sha_self = _commit_all(repo, "self-allowlist default flip")
+            buf_self = io.StringIO()
+            with redirect_stdout(buf_self):
+                rc_self = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha_self,
+                    "--upstream-commit", upstream_sha,
+                ])
+            self.assertEqual(rc_self, 1, buf_self.getvalue())
+            self.assertIn("Self-allowlisting violation", buf_self.getvalue())
+            self.assertIn("STRATA_PARK_HOST_MEMCPY", buf_self.getvalue())
+
+            # Merging the allowlist entry onto main first makes the feature PR pass
+            _git(repo, "checkout", "main")
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [],
+                        "allowed_default_flips": [
+                            {
+                                "path": "engine/src/core/conversation_snapshot.cpp",
+                                "symbol": "STRATA_PARK_HOST_MEMCPY",
+                                "reason": "benchmarked",
+                                "owner": "test",
+                            }
+                        ],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+            main_sha2 = _commit_all(repo, "allowlist default flip on main")
+
+            _git(repo, "checkout", "-b", "pr/flip-env-default-after-allowlist")
+            _write(
+                repo,
+                "engine/src/core/conversation_snapshot.cpp",
+                (
+                    "// fork comment\n"
+                    "bool park_host_memcpy_on() {\n"
+                    "    static const bool on = [] {\n"
+                    '        const char* v = std::getenv("STRATA_PARK_HOST_MEMCPY");\n'
+                    "        return v == nullptr || v[0] != '0';\n"
+                    "    }();\n"
+                    "    return on;\n"
+                    "}\n"
+                ),
+            )
+            head_sha2 = _commit_all(repo, "flip allowlisted env default")
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
                 rc2 = cfi.main([
                     "--root", str(repo),
-                    "--base", main_sha,
+                    "--base", main_sha2,
                     "--head", head_sha2,
                     "--upstream-commit", upstream_sha,
                 ])
@@ -356,6 +442,212 @@ class ForkIsolationTests(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0, buf.getvalue())
             self.assertIn("BYPASSED (upstream-sync)", summary_file.read_text(encoding="utf-8"))
+
+    def test_base_pinned_allowlist_ignores_pr_head_and_worktree_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            _git(repo, "checkout", "-b", "pr/worktree-tamper")
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 7; }\n")
+            head_sha = _commit_all(repo, "edit untouched upstream file")
+
+            # Tamper with the allowlist in the working tree (uncommitted) to try to whitelist the file and add a fake sync label
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync", "enhancement"],
+                        "allowed_upstream_files": [
+                            {"path": "engine/src/untouched_upstream.cpp", "reason": "uncommitted tamper", "owner": "attacker"}
+                        ],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+
+            json_out = repo / "report.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha,
+                    "--upstream-commit", upstream_sha,
+                    "--pr-labels", "enhancement",
+                    "--json", str(json_out),
+                ])
+            self.assertEqual(rc, 1, buf.getvalue())
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(report["allowlist_source"], f"git:{main_sha[:12]}:tools/fork_isolation_allowlist.json")
+            self.assertEqual(report["blocked_upstream"], ["engine/src/untouched_upstream.cpp"])
+            self.assertFalse(report["sync_bypass"])
+
+    def test_mixed_allowlist_and_grandfathered_upstream_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            _git(repo, "checkout", "-b", "pr/mixed-grandfathered-and-allowlist")
+            _write(repo, "engine/src/grandfathered.cpp", "int grandfathered() { return 9; }\n")
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [
+                            {"path": "engine/src/untouched_upstream.cpp", "reason": "mixed edit", "owner": "test"}
+                        ],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+            head_sha = _commit_all(repo, "mix allowlist edit with grandfathered upstream edit")
+
+            json_out = repo / "report.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha,
+                    "--upstream-commit", upstream_sha,
+                    "--json", str(json_out),
+                ])
+            self.assertEqual(rc, 1, buf.getvalue())
+            self.assertIn("Self-allowlisting violation", buf.getvalue())
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(report["allowlist_touched"])
+            self.assertTrue(report["self_allowlisting"])
+            self.assertEqual(report["grandfathered_upstream"], ["engine/src/grandfathered.cpp"])
+
+    def test_dedicated_allowlist_only_pr_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            _git(repo, "checkout", "-b", "pr/allowlist-only")
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [
+                            {"path": "engine/src/untouched_upstream.cpp", "reason": "pre-approved exception", "owner": "test"}
+                        ],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+            )
+            head_sha = _commit_all(repo, "allowlist-only PR")
+
+            json_out = repo / "report.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha,
+                    "--upstream-commit", upstream_sha,
+                    "--json", str(json_out),
+                ])
+            self.assertEqual(rc, 0, buf.getvalue())
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(report["allowlist_touched"])
+            self.assertFalse(report["self_allowlisting"])
+            self.assertEqual(report["status"], "passed")
+
+    def test_mixed_allowlist_pr_bypassed_with_upstream_sync_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            _git(repo, "checkout", "-b", "pr/sync-with-allowlist")
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 55; }\n")
+            _write(
+                repo,
+                "tools/fork_isolation_allowlist.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n\n",
+            )
+            head_sha = _commit_all(repo, "upstream sync updating allowlist")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha,
+                    "--upstream-commit", upstream_sha,
+                    "--pr-labels", "upstream-sync",
+                ])
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertIn("BYPASSED (upstream-sync)", buf.getvalue())
+
+    def test_cli_allowlist_override_works_for_local_testing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, upstream_sha, main_sha = _make_fixture_repo(tmp)
+            _git(repo, "checkout", "-b", "pr/local-override")
+            _write(repo, "engine/src/untouched_upstream.cpp", "int untouched() { return 123; }\n")
+            head_sha = _commit_all(repo, "edit untouched upstream file")
+
+            custom_allowlist = Path(tmp) / "custom_allowlist.json"
+            custom_allowlist.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "sync_labels": ["upstream-sync"],
+                        "allowed_upstream_files": [
+                            {"path": "engine/src/untouched_upstream.cpp", "reason": "local test", "owner": "test"}
+                        ],
+                        "allowed_default_flips": [],
+                    },
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cfi.main([
+                    "--root", str(repo),
+                    "--base", main_sha,
+                    "--head", head_sha,
+                    "--upstream-commit", upstream_sha,
+                    "--allowlist", str(custom_allowlist),
+                ])
+            self.assertEqual(rc, 0, buf.getvalue())
+
+    def test_codeowners_covers_fork_isolation_guardrails(self):
+        codeowners = HERE.parent / ".github" / "CODEOWNERS"
+        self.assertTrue(codeowners.is_file(), ".github/CODEOWNERS must exist")
+        rules: dict[str, list[str]] = {}
+        for raw in codeowners.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            self.assertGreaterEqual(len(parts), 2, f"CODEOWNERS rule missing owner: {line!r}")
+            rules[parts[0].lstrip("/")] = parts[1:]
+        for required in (
+            "tools/fork_isolation_allowlist.json",
+            "tools/check_fork_isolation.py",
+            ".github/workflows/check.yml",
+            "terminal/tests/terminal/test_fork_ci_contract.py",
+        ):
+            self.assertIn(required, rules, f".github/CODEOWNERS must cover {required}")
+            self.assertTrue(
+                any(owner.startswith("@") for owner in rules[required]),
+                f".github/CODEOWNERS rule for {required} must assign a GitHub owner",
+            )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+# Require maintainer review on fork-isolation guardrails and CI contract files.
+/tools/fork_isolation_allowlist.json @arnavprabhu
+/tools/check_fork_isolation.py @arnavprabhu
+/.github/workflows/check.yml @arnavprabhu
+/terminal/tests/terminal/test_fork_ci_contract.py @arnavprabhu
