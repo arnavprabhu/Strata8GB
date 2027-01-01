@@ -12,10 +12,13 @@ Fails (exit 1) unless an approved upstream-sync bypass is active when the PR:
      in `terminal/data/settings-register-fork.json` via `python tools/settings_register.py`).
   2. Touches a previously unmodified upstream file (a path present in the tracked
      upstream commit that was NOT already modified on the merge base) without an
-     allowlist entry in `tools/fork_isolation_allowlist.json`.
+     allowlist entry in `tools/fork_isolation_allowlist.json` on the merge base.
   3. Flips an upstream runtime default (env-var default state/value, engine
      default-table entry, boolean option default, or removal of a runtime
-     feature gate) in any upstream file without an allowlist entry.
+     feature gate) in any upstream file without an allowlist entry on the merge base.
+  4. Edits `tools/fork_isolation_allowlist.json` in the same PR as any upstream
+     file or engine default flip (self-allowlisting). Dedicated allowlist-only
+     PRs remain permitted for separate code-owner review.
 
 Existing upstream modifications already on the merge base are grandfathered for
 the file-touch check so unrelated PRs do not break immediately, while still
@@ -45,6 +48,7 @@ import check_8gb_metadata as meta  # noqa: E402
 import settings_register as sr  # noqa: E402
 
 UPSTREAM_SETTINGS_REGISTER = "terminal/data/settings-register.json"
+ALLOWLIST_REL_PATH = "tools/fork_isolation_allowlist.json"
 DEFAULT_ALLOWLIST = HERE / "fork_isolation_allowlist.json"
 ENGINE_CODE_EXTS = (".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".h", ".hpp", ".hh", ".inl", ".metal", ".mm")
 
@@ -80,16 +84,41 @@ def discover_upstream_commit(root: Path) -> str | None:
     return max(set(found), key=len)
 
 
-def load_allowlist(path: Path) -> dict:
-    if not path.exists():
-        return {"version": 1, "sync_labels": ["upstream-sync"], "allowed_upstream_files": [], "allowed_default_flips": []}
-    data = json.loads(path.read_text(encoding="utf-8"))
+def _empty_allowlist() -> dict:
+    return {
+        "version": 1,
+        "sync_labels": ["upstream-sync"],
+        "allowed_upstream_files": [],
+        "allowed_default_flips": [],
+    }
+
+
+def _parse_allowlist(data: dict) -> dict:
     return {
         "version": data.get("version", 1),
         "sync_labels": [str(x).strip().lower() for x in (data.get("sync_labels") or ["upstream-sync"]) if str(x).strip()],
         "allowed_upstream_files": list(data.get("allowed_upstream_files") or []),
         "allowed_default_flips": list(data.get("allowed_default_flips") or []),
     }
+
+
+def load_allowlist(path: Path) -> dict:
+    if not path.exists():
+        return _empty_allowlist()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return _parse_allowlist(data)
+
+
+def load_allowlist_from_git(root: Path, rev: str, rel_path: str = ALLOWLIST_REL_PATH) -> dict:
+    """Load the allowlist JSON from a git revision (e.g. merge_base) via `git show`."""
+    if _git(root, "cat-file", "-e", f"{rev}:{rel_path}").returncode != 0:
+        return _empty_allowlist()
+    text = _git(root, "show", f"{rev}:{rel_path}", check=True).stdout
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"failed to load allowlist {rev}:{rel_path}: {e}") from e
+    return _parse_allowlist(data)
 
 
 def _allowlisted_paths(allowlist: dict) -> dict[str, dict]:
@@ -292,10 +321,11 @@ def analyze_pr(
     base: str,
     head: str,
     upstream_commit: str,
-    allowlist: dict,
+    allowlist: dict | None = None,
     *,
     pr_labels: list[str] | None = None,
     allow_upstream_sync: bool = False,
+    allowlist_source: str | None = None,
 ) -> dict:
     """Analyze the PR diff between merge_base(base, head) and head against upstream_commit."""
     # Verify commits exist in the local object store
@@ -311,6 +341,12 @@ def analyze_pr(
     merge_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else _git(root, "rev-parse", base, check=True).stdout.strip()
     head_sha = _git(root, "rev-parse", head, check=True).stdout.strip()
     upstream_sha = _git(root, "rev-parse", upstream_commit, check=True).stdout.strip()
+
+    if allowlist is None:
+        allowlist = load_allowlist_from_git(root, merge_base, ALLOWLIST_REL_PATH)
+        resolved_allowlist_source = f"git:{merge_base[:12]}:{ALLOWLIST_REL_PATH}"
+    else:
+        resolved_allowlist_source = allowlist_source or "explicit"
 
     upstream_files = set(_git(root, "ls-tree", "-r", "--name-only", upstream_sha, check=True).stdout.splitlines())
     grandfathered_files = set(_git(root, "diff", "--name-only", f"{upstream_sha}..{merge_base}", check=True).stdout.splitlines())
@@ -337,10 +373,14 @@ def analyze_pr(
     allowlisted_new_upstream: list[str] = []
     blocked_new_upstream: list[str] = []
     settings_register_touched = False
+    allowlist_touched = False
     default_flips: list[dict] = []
     allowlisted_default_flips: list[dict] = []
 
     for status, path in pr_changes:
+        if path == ALLOWLIST_REL_PATH:
+            allowlist_touched = True
+
         if path not in upstream_files:
             fork_owned.append(path)
             continue
@@ -365,8 +405,25 @@ def analyze_pr(
                 else:
                     default_flips.append(flip)
 
+    has_upstream_or_flip = bool(
+        settings_register_touched
+        or grandfathered_touched
+        or allowlisted_new_upstream
+        or blocked_new_upstream
+        or default_flips
+        or allowlisted_default_flips
+    )
+    self_allowlisting = allowlist_touched and has_upstream_or_flip
+
     violations: list[str] = []
     if not sync_bypass:
+        if self_allowlisting:
+            violations.append(
+                f"Self-allowlisting violation: {ALLOWLIST_REL_PATH} cannot be edited in the same PR "
+                "as upstream files or engine default flips. Move the change into a fork-owned file, "
+                "or submit a separate allowlist-only PR for code-owner review before opening the feature PR "
+                "(or apply the `upstream-sync` PR label for an approved upstream sync)."
+            )
         if settings_register_touched:
             violations.append(
                 f"Direct edit to {UPSTREAM_SETTINGS_REGISTER} is blocked on fork PRs. "
@@ -377,14 +434,14 @@ def analyze_pr(
         for path in sorted(blocked_new_upstream):
             violations.append(
                 f"Newly touched upstream file outside allowlist: {path}. "
-                "Isolate the change into a fork-owned file or add a reviewed entry to "
-                "tools/fork_isolation_allowlist.json."
+                "Isolate the change into a fork-owned file or submit a separate reviewed PR to "
+                f"add an entry to {ALLOWLIST_REL_PATH}."
             )
         for flip in default_flips:
             violations.append(
                 f"Unapproved upstream runtime default flip in {flip['path']} ({flip['detail']}). "
-                "Keep upstream defaults opt-in behind a fork flag, or add a reviewed entry to "
-                "allowed_default_flips in tools/fork_isolation_allowlist.json."
+                "Keep upstream defaults opt-in behind a fork flag, or submit a separate reviewed PR to "
+                f"add an entry to allowed_default_flips in {ALLOWLIST_REL_PATH}."
             )
 
     return {
@@ -396,6 +453,9 @@ def analyze_pr(
         "merge_base": merge_base[:12],
         "head_sha": head_sha[:12],
         "upstream_commit": upstream_sha[:12],
+        "allowlist_source": resolved_allowlist_source,
+        "allowlist_touched": allowlist_touched,
+        "self_allowlisting": self_allowlisting,
         "fork_owned": sorted(fork_owned),
         "grandfathered_upstream": sorted(grandfathered_touched),
         "allowlisted_upstream": sorted(allowlisted_new_upstream),
@@ -421,6 +481,12 @@ def render_markdown_summary(report: dict) -> str:
         f"- **Blocked new upstream files**: {len(report['blocked_upstream'])}",
         f"- **Unapproved upstream default flips**: {len(report['default_flips'])}",
     ]
+    if report.get("allowlist_source"):
+        lines.append(f"- **Allowlist source**: `{report['allowlist_source']}`")
+    if report.get("self_allowlisting"):
+        lines.append(
+            f"- **Self-allowlisting**: DETECTED (`{ALLOWLIST_REL_PATH}` modified alongside upstream files or engine default flips)"
+        )
     if report["settings_register_touched"]:
         lines.append(f"- **Upstream settings register (`{UPSTREAM_SETTINGS_REGISTER}`)**: TOUCHED")
     if report["sync_bypass"]:
@@ -467,7 +533,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", default=None, help="Base ref/SHA for the PR (default: origin/main, main, or HEAD~1)")
     ap.add_argument("--head", default="HEAD", help="Head ref/SHA for the PR (default: HEAD)")
     ap.add_argument("--upstream-commit", default=None, help="Tracked upstream commit SHA (default: parsed from Strata8GB docs)")
-    ap.add_argument("--allowlist", type=Path, default=None, help="Path to allowlist JSON (default: tools/fork_isolation_allowlist.json)")
+    ap.add_argument(
+        "--allowlist",
+        type=Path,
+        default=None,
+        help=f"Path to allowlist JSON override (default: load {ALLOWLIST_REL_PATH} from merge_base via git show)",
+    )
     ap.add_argument("--pr-labels", default="", help="Comma-separated PR labels (e.g. from GitHub Actions)")
     ap.add_argument("--allow-upstream-sync", action="store_true", help="Permit upstream file updates and base settings-register edits")
     ap.add_argument("--summary-file", type=Path, default=None, help="Write Markdown summary to this file (defaults to $GITHUB_STEP_SUMMARY if set)")
@@ -481,12 +552,15 @@ def main(argv: list[str] | None = None) -> int:
         print("check_fork_isolation: could not determine tracked upstream commit (pass --upstream-commit)", file=sys.stderr)
         return 2
 
-    allowlist_path = args.allowlist if args.allowlist is not None else (root / "tools" / "fork_isolation_allowlist.json")
-    try:
-        allowlist = load_allowlist(allowlist_path)
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"check_fork_isolation: failed to load allowlist {allowlist_path}: {e}", file=sys.stderr)
-        return 2
+    allowlist: dict | None = None
+    allowlist_source: str | None = None
+    if args.allowlist is not None:
+        try:
+            allowlist = load_allowlist(args.allowlist)
+            allowlist_source = str(args.allowlist)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"check_fork_isolation: failed to load allowlist {args.allowlist}: {e}", file=sys.stderr)
+            return 2
 
     labels = [s.strip() for s in args.pr_labels.split(",") if s.strip()]
     try:
@@ -498,6 +572,7 @@ def main(argv: list[str] | None = None) -> int:
             allowlist,
             pr_labels=labels,
             allow_upstream_sync=args.allow_upstream_sync,
+            allowlist_source=allowlist_source,
         )
     except RuntimeError as e:
         print(f"check_fork_isolation: {e}", file=sys.stderr)
