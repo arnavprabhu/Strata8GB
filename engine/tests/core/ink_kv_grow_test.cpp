@@ -240,6 +240,219 @@ int main() {
         }
     }
 
+    // CUDA VMM KV chunk-budget rules: non-elastic floor refusal, VramGuard cap, elastic min_keep_bytes_ refusal,
+    // and atomic multi-buffer mapping/rollback chunk-count invariants
+    {
+        constexpr uint64_t kGran = 2ull << 20;  // 2 MiB VMM chunk
+        constexpr size_t kVmmFloor = 256ull << 20;
+
+        // Non-elastic: 256 MiB floor strictly enforced (reclaimable_chunks == 0, donated_chunks == 0)
+        CHECK(ink_kv_vmm_free_chunks(0, kVmmFloor, false, 0, kGran) == 0);
+        CHECK(ink_kv_vmm_free_chunks(kVmmFloor, kVmmFloor, false, 0, kGran) == 0);
+        CHECK(ink_kv_vmm_free_chunks(kVmmFloor + 10 * kGran, kVmmFloor, false, 0, kGran) == 10);
+        CHECK(ink_kv_vmm_free_chunks(kVmmFloor + 10 * kGran, kVmmFloor, false, 0, 0) == 0);
+
+        // VramGuard cap: takes the minimum of (vfree - floor) and guard_spare_bytes
+        CHECK(ink_kv_vmm_free_chunks(kVmmFloor + 20 * kGran, kVmmFloor, true, 6 * kGran, kGran) == 6);
+        CHECK(ink_kv_vmm_free_chunks(kVmmFloor + 4 * kGran, kVmmFloor, true, 12 * kGran, kGran) == 4);
+        CHECK(ink_kv_vmm_free_chunks(kVmmFloor - kGran, kVmmFloor, true, 12 * kGran, kGran) == 0);
+
+        // Non-elastic target selection: full -> tight -> spill (0)
+        {
+            InkKvVmmBudget b{};
+            b.vfree = kVmmFloor + 128 * kGran;  // 256 MiB above floor = 128 chunks
+            b.floor_b = kVmmFloor;
+            b.gran = kGran;
+            CHECK(ink_kv_vmm_select_target(8192, 16384, 8448, 128, 8, b) == 16384);  // exact fit for full
+            CHECK(ink_kv_vmm_select_target(8192, 16384, 8448, 129, 8, b) == 8448);   // full refused, tight fits
+            b.vfree = kVmmFloor + 7 * kGran;
+            CHECK(ink_kv_vmm_select_target(8192, 16384, 8448, 129, 8, b) == 0);      // both refused -> spill
+            b.vfree = kVmmFloor;
+            CHECK(ink_kv_vmm_select_target(8192, 16384, 8448, 1, 1, b) == 0);        // at floor -> spill
+            CHECK(ink_kv_vmm_select_target(8192, 16384, 8448, 0, 0, b) == 16384);    // 0 missing chunks -> fits
+        }
+
+        // Elastic cap refusal under min_keep_bytes_ (1.5 GiB floor on expert pool):
+        // e.g. 2.0 GiB mapped experts -> only 512 MiB (256 chunks) reclaimable
+        {
+            constexpr uint64_t kMinKeepBytes = 1536ull << 20;  // InkElasticSec4Pool::min_keep_bytes_
+            constexpr uint64_t kMappedExperts = 2048ull << 20;
+            const int64_t reclaimable = (int64_t)((kMappedExperts - kMinKeepBytes) / kGran);  // 256 chunks
+            InkKvVmmBudget b{};
+            b.vfree = kVmmFloor + 40 * kGran;
+            b.floor_b = kVmmFloor;
+            b.guard_enabled = true;
+            b.guard_spare_bytes = 20 * kGran;  // WDDM contention caps free VRAM to 20 chunks
+            b.gran = kGran;
+            b.donated_chunks = 10;
+            b.reclaimable_chunks = reclaimable;
+            CHECK(ink_kv_vmm_avail_chunks(b) == 20 + 10 + 256);
+            CHECK(ink_kv_vmm_select_target(131072, 262144, 131328, 286, 32, b) == 262144);
+            CHECK(ink_kv_vmm_select_target(131072, 262144, 131328, 287, 32, b) == 131328);  // exceeds min_keep_bytes_ -> tight
+            CHECK(ink_kv_vmm_select_target(131072, 262144, 131328, 900, 287, b) == 0);      // both exceed cap -> spill
+        }
+
+        // Atomic multi-buffer mapping and rollback chunk-count invariants across 8 global visits x 4 buffers
+        struct MockVmmBuf {
+            std::vector<uint64_t> slots;
+            int64_t mapped_count() const {
+                int64_t n = 0;
+                for (uint64_t h : slots) if (h != 0) ++n;
+                return n;
+            }
+            bool map_range_atomic(int64_t lo, int64_t hi, const uint64_t* hs, size_t cnt, int fail_after = -1) {
+                if (lo < 0 || hi < lo || hi > (int64_t)slots.size()) return false;
+                int64_t need = 0;
+                for (int64_t i = lo; i < hi; ++i) if (slots[(size_t)i] == 0) ++need;
+                if (need == 0) return true;
+                if (!hs || cnt < (size_t)need) return false;
+                std::vector<int64_t> newly;
+                size_t idx = 0;
+                for (int64_t i = lo; i < hi; ++i) {
+                    if (slots[(size_t)i] != 0) continue;
+                    if (fail_after >= 0 && (int)newly.size() >= fail_after) {
+                        for (auto it = newly.rbegin(); it != newly.rend(); ++it) slots[(size_t)*it] = 0;
+                        return false;
+                    }
+                    slots[(size_t)i] = hs[idx++];
+                    newly.push_back(i);
+                }
+                return true;
+            }
+            uint64_t unmap(int64_t c) {
+                if (c < 0 || c >= (int64_t)slots.size()) return 0;
+                const uint64_t h = slots[(size_t)c];
+                slots[(size_t)c] = 0;
+                return h;
+            }
+        };
+
+        auto make_env = [&]() {
+            // 8 global visits x 4 buffers (K, V, K_sc, V_sc); old_cap keeps [3, 3, 1, 1] chunks,
+            // target wants [7, 7, 1, 1] chunks (0 missing for scale buffers, 8 missing per visit -> 64 total).
+            std::vector<MockVmmBuf> bufs(32);
+            std::vector<InkKvVmmBufPlan> plans;
+            uint64_t seed_h = 1000;
+            for (int v = 0; v < 8; ++v) {
+                for (int b = 0; b < 4; ++b) {
+                    const int64_t keep_c = (b < 2) ? 3 : 1;
+                    const int64_t want_c = (b < 2) ? 7 : 1;
+                    auto& buf = bufs[(size_t)(v * 4 + b)];
+                    buf.slots.assign(16, 0);
+                    for (int64_t c = 0; c < keep_c; ++c) buf.slots[(size_t)c] = seed_h++;
+                    plans.push_back({v, b, keep_c, want_c, want_c - keep_c});
+                }
+            }
+            return std::make_pair(std::move(bufs), std::move(plans));
+        };
+
+        // Case A: Mid-collection OOM (WDDM contention during vmm_chunk_new) -> zero leaked handles, zero new mappings
+        {
+            auto [bufs, plans] = make_env();
+            std::vector<uint64_t> donated = {501, 502, 503, 504, 505};
+            int os_alloc_budget = 20;  // need 64 total, 5 donated + 20 OS < 64
+            uint64_t next_os_h = 9000;
+            int live_os = 0;
+            const bool ok = ink_kv_vmm_map_buffers_atomic<uint64_t>(
+                plans,
+                [&]() -> uint64_t {
+                    if (donated.empty()) return 0;
+                    uint64_t h = donated.back();
+                    donated.pop_back();
+                    return h;
+                },
+                [&]() -> uint64_t {
+                    if (os_alloc_budget <= 0) return 0;
+                    --os_alloc_budget;
+                    ++live_os;
+                    return next_os_h++;
+                },
+                [&](uint64_t h) { donated.push_back(h); },
+                [&](uint64_t) { --live_os; },
+                [&](const InkKvVmmBufPlan& p, const uint64_t* hs, size_t cnt) {
+                    return bufs[(size_t)(p.visit * 4 + p.buf)].map_range_atomic(0, p.want_chunks, hs, cnt);
+                },
+                [&](const InkKvVmmBufPlan& p, int64_t c) {
+                    return bufs[(size_t)(p.visit * 4 + p.buf)].unmap(c);
+                });
+            CHECK(!ok);
+            CHECK(donated.size() == 5);
+            CHECK(live_os == 0);
+            for (const auto& p : plans) {
+                CHECK(bufs[(size_t)(p.visit * 4 + p.buf)].mapped_count() == p.keep_chunks);
+            }
+        }
+
+        // Case B: Mid-visit mapping failure at visit 5 buffer 1 (after mapping visits 0..4 and visit 5 buffer 0)
+        // -> all chunks above old_cap rolled back across visits 0..5, donated restored, OS chunks freed, then tight retry succeeds
+        {
+            auto [bufs, plans] = make_env();
+            std::vector<uint64_t> donated = {601, 602, 603, 604};
+            uint64_t next_os_h = 10000;
+            int live_os = 0;
+            const bool ok = ink_kv_vmm_map_buffers_atomic<uint64_t>(
+                plans,
+                [&]() -> uint64_t {
+                    if (donated.empty()) return 0;
+                    uint64_t h = donated.back();
+                    donated.pop_back();
+                    return h;
+                },
+                [&]() -> uint64_t {
+                    ++live_os;
+                    return next_os_h++;
+                },
+                [&](uint64_t h) { donated.push_back(h); },
+                [&](uint64_t) { --live_os; },
+                [&](const InkKvVmmBufPlan& p, const uint64_t* hs, size_t cnt) {
+                    const int fail_after = (p.visit == 5 && p.buf == 1) ? 2 : -1;
+                    return bufs[(size_t)(p.visit * 4 + p.buf)].map_range_atomic(0, p.want_chunks, hs, cnt, fail_after);
+                },
+                [&](const InkKvVmmBufPlan& p, int64_t c) {
+                    return bufs[(size_t)(p.visit * 4 + p.buf)].unmap(c);
+                });
+            CHECK(!ok);
+            CHECK(donated.size() == 4);
+            CHECK(live_os == 0);
+            for (const auto& p : plans) {
+                CHECK(bufs[(size_t)(p.visit * 4 + p.buf)].mapped_count() == p.keep_chunks);
+            }
+
+            // Now retry with a smaller `tight` plan (+1 chunk per K/V buffer = 16 chunks total): succeeds cleanly
+            std::vector<InkKvVmmBufPlan> tight_plans;
+            for (const auto& p : plans) {
+                const int64_t want_c = (p.buf < 2) ? (p.keep_chunks + 1) : p.keep_chunks;
+                tight_plans.push_back({p.visit, p.buf, p.keep_chunks, want_c, want_c - p.keep_chunks});
+            }
+            const bool ok_tight = ink_kv_vmm_map_buffers_atomic<uint64_t>(
+                tight_plans,
+                [&]() -> uint64_t {
+                    if (donated.empty()) return 0;
+                    uint64_t h = donated.back();
+                    donated.pop_back();
+                    return h;
+                },
+                [&]() -> uint64_t {
+                    ++live_os;
+                    return next_os_h++;
+                },
+                [&](uint64_t h) { donated.push_back(h); },
+                [&](uint64_t) { --live_os; },
+                [&](const InkKvVmmBufPlan& p, const uint64_t* hs, size_t cnt) {
+                    return bufs[(size_t)(p.visit * 4 + p.buf)].map_range_atomic(0, p.want_chunks, hs, cnt);
+                },
+                [&](const InkKvVmmBufPlan& p, int64_t c) {
+                    return bufs[(size_t)(p.visit * 4 + p.buf)].unmap(c);
+                });
+            CHECK(ok_tight);
+            CHECK(donated.empty());
+            CHECK(live_os == 12);  // 16 needed - 4 donated = 12 OS chunks
+            for (const auto& p : tight_plans) {
+                CHECK(bufs[(size_t)(p.visit * 4 + p.buf)].mapped_count() == p.want_chunks);
+            }
+        }
+    }
+
     if (failed) {
         std::fprintf(stderr, "ink_kv_grow_test: %d failed\n", failed);
         return 1;

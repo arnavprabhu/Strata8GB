@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "strata/core/ink_pin_rule.hpp"
 
@@ -137,6 +138,134 @@ inline void ink_kv_rollback_host_visits(int failed_visit, DescArray& kv_desc, Fr
         kv_desc[u].host_cap = 0;
         kv_desc[u].cap_pos = kv_desc[u].dev_cap;
     }
+}
+
+// ---- CUDA/HIP VMM KV chunk-budget rules and atomic multi-buffer rollback ----
+
+// Usable free VRAM chunks for VMM KV growth while keeping `floor_b` free and respecting
+// `guard_spare_bytes` when `guard_enabled` is true.
+inline int64_t ink_kv_vmm_free_chunks(size_t vfree, size_t floor_b,
+                                      bool guard_enabled, uint64_t guard_spare_bytes,
+                                      uint64_t gran) noexcept {
+    if (gran == 0) return 0;
+    int64_t chunks = vfree > floor_b ? static_cast<int64_t>((vfree - floor_b) / gran) : 0;
+    if (guard_enabled) {
+        const int64_t guard_chunks = static_cast<int64_t>(guard_spare_bytes / gran);
+        chunks = std::min(chunks, guard_chunks);
+    }
+    return chunks;
+}
+
+struct InkKvVmmBudget {
+    size_t   vfree = 0;               // driver free VRAM bytes
+    size_t   floor_b = 256ull << 20;  // minimum free VRAM floor (256 MiB)
+    bool     guard_enabled = false;   // VramGuard active?
+    uint64_t guard_spare_bytes = 0;   // VramGuard::spare_for_growth()
+    uint64_t gran = 0;                // VMM chunk granularity (e.g. 2 MiB)
+    int64_t  donated_chunks = 0;      // already-donated chunks waiting in donor pool
+    int64_t  reclaimable_chunks = 0;  // chunks reclaimable from elastic expert pool (0 when non-elastic)
+};
+
+// Total chunks available for VMM KV growth without breaching `floor_b`, `VramGuard`, or `min_keep_bytes_`.
+inline int64_t ink_kv_vmm_avail_chunks(const InkKvVmmBudget& b) noexcept {
+    if (b.gran == 0) return 0;
+    const int64_t free_c = ink_kv_vmm_free_chunks(b.vfree, b.floor_b, b.guard_enabled, b.guard_spare_bytes, b.gran);
+    const int64_t don_c = std::max<int64_t>(0, b.donated_chunks);
+    const int64_t rec_c = std::max<int64_t>(0, b.reclaimable_chunks);
+    return free_c + don_c + rec_c;
+}
+
+// Selects the VMM KV growth target capacity:
+//   - `target` if `missing_for_target` fits in available chunks,
+//   - else `tight` (when `tight > old_cap && tight < target`) if `missing_for_tight` fits,
+//   - else 0 (caller spills tail to host RAM or refuses).
+inline int ink_kv_vmm_select_target(int old_cap, int target, int tight,
+                                    int64_t missing_for_target, int64_t missing_for_tight,
+                                    const InkKvVmmBudget& b) noexcept {
+    if (b.gran == 0 || target <= old_cap) return 0;
+    const int64_t avail = ink_kv_vmm_avail_chunks(b);
+    if (missing_for_target <= avail) return target;
+    if (tight > old_cap && tight < target && missing_for_tight <= avail) return tight;
+    return 0;
+}
+
+struct InkKvVmmBufPlan {
+    int     visit = 0;
+    int     buf = 0;
+    int64_t keep_chunks = 0;  // mapped chunk count for old_cap
+    int64_t want_chunks = 0;  // target chunk count for upto_pos
+    int64_t need_chunks = 0;  // unmapped slots in [0, want_chunks)
+};
+
+// Pre-collects exact missing chunk handles (donated first, then newly allocated), maps each planned
+// buffer atomically, and on any allocation or mapping failure unmaps all chunks above `keep_chunks`
+// in previously mapped buffers and returns donated handles / frees newly allocated handles.
+template <typename Handle, typename TakeDonatedFn, typename AllocNewFn,
+          typename ReturnDonatedFn, typename FreeNewFn,
+          typename MapAtomicFn, typename UnmapFn>
+inline bool ink_kv_vmm_map_buffers_atomic(const std::vector<InkKvVmmBufPlan>& plans,
+                                          TakeDonatedFn&& take_donated,
+                                          AllocNewFn&& alloc_new,
+                                          ReturnDonatedFn&& return_donated,
+                                          FreeNewFn&& free_new,
+                                          MapAtomicFn&& map_atomic,
+                                          UnmapFn&& unmap_chunk) {
+    int64_t total_need = 0;
+    for (const InkKvVmmBufPlan& p : plans) {
+        if (p.need_chunks > 0) total_need += p.need_chunks;
+    }
+    if (total_need <= 0) return true;
+
+    std::vector<Handle> handles;
+    handles.reserve(static_cast<std::size_t>(total_need));
+    std::size_t n_donated = 0;
+
+    auto release_handles = [&]() {
+        for (std::size_t i = 0; i < handles.size(); ++i) {
+            if (handles[i] == Handle{0}) continue;
+            if (i < n_donated) return_donated(handles[i]);
+            else free_new(handles[i]);
+        }
+    };
+
+    while (static_cast<int64_t>(handles.size()) < total_need) {
+        const Handle h = take_donated();
+        if (h == Handle{0}) break;
+        handles.push_back(h);
+        ++n_donated;
+    }
+    while (static_cast<int64_t>(handles.size()) < total_need) {
+        const Handle h = alloc_new();
+        if (h == Handle{0}) {
+            release_handles();
+            return false;
+        }
+        handles.push_back(h);
+    }
+
+    std::size_t mapped_plans = 0;
+    std::size_t off = 0;
+    for (std::size_t pi = 0; pi < plans.size(); ++pi) {
+        const InkKvVmmBufPlan& p = plans[pi];
+        if (p.need_chunks <= 0) {
+            mapped_plans = pi + 1;
+            continue;
+        }
+        if (!map_atomic(p, handles.data() + off, static_cast<std::size_t>(p.need_chunks))) {
+            for (std::size_t ri = mapped_plans; ri > 0; --ri) {
+                const InkKvVmmBufPlan& rp = plans[ri - 1];
+                if (rp.need_chunks <= 0) continue;
+                for (int64_t c = rp.want_chunks - 1; c >= rp.keep_chunks; --c) {
+                    (void)unmap_chunk(rp, c);
+                }
+            }
+            release_handles();
+            return false;
+        }
+        off += static_cast<std::size_t>(p.need_chunks);
+        mapped_plans = pi + 1;
+    }
+    return true;
 }
 
 }  // namespace strata::core
