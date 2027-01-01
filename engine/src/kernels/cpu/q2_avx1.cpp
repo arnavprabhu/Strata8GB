@@ -137,7 +137,7 @@ void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
 // ---- the bit-plane row kernel (STRATA_Q2_BITPLANE=1): the integer part on 128-bit lanes, one 64-value block at a
 // time; the float part of a pair's two blocks in one 256-bit register (block 0 the low half, block 1 the high half:
 // the lanes of the 128-bit form side by side, so each lane takes the same operations in the same order and the
-// bytes are the 128-bit form's - q2_avx1_parity checks it).  The integer part is exact; the float summation order is
+// bytes are the 128-bit form's - q2_bitplane_parity with STRATA_FORCE_ISA=avx checks it).  The integer part is exact; the float summation order is
 // this kernel's own (the same statement as for the AVX-2 one), and every row reduces with the same tree alone or in a
 // group (#152).  Half the float instructions of the 128-bit form: on an i7-3770, 0.81 -> 0.66 ms per 3-token expert (0.60 with h2f_scale).
 template <int NT>
