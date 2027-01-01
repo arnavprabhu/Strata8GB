@@ -416,7 +416,31 @@ float bench_ms(Fn&& fn, int warmup = 5, int iters = 30) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool parity_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--parity-only") == 0) {
+            parity_only = true;
+        } else if (std::strcmp(argv[i], "--bench") == 0) {
+            parity_only = false;
+        } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
+            std::printf("Usage: %s [--parity-only | --bench]\n", argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown option: %s\nUsage: %s [--parity-only | --bench]\n",
+                         argv[i], argv[0]);
+            return 2;
+        }
+    }
+
+    int device_count = 0;
+    const hipError_t count_err = hipGetDeviceCount(&device_count);
+    if (count_err != hipSuccess || device_count < 1) {
+        std::printf("SKIP: no HIP device available (%s, count=%d)\n",
+                    hipGetErrorString(count_err), device_count);
+        return 77;
+    }
+
     int dev = 0;
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDevice(&dev));
@@ -769,6 +793,9 @@ int main() {
         return 1;
     }
     std::printf("\nALL PARITY CHECKS PASSED (0 failures)!\n\n");
+    if (parity_only) {
+        return 0;
+    }
 
     // -----------------------------------------------------------------------
     // LIVE MICRO-BENCHMARKS
