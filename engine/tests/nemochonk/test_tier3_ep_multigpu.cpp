@@ -394,7 +394,12 @@ void make_inputs(uint32_t M, uint32_t dim, uint32_t seed, std::vector<float>& x_
     }
 }
 
-void test_28layer_ep1_ep2_ep4_parity_and_bandwidth(const uint8_t e8p_tab[256][8]) {
+void test_28layer_ep1_ep2_ep4_parity_and_bandwidth(
+    const uint8_t e8p_tab[256][8],
+    uint32_t only_batch_size = 0u,
+    bool run_fp32 = true,
+    bool run_bf16 = true
+) {
     ModelConfig cfg{};
     cfg.dim               = 3072u;
     cfg.latent_dim        = 768u;
@@ -421,6 +426,9 @@ void test_28layer_ep1_ep2_ep4_parity_and_bandwidth(const uint8_t e8p_tab[256][8]
 
     const uint32_t batch_sizes[] = {1u, 8u, 32u};
     for (uint32_t M : batch_sizes) {
+        if (only_batch_size != 0u && M != only_batch_size) {
+            continue;
+        }
         std::vector<float> x_sc, x_sh;
         make_inputs(M, cfg.dim, 1000u + M, x_sc, x_sh);
 
@@ -449,75 +457,83 @@ void test_28layer_ep1_ep2_ep4_parity_and_bandwidth(const uint8_t e8p_tab[256][8]
         }
 
         // EP-2 & EP-4 in FP32 transport (`max_abs_diff < 1e-5f`)
-        for (uint32_t W : {2u, 4u}) {
-            const EpClusterPlan& pl = (W == 2u) ? plan2 : plan4;
-            std::vector<float>& out = (W == 2u) ? u_ep2_fp32 : u_ep4_fp32;
+        float diff_ep2_fp32 = 0.0f;
+        float diff_ep4_fp32 = 0.0f;
+        if (run_fp32) {
+            for (uint32_t W : {2u, 4u}) {
+                const EpClusterPlan& pl = (W == 2u) ? plan2 : plan4;
+                std::vector<float>& out = (W == 2u) ? u_ep2_fp32 : u_ep4_fp32;
 
-            EpShortcutMoEExecutor exec;
-            EpTransportOptions to{};
-            to.world_size       = W;
-            to.max_rows         = 64u;
-            to.transport_kind   = TransportKind::SimInProcess;
-            to.latent_precision = TransportPrecision::Fp32;
-            to.shared_precision = TransportPrecision::Fp32;
-            CHECK(exec.init(cfg, moe_layers, pl, to, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
-            CHECK(exec.forward_all_moe_layers(x_sc.data(), x_sh.data(), out.data(), M, nullptr, nullptr, &err));
-            CHECK(exec.telemetry().total_layer_calls == 28u);
-            CHECK(exec.telemetry().zero_pcie_miss_all_vram);
-            CHECK(exec.telemetry().total_host_miss_dispatches == 0ull);
+                EpShortcutMoEExecutor exec;
+                EpTransportOptions to{};
+                to.world_size       = W;
+                to.max_rows         = 64u;
+                to.transport_kind   = TransportKind::SimInProcess;
+                to.latent_precision = TransportPrecision::Fp32;
+                to.shared_precision = TransportPrecision::Fp32;
+                CHECK(exec.init(cfg, moe_layers, pl, to, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
+                CHECK(exec.forward_all_moe_layers(x_sc.data(), x_sh.data(), out.data(), M, nullptr, nullptr, &err));
+                CHECK(exec.telemetry().total_layer_calls == 28u);
+                CHECK(exec.telemetry().zero_pcie_miss_all_vram);
+                CHECK(exec.telemetry().total_host_miss_dispatches == 0ull);
 
-            // Verify SharedExpert sharding scales linearly (`1 / W` per rank)
-            for (uint32_t p = 0u; p < W; ++p) {
-                CHECK(exec.telemetry().per_rank_shared_weight_bytes[p] * W == exec.telemetry().total_shared_weight_bytes);
+                // Verify SharedExpert sharding scales linearly (`1 / W` per rank)
+                for (uint32_t p = 0u; p < W; ++p) {
+                    CHECK(exec.telemetry().per_rank_shared_weight_bytes[p] * W == exec.telemetry().total_shared_weight_bytes);
+                }
             }
+            diff_ep2_fp32 = max_abs_diff_vec(u_ep1, u_ep2_fp32);
+            diff_ep4_fp32 = max_abs_diff_vec(u_ep1, u_ep4_fp32);
+            CHECK(diff_ep2_fp32 < 1e-5f);
+            CHECK(diff_ep4_fp32 < 1e-5f);
         }
-        const float diff_ep2_fp32 = max_abs_diff_vec(u_ep1, u_ep2_fp32);
-        const float diff_ep4_fp32 = max_abs_diff_vec(u_ep1, u_ep4_fp32);
-        CHECK(diff_ep2_fp32 < 1e-5f);
-        CHECK(diff_ep4_fp32 < 1e-5f);
 
         // EP-2 & EP-4 in compressed `1.5 KiB/row` BF16 latent transport (`< 2e-3f` and <= 0.26x full-dim FP32!)
-        for (uint32_t W : {2u, 4u}) {
-            const EpClusterPlan& pl = (W == 2u) ? plan2 : plan4;
-            std::vector<float>& out = (W == 2u) ? u_ep2_bf16 : u_ep4_bf16;
+        float diff_ep2_bf16 = 0.0f;
+        float diff_ep4_bf16 = 0.0f;
+        if (run_bf16) {
+            for (uint32_t W : {2u, 4u}) {
+                const EpClusterPlan& pl = (W == 2u) ? plan2 : plan4;
+                std::vector<float>& out = (W == 2u) ? u_ep2_bf16 : u_ep4_bf16;
 
-            EpShortcutMoEExecutor exec;
-            EpTransportOptions to{};
-            to.world_size       = W;
-            to.max_rows         = 64u;
-            to.transport_kind   = TransportKind::SimInProcess;
-            to.latent_precision = TransportPrecision::Bf16;
-            to.shared_precision = TransportPrecision::Fp32;
-            CHECK(exec.init(cfg, moe_layers, pl, to, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
+                EpShortcutMoEExecutor exec;
+                EpTransportOptions to{};
+                to.world_size       = W;
+                to.max_rows         = 64u;
+                to.transport_kind   = TransportKind::SimInProcess;
+                to.latent_precision = TransportPrecision::Bf16;
+                to.shared_precision = TransportPrecision::Fp32;
+                CHECK(exec.init(cfg, moe_layers, pl, to, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
 
-            std::vector<EpLayerMetrics> per_layer;
-            CHECK(exec.forward_all_moe_layers(x_sc.data(), x_sh.data(), out.data(), M, nullptr, &per_layer, &err));
-            CHECK(per_layer.size() == 28u);
+                std::vector<EpLayerMetrics> per_layer;
+                CHECK(exec.forward_all_moe_layers(x_sc.data(), x_sh.data(), out.data(), M, nullptr, &per_layer, &err));
+                CHECK(per_layer.size() == 28u);
 
-            const uint64_t single_layer_bound = static_cast<uint64_t>(0.26 * static_cast<double>(M * 3072u * 4u * W));
-            for (const auto& lm : per_layer) {
-                CHECK(lm.bytes_transferred_latent <= single_layer_bound);
-                CHECK(lm.compression_ratio_vs_full_dim >= 4.0);
-                for (uint32_t p = 0u; p < W; ++p) {
-                    CHECK(lm.per_rank_shared_cols[p] == cfg.shared_hidden_dim / W);
+                const uint64_t single_layer_bound = static_cast<uint64_t>(0.26 * static_cast<double>(M * 3072u * 4u * W));
+                for (const auto& lm : per_layer) {
+                    CHECK(lm.bytes_transferred_latent <= single_layer_bound);
+                    CHECK(lm.compression_ratio_vs_full_dim >= 4.0);
+                    for (uint32_t p = 0u; p < W; ++p) {
+                        CHECK(lm.per_rank_shared_cols[p] == cfg.shared_hidden_dim / W);
+                    }
+                }
+
+                const uint64_t total_bound = 28ull * single_layer_bound;
+                CHECK(exec.telemetry().bytes_transferred_latent <= total_bound);
+                CHECK(exec.telemetry().compression_ratio_vs_full_dim >= 4.0);
+
+                if (W == 4u) {
+                    // Repeat run must be 100% bitwise deterministic!
+                    CHECK(exec.forward_all_moe_layers(x_sc.data(), x_sh.data(), u_ep4_bf16_repeat.data(), M, nullptr, nullptr, &err));
+                    CHECK(std::memcmp(u_ep4_bf16.data(), u_ep4_bf16_repeat.data(), u_ep4_bf16.size() * sizeof(float)) == 0);
                 }
             }
 
-            const uint64_t total_bound = 28ull * single_layer_bound;
-            CHECK(exec.telemetry().bytes_transferred_latent <= total_bound);
-            CHECK(exec.telemetry().compression_ratio_vs_full_dim >= 4.0);
-
-            if (W == 4u) {
-                // Repeat run must be 100% bitwise deterministic!
-                CHECK(exec.forward_all_moe_layers(x_sc.data(), x_sh.data(), u_ep4_bf16_repeat.data(), M, nullptr, nullptr, &err));
-                CHECK(std::memcmp(u_ep4_bf16.data(), u_ep4_bf16_repeat.data(), u_ep4_bf16.size() * sizeof(float)) == 0);
-            }
+            diff_ep2_bf16 = max_abs_diff_vec(u_ep1, u_ep2_bf16);
+            diff_ep4_bf16 = max_abs_diff_vec(u_ep1, u_ep4_bf16);
+            CHECK(diff_ep2_bf16 < 2e-3f);
+            CHECK(diff_ep4_bf16 < 2e-3f);
         }
-
-        const float diff_ep2_bf16 = max_abs_diff_vec(u_ep1, u_ep2_bf16);
-        const float diff_ep4_bf16 = max_abs_diff_vec(u_ep1, u_ep4_bf16);
-        CHECK(diff_ep2_bf16 < 2e-3f);
-        CHECK(diff_ep4_bf16 < 2e-3f);
 
         std::printf(
             "  [28-Layer Mixed-6-Codecs M=%2u] FP32 diff(EP2=%.2e, EP4=%.2e) | BF16 diff(EP2=%.2e, EP4=%.2e)\n",
@@ -526,10 +542,7 @@ void test_28layer_ep1_ep2_ep4_parity_and_bandwidth(const uint8_t e8p_tab[256][8]
     }
 }
 
-void test_all_6_codecs_matrix_parity(const uint8_t e8p_tab[256][8]) {
-    const uint8_t codecs[6] = {
-        CODEC_MXFP4, CODEC_S2_E8P, CODEC_S3_K, CODEC_S4_K, CODEC_S6_K, CODEC_S8_K
-    };
+void test_single_codec_matrix_parity(const uint8_t e8p_tab[256][8], uint8_t code) {
     const uint32_t batch_sizes[3] = {1u, 8u, 32u};
 
     ModelConfig cfg{};
@@ -541,66 +554,73 @@ void test_all_6_codecs_matrix_parity(const uint8_t e8p_tab[256][8]) {
     cfg.expert_hidden_dim = 256u;
     cfg.shared_hidden_dim = 1024u;
 
-    for (uint8_t code : codecs) {
-        std::vector<MoeLayerParams>       moe_layers;
-        std::vector<StrataExpertEntryV11> entries;
-        std::vector<StrpProfileRecord>    strp;
-        build_moe_fixture(cfg, {code}, 77700ull + code, e8p_tab, moe_layers, entries, strp);
+    std::vector<MoeLayerParams>       moe_layers;
+    std::vector<StrataExpertEntryV11> entries;
+    std::vector<StrpProfileRecord>    strp;
+    build_moe_fixture(cfg, {code}, 77700ull + code, e8p_tab, moe_layers, entries, strp);
 
-        const EpClusterPlan plan1 = EpDisjointPlanner::plan_ep_cluster(cfg, 1u, GiB(16.0), GiB(1.0), GiB(1.0), entries, strp);
-        const EpClusterPlan plan2 = EpDisjointPlanner::plan_ep_cluster(cfg, 2u, GiB(16.0), GiB(1.0), GiB(1.0), entries, strp);
-        const EpClusterPlan plan4 = EpDisjointPlanner::plan_ep_cluster(cfg, 4u, GiB(16.0), GiB(1.0), GiB(1.0), entries, strp);
+    const EpClusterPlan plan1 = EpDisjointPlanner::plan_ep_cluster(cfg, 1u, GiB(16.0), GiB(1.0), GiB(1.0), entries, strp);
+    const EpClusterPlan plan2 = EpDisjointPlanner::plan_ep_cluster(cfg, 2u, GiB(16.0), GiB(1.0), GiB(1.0), entries, strp);
+    const EpClusterPlan plan4 = EpDisjointPlanner::plan_ep_cluster(cfg, 4u, GiB(16.0), GiB(1.0), GiB(1.0), entries, strp);
 
-        for (uint32_t M : batch_sizes) {
-            std::vector<float> x_sc, x_sh;
-            make_inputs(M, cfg.dim, 5000u + code * 100u + M, x_sc, x_sh);
+    for (uint32_t M : batch_sizes) {
+        std::vector<float> x_sc, x_sh;
+        make_inputs(M, cfg.dim, 5000u + code * 100u + M, x_sc, x_sh);
 
-            std::vector<float> u1(static_cast<size_t>(M) * cfg.dim, 0.0f);
-            std::string err;
+        std::vector<float> u1(static_cast<size_t>(M) * cfg.dim, 0.0f);
+        std::string err;
 
-            EpShortcutMoEExecutor e1;
-            EpTransportOptions t1{};
-            t1.world_size       = 1u;
-            t1.max_rows         = 64u;
-            t1.latent_precision = TransportPrecision::Fp32;
-            t1.shared_precision = TransportPrecision::Fp32;
-            CHECK(e1.init(cfg, moe_layers, plan1, t1, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
-            CHECK(e1.forward_layer(0u, x_sc.data(), x_sh.data(), u1.data(), M, nullptr, nullptr, &err));
+        EpShortcutMoEExecutor e1;
+        EpTransportOptions t1{};
+        t1.world_size       = 1u;
+        t1.max_rows         = 64u;
+        t1.latent_precision = TransportPrecision::Fp32;
+        t1.shared_precision = TransportPrecision::Fp32;
+        CHECK(e1.init(cfg, moe_layers, plan1, t1, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
+        CHECK(e1.forward_layer(0u, x_sc.data(), x_sh.data(), u1.data(), M, nullptr, nullptr, &err));
 
-            for (uint32_t W : {2u, 4u}) {
-                const EpClusterPlan& pl = (W == 2u) ? plan2 : plan4;
-                std::vector<float> u_fp32(u1.size(), 0.0f), u_bf16(u1.size(), 0.0f);
+        for (uint32_t W : {2u, 4u}) {
+            const EpClusterPlan& pl = (W == 2u) ? plan2 : plan4;
+            std::vector<float> u_fp32(u1.size(), 0.0f), u_bf16(u1.size(), 0.0f);
 
-                EpShortcutMoEExecutor e_fp32, e_bf16;
-                EpTransportOptions t_fp32{}, t_bf16{};
-                t_fp32.world_size       = W;
-                t_fp32.max_rows         = 64u;
-                t_fp32.latent_precision = TransportPrecision::Fp32;
-                t_fp32.shared_precision = TransportPrecision::Fp32;
+            EpShortcutMoEExecutor e_fp32, e_bf16;
+            EpTransportOptions t_fp32{}, t_bf16{};
+            t_fp32.world_size       = W;
+            t_fp32.max_rows         = 64u;
+            t_fp32.latent_precision = TransportPrecision::Fp32;
+            t_fp32.shared_precision = TransportPrecision::Fp32;
 
-                t_bf16.world_size       = W;
-                t_bf16.max_rows         = 64u;
-                t_bf16.latent_precision = TransportPrecision::Bf16;
-                t_bf16.shared_precision = TransportPrecision::Fp32;
+            t_bf16.world_size       = W;
+            t_bf16.max_rows         = 64u;
+            t_bf16.latent_precision = TransportPrecision::Bf16;
+            t_bf16.shared_precision = TransportPrecision::Fp32;
 
-                EpLayerMetrics m_fp32{}, m_bf16{};
-                CHECK(e_fp32.init(cfg, moe_layers, pl, t_fp32, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
-                CHECK(e_bf16.init(cfg, moe_layers, pl, t_bf16, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
+            EpLayerMetrics m_fp32{}, m_bf16{};
+            CHECK(e_fp32.init(cfg, moe_layers, pl, t_fp32, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
+            CHECK(e_bf16.init(cfg, moe_layers, pl, t_bf16, reinterpret_cast<const uint8_t*>(e8p_tab), nullptr, &err));
 
-                CHECK(e_fp32.forward_layer(0u, x_sc.data(), x_sh.data(), u_fp32.data(), M, nullptr, &m_fp32, &err));
-                CHECK(e_bf16.forward_layer(0u, x_sc.data(), x_sh.data(), u_bf16.data(), M, nullptr, &m_bf16, &err));
+            CHECK(e_fp32.forward_layer(0u, x_sc.data(), x_sh.data(), u_fp32.data(), M, nullptr, &m_fp32, &err));
+            CHECK(e_bf16.forward_layer(0u, x_sc.data(), x_sh.data(), u_bf16.data(), M, nullptr, &m_bf16, &err));
 
-                const float d_fp32 = max_abs_diff_vec(u1, u_fp32);
-                const float d_bf16 = max_abs_diff_vec(u1, u_bf16);
-                CHECK(d_fp32 < 1e-5f);
-                CHECK(d_bf16 < 2e-3f);
+            const float d_fp32 = max_abs_diff_vec(u1, u_fp32);
+            const float d_bf16 = max_abs_diff_vec(u1, u_bf16);
+            CHECK(d_fp32 < 1e-5f);
+            CHECK(d_bf16 < 2e-3f);
 
-                const uint64_t bound = static_cast<uint64_t>(0.26 * static_cast<double>(M * 3072u * 4u * W));
-                CHECK(m_bf16.bytes_transferred_latent <= bound);
-                CHECK(m_bf16.compression_ratio_vs_full_dim >= 4.0);
-            }
+            const uint64_t bound = static_cast<uint64_t>(0.26 * static_cast<double>(M * 3072u * 4u * W));
+            CHECK(m_bf16.bytes_transferred_latent <= bound);
+            CHECK(m_bf16.compression_ratio_vs_full_dim >= 4.0);
         }
-        std::printf("  [Codec %-6s] EP-1 == EP-2 == EP-4 passed across M={1, 8, 32}\n", codec_name(code));
+    }
+    std::printf("  [Codec %-6s] EP-1 == EP-2 == EP-4 passed across M={1, 8, 32}\n", codec_name(code));
+}
+
+void test_all_6_codecs_matrix_parity(const uint8_t e8p_tab[256][8]) {
+    const uint8_t codecs[6] = {
+        CODEC_MXFP4, CODEC_S2_E8P, CODEC_S3_K, CODEC_S4_K, CODEC_S6_K, CODEC_S8_K
+    };
+    for (uint8_t code : codecs) {
+        test_single_codec_matrix_parity(e8p_tab, code);
     }
 }
 
@@ -701,20 +721,74 @@ void test_transport_backends_bitmap_skip_and_m64(const uint8_t e8p_tab[256][8]) 
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string selected_case = "all";
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--case") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "ERROR: --case requires a subtest name\n");
+                return 2;
+            }
+            selected_case = argv[++i];
+        } else if (arg.rfind("--case=", 0) == 0) {
+            selected_case = arg.substr(7);
+        } else {
+            std::fprintf(
+                stderr,
+                "Usage: %s [--case all|planner|layers28|layers28_m1|layers28_m8|layers28_m32|layers28_m32_fp32|layers28_m32_bf16|codec_mxfp4|codec_s2_e8p|codec_s3_k|codec_s4_k|codec_s6_k|codec_s8_k|transport]\n",
+                argv[0]
+            );
+            return 2;
+        }
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
 
     alignas(64) uint8_t e8p_tab[256][8]{};
     fill_canonical_e8p_table(e8p_tab);
 
-    std::printf("Running Tier 3 Multi-GPU EP tests...\n");
-    test_ep_disjoint_planner_production_compact_and_ultra();
-    test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab);
-    test_all_6_codecs_matrix_parity(e8p_tab);
-    test_transport_backends_bitmap_skip_and_m64(e8p_tab);
+    std::printf("Running Tier 3 Multi-GPU EP tests (case=%s)...\n", selected_case.c_str());
+    if (selected_case == "all") {
+        test_ep_disjoint_planner_production_compact_and_ultra();
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab);
+        test_all_6_codecs_matrix_parity(e8p_tab);
+        test_transport_backends_bitmap_skip_and_m64(e8p_tab);
+    } else if (selected_case == "planner") {
+        test_ep_disjoint_planner_production_compact_and_ultra();
+    } else if (selected_case == "layers28") {
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab);
+    } else if (selected_case == "layers28_m1") {
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab, 1u);
+    } else if (selected_case == "layers28_m8") {
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab, 8u);
+    } else if (selected_case == "layers28_m32") {
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab, 32u);
+    } else if (selected_case == "layers28_m32_fp32") {
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab, 32u, true, false);
+    } else if (selected_case == "layers28_m32_bf16") {
+        test_28layer_ep1_ep2_ep4_parity_and_bandwidth(e8p_tab, 32u, false, true);
+    } else if (selected_case == "codec_mxfp4") {
+        test_single_codec_matrix_parity(e8p_tab, CODEC_MXFP4);
+    } else if (selected_case == "codec_s2_e8p") {
+        test_single_codec_matrix_parity(e8p_tab, CODEC_S2_E8P);
+    } else if (selected_case == "codec_s3_k") {
+        test_single_codec_matrix_parity(e8p_tab, CODEC_S3_K);
+    } else if (selected_case == "codec_s4_k") {
+        test_single_codec_matrix_parity(e8p_tab, CODEC_S4_K);
+    } else if (selected_case == "codec_s6_k") {
+        test_single_codec_matrix_parity(e8p_tab, CODEC_S6_K);
+    } else if (selected_case == "codec_s8_k") {
+        test_single_codec_matrix_parity(e8p_tab, CODEC_S8_K);
+    } else if (selected_case == "transport") {
+        test_transport_backends_bitmap_skip_and_m64(e8p_tab);
+    } else {
+        std::fprintf(stderr, "ERROR: unknown --case '%s'\n", selected_case.c_str());
+        return 2;
+    }
 
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("PASS: test_tier3_ep_multigpu (%.1f ms)\n", ms);
+    std::printf("PASS: test_tier3_ep_multigpu [%s] (%.1f ms)\n", selected_case.c_str(), ms);
     return 0;
 }
