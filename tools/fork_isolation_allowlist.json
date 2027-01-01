@@ -3,6 +3,11 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/kernels/cpu/tq_cpu_parity.cpp",
+      "reason": "Decouple native trellis CPU parity tests from external ggml oracle so default CI runs do not silently skip"
+    }
+  ],
   "allowed_default_flips": []
 }

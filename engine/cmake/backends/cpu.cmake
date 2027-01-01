@@ -696,14 +696,15 @@ if(STRATA_BUILD_TESTS)
     add_test(NAME native_hadamard_q8_0_test COMMAND native_hadamard_test --q8_0)
     set_tests_properties(native_hadamard_q8_0_test PROPERTIES TIMEOUT 300)
     add_test(NAME native_hadamard_test COMMAND native_hadamard_test --trellis)
-    set_tests_properties(native_hadamard_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
-    # the CPU trellis kernels (tq_cpu.hpp): AVX2 / AVX-512 vs the scalar kernel bit for bit, vs ggml-cpu's vec_dot
-    # and to_float, plain and with the Hadamard rotation; `tq_cpu_parity --bench` is the micro-benchmark
+    set_tests_properties(native_hadamard_test PROPERTIES TIMEOUT 300)
+    # the CPU trellis kernels (tq_cpu.hpp): AVX2 / AVX-512 vs the scalar kernel bit for bit, vs double-precision
+    # reference (and ggml-cpu's vec_dot / to_float when STRATA_ORACLE_GGML_DIR provides trellis types), plain and
+    # with the Hadamard rotation; `tq_cpu_parity --bench` is the micro-benchmark
     add_executable(tq_cpu_parity src/kernels/cpu/tq_cpu_parity.cpp)
     target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu)
     add_test(NAME tq_cpu_parity COMMAND tq_cpu_parity)
     add_test(NAME tq_cpu_parity_avx2 COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_AVX2=1 $<TARGET_FILE:tq_cpu_parity>)
-    set_tests_properties(tq_cpu_parity tq_cpu_parity_avx2 PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+    set_tests_properties(tq_cpu_parity tq_cpu_parity_avx2 PROPERTIES TIMEOUT 300)
     # Gyro-L's pair trellis (types 147-149) and the older trellis rows on synthetic blocks, no ggml and no model: the scalar
     # kernel against a bit-by-bit reference, every ISA bit for bit equal to scalar, the type predicates unchanged
     add_executable(tqp_cpu_test src/kernels/cpu/tqp_cpu_test.cpp)
