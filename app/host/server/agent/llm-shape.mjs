@@ -268,33 +268,130 @@ export class MarkerTap {
   }
 }
 
+/** Default maximum request body size accepted by the agent LLM proxy (32 MiB accommodates multimodal base64 images while bounding heap usage). */
+export const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+/** Explicit allowlist of OpenAI-compatible agent LLM endpoints and permitted HTTP methods. */
+const ALLOWED_LLM_ROUTES = Object.freeze({
+  '/v1/chat/completions': Object.freeze(['POST']),
+  '/v1/completions': Object.freeze(['POST']),
+  '/v1/responses': Object.freeze(['POST']),
+  '/v1/models': Object.freeze(['GET']),
+});
+const ALLOWED_LLM_METHODS = new Set(['GET', 'POST']);
+const UNSAFE_PROXY_PATH = /\\|\0|[\x00-\x1f\x7f]|#|\/\/|(?:^|\/)\.\.?(?:\/|$)|%(?:2f|5c|2e|00)/i;
+
+/**
+ * Validate the proxy request method, normalized path, and resolved upstream URL before buffering any body bytes.
+ * Returns `{ ok: true, normalizedPath, target }` or `{ ok: false, status, error, headers? }`.
+ */
+function validateProxyRequest(method, rest, base) {
+  if (typeof rest !== 'string' || !rest.startsWith('/')) {
+    return { ok: false, status: 400, error: 'Invalid proxy path.' };
+  }
+  const qIndex = rest.indexOf('?');
+  const rawPathname = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
+  if (UNSAFE_PROXY_PATH.test(rawPathname)) {
+    return { ok: false, status: 400, error: 'Invalid proxy path.' };
+  }
+  const upperMethod = String(method ?? '').toUpperCase();
+  if (!ALLOWED_LLM_METHODS.has(upperMethod)) {
+    return { ok: false, status: 405, error: 'Method not allowed.', headers: { allow: 'GET, POST' } };
+  }
+  const normalizedPath = rawPathname.length > 1 && rawPathname.endsWith('/') ? rawPathname.slice(0, -1) : rawPathname;
+  const allowedMethods = Object.hasOwn(ALLOWED_LLM_ROUTES, normalizedPath) ? ALLOWED_LLM_ROUTES[normalizedPath] : null;
+  if (!allowedMethods) {
+    return { ok: false, status: 403, error: 'Proxy path is not allowed.' };
+  }
+  if (!allowedMethods.includes(upperMethod)) {
+    return { ok: false, status: 405, error: 'Method not allowed.', headers: { allow: allowedMethods.join(', ') } };
+  }
+  let baseUrl;
+  let target;
+  try {
+    baseUrl = new URL(base);
+    if (baseUrl.protocol !== 'http:' && baseUrl.protocol !== 'https:') {
+      return { ok: false, status: 400, error: 'Invalid upstream base URL.' };
+    }
+    // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
+    const suffix = rest.replace(/^\/v1(?=\/|$|\?)/, '');
+    target = new URL(base.replace(/\/+$/, '') + suffix);
+  } catch {
+    return { ok: false, status: 400, error: 'Malformed upstream URL.' };
+  }
+  const basePrefix = baseUrl.pathname.replace(/\/+$/, '');
+  if (target.origin !== baseUrl.origin || (basePrefix && target.pathname !== basePrefix && !target.pathname.startsWith(`${basePrefix}/`))) {
+    return { ok: false, status: 403, error: 'Upstream target escaped base URL.' };
+  }
+  return { ok: true, normalizedPath, target };
+}
+
 /**
  * The forwarding endpoint. `targetOf(key)` gives the real base address of a shaped route (or null), `samplingNow()` the Expert fields that
  * differ from the defaults right now. Called for `/api/internal/agent-llm/<key>/<path>`; this computer's own address only.
  * `onMarker({key, at, users, declared, rejected, unread})` hears of a reply whose tool call could not run (the agent bridge turns it into a tool
  * error for the model, TOOLCALL-B). The reply's bytes are passed on unchanged either way.
  */
-export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
+export function createLlmProxy({ targetOf, samplingNow, onMarker = null, maxBodyBytes = DEFAULT_MAX_BODY_BYTES }) {
+  const bodyLimit = Number.isFinite(maxBodyBytes) && maxBodyBytes > 0 ? Math.floor(maxBodyBytes) : DEFAULT_MAX_BODY_BYTES;
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
     const base = targetOf(key);
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
+    const checked = validateProxyRequest(req.method, rest, base);
+    if (!checked.ok) {
+      res.writeHead(checked.status, { 'content-type': 'application/json', ...(checked.headers ?? {}) });
+      res.end(JSON.stringify({ error: checked.error }));
+      return;
+    }
+    const { normalizedPath, target } = checked;
     const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('error', () => res.destroy());
+    let received = 0;
+    let rejected = false;
+    const rejectTooLarge = () => {
+      if (rejected) return;
+      rejected = true;
+      chunks.length = 0;
+      req.pause();
+      if (!res.headersSent) {
+        res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ error: 'Request body too large.' }), () => {
+          if (!req.destroyed) req.destroy();
+        });
+      } else if (!req.destroyed) {
+        req.destroy();
+      }
+    };
+    const rawContentLength = req.headers['content-length'];
+    if (rawContentLength !== undefined) {
+      const declared = Number(Array.isArray(rawContentLength) ? rawContentLength[0] : rawContentLength);
+      if (Number.isFinite(declared) && declared > bodyLimit) {
+        rejectTooLarge();
+        return;
+      }
+    }
+    req.on('data', c => {
+      if (rejected) return;
+      received += c.length;
+      if (received > bodyLimit) {
+        rejectTooLarge();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('error', () => { if (!rejected && !res.writableEnded) res.destroy(); });
     req.on('end', () => {
+      if (rejected) return;
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+      if (req.method === 'POST' && normalizedPath === '/v1/chat/completions' && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
         try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
-      // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
-      const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k) && !k.startsWith('x-strata-')) headers[k] = v;
       headers['content-length'] = String(body.length);
