@@ -3,6 +3,42 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/ling32/ling32_kernels.hpp",
+      "reason": "Add optional cache_cap parameter to mla_prep and mla_attn_fast for lazy Q8 KV addressing",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/src/ling32/ling32_latent.hpp",
+      "reason": "Add latent_copy_and_zero helper to copy and zero Q8 planes independently on lazy KV growth",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/src/ling32/ling32_layers.cu",
+      "reason": "Compute Q8 plane offsets from cache_cap in mla_prep_kernel and mla_fast_args while keeping max_ctx plan bound",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/src/ling32/sycl/ling32_sy_k_mla.cpp",
+      "reason": "Match updated mla_prep signature with optional cache_cap while keeping rope_table keyed on max_ctx",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/src/ling32/sycl/ling32_sy_todo.cpp",
+      "reason": "Match updated mla_attn_fast signature with optional cache_cap",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/tests/kernels/mla_latent_attn_long.cu",
+      "reason": "Add sub-capacity cache_cap < max_ctx Q8 regression check",
+      "owner": "strata8gb"
+    },
+    {
+      "path": "engine/tests/ling32/ling32_kv_grow_test.py",
+      "reason": "Add --latent q8 lazy vs upfront parity regression legs",
+      "owner": "strata8gb"
+    }
+  ],
   "allowed_default_flips": []
 }

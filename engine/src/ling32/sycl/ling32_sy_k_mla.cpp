@@ -104,7 +104,8 @@ void check_mla_fmt(LatentFmt fmt, int emul_lat, int emul_pe) {
 }  // namespace
 
 void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, LatentFmt fmt,
-              int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta) {
+              int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta, int cache_cap) {
+    (void)cache_cap;
     check_mla_fmt(fmt, emul_lat, emul_pe);
     const RopeTab& rt = rope_table(theta, rope, rope_f32 ? 1 : 0, max_ctx);
     const float* tab = rt.dev;

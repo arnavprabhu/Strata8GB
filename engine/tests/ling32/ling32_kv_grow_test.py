@@ -64,6 +64,8 @@ def main():
         ("ref_b", "jobs", tier_b + ["--kv-init", "0"], None, False),
         ("lazy_b", "jobs", tier_b + ["--kv-init", "64"], None, True),
         ("lazy_b_rel", "jobs", tier_b + ["--kv-init", "64"], {"STRATA_L32_KV_FORCE_RELEASE": "1"}, True),
+        ("ref_b_q8", "jobs", tier_b + ["--latent", "q8", "--kv-init", "0"], None, False),
+        ("lazy_b_q8", "jobs", tier_b + ["--latent", "q8", "--kv-init", "64"], None, True),
         ("ref_c", "jobs", tier_c + ["--kv-init", "0"], None, False),
         ("lazy_c", "jobs", tier_c + ["--kv-init", "64"], None, True),
         ("ref_spec_gen", "genjobs", tier_b + ["--kv-init", "0"], None, False),
@@ -90,7 +92,7 @@ def main():
     if res["lazy_b_rel"][3] < 1 or res["lazy_spec_gen"][3] < 1:
         print("FAIL: the forced release did not give any pool slots back")
         return 1
-    for a, b in (("ref_b", "lazy_b"), ("ref_b", "lazy_b_rel"), ("ref_c", "lazy_c")):
+    for a, b in (("ref_b", "lazy_b"), ("ref_b", "lazy_b_rel"), ("ref_b_q8", "lazy_b_q8"), ("ref_c", "lazy_c")):
         if res[a][0] != res[b][0] or res[a][1] != res[b][1]:
             print("FAIL: %s differs from %s (dump %s vs %s)" % (b, a, res[b][0], res[a][0]))
             return 1
@@ -100,7 +102,7 @@ def main():
     if res["ref_spec_gen"][1] != res["lazy_spec_gen"][1]:
         print("FAIL: lazy + speculative ids differ from the up-front plain ids")
         return 1
-    print("PASS: the same dump and ids with the latent cache grown lazily (tier B, tier B with slots given back, tier C, MTP speculation)")
+    print("PASS: the same dump and ids with the latent cache grown lazily (tier B, tier B with slots given back, tier B Q8, tier C, MTP speculation)")
     return 0
 
 

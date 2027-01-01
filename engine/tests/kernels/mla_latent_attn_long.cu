@@ -61,6 +61,11 @@ static int run_check() {
     void* cache[4];   // 0 f32, 1 f16, 2 q8, 3 f32 with the Q8 rounding emulated
     const g::LatentFmt fm[4] = {g::LatentFmt::F32, g::LatentFmt::F16, g::LatentFmt::Q8, g::LatentFmt::F32};
     for (int k = 0; k < 4; ++k) CK(cudaMalloc(&cache[k], g::latent_layer_bytes(fm[k], CTX)));
+    const int SUB_MAX_CTX = CTX * 8;   // exercises cache_cap (CTX) < max_ctx (SUB_MAX_CTX) for Q8 plane addressing
+    void* cache_q8_sub = nullptr;
+    float* dctx_sub = nullptr;
+    CK(cudaMalloc(&cache_q8_sub, g::latent_layer_bytes(g::LatentFmt::Q8, CTX)));
+    CK(cudaMalloc(&dctx_sub, static_cast<size_t>(H) * R * 4));
     float* dws;
     CK(cudaMalloc(&dws, 64u << 20));
     // fill the caches: CTX / NT batches of NT tokens, positions in a device scalar
@@ -71,6 +76,12 @@ static int run_check() {
             CK(cudaMemset(dq2, 0, hq.size() * 4 * NT));   // mla_prep rotates the rope part of the query rows in place; their values are irrelevant here
             g::gpu::mla_prep(dq2, dckv + static_cast<size_t>(p0) * W, W, dln, cache[k], dpos, NT, H, NOPE, P, R, 6.0e6, 1e-6f, fm[k], CTX, k == 3 ? 2 : 0, k == 3 ? 1 : 0, false, 0);
         }
+    }
+    for (int b = 0; b < CTX / NT; ++b) {
+        const int p0 = b * NT;
+        CK(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(dq2, 0, hq.size() * 4 * NT));
+        g::gpu::mla_prep(dq2, dckv + static_cast<size_t>(p0) * W, W, dln, cache_q8_sub, dpos, NT, H, NOPE, P, R, 6.0e6, 1e-6f, g::LatentFmt::Q8, SUB_MAX_CTX, 0, 0, false, 0, nullptr, nullptr, CTX);
     }
     CK(cudaDeviceSynchronize());
     int bad = 0;
@@ -114,6 +125,18 @@ static int run_check() {
     }
     std::printf("cache planes over %d rows: q8 values %zu bad, scales %zu bad, k_pe %zu bad, f16 %zu bad; max |dq - x| / block amax = %.4f (bound 1/254 = %.4f)\n", CTX, q8_bad, sc_bad, pe_bad, h_bad, max_rel_q8, 1.0 / 254);
     bad += (q8_bad || sc_bad || pe_bad || h_bad || max_rel_q8 > 1.0 / 254 * 1.002);
+    // 1b. sub-capacity Q8 cache (cache_cap = CTX < max_ctx = SUB_MAX_CTX) must match cache[2] bit for bit
+    {
+        std::vector<int8_t> q8s(q8.size());
+        std::vector<uint16_t> scs(sc.size()), pes(pe.size());
+        const g::LatentQ8Planes pls = g::latent_q8_planes(cache_q8_sub, CTX);
+        CK(cudaMemcpy(q8s.data(), pls.lat, q8s.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(scs.data(), pls.scales, scs.size() * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(pes.data(), pls.pe, pes.size() * 2, cudaMemcpyDeviceToHost));
+        const bool sub_plane_ok = (q8s == q8 && scs == sc && pes == pe);
+        std::printf("sub-capacity Q8 planes (cache_cap %d, max_ctx %d): %s\n", CTX, SUB_MAX_CTX, sub_plane_ok ? "bit-exact" : "MISMATCH");
+        bad += !sub_plane_ok;
+    }
     // 2. attention over the caches (decode of the last token, then a 16-token verify batch)
     for (int mode : {1, 2}) {
         std::vector<float> res[4];
@@ -127,15 +150,26 @@ static int run_check() {
             res[k].resize(static_cast<size_t>(H) * R);
             CK(cudaMemcpy(res[k].data(), dctx[k], res[k].size() * 4, cudaMemcpyDeviceToHost));
         }
+        const int p0 = CTX - 1;
+        CK(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice));
+        const size_t ws_sub = g::gpu::mla_attn_fast_workspace(16, H, NOPE, P, R, SUB_MAX_CTX, g::LatentFmt::Q8, mode);
+        if (ws_sub > (64u << 20)) { std::printf("workspace too small for sub-capacity check\n"); return 2; }
+        g::gpu::mla_attn_fast(dqa, dq, cache_q8_sub, dpos, dctx_sub, 1, H, NOPE, P, R, scale, g::LatentFmt::Q8, SUB_MAX_CTX, mode, dws, 64u << 20, 0, nullptr, 0, CTX);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> res_sub(static_cast<size_t>(H) * R);
+        CK(cudaMemcpy(res_sub.data(), dctx_sub, res_sub.size() * 4, cudaMemcpyDeviceToHost));
         auto rel = [&](const std::vector<float>& a, const std::vector<float>& b) {
             double n = 0, d = 0;
             for (size_t i = 0; i < a.size(); ++i) { n += (a[i] - b[i]) * (static_cast<double>(a[i]) - b[i]); d += static_cast<double>(b[i]) * b[i]; }
             return std::sqrt(n / d);
         };
-        const double e16 = rel(res[1], res[0]), e8 = rel(res[2], res[0]), e8e = rel(res[3], res[0]), e8_vs_emul = rel(res[2], res[3]);
-        std::printf("attention (mode %d, decode at ctx %d): rel L2 vs the fp32 cache: f16 %.2e, q8 %.2e, emulated q8 + fp16 k_pe (fp32 cache with those values) %.2e; real q8 vs emulated q8 %.2e\n", mode, CTX, e16, e8, e8e, e8_vs_emul);
-        bad += (e8_vs_emul > 1e-5 || e16 > 5e-3 || e8 > 5e-2);
+        const double e16 = rel(res[1], res[0]), e8 = rel(res[2], res[0]), e8e = rel(res[3], res[0]), e8_vs_emul = rel(res[2], res[3]), e8_sub_vs_emul = rel(res_sub, res[3]);
+        std::printf("attention (mode %d, decode at ctx %d): rel L2 vs the fp32 cache: f16 %.2e, q8 %.2e, emulated q8 + fp16 k_pe (fp32 cache with those values) %.2e; real q8 vs emulated q8 %.2e; sub-cap q8 (cap %d, max_ctx %d) vs emulated q8 %.2e\n",
+                    mode, CTX, e16, e8, e8e, e8_vs_emul, CTX, SUB_MAX_CTX, e8_sub_vs_emul);
+        bad += (e8_vs_emul > 1e-5 || e8_sub_vs_emul > 1e-5 || e16 > 5e-3 || e8 > 5e-2);
     }
+    cudaFree(cache_q8_sub);
+    cudaFree(dctx_sub);
     std::printf("%s\n", bad ? "CHECK FAILED" : "CHECK PASSED");
     return bad ? 1 : 0;
 }

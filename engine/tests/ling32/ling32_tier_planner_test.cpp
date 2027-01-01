@@ -421,7 +421,12 @@ int main(int argc, char** argv) {
                 [&](size_t) -> size_t { return 0; },
                 [&](void** pp, size_t bytes, std::string&) { ++alloc_calls; *pp = mock_alloc_raw(bytes); return *pp != nullptr; },
                 [&](void* p) { mock_free_raw(p); },
-                [](void* dst, const void* src, size_t old_b, size_t zero_b) { std::memcpy(dst, src, old_b); std::memset(static_cast<char*>(dst) + old_b, 0, zero_b); },
+                [&](void* dst, const void* src, int old_cap, int new_cap) {
+                    const size_t old_b = static_cast<size_t>(old_cap) * test_row;
+                    const size_t zero_b = static_cast<size_t>(new_cap - old_cap) * test_row;
+                    if (old_b) std::memcpy(dst, src, old_b);
+                    if (zero_b) std::memset(static_cast<char*>(dst) + old_b, 0, zero_b);
+                },
                 []() {},
                 [&](size_t need) -> size_t {
                     const size_t give = std::min(need, pool_releasable);
@@ -463,7 +468,12 @@ int main(int argc, char** argv) {
                     return *pp != nullptr;
                 },
                 [&](void* p) { mock_free_raw(p); },
-                [](void* dst, const void* src, size_t old_b, size_t zero_b) { std::memcpy(dst, src, old_b); std::memset(static_cast<char*>(dst) + old_b, 0, zero_b); },
+                [&](void* dst, const void* src, int old_cap, int new_cap) {
+                    const size_t old_b = static_cast<size_t>(old_cap) * test_row;
+                    const size_t zero_b = static_cast<size_t>(new_cap - old_cap) * test_row;
+                    if (old_b) std::memcpy(dst, src, old_b);
+                    if (zero_b) std::memset(static_cast<char*>(dst) + old_b, 0, zero_b);
+                },
                 []() {},
                 [&](size_t need) -> size_t {
                     const size_t give = std::min(need, pool_releasable);
@@ -497,7 +507,12 @@ int main(int argc, char** argv) {
                 [&](size_t) -> size_t { return 0; },
                 [&](void** pp, size_t bytes, std::string&) { *pp = mock_alloc_raw(bytes); return *pp != nullptr; },
                 [&](void* p) { mock_free_raw(p); },
-                [](void* dst, const void* src, size_t old_b, size_t zero_b) { std::memcpy(dst, src, old_b); std::memset(static_cast<char*>(dst) + old_b, 0, zero_b); },
+                [&](void* dst, const void* src, int old_cap, int new_cap) {
+                    const size_t old_b = static_cast<size_t>(old_cap) * test_row;
+                    const size_t zero_b = static_cast<size_t>(new_cap - old_cap) * test_row;
+                    if (old_b) std::memcpy(dst, src, old_b);
+                    if (zero_b) std::memset(static_cast<char*>(dst) + old_b, 0, zero_b);
+                },
                 []() {},
                 [](size_t) -> size_t { return 0; },
                 [](size_t) -> size_t { return 0; },
@@ -518,6 +533,166 @@ int main(int argc, char** argv) {
 
         for (size_t il : mla_layers) mock_free_raw(cache[il]);
         CHECK(live_allocs.empty());
+
+        // Case D: LatentFmt::Q8 (672 B/row) planar copy-and-zero across regular MLA layers + MTP sidecar cache (il = 32),
+        // verifying all three planes (lat, scales, pe) survive growth and OOM rollback cleanly.
+        {
+            const int kv_lora = 512, rope = 64;
+            const size_t row_q8 = latent_row_bytes(LatentFmt::Q8, kv_lora, rope);
+            CHECK(row_q8 == 672);
+            const std::vector<size_t> q8_layers = {3, 7, 11, 15, 19, 23, 27, 32};   // 7 MLA layers + MTP sidecar at index 32
+            std::vector<void*> q8_cache(33, nullptr);
+            std::vector<int> q8_cap_l(33, 0);
+            const int q8_init = 16, q8_next = 48, q8_max = 128;
+
+            auto lat_val = [](size_t il, int r, int c) -> int8_t {
+                return static_cast<int8_t>(((il * 17 + r * 31 + c * 7) % 251) - 125);
+            };
+            auto sc_val = [](size_t il, int r, int b) -> uint16_t {
+                return static_cast<uint16_t>(0x3000u + ((il * 29 + r * 13 + b * 5) & 0x0FFFu));
+            };
+            auto pe_val = [](size_t il, int r, int k) -> uint16_t {
+                return static_cast<uint16_t>(0x4000u + ((il * 41 + r * 19 + k * 3) & 0x0FFFu));
+            };
+            auto check_q8_planes = [&](void* buf, size_t il, int cap, int populated_rows) {
+                const LatentQ8Planes pl = latent_q8_planes(buf, cap, kv_lora, rope);
+                for (int r = 0; r < populated_rows; ++r) {
+                    for (int c = 0; c < kv_lora; ++c)
+                        if (pl.lat[static_cast<size_t>(r) * kv_lora + c] != lat_val(il, r, c)) return false;
+                    for (int b = 0; b < kv_lora / 32; ++b)
+                        if (pl.scales[static_cast<size_t>(r) * (kv_lora / 32) + b] != sc_val(il, r, b)) return false;
+                    for (int k = 0; k < rope; ++k)
+                        if (pl.pe[static_cast<size_t>(r) * rope + k] != pe_val(il, r, k)) return false;
+                }
+                for (int r = populated_rows; r < cap; ++r) {
+                    for (int c = 0; c < kv_lora; ++c)
+                        if (pl.lat[static_cast<size_t>(r) * kv_lora + c] != 0) return false;
+                    for (int b = 0; b < kv_lora / 32; ++b)
+                        if (pl.scales[static_cast<size_t>(r) * (kv_lora / 32) + b] != 0) return false;
+                    for (int k = 0; k < rope; ++k)
+                        if (pl.pe[static_cast<size_t>(r) * rope + k] != 0) return false;
+                }
+                return true;
+            };
+
+            for (size_t il : q8_layers) {
+                void* buf = mock_alloc_raw(latent_layer_bytes(LatentFmt::Q8, q8_init, kv_lora, rope));
+                const LatentQ8Planes pl = latent_q8_planes(buf, q8_init, kv_lora, rope);
+                for (int r = 0; r < q8_init; ++r) {
+                    for (int c = 0; c < kv_lora; ++c) pl.lat[static_cast<size_t>(r) * kv_lora + c] = lat_val(il, r, c);
+                    for (int b = 0; b < kv_lora / 32; ++b) pl.scales[static_cast<size_t>(r) * (kv_lora / 32) + b] = sc_val(il, r, b);
+                    for (int k = 0; k < rope; ++k) pl.pe[static_cast<size_t>(r) * rope + k] = pe_val(il, r, k);
+                }
+                q8_cache[il] = buf;
+                q8_cap_l[il] = q8_init;
+            }
+            int q8_cap = q8_init;
+            const std::vector<void*> q8_orig_ptrs = q8_cache;
+            const std::vector<int> q8_orig_caps = q8_cap_l;
+
+            auto q8_copy_zero = [&](void* dst, const void* src, int old_cap, int new_cap) {
+                latent_copy_and_zero(
+                    LatentFmt::Q8, dst, src, old_cap, new_cap,
+                    [](void* d, const void* s, size_t bytes) { std::memcpy(d, s, bytes); },
+                    [](void* d, size_t bytes) { std::memset(d, 0, bytes); },
+                    kv_lora, rope);
+            };
+
+            // Q8 OOM rollback at the MTP sidecar layer (8th allocation) leaves all 3 planes untouched
+            {
+                int alloc_calls = 0;
+                std::string err;
+                const bool ok = kv_grow_staged(
+                    q8_cache, q8_cap_l, q8_cap, q8_next, q8_max, row_q8, 600 * MiB, /*initial_released=*/0,
+                    [](size_t& fr, size_t& tot) { fr = 2 * GiB; tot = 8 * GiB; return true; },
+                    [](size_t) -> size_t { return 0; },
+                    [&](void** pp, size_t bytes, std::string& aerr) -> bool {
+                        ++alloc_calls;
+                        if (alloc_calls >= 8) { aerr = "injected Q8 OOM at MTP layer"; return false; }
+                        *pp = mock_alloc_raw(bytes);
+                        return *pp != nullptr;
+                    },
+                    [&](void* p) { mock_free_raw(p); },
+                    q8_copy_zero,
+                    []() {},
+                    [](size_t) -> size_t { return 0; },
+                    [](size_t) -> size_t { return 0; },
+                    err);
+                CHECK(!ok && err.find("injected Q8 OOM") != std::string::npos);
+                CHECK(q8_cap == q8_init && q8_cache == q8_orig_ptrs && q8_cap_l == q8_orig_caps);
+                CHECK(live_allocs.size() == q8_layers.size());
+                for (size_t il : q8_layers) CHECK(check_q8_planes(q8_cache[il], il, q8_init, q8_init));
+            }
+
+            // Q8 successful growth preserves all 3 planes and zero-fills each plane's tail
+            {
+                std::string err;
+                const bool ok = kv_grow_staged(
+                    q8_cache, q8_cap_l, q8_cap, q8_next, q8_max, row_q8, 600 * MiB, /*initial_released=*/0,
+                    [](size_t& fr, size_t& tot) { fr = 2 * GiB; tot = 8 * GiB; return true; },
+                    [](size_t) -> size_t { return 0; },
+                    [&](void** pp, size_t bytes, std::string&) {
+                        *pp = mock_alloc_raw(bytes);
+                        if (*pp) std::memset(*pp, 0xAA, bytes);   // poison newly allocated buffer to catch missed tail zeroes
+                        return *pp != nullptr;
+                    },
+                    [&](void* p) { mock_free_raw(p); },
+                    q8_copy_zero,
+                    []() {},
+                    [](size_t) -> size_t { return 0; },
+                    [](size_t) -> size_t { return 0; },
+                    err);
+                CHECK(ok && err.empty());
+                CHECK(q8_cap == q8_next);
+                CHECK(live_allocs.size() == q8_layers.size());
+                for (size_t il : q8_layers) {
+                    CHECK(q8_cap_l[il] == q8_next);
+                    CHECK(q8_cache[il] != q8_orig_ptrs[il]);
+                    CHECK(check_q8_planes(q8_cache[il], il, q8_next, q8_init));
+                }
+            }
+
+            // Edge cases for latent_copy_and_zero: old_cap == 0 and new_cap == old_cap skip zero-byte ops
+            {
+                std::vector<unsigned char> dst(latent_layer_bytes(LatentFmt::Q8, 8, kv_lora, rope), 0xCD);
+                int copies = 0, zeroes = 0;
+                latent_copy_and_zero(
+                    LatentFmt::Q8, dst.data(), nullptr, 0, 8,
+                    [&](void*, const void*, size_t) { ++copies; },
+                    [&](void* d, size_t n) { ++zeroes; std::memset(d, 0, n); },
+                    kv_lora, rope);
+                CHECK(copies == 0 && zeroes == 3);
+                bool all_zero = true;
+                for (unsigned char b : dst) if (b != 0) all_zero = false;
+                CHECK(all_zero);
+
+                copies = 0; zeroes = 0;
+                std::vector<unsigned char> dst2(latent_layer_bytes(LatentFmt::Q8, q8_next, kv_lora, rope), 0xEF);
+                latent_copy_and_zero(
+                    LatentFmt::Q8, dst2.data(), q8_cache[3], q8_next, q8_next,
+                    [&](void* d, const void* s, size_t n) { ++copies; std::memcpy(d, s, n); },
+                    [&](void*, size_t) { ++zeroes; },
+                    kv_lora, rope);
+                CHECK(copies == 3 && zeroes == 0);
+                CHECK(check_q8_planes(dst2.data(), 3, q8_next, q8_init));
+
+                // Contiguous format (F32) still uses 1 flat copy + 1 tail zero
+                copies = 0; zeroes = 0;
+                std::vector<unsigned char> fsrc(latent_layer_bytes(LatentFmt::F32, 4, kv_lora, rope), 0x5A);
+                std::vector<unsigned char> fdst(latent_layer_bytes(LatentFmt::F32, 8, kv_lora, rope), 0xAA);
+                latent_copy_and_zero(
+                    LatentFmt::F32, fdst.data(), fsrc.data(), 4, 8,
+                    [&](void* d, const void* s, size_t n) { ++copies; std::memcpy(d, s, n); },
+                    [&](void* d, size_t n) { ++zeroes; std::memset(d, 0, n); },
+                    kv_lora, rope);
+                CHECK(copies == 1 && zeroes == 1);
+                CHECK(fdst[0] == 0x5A && fdst[fsrc.size() - 1] == 0x5A);
+                CHECK(fdst[fsrc.size()] == 0 && fdst.back() == 0);
+            }
+
+            for (size_t il : q8_layers) mock_free_raw(q8_cache[il]);
+            CHECK(live_allocs.empty());
+        }
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "ling32_tier_planner_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
