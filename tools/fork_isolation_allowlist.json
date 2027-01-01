@@ -3,6 +3,17 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/nemochonk/pack/CMakeLists.txt",
+      "reason": "Gate NemoChonk pack tests on STRATA_BUILD_TESTS, fail fatally on missing test sources, remove dead test_abi_and_container_spec, and shard test_tier3_ep_multigpu CTest cases for the 120s CI timeout",
+      "owner": "arnavprabhu"
+    },
+    {
+      "path": "engine/tests/nemochonk/test_tier3_ep_multigpu.cpp",
+      "reason": "Add --case subtest selector so test_tier3_ep_multigpu can run in parallel CTest shards within the 120s per-test timeout",
+      "owner": "arnavprabhu"
+    }
+  ],
   "allowed_default_flips": []
 }
