@@ -3,6 +3,507 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/q4lite/attn_tests/CMakeLists.txt",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/hip_tests/CMakeLists.txt",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/kexp_tests/CMakeLists.txt",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_arch_switches.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_batch.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_batch_bw.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_batch_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_dflash2_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_dp4a_compat.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_draft.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_draft.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_draft_sim.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_draft_test.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_elastic.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_halo.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_tc.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_tc.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_tc.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_wmma.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_wmma_g11.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gdn_wmma_g12.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gemv.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_gemv.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_glue.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_glue.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_halo.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_hc.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_hc.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_hc_bf16_prefill.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_hc_r9700.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_loop.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_loop.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_lru_bw.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_lru_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mixer_sources.cmake",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mixers.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mixers_stub.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_halo.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_i8_dense.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_i8_dev.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_i8_direct.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_i8_host.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_r9700.inc",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_moe_unified_prefill.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_monomoe_swapab.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mtp_bw.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mtp_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mtp_q4math.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_mtp_reserve.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_multirow_graphs.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_prefill.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_qsa_r9700.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_qsa_r9700.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_qsa_tc_bw.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_qsa_tc_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_qsa_two_pass.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_r9700.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_r9700_draft.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_r9700_pf.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_radix_arena.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_rdna23.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_rdna23.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_router.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_router.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_serve.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_spec.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_spec_sample_gpu.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_specmoeoff.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_specmoeoff.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_sublayer_mega.cuh",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_tier.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_tier.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_verify_bw.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_verify_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_verify_r9700.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_verify_r9700.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_vhead_bw.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_vhead_bw.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_vhead_r9700.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_vhead_r9700.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/q4_vision.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/CMakeLists.txt",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/README.md",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/attn_tests/CMakeLists.txt",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/kexp_tests/CMakeLists.txt",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_attn.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_attn.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_codec.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_dflash2_sy.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_dflash2_sy.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_engine.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_engine.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_file.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_gdn.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_gdn.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_glue.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_glue.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_loop.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_loop.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_main.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_mixer_sources.cmake",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_mixers.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_mixers_fn.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_mixers_stub.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_model.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_model.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_moe.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_moe.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_moe_cpu.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_moe_cpu.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_mtp.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_mtp.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_serve_sy.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_stageprof.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_vision.cu",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/q4_vision.hpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/sycl/q4_sy_attn.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/sycl/q4_sy_gdn.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/sycl/q4_sy_glue.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    },
+    {
+      "path": "engine/src/q4lite/sycl/port/sycl/q4_sy_moe.cpp",
+      "reason": "Retired upstream in Niko1221/Strata commit 153ab922e"
+    }
+  ],
   "allowed_default_flips": []
 }

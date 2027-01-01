@@ -802,15 +802,49 @@ def load_fork_register_entries(fork_path: Path | None = None) -> list[dict]:
     return sorted(entries, key=lambda e: e["name"])
 
 
+def _apply_retired_q4lite_filter(entry: dict) -> dict:
+    """When legacy engine/src/q4lite/ files are retired ahead of an upstream sync of
+    terminal/data/settings-register.json, prune deleted q4lite read paths in memory and
+    mark entries whose reads were exclusively in retired q4lite files as retired."""
+    reads = entry.get("reads") or []
+    if not reads:
+        return entry
+    has_deleted_q4lite = any(
+        isinstance(r, dict)
+        and str(r.get("file", "")).startswith("engine/src/q4lite/")
+        and not (ROOT / str(r.get("file", ""))).exists()
+        for r in reads
+    )
+    if not has_deleted_q4lite:
+        return entry
+    kept_reads = [
+        r for r in reads
+        if not (
+            isinstance(r, dict)
+            and str(r.get("file", "")).startswith("engine/src/q4lite/")
+            and not (ROOT / str(r.get("file", ""))).exists()
+        )
+    ]
+    out = dict(entry)
+    out["reads"] = kept_reads
+    if not kept_reads and not (out.get("status") == "retired" and out.get("retired_in")):
+        out["status"] = "retired"
+        out["retired_in"] = "153ab922e"
+    return out
+
+
 def load_register_entries(register_path: Path | None = None, fork_path: Path | None = None) -> list[dict]:
     """Load settings from the base register and merge any fork overlay entries by name."""
     reg_path = REGISTER if register_path is None else register_path
     ov_path = FORK_REGISTER if fork_path is None else fork_path
+    filter_retired_q4lite = register_path is None
     merged = {}
     for path in (reg_path, ov_path):
         if not path.exists():
             continue
         for e in _load_json(path).get("settings", []):
+            if filter_retired_q4lite and path == reg_path:
+                e = _apply_retired_q4lite_filter(e)
             merged[e["name"]] = e
     return [merged[k] for k in sorted(merged)]
 
