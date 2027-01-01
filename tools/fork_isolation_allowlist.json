@@ -3,6 +3,11 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/src/kernels/hip/hip_unsloth_verify.cu",
+      "reason": "Wire hip_unsloth_verify into HIP CTest with --parity-only flag and exit 77 skip on hosts without a HIP device"
+    }
+  ],
   "allowed_default_flips": []
 }
