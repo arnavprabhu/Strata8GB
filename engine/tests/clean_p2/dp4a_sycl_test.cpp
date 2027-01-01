@@ -1,11 +1,13 @@
 // SYCL check of the clean dp4a header (engine/sycl/include/strata/kernels/dp4a_clean.hpp installed as strata/kernels/dp4a.hpp):
 // STRATA_DP4A on the GPU against the byte-wise definition, over every (lane, a byte, b byte) and a random sweep, including a == b.
-// build: icpx -fsycl -O2 -I<engine/sycl/include dir holding strata/kernels/dp4a.hpp> dp4a_sycl_test.cpp
-//        add -DDPCT_COMPATIBILITY_TEMP=600 to exercise the software form.
+// CMake targets: dp4a_sycl_test and dp4a_sycl_sw_test (-DDPCT_COMPATIBILITY_TEMP=600) in engine/sycl/CMakeLists.txt (skip with exit 77 without a SYCL GPU).
+// manual build: icpx -fsycl -O2 -I<engine/sycl/include dir holding strata/kernels/dp4a.hpp> dp4a_sycl_test.cpp
+//               add -DDPCT_COMPATIBILITY_TEMP=600 to exercise the software form.
 #include "strata/kernels/dp4a.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <vector>
 
 static int ref_dp4a(int a, int b, int c) {
@@ -15,7 +17,14 @@ static int ref_dp4a(int a, int b, int c) {
 }
 
 int main() {
-    sycl::queue q{sycl::gpu_selector_v};
+    std::optional<sycl::queue> q_opt;
+    try {
+        q_opt.emplace(sycl::gpu_selector_v);
+    } catch (const sycl::exception& e) {
+        std::printf("dp4a_sycl_test: skipped (no SYCL GPU: %s)\n", e.what());
+        return 77;
+    }
+    sycl::queue& q = *q_opt;
     std::printf("device: %s  DPCT_COMPATIBILITY_TEMP=%d\n", q.get_device().get_info<sycl::info::device::name>().c_str(), (int)DPCT_COMPATIBILITY_TEMP);
     const size_t N = (size_t)1 << 24;
     std::vector<int> A(N), B(N), C(N), R(N);

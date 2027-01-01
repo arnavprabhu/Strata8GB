@@ -1,4 +1,5 @@
 // tests/quant/sk_cuda_test.cu - Bit-exact parity & Blackwell/Ada HBM bandwidth benchmark for sk_cuda.cuh
+// CMake target: sk_cuda_test (registered in engine/cmake/backends/cuda.cmake under cuda-test). Skips (exit 77) without a CUDA device.
 #include "strata/quant/sk_codecs.hpp"
 #include "strata/quant/sk_cuda.cuh"
 
@@ -11,6 +12,12 @@ using namespace strata::quant::sk;
 using namespace strata::quant::sk_gpu;
 
 int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("sk_cuda_test: skipped (no CUDA device)\n");
+        return 77;
+    }
+
     const int nrows = 3072;
     const int ncols = 1536;
     const int n_sb_row = ncols / QK_S;

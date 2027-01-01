@@ -3,6 +3,35 @@
   "sync_labels": [
     "upstream-sync"
   ],
-  "allowed_upstream_files": [],
+  "allowed_upstream_files": [
+    {
+      "path": "engine/tests/quant/sk_cuda_test.cu",
+      "reason": "Add exit-77 no-GPU skip guard and CMake target comment when wiring into cuda.cmake"
+    },
+    {
+      "path": "engine/tests/cuda/ink_topk_gpu_test.cu",
+      "reason": "Add exit-77 no-GPU skip guard and CMake target comment when wiring into cuda.cmake"
+    },
+    {
+      "path": "engine/tests/cuda/ink_q8f_gemm_test.cu",
+      "reason": "Add no-GPU device-count skip guard and CMake target comment when wiring into cuda.cmake"
+    },
+    {
+      "path": "engine/tests/clean_p2/rope_yarn_device_test.cu",
+      "reason": "Add exit-77 no-GPU skip guard (CUDA/HIP) and CMake target comments when wiring into cuda.cmake and hip.cmake"
+    },
+    {
+      "path": "engine/tests/clean_p2/rope_yarn_sycl_test.cpp",
+      "reason": "Add exit-77 no-GPU skip guard and CMake target comment when wiring into engine/sycl/CMakeLists.txt"
+    },
+    {
+      "path": "engine/tests/clean_p2/dp4a_sycl_test.cpp",
+      "reason": "Add exit-77 no-GPU skip guard and CMake target comments when wiring into engine/sycl/CMakeLists.txt"
+    },
+    {
+      "path": "engine/sycl/include/dpct/dpct.hpp",
+      "reason": "Guard DPCT_COMPATIBILITY_TEMP with #ifndef so -DDPCT_COMPATIBILITY_TEMP=600 exercises the software dp4a fallback in dp4a_sycl_sw_test"
+    }
+  ],
   "allowed_default_flips": []
 }

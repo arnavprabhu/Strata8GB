@@ -1,5 +1,6 @@
 // rope_yarn_sycl_test: kernels/rope_yarn_math.hpp ramp() / scaled_angle() inside a SYCL kernel against the host evaluation of the same header
-// (ramp bit-exact, cos / sin within 1e-6 absolute).  build: icpx -fsycl -O2 -Iengine/include rope_yarn_sycl_test.cpp
+// (ramp bit-exact, cos / sin within 1e-6 absolute).  CMake target: rope_yarn_sycl_test (engine/sycl/CMakeLists.txt; skips with exit 77 without a SYCL GPU).
+// manual build: icpx -fsycl -O2 -Iengine/include rope_yarn_sycl_test.cpp
 #include <sycl/sycl.hpp>
 
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 #include "strata/kernels/rope_yarn_math.hpp"
@@ -14,7 +16,14 @@
 using namespace strata::kernels;
 
 int main() {
-    sycl::queue q{sycl::gpu_selector_v};
+    std::optional<sycl::queue> q_opt;
+    try {
+        q_opt.emplace(sycl::gpu_selector_v);
+    } catch (const sycl::exception& e) {
+        std::printf("rope_yarn_sycl_test: skipped (no SYCL GPU: %s)\n", e.what());
+        return 77;
+    }
+    sycl::queue& q = *q_opt;
     std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
     const int n = 1 << 16;
     std::vector<float> theta(n), fs(n), lo(n), hi(n), ext(n), attn(n);
