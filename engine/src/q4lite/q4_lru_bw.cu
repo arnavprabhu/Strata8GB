@@ -1,6 +1,7 @@
 // src/q4lite/q4_lru_bw.cu - Zero-CPU-Sync In-Graph GPU Temporal-STRP LRU Expert Staging Cache
 #include "q4_lru_bw.hpp"
 #include "q4_bw.hpp"
+#include "q4_bw_headroom.hpp"
 #include "q4_tier.hpp"
 
 #include <algorithm>
@@ -190,19 +191,22 @@ bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::stri
     if (max_body == 0) return true;
     slot_stride_ = (max_body + 255u) & ~size_t(255u);
 
-    // Choose LRU slot pool size from available VRAM headroom (at least 16 slots = 2x top_k, capped at min(64, host_experts/2))
+    // Choose LRU slot pool size from available VRAM headroom via shared reserve planner
     const uint64_t freeb = q4_free_device_bytes(device, nullptr);
-    const uint64_t meta_bytes = static_cast<uint64_t>(total_keys) * (sizeof(void*) + 1 + sizeof(int32_t)) + (1ULL << 20);
-    if (freeb <= keep_free + meta_bytes + 16ULL * slot_stride_) {
-        std::fprintf(stderr, "q4lite bw: in-graph GPU LRU skipped (insufficient headroom: free %.1f MiB)\n", freeb / 1048576.0);
+    uint64_t meta_bytes = 0;
+    if (!bw::bw_lru_meta_bytes(total_keys, &meta_bytes)) return true;
+    const bw::BwLruPlan plan = bw::plan_bw_lru(freeb, keep_free, meta_bytes, static_cast<uint64_t>(slot_stride_), m.experts_host);
+    if (plan.n_slots == 0) {
+        std::fprintf(stderr, "q4lite bw: in-graph GPU LRU skipped (insufficient headroom: free %.1f MiB, reserve %.1f MiB)\n",
+                     freeb / 1048576.0, plan.effective_reserve_bytes / 1048576.0);
         return true;
     }
-    const uint64_t avail = freeb - keep_free - meta_bytes;
-    const int target_slots = std::min(64, std::max(16, m.experts_host / 2));
-    n_slots_ = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(target_slots), avail / slot_stride_));
-    if (n_slots_ < 16) return true;
-
-    pool_bytes_ = static_cast<uint64_t>(n_slots_) * slot_stride_;
+    if (plan.shrunk_by_reserve) {
+        std::fprintf(stderr, "q4lite bw: in-graph GPU LRU shrunk to %d slots by reserve floor (free %.1f MiB, reserve %.1f MiB)\n",
+                     plan.n_slots, freeb / 1048576.0, plan.effective_reserve_bytes / 1048576.0);
+    }
+    n_slots_ = plan.n_slots;
+    pool_bytes_ = plan.pool_bytes;
     auto alloc = [&](void** p, size_t b) { return cudaMalloc(p, b) == cudaSuccess; };
     bool ok = alloc(reinterpret_cast<void**>(&d_pool_), static_cast<size_t>(pool_bytes_)) &&
               alloc(reinterpret_cast<void**>(&d_eff_slabs_), static_cast<size_t>(total_keys) * sizeof(void*)) &&
