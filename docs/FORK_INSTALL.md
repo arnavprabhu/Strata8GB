@@ -66,7 +66,7 @@ On an 8 GB class discrete NVIDIA CUDA GPU (6.0–9.5 GiB VRAM), source setup com
 - **Qwen4 `UD-IQ4_XS`** compiles into `terminal/engine-q4_lite/` and applies the 8 GB tuning profile ([docs/QWEN4_8GB.md](QWEN4_8GB.md)). Optional: you can swap `--ple-gguf` to the public `Qwen4-35B-A3B-PLE-Q8_0.gguf` table (`20.27 GiB`) without re-packing for higher PLE precision at 0 extra VRAM — see [Optional: Higher-Precision `Q8_0` PLE Table](QWEN4_8GB.md#optional-higher-precision-q8_0-ple-table-drop-in-swap).
 - **Qwen3.6 `UD-Q4_K_XL`** compiles into `terminal/engine/` (or `terminal/engine-cuda12/` for CUDA 12 builds).
 - **NemoChonk** defaults to the signed upstream `strata-nemochonk` component (`"engine_origin": "upstream_prebuilt"`). Pass `--build` on CUDA to compile `engine/src/nemochonk/` into `terminal/engine-nemochonk/` (`"engine_origin": "fork_local"`) for the opt-in `ncx` prefill switches ([docs/NEMOCHONK_8GB.md](NEMOCHONK_8GB.md)); HIP and SYCL local builds are not supported.
-- **`.strata` builds** (`Compact`, `Balanced`, `Ultra`) always use the signed upstream `strata-q4-lite` component because this source tree does not build `strata-q4-lite`.
+- **`.strata` builds** (`Compact`, `Balanced`, `Ultra`) and GGUF builds both run on the unified `strata` engine (the legacy `strata-q4-lite` binary was retired upstream; see [docs/QWEN4_35B.md](QWEN4_35B.md)).
 
 Setup records `engine_origin` (`"fork_local"` or `"upstream_prebuilt"`) in the generated `strata-<model>.json` run config so you can always see which engine a model starts.
 
