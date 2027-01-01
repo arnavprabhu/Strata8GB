@@ -169,9 +169,9 @@ size_t kda_chunk_scratch_floats(int N, int H, int hd);
 //   d_mpos != null: d_mpos[t * 3 + axis(j)]   (device int [N, 3] = T, H, W; axis(j) = j < 24 ? (j even ? H : W) : T)
 //   else:           d_pos0 + t + *d_rdelta    (d_rdelta may be null = 0; text after a prompt that carried pictures)
 // With both null the kernel is the plain text one, bit for bit.
-// fmt: the cache precision (ling32_latent.hpp; max_ctx fixes the plane offsets of the Q8 layout); emul_lat / emul_pe: study rounding of an fp32 cache (see emul_parse), 0 = exact.
+// fmt: the cache precision (ling32_latent.hpp; cache_cap, defaulting to max_ctx when <= 0, fixes the plane offsets of the Q8 layout); emul_lat / emul_pe: study rounding of an fp32 cache (see emul_parse), 0 = exact.
 void mla_prep(float* q, const float* ckv, int ckv_stride, const float* kva_ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps,
-              LatentFmt fmt, int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos = nullptr, const int* d_rdelta = nullptr);
+              LatentFmt fmt, int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos = nullptr, const int* d_rdelta = nullptr, int cache_cap = 0);
 // x[t] = emb[t] for the tokens with flag[t] != 0 (picture embeddings replace the placeholder rows); emb float [N, D], flag uint8 [N]
 void embed_override(float* x, const float* emb, const uint8_t* flag, int N, int D, cudaStream_t s);
 void mla_qabs(const float* q, const uint16_t* wk_b, float* qabs, int N, int H, int nope, int rope, int kv_lora, cudaStream_t s);
@@ -180,7 +180,7 @@ void mla_attn(const float* qabs, const float* q, const void* cache, const int* d
 // (about fp32 accuracy), 3 tensor cores fp16 operands (fast, lossy).  The scratch buffer comes from the caller: size it with mla_attn_fast_workspace (max over 1..n_max tokens).
 size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora, int max_ctx, LatentFmt fmt, int mode);
 void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, LatentFmt fmt,
-                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s, const void* cache_old = nullptr, int recent = 0);
+                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s, const void* cache_old = nullptr, int recent = 0, int cache_cap = 0);
 // study (age-mixed cache, fp32 only): the rows of mla_prep rounded by emul_lat / emul_pe into a second cache; the attention then reads slots older than the newest N (the recent count) from it
 void mla_prep_old(const float* ckv, int ckv_stride, const float* kva_ln, void* cache_old, const int* d_pos0, int N, int nope, int rope, int kv_lora, double theta, float eps, int max_ctx, int emul_lat, int emul_pe,
                   bool rope_f32, cudaStream_t s, const int* d_mpos = nullptr, const int* d_rdelta = nullptr);

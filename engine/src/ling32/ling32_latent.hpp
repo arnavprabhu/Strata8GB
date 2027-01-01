@@ -56,6 +56,48 @@ inline LatentQ8Planes latent_q8_planes(void* base, int max_ctx, int kv_lora = 51
     return p;
 }
 
+// Copy `old_cap` cached rows from `src` (capacity `old_cap`) into `dst` (capacity `new_cap`) and zero-fill the tail
+// `[old_cap, new_cap)` via `copy_fn(dst, src, bytes)` and `zero_fn(dst, bytes)`.
+// For LatentFmt::Q8 the three capacity-strided planes (`lat`, `scales`, `pe`) are copied and zeroed independently;
+// contiguous formats (F32, F16, F16X2) use one flat copy and one tail zero.
+template <typename CopyFn, typename ZeroFn>
+inline void latent_copy_and_zero(LatentFmt f,
+                                 void* dst,
+                                 const void* src,
+                                 int old_cap,
+                                 int new_cap,
+                                 CopyFn&& copy_fn,
+                                 ZeroFn&& zero_fn,
+                                 int kv_lora = 512,
+                                 int rope = 64) {
+    if (new_cap <= 0) return;
+    const int copy_rows = old_cap > 0 ? (old_cap < new_cap ? old_cap : new_cap) : 0;
+    const int zero_rows = new_cap - copy_rows;
+    if (f == LatentFmt::Q8) {
+        const LatentQ8Planes dpl = latent_q8_planes(dst, new_cap, kv_lora, rope);
+        const LatentQ8Planes spl = copy_rows > 0 ? latent_q8_planes(const_cast<void*>(src), old_cap, kv_lora, rope) : LatentQ8Planes{nullptr, nullptr, nullptr};
+        const size_t lat_row = static_cast<size_t>(kv_lora);
+        const size_t sc_row = static_cast<size_t>(kv_lora / 32) * 2;
+        const size_t pe_row = static_cast<size_t>(rope) * 2;
+        if (copy_rows > 0) {
+            copy_fn(dpl.lat, spl.lat, static_cast<size_t>(copy_rows) * lat_row);
+            copy_fn(dpl.scales, spl.scales, static_cast<size_t>(copy_rows) * sc_row);
+            copy_fn(dpl.pe, spl.pe, static_cast<size_t>(copy_rows) * pe_row);
+        }
+        if (zero_rows > 0) {
+            zero_fn(reinterpret_cast<char*>(dpl.lat) + static_cast<size_t>(copy_rows) * lat_row, static_cast<size_t>(zero_rows) * lat_row);
+            zero_fn(reinterpret_cast<char*>(dpl.scales) + static_cast<size_t>(copy_rows) * sc_row, static_cast<size_t>(zero_rows) * sc_row);
+            zero_fn(reinterpret_cast<char*>(dpl.pe) + static_cast<size_t>(copy_rows) * pe_row, static_cast<size_t>(zero_rows) * pe_row);
+        }
+        return;
+    }
+    const size_t rb = latent_row_bytes(f, kv_lora, rope);
+    const size_t copy_b = static_cast<size_t>(copy_rows) * rb;
+    const size_t zero_b = static_cast<size_t>(zero_rows) * rb;
+    if (copy_b > 0) copy_fn(dst, src, copy_b);
+    if (zero_b > 0) zero_fn(static_cast<char*>(dst) + copy_b, zero_b);
+}
+
 // Study switches (EngineOptions::emul_lat / emul_pe): an fp32 cache whose values are rounded through a smaller format before they are stored, so the
 // arithmetic of every other step stays that of the exact default.  0 = exact.  lat: 1 fp16, 2 Q8_0 (block of 32, fp16 scale), 3 bf16, 4 / 5 / 6 / 7 the same block scheme with 10 / 12 / 14 / 16-bit integers, 8 / 9 / 10 Q8_0 after a Hadamard rotation of the latent (blocks of 128 / 512 / 512, 10 with scale blocks of 128) (sensitivity runs).  pe: 1 fp16, 3 bf16.
 inline bool emul_parse(const std::string& spec, int* lat, int* pe) {   // "lat=q8,pe=f16"

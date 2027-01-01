@@ -131,8 +131,8 @@ inline bool kv_grow_staged(std::vector<void*>& cache,
     // 3. Commit: copy old rows, zero tail, synchronize, free old buffers, update pointers & capacities
     for (size_t il = 0; il < cache.size(); ++il) {
         if (!staged[il]) continue;
-        const size_t old_b = static_cast<size_t>(std::max(0, kv_cap_l[il])) * row_bytes;
-        copy_zero_fn(staged[il], cache[il], old_b, nbytes - old_b);
+        const int old_cap = std::max(0, kv_cap_l[il]);
+        copy_zero_fn(staged[il], cache[il], old_cap, ncap);
     }
     sync_fn();
     for (size_t il = 0; il < cache.size(); ++il) {

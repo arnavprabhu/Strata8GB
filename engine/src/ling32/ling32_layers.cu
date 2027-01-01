@@ -796,7 +796,7 @@ __device__ __forceinline__ float pe_round(float v, int emul) { return emul == 1 
 // per token: c_lat = RMSNorm(ckv[:kv_lora]) * ln -> cache; k_pe = rope(ckv[kv_lora:]) -> cache; q's rope part rotated in place.  grid N, block 256.
 // fmt 0: fp32 rows [c_lat | k_pe] (optionally rounded by emul_lat / emul_pe), 1: fp16 rows, 2: Q8 planes (int8 c_lat, fp16 block scales, fp16 k_pe; see ling32_latent.hpp).
 __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__ ckv, int cs, const float* __restrict__ ln, void* __restrict__ cache, const int* __restrict__ d_pos0, int H,
-                                int nope, int rope, int kv_lora, double theta, float eps, int fmt, int max_ctx, int emul_lat, int emul_pe, int rope_f32, const int* __restrict__ d_mpos, const int* __restrict__ d_rdelta) {
+                                int nope, int rope, int kv_lora, double theta, float eps, int fmt, int cache_cap, int emul_lat, int emul_pe, int rope_f32, const int* __restrict__ d_mpos, const int* __restrict__ d_rdelta) {
     const int t = blockIdx.x, pos = *d_pos0 + t, W = kv_lora + rope;
     // rotary angle position of pair j: the cache row (text), shifted by rdelta after a prompt with pictures, or the picture's own (T, H, W) triple (M-RoPE)
     const int rtext = pos + (d_rdelta ? *d_rdelta : 0);
@@ -899,7 +899,7 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
             __half sh;
             blk_quant(v, 127, qi, sh);
             static_cast<int8_t*>(cache)[static_cast<size_t>(pos) * kv_lora + i] = static_cast<int8_t>(qi);
-            if (lane == 0) reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(max_ctx) * kv_lora)[static_cast<size_t>(pos) * (kv_lora / 32) + b] = sh;
+            if (lane == 0) reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(cache_cap) * kv_lora)[static_cast<size_t>(pos) * (kv_lora / 32) + b] = sh;
         } else {
             float w = v;
             if (emul_lat == 1) w = __half2float(__float2half_rn(v));
@@ -914,7 +914,7 @@ __global__ void mla_prep_kernel(float* __restrict__ q, const float* __restrict__
         const float xe = cr[kv_lora + 2 * j], xo = cr[kv_lora + 2 * j + 1];
         const float ye = xe * c - xo * s, yo = xo * c + xe * s;
         if (fmt == 2) {
-            __half* pe = reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(max_ctx) * kv_lora + static_cast<size_t>(max_ctx) * (kv_lora / 32) * 2);
+            __half* pe = reinterpret_cast<__half*>(static_cast<char*>(cache) + static_cast<size_t>(cache_cap) * kv_lora + static_cast<size_t>(cache_cap) * (kv_lora / 32) * 2);
             pe[static_cast<size_t>(pos) * rope + 2 * j] = __float2half_rn(ye);
             pe[static_cast<size_t>(pos) * rope + 2 * j + 1] = __float2half_rn(yo);
         } else {
@@ -1694,8 +1694,9 @@ size_t kda_chunk_scratch_floats(int N, int H, int hd) {
 }
 
 void mla_prep(float* q, const float* ckv, int cs, const float* ln, void* cache, const int* d_pos0, int N, int H, int nope, int rope, int kv_lora, double theta, float eps, LatentFmt fmt,
-              int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta) {
-    mla_prep_kernel<<<dim3(N, 1 + H), 256, 0, s>>>(q, ckv, cs, ln, cache, d_pos0, H, nope, rope, kv_lora, theta, eps, static_cast<int>(fmt), max_ctx, fmt == LatentFmt::F32 ? emul_lat : 0,
+              int max_ctx, int emul_lat, int emul_pe, bool rope_f32, cudaStream_t s, const int* d_mpos, const int* d_rdelta, int cache_cap) {
+    const int cap = cache_cap > 0 ? cache_cap : max_ctx;
+    mla_prep_kernel<<<dim3(N, 1 + H), 256, 0, s>>>(q, ckv, cs, ln, cache, d_pos0, H, nope, rope, kv_lora, theta, eps, static_cast<int>(fmt), cap, fmt == LatentFmt::F32 ? emul_lat : 0,
                                                     fmt == LatentFmt::F32 ? emul_pe : 0, rope_f32 ? 1 : 0, d_mpos, d_rdelta);
 }
 
@@ -1721,7 +1722,7 @@ void mla_prep_old(const float* ckv, int cs, const float* ln, void* cache_old, co
 }
 
 static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope,
-                                                    int kv_lora, float scale, LatentFmt fmt, int max_ctx, int mode) {
+                                                    int kv_lora, float scale, LatentFmt fmt, int max_ctx, int mode, int cache_cap = 0) {
     namespace sk = strata::kernels;
     sk::MlaLatentArgs a;
     a.n_head = H; a.n_tok = N; a.R = kv_lora; a.P = rope; a.scale = scale;
@@ -1730,7 +1731,8 @@ static strata::kernels::MlaLatentArgs mla_fast_args(const float* qabs, const flo
     if (fmt == LatentFmt::F16X2) {   // pre-split fp16 planes, AMD WMMA kernel
         a.lat = cache; a.type = sk::MlaCacheType::kF16x2; a.lat_stride = 2 * (kv_lora + rope);
     } else if (fmt == LatentFmt::Q8) {   // three planes in one allocation (ling32_latent.hpp): int8 c_lat, fp16 block scales, fp16 k_pe
-        const LatentQ8Planes pl = latent_q8_planes(const_cast<void*>(cache), max_ctx, kv_lora, rope);
+        const int cap = cache_cap > 0 ? cache_cap : max_ctx;
+        const LatentQ8Planes pl = latent_q8_planes(const_cast<void*>(cache), cap, kv_lora, rope);
         a.lat = pl.lat; a.type = sk::MlaCacheType::kQ8_0; a.lat_stride = kv_lora;
         a.lat_scales = pl.scales; a.scale_stride = kv_lora / 32;
         a.pe = pl.pe; a.pe_stride = rope;
@@ -1759,8 +1761,8 @@ size_t mla_attn_fast_workspace(int n_max, int H, int nope, int rope, int kv_lora
 }
 
 void mla_attn_fast(const float* qabs, const float* q, const void* cache, const int* d_pos0, float* ctx, int N, int H, int nope, int rope, int kv_lora, float scale, LatentFmt fmt,
-                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s, const void* cache_old, int recent) {
-    strata::kernels::MlaLatentArgs a = mla_fast_args(qabs, q, cache, d_pos0, ctx, N, H, nope, rope, kv_lora, scale, fmt, max_ctx, mode);
+                   int max_ctx, int mode, void* ws, size_t ws_bytes, cudaStream_t s, const void* cache_old, int recent, int cache_cap) {
+    strata::kernels::MlaLatentArgs a = mla_fast_args(qabs, q, cache, d_pos0, ctx, N, H, nope, rope, kv_lora, scale, fmt, max_ctx, mode, cache_cap);
     if (cache_old) { a.lat_old = cache_old; a.recent = recent; }
     a.workspace = ws; a.workspace_bytes = ws_bytes;
     const cudaError_t e = strata::kernels::mla_latent_attn(a, s);
