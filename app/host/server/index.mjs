@@ -645,11 +645,12 @@ function runHousekeeping() {
 runHousekeeping();
 const housekeepingTimer = setInterval(runHousekeeping, 6 * 3600_000);
 housekeepingTimer.unref?.();
-const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json') });
+const getBlockedFolders = () => agentTools.profileView().blockedFolders ?? [];
+const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json'), blockedFolders: getBlockedFolders });
 /* The person's own rules for every answer (#5084): the AGENTS.md the Harness reads in agent mode, added to the plain chat paths' prompt too. */
 const userRules = createUserRules({ file: rulesFile(store.DATA_DIR) });
 /** Where a chat's files are: its chosen folder, else the folder its agent worked in, else the default workspace (chat-files.mjs). One source for every file route. */
-const chatRoot = chatId => chatRootOf({ chosen: chatFolders.get(chatId), used: agent.workingFolder?.(chatId), fallback: workspaces[0]?.path ?? WORKSPACE });
+const chatRoot = chatId => chatRootOf({ chosen: chatFolders.get(chatId), used: agent.workingFolder?.(chatId), fallback: workspaces[0]?.path ?? WORKSPACE, blockedFolders: getBlockedFolders });
 
 function saveWorkspaces() {
   try {
@@ -2254,11 +2255,11 @@ async function api(req, res, path, method, url) {
     if (!id) return error(res, 400, 'sessionId is required');
     if (agent.isRunning(id)) return error(res, 409, 'This chat is still working. Stop it or wait for it to finish, then choose the folder.');
     if (body.path === null || body.path === '') { chatFolders.clear(id); return json(res, 200, { folder: null }); }
-    try { return json(res, 200, { folder: chatFolders.set(id, body.path) }); } catch (e) { return error(res, 400, e.message); }
+    try { return json(res, 200, { folder: chatFolders.set(id, body.path) }); } catch (e) { return error(res, e.code === 'folder-refused' ? 403 : 400, e.message); }
   }
   if (path === '/api/files/open' && method === 'POST') {
     const body = await readBody(req);
-    try { return json(res, 200, openFile(chatRoot(String(body.sessionId ?? '')), body.path, String(body.how ?? 'app'))); }
+    try { return json(res, 200, openFile(chatRoot(String(body.sessionId ?? '')), body.path, String(body.how ?? 'app'), { blockedFolders: getBlockedFolders() })); }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   /* Files and pictures dropped or pasted into a chat: multipart, a JSON data address, or raw bytes. A picture comes back with an id the next message names (imageIds). */
@@ -2276,11 +2277,11 @@ async function api(req, res, path, method, url) {
   }
   if (path === '/api/files/preview' && method === 'GET') {
     const sid = url.searchParams.get('sessionId') ?? '';
-    try { return json(res, 200, previewFile(chatRoot(sid), url.searchParams.get('path'), sid)); }
+    try { return json(res, 200, previewFile(chatRoot(sid), url.searchParams.get('path'), sid, { blockedFolders: getBlockedFolders() })); }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   if (path === '/api/files/raw' && method === 'GET') {
-    try { const f = rawFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); res.writeHead(200, fileResponseHeaders(f.mime, f.bytes.length)); res.end(f.bytes); return undefined; }
+    try { const f = rawFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path'), { blockedFolders: getBlockedFolders() }); res.writeHead(200, fileResponseHeaders(f.mime, f.bytes.length)); res.end(f.bytes); return undefined; }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   /* A message too large for the model's window, made small enough to send: its text as a file in the chat's folder, or a shortened preview (oversize.mjs). */
@@ -2297,11 +2298,11 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/attachments' && method === 'GET') return json(res, 200, { files: chatAttachments.list(url.searchParams.get('sessionId') ?? '') });
   if (path === '/api/chat/attachments' && method === 'POST') {
     const body = await readBody(req); const id = String(body.sessionId ?? '');
-    try { const file = resolveChatFile(chatRoot(id), body.path); return json(res, 200, { files: body.remove === true ? chatAttachments.remove(id, file) : chatAttachments.add(id, file) }); }
+    try { const file = resolveChatFile(chatRoot(id), body.path, { blockedFolders: getBlockedFolders() }); return json(res, 200, { files: body.remove === true ? chatAttachments.remove(id, file) : chatAttachments.add(id, file) }); }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   if (path === '/api/files/path' && method === 'GET') {
-    try { const p = resolveChatFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path')); return json(res, 200, { path: p }); }
+    try { const p = resolveChatFile(chatRoot(url.searchParams.get('sessionId') ?? ''), url.searchParams.get('path'), { blockedFolders: getBlockedFolders() }); return json(res, 200, { path: p }); }
     catch (e) { return error(res, e.code === 'outside' ? 403 : 400, e.message); }
   }
   if (path === '/api/workspaces' && method === 'GET') {

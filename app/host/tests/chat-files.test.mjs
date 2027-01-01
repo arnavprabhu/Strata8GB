@@ -161,3 +161,292 @@ test('symlinks to system folders or drive roots are refused, and legitimate syml
     assert.equal(chatRootOf({ chosen: linkSys, used: null, fallback: linkRoot }), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+import { spawn, spawnSync } from 'node:child_process';
+import net from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { rawFile } from '../server/chat-files.mjs';
+import { blockedForms } from '../server/agent/blocked-folders.mjs';
+
+const TINY_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64');
+
+test('blockedFolders are enforced in createChatFolders, chatRootOf, resolveChatFile, previewFile, rawFile, and openFile', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-cf-blocked-'));
+  try {
+    const allowed = join(dir, 'allowed'); mkdirSync(allowed);
+    const blocked = join(dir, 'secret'); mkdirSync(blocked);
+    const blockedChild = join(blocked, 'sub'); mkdirSync(blockedChild);
+    const siblingPrefix = join(dir, 'secret-public'); mkdirSync(siblingPrefix);
+    const nestedBlocked = join(allowed, 'private'); mkdirSync(nestedBlocked);
+    const fallback = join(dir, 'fallback'); mkdirSync(fallback);
+
+    writeFileSync(join(allowed, 'ok.txt'), 'allowed-text');
+    writeFileSync(join(allowed, 'ok.png'), TINY_PNG);
+    writeFileSync(join(nestedBlocked, 'canary.txt'), 'nested-secret');
+    writeFileSync(join(nestedBlocked, 'canary.png'), TINY_PNG);
+    writeFileSync(join(blocked, 'direct.txt'), 'direct-secret');
+
+    let blockedList = [blocked, nestedBlocked];
+    const getBlocked = () => blockedForms(blockedList);
+
+    const file = join(dir, 'folders.json');
+    const folders = createChatFolders({ file, blockedFolders: getBlocked });
+
+    // Direct blocked folder and nested subdirectory are refused with code folder-refused
+    assert.throws(() => folders.set('c1', blocked), err => err?.code === 'folder-refused' && /blocked/i.test(err.message));
+    assert.throws(() => folders.set('c1', blockedChild), err => err?.code === 'folder-refused' && /blocked/i.test(err.message));
+
+    // Sibling folder whose name only shares a string prefix is still allowed
+    assert.equal(folders.set('c-prefix', siblingPrefix).path, siblingPrefix);
+
+    // Allowed parent folder can be assigned, but nested blocked subdirectory files are refused with code outside
+    assert.equal(folders.set('c2', allowed).path, allowed);
+    assert.equal(previewFile(allowed, 'ok.txt', 'c2', { blockedFolders: getBlocked() }).text, 'allowed-text');
+    assert.equal(rawFile(allowed, 'ok.png', { blockedFolders: getBlocked() }).mime, 'image/png');
+    const rec = [];
+    assert.equal(openFile(allowed, 'ok.txt', 'app', { recorder: rec, blockedFolders: getBlocked() }).ok, true);
+    assert.equal(rec.length, 1);
+
+    assert.throws(() => resolveChatFile(allowed, 'private/canary.txt', { blockedFolders: getBlocked() }), err => err?.code === 'outside' && /blocked/i.test(err.message));
+    assert.throws(() => previewFile(allowed, 'private/canary.txt', 'c2', { blockedFolders: getBlocked() }), err => err?.code === 'outside');
+    assert.throws(() => rawFile(allowed, 'private/canary.png', { blockedFolders: getBlocked() }), err => err?.code === 'outside');
+    assert.throws(() => openFile(allowed, 'private/canary.txt', 'app', { recorder: rec, blockedFolders: getBlocked() }), err => err?.code === 'outside');
+    assert.equal(rec.length, 1, 'openFile never launches for a blocked file');
+
+    // Also works when plain string paths are passed directly
+    assert.throws(() => resolveChatFile(allowed, 'private/canary.txt', { blockedFolders: [nestedBlocked] }), err => err?.code === 'outside');
+
+    // Symlink pointing to a blocked folder or blocked file is refused
+    const linkDir = join(dir, 'link-to-blocked');
+    const linkFile = join(allowed, 'link-canary.txt');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    let symlinksOk = true;
+    try {
+      symlinkSync(blocked, linkDir, linkType);
+      symlinkSync(join(nestedBlocked, 'canary.txt'), linkFile);
+    } catch { symlinksOk = false; }
+    if (symlinksOk) {
+      assert.throws(() => folders.set('c-sym', linkDir), err => err?.code === 'folder-refused');
+      assert.throws(() => resolveChatFile(allowed, 'link-canary.txt', { blockedFolders: getBlocked() }), err => err?.code === 'outside');
+      assert.throws(() => previewFile(allowed, 'link-canary.txt', 'c2', { blockedFolders: getBlocked() }), err => err?.code === 'outside');
+    }
+
+    // Previously saved folder becomes unusable once newly added to blockedFolders
+    assert.equal(folders.get('c-prefix'), siblingPrefix);
+    assert.equal(folders.info('c-prefix').exists, true);
+    blockedList = [...blockedList, siblingPrefix];
+    assert.equal(folders.get('c-prefix'), null);
+    assert.equal(folders.info('c-prefix').exists, false);
+    assert.equal(chatRootOf({ chosen: siblingPrefix, used: blocked, fallback, blockedFolders: getBlocked }), fallback);
+    assert.equal(chatRootOf({ chosen: siblingPrefix, used: null, fallback: blocked, blockedFolders: getBlocked }), null);
+
+    // Removing it from blockedFolders makes it usable again
+    blockedList = [blocked, nestedBlocked];
+    assert.equal(folders.get('c-prefix'), siblingPrefix);
+    assert.equal(folders.info('c-prefix').exists, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+async function freePort() {
+  const s = net.createServer();
+  await new Promise(r => s.listen(0, '127.0.0.1', r));
+  const p = s.address().port;
+  await new Promise(r => s.close(r));
+  return p;
+}
+
+test('HTTP routes enforce blockedFolders across /api/chat/folder and /api/files/* endpoints', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'strata-cf-http-'));
+  const home = join(dir, 'home');
+  const blockedDir = join(dir, 'blocked');
+  const allowedDir = join(dir, 'allowed');
+  const nestedBlocked = join(allowedDir, 'secret');
+  const laterBlocked = join(dir, 'later-blocked');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(blockedDir, { recursive: true });
+  mkdirSync(nestedBlocked, { recursive: true });
+  mkdirSync(laterBlocked, { recursive: true });
+
+  writeFileSync(join(blockedDir, 'canary.txt'), 'top-secret-direct');
+  writeFileSync(join(blockedDir, 'canary.png'), TINY_PNG);
+  writeFileSync(join(allowedDir, 'public.txt'), 'hello-public');
+  writeFileSync(join(allowedDir, 'public.png'), TINY_PNG);
+  writeFileSync(join(nestedBlocked, 'canary.txt'), 'top-secret-nested');
+  writeFileSync(join(nestedBlocked, 'canary.png'), TINY_PNG);
+  writeFileSync(join(laterBlocked, 'canary.txt'), 'top-secret-later');
+  writeFileSync(join(laterBlocked, 'canary.png'), TINY_PNG);
+
+  const linkToBlocked = join(dir, 'link-blocked');
+  const linkToNestedFile = join(allowedDir, 'link-secret.txt');
+  let symlinksOk = true;
+  try {
+    symlinkSync(blockedDir, linkToBlocked, process.platform === 'win32' ? 'junction' : 'dir');
+    symlinkSync(join(nestedBlocked, 'canary.txt'), linkToNestedFile);
+  } catch { symlinksOk = false; }
+
+  const port = await freePort();
+  const sharePort = await freePort();
+  const tunnelPort = await freePort();
+  const hostRoot = fileURLToPath(new URL('..', import.meta.url));
+  const child = spawn(process.execPath, ['server/index.mjs'], {
+    cwd: hostRoot,
+    env: {
+      ...process.env,
+      STRATA_HOME: home,
+      STRATA_DATA_DIR: join(home, 'data'),
+      STRATA_PORT: String(port),
+      STRATA_SHARE_PORT: String(sharePort),
+      STRATA_TUNNEL_PORT: String(tunnelPort),
+      STRATA_SETTINGS_FILE: join(home, 'app-settings.json'),
+      STRATA_COMPONENTS_DIR: join(home, 'components'),
+      STRATA_MODELS_DIR: join(home, 'models'),
+      STRATA_OPENER: 'record',
+      STRATA_REAL_ENGINE: '1',
+      LOCALAPPDATA: join(home, 'Local'),
+      APPDATA: join(home, 'Roaming'),
+      XDG_DATA_HOME: join(home, 'xdg-data'),
+      XDG_STATE_HOME: join(home, 'xdg-state'),
+      XDG_CONFIG_HOME: join(home, 'xdg-config'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let log = '';
+  child.stdout.on('data', d => { log += d; });
+  child.stderr.on('data', d => { log += d; });
+  t.after(async () => {
+    if (child.exitCode === null) {
+      if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+      else child.kill('SIGTERM');
+      await new Promise(r => child.once('exit', r));
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 150; i++) {
+    try { if ((await fetch(`${base}/api/health`)).ok) { ready = true; break; } } catch { /* starting */ }
+    if (child.exitCode !== null) throw new Error(`host exited early: ${log.slice(-400)}`);
+    await new Promise(r => setTimeout(r, 100));
+  }
+  assert.ok(ready, 'host started');
+
+  // 1. Add blockedDir and nestedBlocked via PUT /api/agent/tools
+  for (const b of [blockedDir, nestedBlocked]) {
+    const res = await fetch(`${base}/api/agent/tools`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ blockedFolders: { add: b } }),
+    });
+    assert.equal(res.status, 200);
+  }
+
+  // 2. Direct blocked folder assignment is refused with HTTP 403
+  let res = await fetch(`${base}/api/chat/folder`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-blocked-1', path: blockedDir }),
+  });
+  assert.equal(res.status, 403);
+
+  if (symlinksOk) {
+    res = await fetch(`${base}/api/chat/folder`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'verify-blocked-sym', path: linkToBlocked }),
+    });
+    assert.equal(res.status, 403);
+  }
+
+  // Preview and raw for files inside blockedDir are refused with HTTP 403
+  res = await fetch(`${base}/api/files/preview?sessionId=verify-blocked-1&path=${encodeURIComponent(join(blockedDir, 'canary.txt'))}`);
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/files/raw?sessionId=verify-blocked-1&path=${encodeURIComponent(join(blockedDir, 'canary.png'))}`);
+  assert.equal(res.status, 403);
+
+  // 3. Allowed parent folder works, while its nested blocked subdirectory and symlink into it are refused with HTTP 403
+  res = await fetch(`${base}/api/chat/folder`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-allowed', path: allowedDir }),
+  });
+  assert.equal(res.status, 200);
+
+  // Normal unblocked files work
+  res = await fetch(`${base}/api/files/preview?sessionId=verify-allowed&path=public.txt`);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).text, 'hello-public');
+  res = await fetch(`${base}/api/files/raw?sessionId=verify-allowed&path=public.png`);
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/files/path?sessionId=verify-allowed&path=public.txt`);
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/chat/attachments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-allowed', path: 'public.txt' }),
+  });
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/files/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-allowed', path: 'public.txt', how: 'app' }),
+  });
+  assert.equal(res.status, 200);
+
+  // Nested blocked subdirectory files are refused across all file APIs
+  res = await fetch(`${base}/api/files/preview?sessionId=verify-allowed&path=secret/canary.txt`);
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/files/raw?sessionId=verify-allowed&path=secret/canary.png`);
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/files/path?sessionId=verify-allowed&path=secret/canary.txt`);
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/chat/attachments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-allowed', path: 'secret/canary.txt' }),
+  });
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/files/open`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-allowed', path: 'secret/canary.txt', how: 'app' }),
+  });
+  assert.equal(res.status, 403);
+
+  if (symlinksOk) {
+    res = await fetch(`${base}/api/files/preview?sessionId=verify-allowed&path=link-secret.txt`);
+    assert.equal(res.status, 403);
+    res = await fetch(`${base}/api/files/path?sessionId=verify-allowed&path=link-secret.txt`);
+    assert.equal(res.status, 403);
+  }
+
+  // 4. Previously assigned chat folder becomes blocked after assignment
+  res = await fetch(`${base}/api/chat/folder`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'verify-later', path: laterBlocked }),
+  });
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/files/preview?sessionId=verify-later&path=canary.txt`);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).text, 'top-secret-later');
+
+  // Now block laterBlocked
+  res = await fetch(`${base}/api/agent/tools`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ blockedFolders: { add: laterBlocked } }),
+  });
+  assert.equal(res.status, 200);
+
+  res = await fetch(`${base}/api/chat/folder?sessionId=verify-later`);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).folder.exists, false);
+
+  res = await fetch(`${base}/api/files/preview?sessionId=verify-later&path=${encodeURIComponent(join(laterBlocked, 'canary.txt'))}`);
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/files/raw?sessionId=verify-later&path=${encodeURIComponent(join(laterBlocked, 'canary.png'))}`);
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/files/preview?sessionId=verify-later&path=canary.txt`);
+  assert.notEqual(res.status, 200);
+});

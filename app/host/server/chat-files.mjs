@@ -34,12 +34,66 @@ export function refusedFolder(dir) {
   return real === p ? null : refusedPath(real);
 }
 
-function usableFolder(p) {
+function resolveBlockedFolders(blockedFolders) {
+  const list = typeof blockedFolders === 'function' ? blockedFolders() : blockedFolders;
+  return Array.isArray(list) ? list : [];
+}
+
+function normalizeBlockedPath(p) {
+  const s = String(p ?? '').replace(/\\/g, '/').toLowerCase();
+  if (s === '/') return '/';
+  if (/^[a-z]:\/?$/.test(s)) return s.slice(0, 2);
+  return s.replace(/\/+$/, '');
+}
+
+function findBlockedFolderMatch(absPath, blockedFolders = []) {
+  const list = resolveBlockedFolders(blockedFolders);
+  if (!list.length) return null;
+  const norm = normalizeBlockedPath(absPath);
+  if (!norm) return null;
+  for (const entry of list) {
+    const rawForms = Array.isArray(entry?.forms)
+      ? entry.forms
+      : typeof entry === 'string'
+        ? [entry]
+        : entry?.path
+          ? [entry.path]
+          : [];
+    const forms = new Set(rawForms);
+    const canonicalSource = typeof entry === 'string' ? entry : (entry?.path || entry?.shown || null);
+    if (canonicalSource) {
+      try { forms.add(realpathSync(canonicalSource)); } catch { /* folder may not exist yet */ }
+    }
+    for (const f of forms) {
+      const b = normalizeBlockedPath(f);
+      if (b && (b === '/' || norm === b || norm.startsWith(b + '/'))) {
+        return typeof entry === 'string' ? entry : (entry?.shown || entry?.path || f);
+      }
+    }
+  }
+  return null;
+}
+
+function blockedFolderMatch(target, realTarget, blockedFolders) {
+  const list = resolveBlockedFolders(blockedFolders);
+  if (!list.length) return null;
+  const absTarget = resolve(target);
+  const direct = findBlockedFolderMatch(absTarget, list);
+  if (direct) return direct;
+  let canonical = realTarget;
+  if (!canonical) {
+    try { canonical = realpathSync(absTarget); } catch { canonical = null; }
+  }
+  return canonical && canonical !== absTarget ? findBlockedFolderMatch(canonical, list) : null;
+}
+
+function usableFolder(p, blockedFolders = null) {
   if (typeof p !== 'string' || !p) return null;
   try {
     if (!statSync(p).isDirectory()) return null;
     const real = realpathSync(p);
     if (refusedFolder(p) || refusedFolder(real)) return null;
+    if (blockedFolderMatch(p, real, blockedFolders)) return null;
     return real;
   } catch {
     return null;
@@ -52,7 +106,7 @@ export const isInside = (root, target) => {
 };
 
 /** The chat -> folder table, kept in one small file. */
-export function createChatFolders({ file }) {
+export function createChatFolders({ file, blockedFolders = null }) {
   let table = {};
   try { const parsed = JSON.parse(readFileSync(file, 'utf8')); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) table = parsed; } catch { /* first run */ }
   const save = () => {
@@ -60,8 +114,8 @@ export function createChatFolders({ file }) {
   };
   return {
     /** The folder of a chat, or null (none chosen, or it was deleted: then the chat falls back to the default). */
-    get(chatId) { return usableFolder(table[chatId]); },
-    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: !!usableFolder(p) } : null; },
+    get(chatId) { return usableFolder(table[chatId], blockedFolders); },
+    info(chatId) { const p = table[chatId]; return p ? { path: p, name: basename(p) || p, exists: !!usableFolder(p, blockedFolders) } : null; },
     set(chatId, dir) {
       const target = resolve(String(dir ?? '').trim());
       if (!String(dir ?? '').trim() || !isAbsolute(target)) throw Object.assign(new Error('Choose a folder first.'), { code: 'folder-missing' });
@@ -70,6 +124,9 @@ export function createChatFolders({ file }) {
       let realTarget; try { realTarget = realpathSync(target); } catch { throw Object.assign(new Error("That folder doesn't exist."), { code: 'folder-missing' }); }
       const why = refusedFolder(target) ?? refusedFolder(realTarget);
       if (why) throw Object.assign(new Error(why), { code: 'folder-refused' });
+      if (blockedFolderMatch(target, realTarget, blockedFolders)) {
+        throw Object.assign(new Error('That folder is in your blocked folders list. Remove it in Settings -> Tools to use it.'), { code: 'folder-refused' });
+      }
       table[chatId] = realTarget; save();
       return { path: realTarget, name: basename(realTarget) || realTarget, exists: true };
     },
@@ -84,16 +141,16 @@ export function createChatFolders({ file }) {
  *   3. the default workspace (Documents/Strata/Workspace, or STRATA_WORKSPACE), where a chat with no folder is run.
  * A folder that no longer exists is skipped. Never null while the default exists, so a chat with no chosen folder can still open its files.
  */
-export function chatRootOf({ chosen = null, used = null, fallback = null } = {}) {
+export function chatRootOf({ chosen = null, used = null, fallback = null, blockedFolders = null } = {}) {
   for (const p of [chosen, used, fallback]) {
-    const real = usableFolder(p);
+    const real = usableFolder(p, blockedFolders);
     if (real) return real;
   }
-  return fallback && !refusedFolder(fallback) ? resolve(fallback) : null;
+  return fallback && !refusedFolder(fallback) && !blockedFolderMatch(fallback, null, blockedFolders) ? resolve(fallback) : null;
 }
 
 /** The real path of a file the chat may touch, or throws a plain sentence. Symbolic links are followed before the check. */
-export function resolveChatFile(root, rawPath) {
+export function resolveChatFile(root, rawPath, { blockedFolders = null } = {}) {
   if (!root) throw Object.assign(new Error('This chat has no folder yet. Choose one first.'), { code: 'no-folder' });
   const given = String(rawPath ?? '').trim();
   if (!given) throw Object.assign(new Error('Which file?'), { code: 'file-missing' });
@@ -101,6 +158,9 @@ export function resolveChatFile(root, rawPath) {
   let real; try { real = realpathSync(full); } catch { throw Object.assign(new Error('That file is no longer there.'), { code: 'file-missing' }); }
   let realRoot; try { realRoot = realpathSync(root); } catch { realRoot = resolve(root); }
   if (!isInside(realRoot, real)) throw Object.assign(new Error("That file is outside this chat's folder, so it was not opened."), { code: 'outside' });
+  if (blockedFolderMatch(root, realRoot, blockedFolders) || blockedFolderMatch(full, real, blockedFolders)) {
+    throw Object.assign(new Error('That file is inside a blocked folder, so it was not opened.'), { code: 'outside' });
+  }
   return real;
 }
 
@@ -135,9 +195,9 @@ export function openCommand(how, file, platform = process.platform) {
   return ['xdg-open', [file]];
 }
 
-export function openFile(root, rawPath, how = 'app', { platform = process.platform, recorder = null } = {}) {
+export function openFile(root, rawPath, how = 'app', { platform = process.platform, recorder = null, blockedFolders = null } = {}) {
   if (!['browser', 'app', 'folder'].includes(how)) throw Object.assign(new Error('That way of opening is not known.'), { code: 'bad-how' });
-  const file = resolveChatFile(root, rawPath);
+  const file = resolveChatFile(root, rawPath, { blockedFolders });
   const [cmd, args] = openCommand(how, file, platform);
   launch(cmd, args, { recorder });
   return { ok: true, started: true, path: file, url: pathToFileURL(file).href, how };
@@ -172,8 +232,8 @@ export function parseCsv(text, delimiter = ',', maxRows = 500) {
  * html: the text (the page renders it sandboxed); markdown: the text; csv: parsed rows; pdf and images: the address of the raw bytes
  * (/api/files/raw), which only serves a file inside the chat's folder; code and text: the text. Too big to show: kind only and a plain note.
  */
-export function previewFile(root, rawPath, sessionId) {
-  const file = resolveChatFile(root, rawPath);
+export function previewFile(root, rawPath, sessionId, { blockedFolders = null } = {}) {
+  const file = resolveChatFile(root, rawPath, { blockedFolders });
   const st = statSync(file); const kind = fileType(file);
   const base = { kind, name: basename(file), path: file, size: st.size, mtime: Math.round(st.mtimeMs), url: pathToFileURL(file).href };
   const raw = `/api/files/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(file)}`;
@@ -208,8 +268,8 @@ export function fileResponseHeaders(mime, length) {
 }
 
 /** The bytes of a picture or PDF inside the chat's folder. */
-export function rawFile(root, rawPath) {
-  const file = resolveChatFile(root, rawPath);
+export function rawFile(root, rawPath, { blockedFolders = null } = {}) {
+  const file = resolveChatFile(root, rawPath, { blockedFolders });
   const mime = mimeOf(file);
   if (mime === 'application/octet-stream') throw Object.assign(new Error('Only pictures and PDFs are served this way.'), { code: 'bad-type' });
   return { bytes: readBytes(file), mime };
