@@ -44,38 +44,90 @@ using namespace strata::kernels::cpu;
 namespace {
 
 constexpr int H = 2560, FF = 640;
+constexpr bool kHasGgmlTrellis = GGML_TYPE_COUNT > 146;
+
+const char* type_name(int type) {
+    if (type >= 0 && type < GGML_TYPE_COUNT) {
+        if (const char* n = ggml_type_name((ggml_type) type)) return n;
+    }
+    switch (type) {
+        case 144: return "tq2_t";
+        case 145: return "tqk6";
+        case 146: return "tqk7";
+        default: return "unknown";
+    }
+}
+
+size_t row_bytes_of(int type, int n) {
+    if (tq_supported(type)) return (size_t) (n / kTqBlock) * tq_block_bytes(type);
+    return ggml_row_size((ggml_type) type, n);
+}
 
 int type_by_name(const std::string& s) {
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         const char* n = ggml_type_name((ggml_type) t);
         if (n != nullptr && s == n) return t;
     }
+    if (s == "tq2_t" || s == "TQ2_T") return 144;
+    if (s == "tqk6" || s == "TQK6") return 145;
+    if (s == "tqk7" || s == "TQK7") return 146;
     return -1;
 }
 
 uint16_t f2h(float f) { return ggml_fp32_to_fp16(f); }
 
-// rows x n weights of `type`: random stream bytes and scales (every state reachable, both scale signs), and the
-// last rows (up to 32, ggml's trellis encoder is slow) ggml's own encoding of Gaussian rows
+// Bit-by-bit reference state extraction from the TQ2_T / TQK6 / TQK7 format definition.
+uint32_t ref_tq_state(const uint8_t* qs, int K, int t) {
+    if (K == 8) return (((uint32_t) qs[(t + 31) & 31] << 8) | qs[t]) & 0x7fffu;
+    const int nbits = 32 * K;
+    uint32_t s = 0;
+    for (int b = 0; b < 15; ++b) {
+        const int pos = ((31 - t) * K + b) % nbits;
+        s |= (uint32_t) ((qs[pos >> 3] >> (pos & 7)) & 1) << b;
+    }
+    return s;
+}
+
+// Standalone double-precision reference decoder for a row of n trellis weights using tq_state_table().
+void ref_decode_tq_row(int type, const uint8_t* row, int n, double* out) {
+    const int K = tq_kbits(type);
+    const size_t bsz = tq_block_bytes(type);
+    const int16_t* tab = tq_state_table();
+    for (int i = 0; i < n / kTqBlock; ++i) {
+        const uint8_t* blk = row + (size_t) i * bsz;
+        uint16_t hd;
+        std::memcpy(&hd, blk, 2);
+        const double dw = (double) ggml_fp16_to_fp32(hd) / 8192.0;
+        for (int t = 0; t < 32; ++t) {
+            const int16_t* wv = tab + 4 * ref_tq_state(blk + 2, K, t);
+            for (int j = 0; j < 4; ++j) out[kTqBlock * i + 4 * t + j] = dw * (double) wv[j];
+        }
+    }
+}
+
+// rows x n weights of `type`: random stream bytes and scales (every state reachable, both scale signs), plus
+// ggml's own encoding of Gaussian rows when the linked ggml includes trellis types.
 std::vector<uint8_t> make_matrix(int type, int rows, int n, uint32_t seed) {
-    const size_t rb = ggml_row_size((ggml_type) type, n);
+    const size_t rb = row_bytes_of(type, n);
     std::vector<uint8_t> m(rb * rows);
     std::mt19937 rng(seed);
     std::uniform_int_distribution<int> byte(0, 255);
     std::uniform_real_distribution<float> scale(0.002f, 0.05f);
-    const size_t bsz = rb / (size_t) (n / 128);
-    const int half = rows - std::min(rows / 2, 32);
-    for (int r = 0; r < half; ++r)
-        for (int b = 0; b < n / 128; ++b) {
+    const size_t bsz = tq_block_bytes(type);
+    const int rand_rows = kHasGgmlTrellis ? rows - std::min(rows / 2, 32) : rows;
+    for (int r = 0; r < rand_rows; ++r)
+        for (int b = 0; b < n / kTqBlock; ++b) {
             uint8_t* blk = m.data() + (size_t) r * rb + (size_t) b * bsz;
             const uint16_t d = f2h((byte(rng) & 1 ? -1.f : 1.f) * scale(rng));
             std::memcpy(blk, &d, 2);
             for (size_t j = 2; j < bsz; ++j) blk[j] = (uint8_t) byte(rng);
         }
-    std::normal_distribution<float> nd(0.f, 0.02f);
-    std::vector<float> wf((size_t) (rows - half) * n);
-    for (auto& v : wf) v = nd(rng);
-    ggml_quantize_chunk((ggml_type) type, wf.data(), m.data() + (size_t) half * rb, 0, rows - half, n, nullptr);
+    if constexpr (kHasGgmlTrellis) {
+        std::normal_distribution<float> nd(0.f, 0.02f);
+        std::vector<float> wf((size_t) (rows - rand_rows) * n);
+        for (auto& v : wf) v = nd(rng);
+        ggml_quantize_chunk((ggml_type) type, wf.data(), m.data() + (size_t) rand_rows * rb, 0, rows - rand_rows, n, nullptr);
+    }
     return m;
 }
 
@@ -99,7 +151,7 @@ bool same_bits(const float* a, const float* b, size_t n) { return std::memcmp(a,
 // one matrix: checks (1) - (4); returns failures
 int check_matrix(int type, int rows, int n, uint32_t seed, bool hadamard) {
     int fails = 0;
-    const size_t rb = ggml_row_size((ggml_type) type, n);
+    const size_t rb = row_bytes_of(type, n);
     const auto m = make_matrix(type, rows, n, seed);
     constexpr int NT = kTqMaxTokens;
     std::vector<std::vector<uint8_t>> act(NT);
@@ -136,32 +188,60 @@ int check_matrix(int type, int rows, int n, uint32_t seed, bool hadamard) {
                     ok ? "bitwise equal" : "DIFFERENT");
         fails += !ok;
     }
-    // (3) ggml-cpu's vec_dot, (4) to_float in double
-    const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
-    const auto* tt = ggml_get_type_traits((ggml_type) type);
+    // (3) standalone double-precision reference decoder using tq_state_table()
     const auto* q8t = ggml_get_type_traits(GGML_TYPE_Q8_0);
-    double num3 = 0, num4 = 0, den = 0, max3 = 0;
-    std::vector<float> wf(n), af(n);
+    double num_ref = 0, den_ref = 0, max_ref = 0;
+    std::vector<double> wd(n);
+    std::vector<float> af(n);
     for (int t = 0; t < 2; ++t) {
         q8t->to_float(act[t].data(), af.data(), n);
         for (int r = 0; r < rows; ++r) {
-            float g = 0;
-            tc->vec_dot(n, &g, 0, m.data() + (size_t) r * rb, 0, act[t].data(), 0, 1);
-            tt->to_float(m.data() + (size_t) r * rb, wf.data(), n);
+            ref_decode_tq_row(type, m.data() + (size_t) r * rb, n, wd.data());
             double d = 0, mag = 0;
-            for (int i = 0; i < n; ++i) { d += (double) wf[i] * af[i]; mag += std::fabs((double) wf[i] * af[i]); }
+            for (int i = 0; i < n; ++i) {
+                const double term = wd[i] * (double) af[i];
+                d += term;
+                mag += std::fabs(term);
+            }
             const double ours = ref[(size_t) t * rows + r];
-            num3 += (ours - g) * (ours - g);
-            num4 += (ours - d) * (ours - d);
-            den += d * d;
-            max3 = std::max(max3, std::fabs(ours - g) / (mag + 1e-30));
+            num_ref += (ours - d) * (ours - d);
+            den_ref += d * d;
+            max_ref = std::max(max_ref, std::fabs(ours - d) / (mag + 1e-30));
         }
     }
-    const double r3 = std::sqrt(num3 / den), r4 = std::sqrt(num4 / den);
-    const bool ok3 = r3 < 1e-5 && max3 < 1e-5, ok4 = r4 < 1e-4;
-    std::printf("    vs ggml-cpu vec_dot: rel %.2e (worst row %.2e of sum|w a|) %s | vs to_float in double: rel %.2e %s\n",
-                r3, max3, ok3 ? "ok" : "FAILED", r4, ok4 ? "ok" : "FAILED");
-    return fails + !ok3 + !ok4;
+    const double r_ref = std::sqrt(num_ref / (den_ref > 0 ? den_ref : 1.0));
+    const bool ok_ref = r_ref < 1e-5 && max_ref < 1e-5;
+    std::printf("    vs double ref decoder: rel %.2e (worst row %.2e of sum|w a|) %s\n",
+                r_ref, max_ref, ok_ref ? "ok" : "FAILED");
+    fails += !ok_ref;
+    // (4) external ggml-cpu vec_dot and to_float oracle checks (when STRATA_ORACLE_GGML_DIR provides trellis types)
+    if constexpr (kHasGgmlTrellis) {
+        const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
+        const auto* tt = ggml_get_type_traits((ggml_type) type);
+        double num3 = 0, num4 = 0, den = 0, max3 = 0;
+        std::vector<float> wf(n);
+        for (int t = 0; t < 2; ++t) {
+            q8t->to_float(act[t].data(), af.data(), n);
+            for (int r = 0; r < rows; ++r) {
+                float g = 0;
+                tc->vec_dot(n, &g, 0, m.data() + (size_t) r * rb, 0, act[t].data(), 0, 1);
+                tt->to_float(m.data() + (size_t) r * rb, wf.data(), n);
+                double d = 0, mag = 0;
+                for (int i = 0; i < n; ++i) { d += (double) wf[i] * af[i]; mag += std::fabs((double) wf[i] * af[i]); }
+                const double ours = ref[(size_t) t * rows + r];
+                num3 += (ours - g) * (ours - g);
+                num4 += (ours - d) * (ours - d);
+                den += d * d;
+                max3 = std::max(max3, std::fabs(ours - g) / (mag + 1e-30));
+            }
+        }
+        const double r3 = std::sqrt(num3 / den), r4 = std::sqrt(num4 / den);
+        const bool ok3 = r3 < 1e-5 && max3 < 1e-5, ok4 = r4 < 1e-4;
+        std::printf("    vs ggml-cpu vec_dot: rel %.2e (worst row %.2e of sum|w a|) %s | vs to_float in double: rel %.2e %s\n",
+                    r3, max3, ok3 ? "ok" : "FAILED", r4, ok4 ? "ok" : "FAILED");
+        fails += !ok3 + !ok4;
+    }
+    return fails;
 }
 
 // a whole expert through the engine's entry points vs the same expert on ggml-cpu's vec_dot
@@ -205,23 +285,55 @@ int check_expert(int gu, int dn, bool hadamard) {
     native_gu_rows(f, blob.data(), a, NT, ffp, 0, FF);
     for (int t = 0; t < NT; ++t) native_quant_h(f, ffs[t].data(), hqs[t].data());
     native_down_rows(f, blob.data(), hp, NT, op, 0, H);
-    const auto* tg = ggml_get_type_traits_cpu((ggml_type) gu);
-    const auto* td = ggml_get_type_traits_cpu((ggml_type) dn);
+    const auto* q8t = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    double worst_ref = 0;
+    std::vector<float> af(H), hf(FF);
+    std::vector<double> wg(H), wu(H), wd(FF);
     for (int t = 0; t < NT; ++t) {
-        std::vector<float> ff(FF), out(H);
+        q8t->to_float(a[t], af.data(), H);
+        std::vector<float> ff_ref(FF), out_ref(H);
         for (int r = 0; r < FF; ++r) {
-            float gg = 0, uu = 0;
-            tg->vec_dot(H, &gg, 0, blob.data() + (size_t) r * f.gu_row, 0, a[t], 0, 1);
-            tg->vec_dot(H, &uu, 0, blob.data() + f.up_off + (size_t) r * f.gu_row, 0, a[t], 0, 1);
-            ff[r] = (gg / (1.f + std::exp(-gg))) * uu;
+            ref_decode_tq_row(gu, blob.data() + (size_t) r * f.gu_row, H, wg.data());
+            ref_decode_tq_row(gu, blob.data() + f.up_off + (size_t) r * f.gu_row, H, wu.data());
+            double gg = 0, uu = 0;
+            for (int c = 0; c < H; ++c) {
+                gg += wg[c] * (double) af[c];
+                uu += wu[c] * (double) af[c];
+            }
+            ff_ref[r] = (float) ((gg / (1.0 + std::exp(-gg))) * uu);
         }
-        std::vector<uint8_t> hq(kNativeHBytes);
-        native_quant_h(f, ff.data(), hq.data());
-        for (int r = 0; r < H; ++r)
-            td->vec_dot(FF, &out[r], 0, blob.data() + f.down_off + (size_t) r * f.d_row, 0, hq.data(), 0, 1);
+        std::vector<uint8_t> hq_ref(kNativeHBytes);
+        native_quant_h(f, ff_ref.data(), hq_ref.data());
+        q8t->to_float(hq_ref.data(), hf.data(), FF);
+        for (int r = 0; r < H; ++r) {
+            ref_decode_tq_row(dn, blob.data() + f.down_off + (size_t) r * f.d_row, FF, wd.data());
+            double dd = 0;
+            for (int c = 0; c < FF; ++c) dd += wd[c] * (double) hf[c];
+            out_ref[r] = (float) dd;
+        }
         double num = 0, den = 0;
-        for (int r = 0; r < H; ++r) { num += std::pow((double) outs[t][r] - out[r], 2); den += (double) out[r] * out[r]; }
-        worst = std::max(worst, std::sqrt(num / den));
+        for (int r = 0; r < H; ++r) { num += std::pow((double) outs[t][r] - out_ref[r], 2); den += (double) out_ref[r] * out_ref[r]; }
+        worst_ref = std::max(worst_ref, std::sqrt(num / (den > 0 ? den : 1.0)));
+
+        if constexpr (kHasGgmlTrellis) {
+            const auto* tg = ggml_get_type_traits_cpu((ggml_type) gu);
+            const auto* td = ggml_get_type_traits_cpu((ggml_type) dn);
+            std::vector<float> ff(FF), out(H);
+            for (int r = 0; r < FF; ++r) {
+                float gg = 0, uu = 0;
+                tg->vec_dot(H, &gg, 0, blob.data() + (size_t) r * f.gu_row, 0, a[t], 0, 1);
+                tg->vec_dot(H, &uu, 0, blob.data() + f.up_off + (size_t) r * f.gu_row, 0, a[t], 0, 1);
+                ff[r] = (gg / (1.f + std::exp(-gg))) * uu;
+            }
+            std::vector<uint8_t> hq(kNativeHBytes);
+            native_quant_h(f, ff.data(), hq.data());
+            for (int r = 0; r < H; ++r)
+                td->vec_dot(FF, &out[r], 0, blob.data() + f.down_off + (size_t) r * f.d_row, 0, hq.data(), 0, 1);
+            double gnum = 0, gden = 0;
+            for (int r = 0; r < H; ++r) { gnum += std::pow((double) outs[t][r] - out[r], 2); gden += (double) out[r] * out[r]; }
+            worst = std::max(worst, std::sqrt(gnum / (gden > 0 ? gden : 1.0)));
+        }
+
         // the same token alone through the engine path: the same bits as in the group of three
         std::vector<float> ff1(FF), o1(H);
         float* f1[1] = {ff1.data()};
@@ -234,23 +346,31 @@ int check_expert(int gu, int dn, bool hadamard) {
         native_down_rows(f, blob.data(), h1p, 1, o1p, 0, H);
         bitwise_group = bitwise_group && same_bits(o1.data(), outs[t].data(), H);
     }
-    const bool ok = worst < 2e-3 && bitwise_group;
-    std::printf("  expert %s/%s%s through native_gu_rows/native_down_rows (%s, %s): vs ggml-cpu vec_dot rel %.2e, "
-                "alone vs in a group of %d: %s  %s\n",
-                ggml_type_name((ggml_type) gu), ggml_type_name((ggml_type) dn), hadamard ? " +hadamard" : "",
-                tq_kernels_enabled() ? "tq kernels" : "ggml-cpu", tq_isa_name(tq_isa()), worst, NT,
-                bitwise_group ? "bitwise equal" : "DIFFERENT", ok ? "ok" : "FAILED");
+    const bool ok = worst_ref < 2e-3 && (!kHasGgmlTrellis || worst < 2e-3) && bitwise_group;
+    if constexpr (kHasGgmlTrellis) {
+        std::printf("  expert %s/%s%s through native_gu_rows/native_down_rows (%s, %s): vs double ref rel %.2e, "
+                    "vs ggml-cpu vec_dot rel %.2e, alone vs in a group of %d: %s  %s\n",
+                    type_name(gu), type_name(dn), hadamard ? " +hadamard" : "",
+                    tq_kernels_enabled() ? "tq kernels" : "ggml-cpu", tq_isa_name(tq_isa()), worst_ref, worst, NT,
+                    bitwise_group ? "bitwise equal" : "DIFFERENT", ok ? "ok" : "FAILED");
+    } else {
+        std::printf("  expert %s/%s%s through native_gu_rows/native_down_rows (%s, %s): vs double ref rel %.2e, "
+                    "alone vs in a group of %d: %s  %s\n",
+                    type_name(gu), type_name(dn), hadamard ? " +hadamard" : "",
+                    tq_kernels_enabled() ? "tq kernels" : "ggml-cpu", tq_isa_name(tq_isa()), worst_ref, NT,
+                    bitwise_group ? "bitwise equal" : "DIFFERENT", ok ? "ok" : "FAILED");
+    }
     return ok ? 0 : 1;
 }
 
 int synthetic(int gu, int dn, bool hadamard) {
     int fails = 0;
-    std::printf("%s/%s%s (tq kernels: %s, best ISA here %s)\n", ggml_type_name((ggml_type) gu),
-                ggml_type_name((ggml_type) dn), hadamard ? " +hadamard" : "", tq_kernels_enabled() ? "on" : "off",
+    std::printf("%s/%s%s (tq kernels: %s, best ISA here %s)\n", type_name(gu),
+                type_name(dn), hadamard ? " +hadamard" : "", tq_kernels_enabled() ? "on" : "off",
                 tq_isa_name(tq_isa()));
-    std::printf("  %s, 96 rows of %d (gate/up shape)\n", ggml_type_name((ggml_type) gu), H);
+    std::printf("  %s, 96 rows of %d (gate/up shape)\n", type_name(gu), H);
     fails += check_matrix(gu, 96, H, 1000 + gu, hadamard);
-    std::printf("  %s, 256 rows of %d (down shape)\n", ggml_type_name((ggml_type) dn), FF);
+    std::printf("  %s, 256 rows of %d (down shape)\n", type_name(dn), FF);
     fails += check_matrix(dn, 256, FF, 2000 + dn, hadamard);
     fails += check_expert(gu, dn, hadamard);
     return fails;
@@ -363,24 +483,26 @@ int bench(bool quick, const std::string& only) {
                             },
                             tq_isa_ok(isa)});
         }
-        vars.push_back({"ggml-cpu vec_dot", type,
-                        [type](const BenchExpert& e, int nt) {
-                            const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
-                            thread_local std::vector<uint8_t> a(ggml_row_size(GGML_TYPE_Q8_0, H)),
-                                h(ggml_row_size(GGML_TYPE_Q8_0, FF));
-                            thread_local std::vector<float> ff(FF), out(H);
-                            for (int t = 0; t < nt; ++t) {
-                                for (int r = 0; r < FF; ++r) {
-                                    float g, u;
-                                    tc->vec_dot(H, &g, 0, e.gu.data() + (size_t) r * e.gu_row, 0, a.data(), 0, 1);
-                                    tc->vec_dot(H, &u, 0, e.gu.data() + (size_t) (FF + r) * e.gu_row, 0, a.data(), 0, 1);
-                                    ff[r] = (g / (1.f + std::exp(-g))) * u;
+        if constexpr (kHasGgmlTrellis) {
+            vars.push_back({"ggml-cpu vec_dot", type,
+                            [type](const BenchExpert& e, int nt) {
+                                const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
+                                thread_local std::vector<uint8_t> a(ggml_row_size(GGML_TYPE_Q8_0, H)),
+                                    h(ggml_row_size(GGML_TYPE_Q8_0, FF));
+                                thread_local std::vector<float> ff(FF), out(H);
+                                for (int t = 0; t < nt; ++t) {
+                                    for (int r = 0; r < FF; ++r) {
+                                        float g, u;
+                                        tc->vec_dot(H, &g, 0, e.gu.data() + (size_t) r * e.gu_row, 0, a.data(), 0, 1);
+                                        tc->vec_dot(H, &u, 0, e.gu.data() + (size_t) (FF + r) * e.gu_row, 0, a.data(), 0, 1);
+                                        ff[r] = (g / (1.f + std::exp(-g))) * u;
+                                    }
+                                    for (int r = 0; r < H; ++r)
+                                        tc->vec_dot(FF, &out[r], 0, e.dn.data() + (size_t) r * e.d_row, 0, h.data(), 0, 1);
                                 }
-                                for (int r = 0; r < H; ++r)
-                                    tc->vec_dot(FF, &out[r], 0, e.dn.data() + (size_t) r * e.d_row, 0, h.data(), 0, 1);
-                            }
-                        },
-                        true});
+                            },
+                            true});
+        }
     };
     auto add_q2 = [&](bool avx512) {
         vars.push_back({avx512 ? "strata Q2_0 avx512" : "strata Q2_0 avx2", 42,
@@ -434,8 +556,8 @@ int bench(bool quick, const std::string& only) {
         std::vector<BenchExpert> v((size_t) count);
         for (int k = 0; k < count; ++k) {
             BenchExpert& e = v[(size_t) k];
-            e.gu_row = ggml_row_size((ggml_type) type, H);
-            e.d_row = ggml_row_size((ggml_type) type, FF);
+            e.gu_row = row_bytes_of(type, H);
+            e.d_row = row_bytes_of(type, FF);
             // (Q2_0: room for one repacked blob too, which the pack kernel reads from the same buffer)
             e.gu.resize(type == 42 ? std::max(e.gu_row * 2 * FF, (size_t) BLOB) : e.gu_row * 2 * FF);
             e.dn.resize(e.d_row * H);
@@ -443,7 +565,7 @@ int bench(bool quick, const std::string& only) {
             for (auto& b : e.gu) b = (uint8_t) rng();
             for (auto& b : e.dn) b = (uint8_t) rng();
             // sane fp16 scales at every block start (Q2_0: 18-byte blocks, TQ: 26/30/34)
-            const size_t bsz = type == 42 ? 18 : ggml_row_size((ggml_type) type, 128);
+            const size_t bsz = type == 42 ? 18 : tq_block_bytes(type);
             const uint16_t d = f2h(0.01f);
             for (size_t o = 0; o + bsz <= e.gu.size(); o += bsz) std::memcpy(e.gu.data() + o, &d, 2);
             for (size_t o = 0; o + bsz <= e.dn.size(); o += bsz) std::memcpy(e.dn.data() + o, &d, 2);
@@ -468,7 +590,7 @@ int bench(bool quick, const std::string& only) {
         for (const auto& v : vars)
             if (v.type == type && v.name.find(only) != std::string::npos) {
                 if (v.ok) vs.push_back(&v);
-                else std::printf("%-6s %-24s (not on this CPU)\n", ggml_type_name((ggml_type) type), v.name.c_str());
+                else std::printf("%-6s %-24s (not on this CPU)\n", type_name(type), v.name.c_str());
             }
         std::vector<std::vector<double>> ns1(vs.size()), cy1(vs.size()), ns3(vs.size()), cy3(vs.size());
         std::vector<std::vector<double>> ns1m(vs.size()), cy1m(vs.size()), ns3m(vs.size()), cy3m(vs.size());
@@ -493,7 +615,7 @@ int bench(bool quick, const std::string& only) {
         for (size_t k = 0; k < vs.size(); ++k) {
             const double n1 = median(ns1[k]), c1 = median(cy1[k]), n3 = median(ns3[k]), c3 = median(cy3[k]);
             std::printf("%-6s %-24s %9.1f %8.1f %8.1f %8.2f | %10.1f %8.1f   (%zu/%d steady)\n",
-                        ggml_type_name((ggml_type) type), vs[k]->name.c_str(), n1 / 1e3, n1 / kBlocksPerExpert,
+                        type_name(type), vs[k]->name.c_str(), n1 / 1e3, n1 / kBlocksPerExpert,
                         c1 / kBlocksPerExpert, eb / n1, n3 / 3e3, c3 / kBlocksPerExpert, steady[k], rounds);
         }
         std::fflush(stdout);
@@ -513,7 +635,7 @@ int bench(bool quick, const std::string& only) {
             for (size_t k = 0; k < vs.size(); ++k) g[k].push_back(time_parallel(cold, vs[k]->fn, nthr, quick ? 150 : 250));
         for (size_t k = 0; k < vs.size(); ++k) {
             const double gbs = median(g[k]);
-            std::printf("%-6s %-24s %8.2f GB/s (%7.1f us per expert per thread)\n", ggml_type_name((ggml_type) type),
+            std::printf("%-6s %-24s %8.2f GB/s (%7.1f us per expert per thread)\n", type_name(type),
                         vs[k]->name.c_str(), gbs, eb / (gbs * 1e3) * nthr);
         }
         std::fflush(stdout);
@@ -533,9 +655,9 @@ int bench(bool quick, const std::string& only) {
 
 int main(int argc, char** argv) {
     ggml_cpu_init();
-    if (GGML_TYPE_COUNT <= 146) {
-        std::fprintf(stderr, "this ggml has no trellis types (build with STRATA_ORACLE_GGML_DIR = the agention llama.cpp fork): skipped\n");
-        return 77;   // ctest SKIP_RETURN_CODE: a plain ggml is not a failure (#3358)
+    if constexpr (!kHasGgmlTrellis) {
+        std::printf("note: vendored ggml has no trellis types (GGML_TYPE_COUNT=%d); running self-contained native parity checks (set STRATA_ORACLE_GGML_DIR to also run external ggml-cpu oracle checks)\n",
+                    (int) GGML_TYPE_COUNT);
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {   // --bench [--quick] [--only <kernel name part>]
         bool quick = false;
