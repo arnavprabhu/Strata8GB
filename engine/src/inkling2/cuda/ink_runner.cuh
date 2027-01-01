@@ -4078,13 +4078,48 @@ struct InkCudaRunner {
         }
         return true;
     }
-    bool kv_vmm_map_all(int upto_pos) {
+    bool kv_vmm_map_all(int old_cap, int upto_pos) {
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return false;
         cudaSetDevice(m.primary_gpu);
+        std::vector<strata::core::InkKvVmmBufPlan> plans;
+        plans.reserve((size_t)kInkVisits * (size_t)kv_vmm_nbuf());
         for (int v = 0; v < kInkVisits; ++v) {
             if (kv_desc[v].is_swa) continue;
-            if (!kv_vmm_map(v, upto_pos)) return false;
+            for (int b = 0; b < kv_vmm_nbuf(); ++b) {
+                const uint64_t bpp = kv_vmm_buf[v][b].bpp;
+                const int64_t keep_c = (int64_t)(((uint64_t)old_cap * bpp + g - 1) / g);
+                const int64_t want_c = (int64_t)(((uint64_t)upto_pos * bpp + g - 1) / g);
+                int64_t need_c = 0;
+                const int64_t lim = std::min(want_c, kv_vmm_buf[v][b].r.chunks());
+                for (int64_t c = 0; c < lim; ++c) {
+                    if (!kv_vmm_buf[v][b].r.mapped(c)) ++need_c;
+                }
+                if (want_c > kv_vmm_buf[v][b].r.chunks()) return false;
+                plans.push_back({v, b, keep_c, want_c, need_c});
+            }
         }
-        return true;
+        return strata::core::ink_kv_vmm_map_buffers_atomic<strata::core::VmmChunk>(
+            plans,
+            [this]() -> strata::core::VmmChunk {
+                return m.elastic_sec4.active() ? m.elastic_sec4.take_donated_chunk() : 0;
+            },
+            []() -> strata::core::VmmChunk {
+                return strata::core::vmm_chunk_new();
+            },
+            [this](strata::core::VmmChunk h) {
+                if (m.elastic_sec4.active()) m.elastic_sec4.donate_chunk(h);
+                else strata::core::vmm_chunk_free(h);
+            },
+            [](strata::core::VmmChunk h) {
+                strata::core::vmm_chunk_free(h);
+            },
+            [this](const strata::core::InkKvVmmBufPlan& p, const strata::core::VmmChunk* hs, size_t cnt) -> bool {
+                return kv_vmm_buf[p.visit][p.buf].r.map_range_atomic(0, p.want_chunks, hs, cnt);
+            },
+            [this](const strata::core::InkKvVmmBufPlan& p, int64_t c) -> strata::core::VmmChunk {
+                return kv_vmm_buf[p.visit][p.buf].r.unmap(c);
+            });
     }
     void kv_vmm_publish(int cap) {                   // the new capacity into the descriptors the kernels read; the pointers did not move
         for (int v = 0; v < kInkVisits; ++v) {
@@ -4121,21 +4156,32 @@ struct InkCudaRunner {
         }
         return missing;
     }
-    // Room for `pos` positions: the chunks the K/V gave back and what the card has free above the floor first, then the coldest experts. false: not enough.
+    strata::core::InkKvVmmBudget kv_vmm_current_budget(uint64_t g) {
+        strata::core::InkKvVmmBudget b{};
+        b.floor_b = kElasticGrowFloor;
+        b.gran = g;
+        if (m.elastic_sec4.active()) {
+            if (!elastic_guard_started) { elastic_guard_started = true; elastic_guard_init(); }
+            b.donated_chunks = (int64_t)m.elastic_sec4.donated_chunk_count();
+            b.reclaimable_chunks = g > 0 ? (int64_t)(m.elastic_sec4.reclaimable_bytes() / g) : 0;
+        }
+        size_t vf = 0, vt = 0;
+        if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess) b.vfree = vf;
+        b.guard_enabled = vram_guard.enabled();
+        b.guard_spare_bytes = b.guard_enabled ? vram_guard.spare_for_growth() : 0;
+        return b;
+    }
+    // Room for `pos` positions: donated chunks and free VRAM above kElasticGrowFloor (capped by VramGuard when enabled) first,
+    // then the coldest experts when elastic_sec4 is active. false: not enough headroom.
     bool elastic_make_room(int pos) {
-        if (!m.elastic_sec4.active()) return true;
         const uint64_t g = strata::core::vmm_granularity();
         if (g == 0) return false;
-        int64_t need = kv_vmm_missing_chunks(pos) - (int64_t)m.elastic_sec4.donated_chunk_count();
+        const strata::core::InkKvVmmBudget b = kv_vmm_current_budget(g);
+        int64_t need = kv_vmm_missing_chunks(pos) - b.donated_chunks;
         if (need <= 0) return true;
-        // what the card has free above the headroom the guard keeps (on Windows it sees the other programs' memory, the driver's number does not)
-        if (vram_guard.enabled()) {
-            need -= (int64_t)(vram_guard.spare_for_growth() / g);
-        } else {
-            size_t vf = 0, vt = 0;
-            if (ink_cuda_mem_info(&vf, &vt, m.primary_gpu) == cudaSuccess && vf > kElasticGrowFloor) need -= (int64_t)((vf - kElasticGrowFloor) / g);
-        }
+        need -= strata::core::ink_kv_vmm_free_chunks(b.vfree, b.floor_b, b.guard_enabled, b.guard_spare_bytes, g);
         if (need <= 0) return true;
+        if (!m.elastic_sec4.active() || need > b.reclaimable_chunks) return false;
         const int64_t got = m.reclaim_experts_for_kv(need, st);
         if (got > 0) {
             drop_all_graphs();   // the table of experts and which layers have cold ones changed: the graphs are captured again
@@ -4191,15 +4237,20 @@ struct InkCudaRunner {
 
     // growth without a copy: map more physical memory behind the same addresses. When even the request itself does not fit the tail goes to host RAM (kv_spill_tail), as before.
     bool kv_vmm_grow(int old_cap, int new_cap, int needed_pos) {
-        int target = new_cap;
-        const bool elastic = m.elastic_sec4.active();
-        if (elastic && !elastic_make_room(target)) {
-            const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return kv_spill_tail(new_cap);
+        const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
+        const int64_t missing_full = kv_vmm_missing_chunks(new_cap);
+        const int64_t missing_tight = (tight > old_cap && tight < new_cap) ? kv_vmm_missing_chunks(tight) : 0;
+        const strata::core::InkKvVmmBudget budget = kv_vmm_current_budget(g);
+        int target = strata::core::ink_kv_vmm_select_target(old_cap, new_cap, tight, missing_full, missing_tight, budget);
+        if (target == 0) return kv_spill_tail(new_cap);
+        if (!elastic_make_room(target)) {
             if (tight > old_cap && tight < target && elastic_make_room(tight)) target = tight;
+            else return kv_spill_tail(new_cap);
         }
-        if (!kv_vmm_map_all(target)) {
-            const int tight = std::min(max_ctx, ((needed_pos + 255) & ~255));
-            if (tight > old_cap && tight < target && kv_vmm_map_all(tight)) target = tight;
+        if (!kv_vmm_map_all(old_cap, target)) {
+            if (tight > old_cap && tight < target && elastic_make_room(tight) && kv_vmm_map_all(old_cap, tight)) target = tight;
             else return kv_spill_tail(new_cap);
         }
         kv_vmm_publish(target);
@@ -4240,7 +4291,7 @@ struct InkCudaRunner {
         if (!kv_vmm || kv_alloc_ctx >= max_ctx) return kv_vmm;
         const int old_cap = kv_alloc_ctx;
         if (!elastic_make_room(max_ctx)) return false;
-        if (!kv_vmm_map_all(max_ctx)) return false;
+        if (!kv_vmm_map_all(old_cap, max_ctx)) return false;
         kv_vmm_publish(max_ctx);
         std::fprintf(stderr, "[InkCUDA] kv-prealloc: global K/V mapped for the whole context: %d -> %d tokens\n", old_cap, max_ctx);
         return true;
