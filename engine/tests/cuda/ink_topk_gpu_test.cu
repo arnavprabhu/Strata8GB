@@ -1,6 +1,7 @@
 // ink_topk_gpu_test: the GPU candidate rows (ink_topk.cuh) must be what the host sampler would have found itself, and the tokens
 // sampled from them (sample_candidates) must be the tokens of the sampler of origin/main (ink_sample_old.inc), same seed, same rows.
-// Also checks the finite flag against finite_logits().  Build by hand:
+// Also checks the finite flag against finite_logits().  CMake target: ink_topk_gpu_test (engine/cmake/backends/cuda.cmake;
+// CTest sets INK_TOPK_TEST_FAST=1 and skips with exit 77 without a CUDA device).  Manual build:
 //   nvcc -O2 -std=c++17 -I engine/include -I engine/src/inkling2 -I engine/src/inkling2/cuda \
 //        engine/tests/cuda/ink_topk_gpu_test.cu -o ink_topk_gpu_test     (run: ./ink_topk_gpu_test; compute-sanitizer works on it)
 #include <algorithm>
@@ -42,6 +43,11 @@ static void make_row(std::mt19937_64& rng, int kind, int V, std::vector<float>& 
 }
 
 int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("ink_topk_gpu_test: skipped (no CUDA device)\n");
+        return 77;
+    }
     strata::ink::InkTopkScratch sc;
     if (!sc.ensure(512)) { std::printf("no scratch\n"); return 2; }
     std::mt19937_64 rng(4242);

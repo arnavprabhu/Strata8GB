@@ -1,7 +1,8 @@
 // The Q8_0 dense GEMM of the CUDA Inkling engine (k_ink_gemm_q8f + k_ink_quant_x_q8f, format 105): bit-exact against a host emulation of the
 // same arithmetic, and a token's result must not depend on M (prefill chunk, batch or alone).
+// CMake target: ink_q8f_gemm_test (engine/cmake/backends/cuda.cmake).  Manual build:
 //   nvcc -std=c++17 -arch=sm_86 -I engine/src/inkling2 -I engine/src/inkling2/cuda -I engine/include engine/tests/cuda/ink_q8f_gemm_test.cu -o ink_q8f_gemm_test
-// Skips (exit 77) below compute capability 8.0.
+// Skips (exit 77) without a CUDA device or below compute capability 8.0.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -32,9 +33,16 @@ static void run_gemm(const uint8_t* d_w, int N, int K, const float* d_x, int M, 
 }
 
 int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("ink_q8f_gemm_test: skipped (no CUDA device)\n");
+        return 77;
+    }
     int major = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
-    if (major < 8) { std::printf("ink_q8f_gemm_test: skipped (needs sm_80+)\n"); return 77; }
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess || major < 8) {
+        std::printf("ink_q8f_gemm_test: skipped (needs sm_80+)\n");
+        return 77;
+    }
     std::mt19937 rng(12345);
     int bad = 0;
     for (int K : {2304, 3072}) {

@@ -1,7 +1,9 @@
 // rope_yarn_device_test: kernels/rope_yarn_math.hpp ramp() and scaled_angle() on the GPU (CUDA: nvcc -x cu; HIP: hipcc) against the golden file rope_current.txt
 // (ramp bit-exact, cos / sin within 1e-6 absolute: the device libm is not the host's).  The double-precision functions of the header (corr_dim, corr_dims, mscale,
 // freq_scale) run on the host only in the engine, so the kernel arguments are formed here exactly as the golden test forms them.
-// build: nvcc -O2 -std=c++17 -Iengine/include rope_yarn_device_test.cu -o rope_dev   usage: rope_dev <rope_current.txt>
+// CMake targets: rope_yarn_device_test (CUDA, engine/cmake/backends/cuda.cmake) and hip_rope_yarn_device_test (HIP, engine/cmake/backends/hip.cmake).
+// Skips (exit 77) without a GPU device.  Manual build:
+//   nvcc -O2 -std=c++17 -Iengine/include rope_yarn_device_test.cu -o rope_dev   usage: rope_dev <rope_current.txt>
 #include "strata/kernels/rope_yarn_math.hpp"
 
 #include <cmath>
@@ -17,12 +19,20 @@
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
+#ifndef cudaSuccess
+#define cudaSuccess hipSuccess
+#endif
+#ifndef cudaGetDeviceCount
+#define cudaGetDeviceCount hipGetDeviceCount
+#endif
 #define cudaMalloc hipMalloc
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaFree hipFree
+#else
+#include <cuda_runtime.h>
 #endif
 
 using namespace strata::kernels;
@@ -49,6 +59,11 @@ static long ulp(float a, float b) {
 }
 
 int main(int argc, char** argv) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("rope_yarn_device_test: skipped (no GPU device)\n");
+        return 77;
+    }
     std::ifstream f(argc > 1 ? argv[1] : "rope_current.txt");
     if (!f) { std::printf("cannot open golden file\n"); return 1; }
     std::map<std::string, std::vector<float>> args;   // name -> 5 kernel arguments
