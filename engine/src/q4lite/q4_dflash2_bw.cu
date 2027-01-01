@@ -2139,6 +2139,7 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
             keep = h_keep_am[0];
             if (keep < 1 || keep > N) { err = "q4_dflash2_runner: bad accepted count " + std::to_string(keep); return false; }
             next_tok = h_keep_am[keep];
+            if (next_tok < 0 || next_tok >= V) { err = "q4_dflash2_runner: bad sampled token " + std::to_string(next_tok); return false; }
         } else {
             if (!eng.spec_launch(win, N, err, true)) return false;
             if (!eng.spec_logits(win_lg.data(), N, err)) return false;

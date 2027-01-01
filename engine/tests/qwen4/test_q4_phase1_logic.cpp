@@ -12,12 +12,15 @@
 //              in-register 64-group Q8 + dp4a (k_s8_dp4a_rb4) accuracy, and BF16 multi-token router_fused tie-breaking.
 //   5. PR 1.5: Metal hcf_norm GEO_NJ = N / 256 parameterization (2048 -> 8, 2560 -> 10) & tiled window grouping.
 
+#include "strata/q4lite/q4_spec_penalty.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -295,14 +298,13 @@ void sim_gpu_spec_sample(const float* logits, int V, int N, const int* win, cons
                          const std::vector<int>& seq, const double u_rand[32], int& out_keep, int& out_next) {
     struct Pen { int32_t tok, count; };
     std::vector<Pen> pen;
-    int32_t drop_toks[16] = {};
+    int32_t drop_toks[16];
+    std::fill(std::begin(drop_toks), std::end(drop_toks), -1);
     int drop_old = 0;
     const bool use_pen = q.has_pen() && q.pen_last_n != 0;
     if (use_pen) {
         const int n = static_cast<int>(seq.size());
-        int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
-        const int floor_lo = q.pen_from >= 0 ? std::min(q.pen_from, n) : 0;
-        if (q.pen_from >= 0) lo = std::max(lo, floor_lo);
+        const int lo = strata::q4lite::spec_pen_window_lo(n, q.pen_last_n, q.pen_from);
         std::vector<int> sc;
         for (int i = lo; i < n; ++i) if (seq[i] >= 0 && seq[i] < V) sc.push_back(seq[i]);
         std::sort(sc.begin(), sc.end());
@@ -312,21 +314,24 @@ void sim_gpu_spec_sample(const float* logits, int V, int N, const int* win, cons
             pen.push_back({sc[a], static_cast<int32_t>(b - a)});
             a = b;
         }
-        if (q.pen_last_n > 0) {
-            for (int r = 0; r < N - 1; ++r) {
-                const int old_lo = std::max(floor_lo, std::max(0, n + r - q.pen_last_n));
-                const int new_lo = std::max(floor_lo, std::max(0, n + r + 1 - q.pen_last_n));
-                drop_toks[r] = (new_lo > old_lo && old_lo < n) ? seq[old_lo] : -1;
-            }
-            drop_old = N - 1;
-        }
+        drop_old = strata::q4lite::spec_pen_plan_evictions(seq, win, N, q.pen_last_n, q.pen_from, drop_toks);
     }
 
-    auto better = [](float av, int ai, float bv, int bi) { return av > bv || (av == bv && ai < bi); };
+    auto better = [](float av, int ai, float bv, int bi) {
+        const bool a_valid = (ai >= 0 && ai < 0x7fffffff);
+        const bool b_valid = (bi >= 0 && bi < 0x7fffffff);
+        if (!a_valid) return false;
+        if (!b_valid) return true;
+        const bool a_nan = std::isnan(av);
+        const bool b_nan = std::isnan(bv);
+        if (a_nan != b_nan) return !a_nan;
+        if (a_nan) return ai < bi;
+        return av > bv || (av == bv && ai < bi);
+    };
     const int nb = 64, per_blk = (V + nb - 1) / nb;
     const int K = q.temperature <= 0.0f ? 1 : std::min(std::max(1, q.top_k), 64);
     std::vector<float> blk_v(N * nb * 64, -3.402823466e+38f);
-    std::vector<int32_t> blk_i(N * nb * 64, -1);
+    std::vector<int32_t> blk_i(N * nb * 64, 0x7fffffff);
 
     for (int row = 0; row < N; ++row) {
         for (int b = 0; b < nb; ++b) {
@@ -366,40 +371,78 @@ void sim_gpu_spec_sample(const float* logits, int V, int N, const int* win, cons
     for (int row = 0; row < N; ++row) {
         std::vector<std::pair<float, int>> cands;
         for (int b = 0; b < nb; ++b)
-            for (int k = 0; k < K; ++k)
-                if (blk_i[(row * nb + b) * 64 + k] >= 0)
-                    cands.push_back({blk_v[(row * nb + b) * 64 + k], blk_i[(row * nb + b) * 64 + k]});
-        std::partial_sort(cands.begin(), cands.begin() + K, cands.end(),
-                          [&](const auto& a, const auto& c) { return better(a.first, a.second, c.first, c.second); });
+            for (int k = 0; k < K; ++k) {
+                const int32_t ci = blk_i[(row * nb + b) * 64 + k];
+                if (ci >= 0 && ci < 0x7fffffff)
+                    cands.push_back({blk_v[(row * nb + b) * 64 + k], ci});
+            }
+        const int n = std::min(K, static_cast<int>(cands.size()));
+        if (n > 0) {
+            std::partial_sort(cands.begin(), cands.begin() + n, cands.end(),
+                              [&](const auto& a, const auto& c) { return better(a.first, a.second, c.first, c.second); });
+        } else {
+            cands.push_back({0.0f, 0});
+        }
+        const int n_eff = std::max(1, n);
         double pr[64] = {};
         int cut = 1;
-        if (q.temperature <= 0.0f) {
+        if (q.temperature <= 0.0f || n_eff <= 1) {
             pr[0] = 1.0;
             cut = 1;
-        } else {
-            double z = 0.0;
-            for (int i = 0; i < K; ++i) {
-                pr[i] = std::exp((static_cast<double>(cands[i].first) - cands[0].first) / q.temperature);
-                z += pr[i];
+        } else if (std::isinf(cands[0].first) && cands[0].first > 0.0f) {
+            int n_inf = 0;
+            while (n_inf < n_eff && std::isinf(cands[n_inf].first) && cands[n_inf].first > 0.0f) {
+                pr[n_inf] = 1.0;
+                ++n_inf;
             }
-            cut = K;
-            if (q.min_p > 0.0f) {
-                int c2 = 1;
-                while (c2 < K && pr[c2] >= q.min_p) ++c2;
-                cut = std::min(cut, c2);
-            }
-            if (q.top_p < 1.0f) {
+            const double z = static_cast<double>(n_inf);
+            cut = n_inf;
+            if (q.top_p < 1.0f && z > 0.0) {
                 double acc = 0.0;
                 for (int i = 0; i < cut; ++i) { acc += pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
             }
             double zc = 0.0;
             for (int i = 0; i < cut; ++i) zc += pr[i];
-            for (int i = 0; i < cut; ++i) pr[i] /= zc;
+            if (zc > 0.0) {
+                for (int i = 0; i < cut; ++i) pr[i] /= zc;
+            } else {
+                pr[0] = 1.0;
+                cut = 1;
+            }
+        } else if (!std::isfinite(cands[0].first)) {
+            pr[0] = 1.0;
+            cut = 1;
+        } else {
+            double z = 0.0;
+            for (int i = 0; i < n_eff; ++i) {
+                pr[i] = std::isfinite(cands[i].first)
+                            ? std::exp((static_cast<double>(cands[i].first) - cands[0].first) / q.temperature)
+                            : 0.0;
+                z += pr[i];
+            }
+            cut = n_eff;
+            if (q.min_p > 0.0f) {
+                int c2 = 1;
+                while (c2 < n_eff && pr[c2] >= q.min_p) ++c2;
+                cut = std::min(cut, c2);
+            }
+            if (q.top_p < 1.0f && z > 0.0) {
+                double acc = 0.0;
+                for (int i = 0; i < cut; ++i) { acc += pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
+            }
+            double zc = 0.0;
+            for (int i = 0; i < cut; ++i) zc += pr[i];
+            if (zc > 0.0) {
+                for (int i = 0; i < cut; ++i) pr[i] /= zc;
+            } else {
+                pr[0] = 1.0;
+                cut = 1;
+            }
         }
         auto draw = [&](double u_unit, int skip) -> int {
             double z = 0.0;
             for (int i = 0; i < cut; ++i) if (cands[i].second != skip) z += pr[i];
-            if (z <= 0.0) return cands[0].second;
+            if (!(z > 0.0)) return cands[0].second;
             double r = u_unit * z;
             int last = cands[0].second;
             for (int i = 0; i < cut; ++i) {
@@ -463,6 +506,127 @@ void test_pr1_3_gpu_spec_sampler() {
         sim_gpu_spec_sample(logits.data(), V, N, win, sp, seq, u_rand, gpu_keep, gpu_next);
         CHECK(gpu_keep == cpu_keep);
         CHECK(gpu_next == cpu_next);
+    }
+
+    // Short penalty-window parity (0 < pen_last_n < N - 1) and pen_from offsets (including pen_from > seq.size()).
+    for (int pen_last_n : {1, 2, 3, -1}) {
+        for (int pen_from : {-1, 0, 3, 6, 7, 8}) {
+            SpecCfg ssp;
+            ssp.pen_last_n = pen_last_n;
+            ssp.pen_from = pen_from;
+            ssp.pen_repeat = 1.6f;
+            ssp.pen_freq = 0.5f;
+            ssp.pen_present = 0.6f;
+
+            std::vector<float> logits(N * V);
+            for (float& x : logits) x = std::normal_distribution<float>(0.0f, 1.5f)(rng);
+            std::vector<int> seq = {1, 2, 3, 4, 5, 6};
+            int win[4] = {6, 10, 11, 12};
+            logits[0 * V + 10] = 12.0f;
+            logits[1 * V + 11] = 12.0f;
+            logits[2 * V + 12] = 12.0f;
+            logits[3 * V + 10] = 6.2f;
+            logits[3 * V + 11] = 6.1f;
+            logits[3 * V + 5] = 5.8f;
+
+            double u_rand[32] = {};
+            for (int j = 0; j < N - 1; ++j) u_rand[j] = 0.01;
+            for (int j = 0; j < N; ++j) u_rand[16 + j] = 0.37;
+
+            int cpu_keep = 1, cpu_next = -1;
+            std::vector<int> hist = seq;
+            CpuDist dist;
+            for (int j = 0; j < N - 1; ++j) {
+                cpu_make_dist(logits.data() + j * V, V, ssp, hist, dist);
+                const int d = win[1 + j];
+                if (u_rand[j] < dist.prob_of(d)) {
+                    ++cpu_keep;
+                    hist.push_back(d);
+                } else {
+                    cpu_next = dist.draw_u(u_rand[16 + j], d);
+                    break;
+                }
+            }
+            if (cpu_next < 0) {
+                cpu_make_dist(logits.data() + (N - 1) * V, V, ssp, hist, dist);
+                cpu_next = dist.draw_u(u_rand[16 + N - 1], -1);
+            }
+
+            int gpu_keep = 0, gpu_next = -1;
+            sim_gpu_spec_sample(logits.data(), V, N, win, ssp, seq, u_rand, gpu_keep, gpu_next);
+            CHECK(gpu_keep == cpu_keep);
+            CHECK(gpu_next == cpu_next);
+        }
+    }
+
+    // Non-finite logits safety: all -Inf, all NaN, mixed NaN, single +Inf, and multiple +Inf.
+    {
+        constexpr int NV = 64;
+        const float ninf = -std::numeric_limits<float>::infinity();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<int> seq = {1, 2, 3};
+        int win[4] = {3, 5, 6, 7};
+        double u_rand[32] = {};
+        for (double& u : u_rand) u = 0.5;
+        SpecCfg nsp;
+        nsp.pen_repeat = 1.0f;
+        nsp.pen_freq = 0.0f;
+        nsp.pen_present = 0.0f;
+
+        // All -Inf -> token 0
+        {
+            std::vector<float> lg(N * NV, ninf);
+            int gk = 0, gn = -1;
+            sim_gpu_spec_sample(lg.data(), NV, N, win, nsp, seq, u_rand, gk, gn);
+            CHECK(gk == 1);
+            CHECK(gn == 0);
+        }
+        // All NaN -> token 0
+        {
+            std::vector<float> lg(N * NV, qnan);
+            int gk = 0, gn = -1;
+            sim_gpu_spec_sample(lg.data(), NV, N, win, nsp, seq, u_rand, gk, gn);
+            CHECK(gk == 1);
+            CHECK(gn == 0);
+        }
+        // Mixed NaN + finite -> finite candidate beats NaN
+        {
+            std::vector<float> lg(N * NV, qnan);
+            for (int r = 0; r < N; ++r) {
+                lg[r * NV + 2] = ninf;
+                lg[r * NV + 5] = 4.0f;
+                lg[r * NV + 9] = -10.0f;
+            }
+            int gk = 0, gn = -1;
+            sim_gpu_spec_sample(lg.data(), NV, N, win, nsp, seq, u_rand, gk, gn);
+            CHECK(gn == 5);
+        }
+        // Single +Inf at token 3 -> token 3
+        {
+            std::vector<float> lg(N * NV, 0.0f);
+            for (int r = 0; r < N; ++r) {
+                lg[r * NV + 3] = pinf;
+                lg[r * NV + 5] = 10.0f;
+            }
+            int gk = 0, gn = -1;
+            sim_gpu_spec_sample(lg.data(), NV, N, win, nsp, seq, u_rand, gk, gn);
+            CHECK(gk == 1);
+            CHECK(gn == 3);
+
+            // Multiple +Inf at tokens 3 and 7 -> uniform weight across {3, 7}
+            for (int r = 0; r < N; ++r) lg[r * NV + 7] = pinf;
+            nsp.top_p = 1.0f;
+            nsp.min_p = 0.0f;
+            u_rand[16] = 0.25;
+            sim_gpu_spec_sample(lg.data(), NV, N, win, nsp, seq, u_rand, gk, gn);
+            CHECK(gk == 1);
+            CHECK(gn == 3);
+            u_rand[16] = 0.75;
+            sim_gpu_spec_sample(lg.data(), NV, N, win, nsp, seq, u_rand, gk, gn);
+            CHECK(gk == 1);
+            CHECK(gn == 7);
+        }
     }
 
     // Monte Carlo distribution invariance check (Leviathan-Kalman-Matias theorem):

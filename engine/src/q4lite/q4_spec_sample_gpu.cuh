@@ -6,9 +6,12 @@
 // Eliminates the N * V * 4 B (4..16 MiB/round) D2H logits copy and mid-round stream synchronize during sampled speculation.
 #pragma once
 
+#include "strata/q4lite/q4_spec_penalty.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -63,7 +66,39 @@ struct SpecGpuSamplerWs {
 
 namespace detail {
 
+__device__ __forceinline__ bool spec_isnan(float x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::isnan(x);
+#else
+    return std::isnan(x);
+#endif
+}
+
+__device__ __forceinline__ bool spec_isinf(float x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::isinf(x);
+#else
+    return std::isinf(x);
+#endif
+}
+
+__device__ __forceinline__ bool spec_isfinite(float x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+
 __device__ __forceinline__ bool spec_better(float av, int ai, float bv, int bi) {
+    const bool a_valid = (ai >= 0 && ai < 0x7fffffff);
+    const bool b_valid = (bi >= 0 && bi < 0x7fffffff);
+    if (!a_valid) return false;
+    if (!b_valid) return true;
+    const bool a_nan = spec_isnan(av);
+    const bool b_nan = spec_isnan(bv);
+    if (a_nan != b_nan) return !a_nan;
+    if (a_nan) return ai < bi;
     return av > bv || (av == bv && ai < bi);
 }
 
@@ -248,16 +283,49 @@ static __global__ void __launch_bounds__(256) k_spec_merge_and_reject(const floa
         if (tid == 0) {
             int n = 0;
             while (n < K && top_idx[n] >= 0 && top_idx[n] < 0x7fffffff) ++n;
+            if (n == 0) {
+                top_idx[0] = 0;
+                top_val[0] = 0.0f;
+                n = 1;
+            }
             double pr[SpecGpuSamplerWs::kMaxK];
             int cut = 1;
             if (temp <= 0.0f || n <= 1) {
+                pr[0] = 1.0;
+                cut = 1;
+            } else if (spec_isinf(top_val[0]) && top_val[0] > 0.0f) {
+                int n_inf = 0;
+                while (n_inf < n && spec_isinf(top_val[n_inf]) && top_val[n_inf] > 0.0f) {
+                    pr[n_inf] = 1.0;
+                    ++n_inf;
+                }
+                const double z = static_cast<double>(n_inf);
+                cut = n_inf;
+                if (top_p < 1.0f && z > 0.0) {
+                    double acc = 0.0;
+                    for (int i = 0; i < cut; ++i) {
+                        acc += pr[i] / z;
+                        if (acc >= static_cast<double>(top_p)) { cut = i + 1; break; }
+                    }
+                }
+                double zc = 0.0;
+                for (int i = 0; i < cut; ++i) zc += pr[i];
+                if (zc > 0.0) {
+                    for (int i = 0; i < cut; ++i) pr[i] /= zc;
+                } else {
+                    pr[0] = 1.0;
+                    cut = 1;
+                }
+            } else if (!spec_isfinite(top_val[0])) {
                 pr[0] = 1.0;
                 cut = 1;
             } else {
                 double z = 0.0;
                 const double inv_t = 1.0 / static_cast<double>(temp);
                 for (int i = 0; i < n; ++i) {
-                    pr[i] = exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t);
+                    pr[i] = spec_isfinite(top_val[i])
+                                ? exp((static_cast<double>(top_val[i]) - static_cast<double>(top_val[0])) * inv_t)
+                                : 0.0;
                     z += pr[i];
                 }
                 cut = n;
@@ -275,13 +343,18 @@ static __global__ void __launch_bounds__(256) k_spec_merge_and_reject(const floa
                 }
                 double zc = 0.0;
                 for (int i = 0; i < cut; ++i) zc += pr[i];
-                if (zc > 0.0) for (int i = 0; i < cut; ++i) pr[i] /= zc;
+                if (zc > 0.0) {
+                    for (int i = 0; i < cut; ++i) pr[i] /= zc;
+                } else {
+                    pr[0] = 1.0;
+                    cut = 1;
+                }
             }
 
             auto draw_residual = [&](double u_unit, int skip_tok) -> int32_t {
                 double z = 0.0;
                 for (int i = 0; i < cut; ++i) if (top_idx[i] != skip_tok) z += pr[i];
-                if (z <= 0.0) return top_idx[0];
+                if (!(z > 0.0)) return top_idx[0];
                 double r = u_unit * z;
                 int32_t last = top_idx[0];
                 for (int i = 0; i < cut; ++i) {
@@ -333,12 +406,11 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
     const bool use_pen = has_pen && pen_last_n != 0;
     int32_t win_pack[2 * SpecGpuSamplerWs::kMaxN] = {};
     for (int i = 0; i < N; ++i) win_pack[i] = win[i];
+    for (int r = 0; r < SpecGpuSamplerWs::kMaxN; ++r) win_pack[SpecGpuSamplerWs::kMaxN + r] = -1;
     int drop_old = 0;
     if (use_pen) {
         const int n = static_cast<int>(seq.size());
-        int lo = pen_last_n < 0 ? 0 : std::max(0, n - pen_last_n);
-        const int floor_lo = pen_from >= 0 ? std::min(pen_from, n) : 0;
-        if (pen_from >= 0) lo = std::max(lo, floor_lo);
+        const int lo = spec_pen_window_lo(n, pen_last_n, pen_from);
         scratch.clear();
         for (int i = lo; i < n; ++i)
             if (seq[i] >= 0 && seq[i] < V) scratch.push_back(seq[i]);
@@ -349,15 +421,8 @@ inline bool spec_sample_window_gpu(SpecGpuSamplerWs& ws, const float* d_logits, 
             pen_host.push_back(SpecPenEntry{static_cast<int32_t>(scratch[a]), static_cast<int32_t>(b - a)});
             a = b;
         }
-        // Track tokens sliding out of [n + r - pen_last_n, n + r) as drafts r = 0..N-2 are appended.
-        if (pen_last_n > 0) {
-            for (int r = 0; r < N - 1; ++r) {
-                const int old_lo = std::max(floor_lo, std::max(0, n + r - pen_last_n));
-                const int new_lo = std::max(floor_lo, std::max(0, n + r + 1 - pen_last_n));
-                win_pack[SpecGpuSamplerWs::kMaxN + r] = (new_lo > old_lo && old_lo < n) ? seq[old_lo] : -1;
-            }
-            drop_old = N - 1;
-        }
+        // Track tokens sliding out of the penalty window as drafts r = 0..N-2 are appended.
+        drop_old = spec_pen_plan_evictions(seq, win, N, pen_last_n, pen_from, win_pack + SpecGpuSamplerWs::kMaxN);
     }
     if (!ws.ensure(pen_host.size())) return false;
     if (!pen_host.empty() && cudaMemcpyAsync(ws.d_pen, pen_host.data(), pen_host.size() * sizeof(SpecPenEntry), cudaMemcpyHostToDevice, s) != cudaSuccess) return false;
